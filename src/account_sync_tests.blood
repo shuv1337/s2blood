@@ -119,6 +119,99 @@ priv fn story() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
     assert !local.json().contains("example.test")
 }
 
+/// One endpoint of a transport-free exchange. Reopen its own SQLite and settings on
+/// every visit. No network listener, peer lookup, connection, session token or provider.
+priv fn endpoint(dir: str, id: str, incoming: t3.V) -> t3.V needs { std.sys.Host, std.tasks.Tasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } fails { std.sys.IoError, std.json.Bad, t3.sqlite.SqlError } {
+    let path = "$dir/$id"
+    let cfg = t3.core.Config { base: path.clone(), state: path.clone(), client: "", cwd: path.clone(), home: path.clone(), environment_id: id.clone(), label: "Local $id", machine: "laptop", started: "", env: [] }
+    let conns = t3.store.Connections.open("$path/statev2.sqlite")?
+    defer conns.close()
+    let answer = t3.js_null()
+    provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+        let result: Option<t3.V> = try evaluate(id, incoming)
+        if result is .Some(v) { answer = v.clone() }
+    }
+    assert !answer.is_null()
+    answer
+}
+
+priv fn evaluate(id: str, incoming: t3.V) -> t3.V needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let answer = t3.js_null()
+    assert t3.settings.reload()
+    refresh()
+    let ms = t3.core.now_ms()
+    let peer = t3.js(r#"{"environmentId":"env-b","capabilities":{"providerAccountSync":true}}"#)
+    let link = t3.js(r#"{"environmentId":"env-b","label":"Paired B","access":"full-access"}"#)
+    link.sets("expiresAt", t3.core.iso(ms + 120000))
+    if incoming.is_null() {
+        let note = t3.js(r#"{"message":"Synthetic spent"}"#)
+        note.sets("account", SEAT)
+        note.sets("at", t3.core.iso(ms - 60000))
+        assert (try t3.settings.disable_spent("seat", note.raw)) is .Ok(true)
+        refresh()
+        assert request(link, t3.js(r#"{"environmentId":"env-b"}"#), ms)?.is_null()
+        assert request(link, peer, ms + 120000)?.is_null()
+        let narrow = link.clone()
+        narrow.sets("access", "auto")
+        assert request(narrow, peer, ms)?.is_null()
+        answer = request(link, peer, ms)?
+        assert answer.str("tool") == TOOL && answer.str("arguments.from") == "env-a"
+        assert answer.str("limits.runtimeMode") == "full-access" && answer.str("limits.interactionMode") == "default"
+        let rows = answer.get("arguments.records")
+        assert rows.len() == 1 && rows.item(0).str("account") == SEAT && rows.item(0).bool("spent")
+        assert !answer.json().contains("example.test") && !answer.json().contains("team-a")
+    } else if id == "env-b" {
+        let caller = t3.tools.Caller { client: "a", linked: true, access: "full-access", label: "Paired A" }
+        let first = ask(caller, incoming.get("arguments"))?
+        assert first.get("records").json() == "[]" && member("seat").bool("enabled")
+        // The sign-in completes after the first exchange. Reconcile it without another call.
+        t3.memory.Memory.put("providers:snap:seat", std.bytes.of_str(PROVIDER))
+        refresh()
+        assert member("seat").str("usageLimitDisabled.reportedBy") == "Paired A"
+        let reset = t3.dom.parse(r#"{"instanceId":"seat","operation":"upsert","instance":{"driver":"codex","enabled":true,"disableOnUsageLimit":true}}"#)
+        assert (try t3.settings.update(t3.shape.empty(), reset)) is .Ok(_)
+        refresh()
+        // Retrying A's older request cannot put B's newly reset account back to spent.
+        answer = ask(caller, incoming.get("arguments"))?
+        let rows = answer.get("records")
+        assert member("seat").bool("enabled") && rows.len() == 1 && !rows.item(0).bool("spent")
+        assert rows.item(0).str("origin.environmentId") == id && !rows.item(0).has("message")
+    } else {
+        assert !member("seat").bool("enabled")
+        let wrong = incoming.clone()
+        wrong.sets("environmentId", "env-x")
+        assert receipt(link, wrong).is_null()
+        let bad = incoming.clone()
+        bad.set("records", t3.js(r#"[{"changedAt":"bad"}]"#))
+        assert receipt(link, bad).is_null()
+        let checked = receipt(link, incoming)
+        assert checked.str("from") == "env-b"
+        reconcile(checked, link.str("label"))?
+        refresh()
+        assert member("seat").bool("enabled") && !member("seat").has("usageLimitDisabled")
+        answer = request(link, peer, ms)?
+        assert answer.get("arguments.records").json() == "[]"
+        assert t3.orch.count("SELECT count(*) FROM provider_account_usage_limits WHERE spent=0 AND origin_environment_id='env-b' AND origin_label='Paired B'", [])? == 1
+    }
+    answer
+}
+
+test "S2 MCP quota sync: local publication, delayed sign-in, explicit reset and no echo across reopen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-publish-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for id in ["env-a", "env-b"] {
+            std.sys.Fs.make_dir_all("$dir/$id/secrets")?
+            std.sys.Fs.write_atomic("$dir/$id/settings.json", std.bytes.of_str(r#"{"providerInstances":{"seat":{"driver":"codex","enabled":true,"disableOnUsageLimit":true}}}"#))?
+        }
+        let outbound = endpoint(dir, "env-a", t3.js_null())?
+        let back = endpoint(dir, "env-b", outbound)?
+        assert back.str("environmentId") == "env-b"
+        assert endpoint(dir, "env-a", back)?.str("arguments.from") == "env-a"
+    }
+}
+
 test "S2 MCP quota sync: linked full access, origin, ordering, pooled seats and reset" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = "/tmp/t3b-quota-${t3.core.uuid()}"

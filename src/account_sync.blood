@@ -23,7 +23,7 @@ priv const LOCAL: str = r#"SELECT * FROM (
   ) ORDER BY account"#
 priv const SAVE: str = r#"INSERT INTO provider_account_usage_limits
   (account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message,applied,checked)
-  VALUES (?,?,?,?,?,?,?,?,0,'{}')
+  VALUES (?,?,?,?,?,?,?,?,?,'{}')
   ON CONFLICT(account) DO UPDATE SET
     driver=excluded.driver,spent=excluded.spent,changed_at=excluded.changed_at,reset_at=excluded.reset_at,
     origin_environment_id=excluded.origin_environment_id,origin_label=excluded.origin_label,
@@ -64,24 +64,34 @@ priv fn accepted(v: t3.V, now: str, limit: str) -> bool {
 
 /// The caller's authenticated label replaces the label a record supplies. A tie belongs to
 /// the larger origin id. A duplicate cannot clear a previous application's checked accounts.
-priv fn merge(db: t3.sqlite.Db, from: str, label: str, records: t3.V, now: str, limit: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+priv fn merge(db: t3.sqlite.Db, from: str, label: str, records: t3.V, now: str, limit: str, own: bool = false, startup: bool = false) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let one = db.prepare(ONE)?
     defer one.finish()
     let save = db.prepare(SAVE)?
     defer save.finish()
     for n in 0..records.len() {
         let r = records.item(n)
-        if r.str("origin.environmentId") != from || !accepted(r, now, limit) { continue }
+        if r.str("origin.environmentId") != from { continue }
         one.bind(1, .Text(r.str("account")))?
         let current = if one.step()? { record(one) } else { t3.js_null() }
         one.reset()
-        if accepted(current, now, limit) {
+        let live = accepted(current, now, limit)
+        if own {
+            // At startup, a quota note left on disk cannot replace newer knowledge.
+            if startup && live && current.str("changedAt") >= r.str("changedAt") { continue }
+            if !r.bool("spent") && (!live || !current.bool("spent")) { continue }
+            let stamp = r.str("changedAt")
+            if live && stamp <= current.str("changedAt") { stamp = t3.core.iso(t3.core.parse_iso(current.str("changedAt")) + 1) }
+            r.sets("changedAt", if stamp > limit { limit } else { stamp })
+        }
+        if !accepted(r, now, limit) { continue }
+        if live {
             let before = current.str("changedAt")
             let after = r.str("changedAt")
             if after < before || (after == before && from <= current.str("origin.environmentId")) { continue }
         }
         save.bind_all([.Text(r.str("account")), .Text(r.str("driver")), .Int(if r.bool("spent") { 1 } else { 0 }),
-            .Text(r.str("changedAt")), optional(r, "resetAt"), .Text(from.clone()), .Text(label.clone()), optional(r, "message")])?
+            .Text(r.str("changedAt")), optional(r, "resetAt"), .Text(from.clone()), .Text(label.clone()), optional(r, "message"), .Int(if own { 1 } else { 0 })])?
         let _ = save.step()?
         save.reset()
     }
@@ -140,7 +150,7 @@ priv fn pending(here: str, now: str, limit: str) -> Vec<Pending> needs { t3.Worl
 
 /// Revisit spent records as cached sign-ins change. A member already checked or turned back
 /// on by the user stays on. An unavailable probe is never a match.
-priv fn apply_pending(here: str, now: str, limit: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+priv fn apply_pending(here: str, now: str, limit: str, mut seen: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
     let instances = t3.V { raw: t3.dom.get(t3.settings.now(), "providerInstances") }
     let marks: Vec<Pending> = []
     let changed = false
@@ -169,6 +179,8 @@ priv fn apply_pending(here: str, now: str, limit: str) needs { t3.World } fails 
             if wrote is .Ok(true) {
                 changed = true
                 instances.raw = t3.dom.get(t3.settings.now(), "providerInstances")
+                // A reset applied for a peer is never a fresh local re-enable.
+                remember(mut seen, id, instances.get_key(id))
             } else {
                 if before == "" { checked.del(id) } else { checked.sets(id, before) }
                 complete = false
@@ -197,24 +209,38 @@ pub fn exchange(who: t3.tools.Caller, input: t3.V) -> t3.tools.Answer needs { t3
     if !full || (who.interaction != "" && who.interaction != "default") {
         return t3.tools.failed("capability_denied", "Only a full-access linked environment can exchange account states.")
     }
+    reconcile(input, who.label)?
+    let here = t3.core.Cfg.get().environment_id
+    let result = t3.js("{}")
+    result.sets("environmentId", here)
+    result.set("records", local(t3.store.Store.reader(), here)?)
+    .Ok(result.bytes())
+}
+
+/// Include any settings edits that have not reached the next native settings tick.
+priv fn reconcile(input: t3.V, source: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     // As in ProviderAccountSync, serialize merging with application. Never hold a SQLite
     // transaction across a settings write.
     while !t3.memory.Memory.claim("account-sync:lock", []) { std.sys.Clock.sleep(std.time.millis(5)) }
     defer { let _ = t3.memory.Memory.remove("account-sync:lock") }
     let here = t3.core.Cfg.get().environment_id
     let from = input.str("from")
-    let label = t3.shape.trim(t3.acp_probe.clip(who.label, 256))
+    let label = t3.shape.trim(t3.acp_probe.clip(source, 256))
     let ms = t3.core.now_ms()
     let now = t3.core.iso(ms)
     let limit = t3.core.iso(ms + 300000)
-    t3.store.tx { db =>
-        if from != here { merge(db, from, if label.len > 0 { label } else { from }, input.get("records"), now, limit)? }
-        let _ = db.exec("DELETE FROM provider_account_usage_limits WHERE spent=1 AND reset_at<=?", [.Text(now.clone())])?
-        db.script(PRUNE)?
-    }?
-    let _ = try apply_pending(here, now, limit)
-    let result = t3.js("{}")
-    result.sets("environmentId", here)
-    result.set("records", local(t3.store.Store.reader(), here)?)
-    .Ok(result.bytes())
+    let previous = t3.js_bytes((t3.memory.Memory.get("account-sync:previous") ?? std.bytes.Bytes.new()).view_of())
+    let seen = t3.js("{}")
+    let edits = changes(previous, here, now, mut seen)
+    if !input.is_null() || edits.len() > 0 {
+        let name = t3.shape.trim(t3.acp_probe.clip(t3.environment.label(), 256))
+        t3.store.tx { db =>
+            if edits.len() > 0 { merge(db, here, if name.len > 0 { name } else { here }, edits, now, limit, true, previous.is_null())? }
+            if !input.is_null() && from != here { merge(db, from, if label.len > 0 { label } else { from }, input.get("records"), now, limit)? }
+            let _ = db.exec("DELETE FROM provider_account_usage_limits WHERE spent=1 AND reset_at<=?", [.Text(now.clone())])?
+            db.script(PRUNE)?
+        }?
+    }
+    let _ = try apply_pending(here, now, limit, mut seen)
+    t3.memory.Memory.put("account-sync:previous", seen.bytes().view_of())
 }

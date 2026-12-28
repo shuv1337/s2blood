@@ -1,0 +1,86 @@
+/// Local quota publication and the data exchanged by a pair of linked environments.
+/// No network access: refresh only reconciles the settings and local SQLite ledger.
+namespace t3.account_sync
+
+/// Retain just enough of a quota note to recognize a later user re-enable.
+priv fn remember(mut seen: t3.V, id: str, instance: t3.V) {
+    let note = instance.get("usageLimitDisabled")
+    if !note.has("account") || instance.get("enabled").raw.as_bool() != .Some(false) {
+        seen.del(id)
+        return
+    }
+    let stamp = t3.js("{}")
+    stamp.sets("account", note.str("account"))
+    stamp.sets("at", note.str("at"))
+    seen.set(id, stamp)
+}
+
+/// A local quota failure and a user's explicit reset are the only publishable transitions.
+/// A peer report, a manual disable or removing an instance does not originate a record.
+priv fn changes(previous: t3.V, here: str, now: str, mut seen: t3.V) -> t3.V needs { t3.memory.Memory } {
+    let instances = t3.V { raw: t3.dom.get(t3.settings.now(), "providerInstances") }
+    let edits = t3.js("[]")
+    for id in instances.keys() {
+        let instance = instances.get_key(id)
+        let note = instance.get("usageLimitDisabled")
+        let before = previous.get_key(id)
+        remember(mut seen, id, instance)
+        let spent = seen.has(id) && !note.has("reportedBy")
+        if spent {
+            if before.str("at") == note.str("at") && before.str("account") == note.str("account") { continue }
+        } else if !before.has("account") || !note.is_null() || instance.get("enabled").raw.as_bool() == .Some(false) { continue }
+        let account = if spent { note.str("account") } else { before.str("account") }
+        if !t3.shape.fits("n<128", t3.dom.of_str(account)) { continue }
+        let row = t3.js("{}")
+        row.sets("account", account)
+        row.sets("driver", instance.str("driver"))
+        row.setb("spent", spent)
+        row.sets("changedAt", if spent { t3.core.iso(t3.core.parse_iso(note.str("at"))) } else { now })
+        let origin = t3.js("{}")
+        origin.sets("environmentId", here)
+        row.set("origin", origin)
+        if spent {
+            let message = t3.shape.trim(t3.acp_probe.clip(note.str("message"), 2000))
+            if message.len > 0 { row.sets("message", message) }
+            if note.has("resetAt") { row.sets("resetAt", t3.core.iso(t3.core.parse_iso(note.str("resetAt")))) }
+        }
+        edits.push(row)
+    }
+    edits
+}
+
+/// Called by the settings and provider workers, never on the shared tick task.
+pub fn refresh() needs { t3.World } { let _ = try reconcile(t3.js_null(), "") }
+
+/// A caller can build this envelope only after matching a live link to its descriptor.
+/// No credential, URL, or account from a different environment belongs in the arguments.
+fn request(link: t3.V, peer: t3.V, now: i64) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let here = t3.core.Cfg.get().environment_id
+    let id = link.str("environmentId")
+    if t3.policy.denial("linkedEnvironments") is .Some(_) || id == "" || id == here || peer.str("environmentId") != id { return t3.js_null() }
+    if link.str("access") != "full-access" || t3.core.parse_iso(link.str("expiresAt")) <= now || !peer.bool("capabilities.providerAccountSync") { return t3.js_null() }
+    let pool = t3.V { raw: t3.dom.get(t3.settings.now(), "providerInstances") }
+    if !pool.keys().any({ instance => pool.get_key(instance).bool("disableOnUsageLimit") }) && t3.orch.count("SELECT 1 FROM provider_account_usage_limits LIMIT 1", [])? == 0 { return t3.js_null() }
+    let args = t3.js("{}")
+    args.sets("from", here)
+    args.set("records", local(t3.store.Store.reader(), here)?)
+    let envelope = t3.js(r#"{"tool":"t3_provider_account_sync","limits":{"runtimeMode":"full-access","interactionMode":"default"}}"#)
+    envelope.sets("environmentId", id)
+    envelope.set("arguments", args)
+    envelope
+}
+
+/// Decode a complete result before merging any of its rows. Link identity and label are local.
+fn receipt(link: t3.V, response: t3.V) -> t3.V {
+    let id = link.str("environmentId")
+    let value = t3.V { raw: t3.shape.decode("(environmentId:n,records:[$ACCOUNT]<1000)", response.raw) ?? .Null }
+    if id == "" || value.str("environmentId") != id { return t3.js_null() }
+    let rows = value.get("records")
+    for n in 0..rows.len() {
+        let r = rows.item(n)
+        if !t3.tool_args.canonical(r.str("changedAt")) || (r.has("resetAt") && !t3.tool_args.canonical(r.str("resetAt"))) { return t3.js_null() }
+    }
+    value.del("environmentId")
+    value.sets("from", id)
+    value
+}
