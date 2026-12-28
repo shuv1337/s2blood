@@ -114,7 +114,7 @@ priv fn ended(mut p: t3.orch.Plan, kind: str, e: t3.V, run: t3.V, node: str, sta
 priv fn rest(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, c: t3.V, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
     let m = t3.orch.one("messages", "message_id", run.str("userMessageId"))?
     let from = m.str("delegatedCompletion.parentRunId")
-    if c.bool("holdQueue") { hold(mut p, t, runs, if from.len > 0 { from } else { run.str("id") })?; t3.cards.dismiss_secrets(mut p, run)?; return }
+    if c.bool("holdQueue") { hold(mut p, t, runs, if from.len > 0 { from } else { run.str("id") })?; return }
     if from.len > 0 && from != run.str("id") { t3.delegate.dispose(mut p, runs, from, "stopped", true, m.get("delegatedCompletion.taskIds"))? }
     t3.delegate.dispose(mut p, runs, run.str("id"))?
     t3.cards.dismiss_secrets(mut p, run)?
@@ -139,7 +139,7 @@ priv fn hold(mut p: t3.orch.Plan, t0: t3.V, runs: Vec<t3.V>, parent: str = "") n
         if (q.str("status") == "cancelled" || (q.str("status") == "failed" && q.has("restartContinuationOfRunId"))) && t3.recover.pending(q.str("id"))? { mark(mut p, q)? }
         if q.str("status") != "queued" { continue }
         let m = t3.orch.one("messages", "message_id", q.str("userMessageId"))?
-        if m.has("notification") && m.str("createdBy") == "agent" && m.str("creationSource") == "provider" { t3.queue.cancel(mut p, q)?; continue }
+        if t3.cards.secret_wake(m) || (m.has("notification") && m.str("createdBy") == "agent" && m.str("creationSource") == "provider") { t3.queue.cancel(mut p, q)?; continue }
         if q.bool("queueHeld") { continue }
         let n = q.clone()
         n.setb("queueHeld", true)
@@ -155,6 +155,7 @@ priv fn hold(mut p: t3.orch.Plan, t0: t3.V, runs: Vec<t3.V>, parent: str = "") n
     for a in move t3.orch.all("subagents", p.thread)? { if a.str("origin") == "app_owned" && a.has("runId") && !t3.delegate.settled(a) && !owed.contains(a.str("runId")) { owed.push(a.str("runId")) } }
     for q in owed { t3.delegate.dispose(mut p, runs, q)? }
     t3.cards.dismiss_links(mut p)?
+    t3.cards.close_secrets(mut p)?
 }
 
 /// `thread.stop`.

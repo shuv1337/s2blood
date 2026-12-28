@@ -99,19 +99,20 @@ pub fn tick(now: i64) needs { t3.World } {
     for box in boxes {
         let s = t3.js_bytes((t3.memory.Memory.get(box) ?? continue).view_of())
         let say = ""
-        if s.str("cursor") != t3.milestones.now() {
-            let page = t3.milestones.read(.Some(s.str("cursor")), .None, s.get("filter"), 1000)
-            if page.truncated { say.push(active(s, begins(page), true)) }
-            say.push(told(s, page))
-            s.sets("cursor", page.cursor)
-        }
-        if s.str("client").len > 0 && !t3.mcp.signed_in(s.str("client")) {
+        // End the stream before reading a new page when the session has ended.
+        if !t3.mcp.signed_in(s.str("client")) {
             say.push(line(s, "terminated", "\"error\":$REVOKED"))
             say.push("data: {\"jsonrpc\":\"2.0\",\"id\":${s.get("id").json()},\"result\":{\"_meta\":{\"${M}serverInfo\":${t3.mcp_http.server()},\"${M}subscriptionId\":${s.get("id").json()}},\"resultType\":\"complete\"}}\n\n")
             let _ = t3.jobs.Jobs.post(box, std.bytes.of_str(say))
             let _ = t3.jobs.Jobs.post(box, std.bytes.of_str(""))
             let _ = t3.memory.Memory.remove(box)
             continue
+        }
+        if s.str("cursor") != t3.milestones.now() {
+            let page = t3.milestones.read(.Some(s.str("cursor")), .None, s.get("filter"), 1000)
+            if page.truncated { say.push(active(s, begins(page), true)) }
+            say.push(told(s, page))
+            s.sets("cursor", page.cursor)
         }
         if say == "" && now - s.int("sent") >= s.int("beat") { say = line(s, "heartbeat", "\"cursor\":${t3.q(s.str("cursor"))}") }
         if say != "" { s.seti("sent", now); let _ = t3.jobs.Jobs.post(box, std.bytes.of_str(say)) }

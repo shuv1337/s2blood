@@ -4,7 +4,7 @@ namespace t3.cards
 /// Carries out this module's commands; `false` for any other.
 pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     match p.kind {
-        "secret_request.record" => record(mut p, "secret_request", "secretStatus")?
+        "secret_request.record" => secret(mut p)?
         "link_request.record" => record(mut p, "link_request", "linkStatus")?
         "feedback_request.record" => record(mut p, "feedback_request", "feedbackStatus")?
         "handoff_request.record" => record(mut p, "handoff_request", "handoffStatus")?
@@ -26,6 +26,77 @@ pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Re
     true
 }
 
+/// Record only card metadata, then enqueue the wake in the same command as the answer.
+priv fn secret(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let t = p.known()?
+    let (id, run) = (c.str("turnItemId"), c.str("runId"))
+    let r = t3.orch.one("runs", "run_id", run)?
+    if r.is_null() || r.str("threadId") != p.thread { fail p.no("Run $run was not found.") }
+    t3.send.moved(t)?
+    if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread ${p.thread} is closed.") }
+    let card = t3.orch.one("turn_items", "turn_item_id", id)?
+    let status = c.str("secretStatus")
+    if card.is_null() {
+        if status != "pending" { fail p.no("Secret request $id was not found.") }
+        if !r.has("rootNodeId") || r.str("rootNodeId") != c.str("nodeId") { fail p.no("Node ${c.str("nodeId")} is not the root of run $run.") }
+        if !t3.orch.active(r.str("status")) || !r.has("providerInstanceId") || r.str("providerInstanceId") != t.str("providerInstanceId") || t3.send.stopping(run)? { fail p.no("Run $run is not active.") }
+        card = t3.js(r#"{"type":"secret_request","status":"waiting","secretStatus":"pending","nativeItemRef":null,"parentItemId":null,"completedAt":null}"#)
+        card.sets("id", id)
+        card.sets("threadId", p.thread)
+        card.sets("runId", run)
+        card.set("nodeId", r.get("rootNodeId"))
+        card.set("providerThreadId", r.get("providerThreadId"))
+        card.setq("providerTurnId", turn_of(r)?)
+        card.set("providerInstanceId", r.get("providerInstanceId"))
+        card.set("projectId", t.get("projectId"))
+        card.seti("ordinal", t3.orch.next_item(p.thread)?)
+        card.sets("startedAt", p.now)
+        card.set("title", c.get("label"))
+        for k in ["label", "reason", "url", "placeholder", "delivery", "fields"] { if c.has(k) { card.set(k, c.get(k)) } }
+    } else {
+        if card.str("type") != "secret_request" || card.str("threadId") != p.thread || card.str("runId") != run { fail p.no("Turn item $id is not a secret request for this run.") }
+        if status == "pending" { return }
+        if card.str("secretStatus") != "pending" { fail p.no("Secret request $id is already closed.") }
+        if !t3.secret_cards.owned(card, t, r) { fail p.no("Secret request $id no longer belongs to this agent.") }
+        if status != "saved" && status != "declined" && status != "cancelled" { fail p.no("Invalid secret request status.") }
+        card.sets("status", if status == "saved" { "completed" } else { "cancelled" })
+        card.sets("secretStatus", status)
+        card.sets("completedAt", p.now)
+    }
+    card.sets("updatedAt", p.now)
+    let wake = card.has("providerInstanceId") && (status == "saved" || status == "declined")
+    if t.has("snoozedUntil") && (wake || status == "saved") {
+        t.setn("snoozedUntil")
+        t.setn("snoozedAt")
+        t.sets("updatedAt", p.now)
+        p.thread_event("thread.unsnoozed", t)
+    }
+    p.run_event("turn-item.updated", card, r, card.str("nodeId"))
+    if !wake { return }
+    let label = t3.wire.head_units(card.str("label"), 256)
+    let m = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+    m.sets("commandId", p.id)
+    m.sets("threadId", p.thread)
+    m.sets("messageId", "message:secret-request:$id")
+    m.sets("text", if status == "saved" { "The user answered the secret card \"$label\". Call request_secret with requestId \"$id\" to get it." } else { "The user declined the secret card \"$label\" (requestId \"$id\"). ${t3.secret_cards.DECLINED}" })
+    // Pin this wake to the owner, even if the queue's tail selected a different model.
+    m.set("modelSelection", t.get("modelSelection"))
+    let n = t3.js(r#"{"source":{"kind":"background_task"}}"#)
+    n.sets("outcome", if status == "saved" { "completed" } else { "cancelled" })
+    n.sets("summary", "Secret $status: $label")
+    n.sets("sourceRunId", run)
+    m.set("notification", n)
+    p.cmd = m
+    t3.send.message(mut p)?
+    t3.delegate.follow(mut p)?
+    p.cmd = c
+}
+
+pub fn secret_wake(m: t3.V) -> bool {
+    m.str("creationSource") == "server" && m.str("notification.source.kind") == "background_task" && m.str("id").starts_with("message:secret-request:")
+}
+
 /// Asks with a new card, or writes down the answer. An answered card never changes again.
 priv fn record(mut p: t3.orch.Plan, kind: str, field: str) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let c = p.cmd.clone()
@@ -36,13 +107,12 @@ priv fn record(mut p: t3.orch.Plan, kind: str, field: str) needs { t3.World } fa
     let old = t3.orch.one("turn_items", "turn_item_id", id)?
     let mine = old.is_null() || (old.str("type") == kind && old.str("runId") == run)
     let answer = c.str(field)
-    let shown = kind == "secret_request" || kind == "link_request"
+    let shown = kind == "link_request"
     let closed = !old.is_null() && (old.str(field) != "pending" || answer == "pending")
     if shown {
-        let what = if kind == "secret_request" { "secret request" } else { "link request" }
         if r.is_null() { fail p.no("Run $run was not found.") }
-        if !old.is_null() && old.str("type") != kind { fail p.no("Turn item $id is not a $what.") }
-        if !mine { fail p.no("${if kind == "secret_request" { "Secret" } else { "Link" }} request $id belongs to another run.") }
+        if !old.is_null() && old.str("type") != kind { fail p.no("Turn item $id is not a link request.") }
+        if !mine { fail p.no("Link request $id belongs to another run.") }
     } else {
         if !mine { fail p.no("Turn item $id is not a ${if kind == "feedback_request" { "feedback report" } else { "move request" }} of run $run.") }
         if closed {
@@ -68,7 +138,7 @@ priv fn record(mut p: t3.orch.Plan, kind: str, field: str) needs { t3.World } fa
         i.setn("parentItemId")
         i.seti("ordinal", if old.is_null() { t3.orch.next_item(p.thread)? } else { old.int("ordinal") })
         i.sets("status", match answer { "pending" => "waiting", "saved" | "sent" | "accepted" | "linked" => "completed", "failed" => "failed", _ => "cancelled" })
-        i.sets("title", match kind { "secret_request" => c.str("label"), "feedback_request" => "Feedback for the T3 team", "handoff_request" => "Move this thread", _ => if c.has("label") { c.str("label") } else if c.has("url") { c.str("url") } else { "Link an environment" } })
+        i.sets("title", match kind { "feedback_request" => "Feedback for the T3 team", "handoff_request" => "Move this thread", _ => if c.has("label") { c.str("label") } else if c.has("url") { c.str("url") } else { "Link an environment" } })
         i.sets("startedAt", if old.has("startedAt") { old.str("startedAt") } else { p.now })
         i.setq("completedAt", if answer == "pending" { "" } else { p.now })
         i.sets("updatedAt", p.now)
@@ -107,12 +177,22 @@ priv fn record(mut p: t3.orch.Plan, kind: str, field: str) needs { t3.World } fa
     t3.send.message(mut p)?
     p.cmd = c
 }
-/// Closes the run's open secret cards: whoever stops it or writes into it will not answer them.
+/// Steers dismiss only legacy cards. An explicit interrupt also closes durable ones in that run.
 pub fn dismiss_secrets(mut p: t3.orch.Plan, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
     for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and run_id = ? and status = 'waiting' and json_extract(payload_json,'$.type') = 'secret_request' and json_extract(payload_json,'$.secretStatus') = 'pending' order by ordinal", [.Text(p.thread.clone()), .Text(run.str("id"))])? {
+        if x.has("providerInstanceId") && p.kind != "run.interrupt" { continue }
         for k in ["status", "secretStatus"] { x.sets(k, "cancelled") }
         for k in ["completedAt", "updatedAt"] { x.sets(k, p.now) }
         p.run_event("turn-item.updated", x, run, x.str("nodeId"))
+    }
+}
+/// Stop, archive, settle and project moves close all cards. A provider change closes durable cards.
+pub fn close_secrets(mut p: t3.orch.Plan, durable_only: bool = false) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and status = 'waiting' and type = 'secret_request' and json_extract(payload_json,'$.secretStatus') = 'pending' order by ordinal", [.Text(p.thread.clone())])? {
+        if durable_only && !x.has("providerInstanceId") { continue }
+        for k in ["status", "secretStatus"] { x.sets(k, "cancelled") }
+        for k in ["completedAt", "updatedAt"] { x.sets(k, p.now) }
+        p.emit("turn-item.updated", x, x.str("runId"), x.str("nodeId"))
     }
 }
 /// Closes the thread's open link cards: a link made later must not wake a thread that was put away.
@@ -169,6 +249,7 @@ priv fn moving(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
             p.run_event("turn-item.updated", q, r, q.str("nodeId"))
         }
     }
+    if next == "departed" { close_secrets(mut p, true)? }
     t.del("handoff")
     if !h.is_null() { t.set("handoff", h) }
     t.sets("updatedAt", p.now)

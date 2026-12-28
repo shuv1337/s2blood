@@ -728,6 +728,7 @@ priv fn start(mut p: t3.orch.Plan, t0: t3.V, runs: Vec<t3.V>, homes: Vec<t3.V>, 
         t.set("modelSelection", model)
         t.sets("updatedAt", p.now)
         p.emit(if same { "thread.model-selection-updated" } else { "thread.provider-switched" }, t, "", "", "", inst)
+        if !same { t3.cards.close_secrets(mut p, true)? }
     }
     let u = turn(t, c, model, runs)
     let fresh = c.bool("freshContext")
@@ -842,9 +843,11 @@ pub fn steer(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, target: t3.V, wanted
             n.sets("providerInstanceId", model.str("instanceId"))
             n.set("modelSelection", model)
             n.sets("updatedAt", p.now)
-            p.thread_event("thread.model-selection-updated", n)
+            let switched = t.str("providerInstanceId") != model.str("instanceId")
+            p.thread_event(if switched { "thread.provider-switched" } else { "thread.model-selection-updated" }, n)
+            if switched { t3.cards.close_secrets(mut p, true)? }
         }
-        // A person's words unblock a waiting `request_secret`; wakes and scheduled runs leave its card open.
+        // A person's words dismiss only legacy cards that blocked their turn.
         if carries && c.str("createdBy") == "user" && !c.has("scheduledTaskId") { t3.cards.dismiss_secrets(mut p, target)? }
         words(mut p, target, node, home.str("id"), u.str("id"), c, intent, receipts(home.str("driver")), 0)?
         let e = t3.js(r#"{"type":"provider-turn.steer"}"#)
@@ -889,6 +892,7 @@ pub fn steer(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, target: t3.V, wanted
         nt.set("modelSelection", model)
         nt.sets("updatedAt", p.now)
         p.thread_event(if other { "thread.provider-switched" } else { "thread.model-selection-updated" }, nt)
+        if other { t3.cards.close_secrets(mut p, true)? }
     }
     let r = target.clone()
     r.sets("providerInstanceId", model.str("instanceId"))

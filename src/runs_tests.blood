@@ -43,6 +43,190 @@ priv fn say(thread: str, text: str) needs { t3.World } fails { t3.sqlite.SqlErro
     assert send("message.dispatch", thread, m.json())?.starts_with("cmd-")
 }
 
+/// Exercise the public MCP decoder and the answer RPC with synthetic values only.
+priv fn ask_secret(who: t3.tools.Caller, input: t3.V) -> t3.V needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match t3.mcp.run(who, "request_secret", input)? {
+        .Done(.Ok(b)) => t3.js_bytes(b.view_of())
+        .Done(.Fail(b)) => t3.js_bytes(b.view_of())
+        _ => t3.js_null()
+    }
+}
+
+priv fn answer_secret(id: str, answer: t3.V) -> str needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let c = t3.rpc.Call { slot: 0, rid: "1", tag: "secrets.answerRequest", session: t3.rpc.Session { scopes: "[\"orchestration:operate\"]" } }
+    let p = t3.js(r#"{"threadId":"cards"}"#)
+    p.sets("turnItemId", id)
+    p.set("answer", answer)
+    let data = p.bytes()
+    match t3.flows.rpc(c, std.json.Cursor.new(data.view_of()))? {
+        .Done => "done"
+        .Fail(b) => { let e = t3.js_bytes(b.view_of()); if e.has("requiredPermission") { e.str("requiredPermission") } else { e.str("reason") } }
+        _ => ""
+    }
+}
+
+/// No listener or webhook worker runs in this fixture. A queued event must die with its session.
+priv fn mcp_permissions(who: t3.tools.Caller) needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let viewer = t3.tools.Caller { client: "fixture", access: "read-only" }
+    for caller in [who.clone(), viewer.clone()] {
+        assert t3.mcp.run(caller, "t3_provider_account_sync", t3.js("{}"))? is .Unknown
+        assert !t3.mcp.listed(caller, true, false).any({ x => x.contains("t3_provider_account_sync") })
+    }
+    assert t3.mcp.run(viewer, "request_secret", t3.js("{}"))? is .Unknown
+    assert t3.mcp.run(who, "tool_call", t3.js(r#"{"name":"request_secret","value":"unadvertised"}"#))? is .Invalid(_)
+    let respond = t3.js(r#"{"action":"respond","threadId":"cards","requestId":"fixture","answers":{}}"#)
+    assert t3.mcp_access.check(viewer, "t3_pending_request", respond)? is .Some(.Fail(_))
+    assert t3.mcp_access.check(viewer, "t3_pending_request", t3.js(r#"{"action":"list","threadId":"cards"}"#))? is .None
+    let scoped = t3.tools.Caller { client: "limited", access: "approval-required" }
+    assert t3.mcp_access.check(scoped, "t3_pending_request", respond)? is .Some(.Fail(_))
+
+    // When the adapter owns approvals, only a matching app confirmation counts, once.
+    t3.mcp_input.shown(who.instance)
+    let agent = who.clone()
+    agent.asks = "stateless"
+    for accept in [false, true] {
+        agent.responses = ""
+        agent.state = ""
+        assert t3.mcp_input.ask(agent, "ask", "state", "fixture approval") is .Asked(_)
+        let recorded = t3.mcp_input.find(agent.thread, "fixture approval")
+        assert recorded.has("id")
+        if accept { t3.mcp_input.answer(agent.thread, "fixture approval", true) }
+        agent.responses = r#"{"ask":{"action":"accept"}}"#
+        agent.state = "state request=${recorded.str("id")}"
+        let got = t3.mcp_input.ask(agent, "ask", "state", "fixture approval")
+        if accept { assert got is .Accepted } else { assert got is .Unconfirmed }
+        assert t3.mcp_input.ask(agent, "ask", "state", "fixture approval") is .Unconfirmed
+    }
+    assert t3.mcp_events.listed(who).len() == 0
+    assert t3.mcp_events.listed(viewer).len() > 0
+    let params = t3.js(r#"{"name":"thread.needs_input"}"#)
+    assert t3.mcp_events.poll(who, params) is .Err(_)
+    t3.store.tx { db =>
+        let _ = db.exec("insert into auth_sessions (session_id, subject, scopes, method, issued_at, expires_at) values ('fixture','fixture','[]','fixture',?1,?2)", [.Text(t3.core.now_iso()), .Text(t3.core.iso(t3.core.now_ms() + 60000))])?
+    }?
+    assert t3.mcp.signed_in("fixture")
+    let (box, first) = t3.mcp_events.open(viewer, params, "1").ok() ?? ("", "")
+    assert box.len > 0 && first.contains("events/active")
+    defer t3.jobs.Jobs.close(box)
+    let n = t3.memory.Memory.add("milestones:seq", 1)
+    t3.memory.Memory.put("milestone:$n", std.bytes.of_str(r#"{"id":"notice","type":"thread.needs_input","threadId":"cards","projectId":"p1"}"#))
+    t3.memory.Memory.put("mcp-hook:sub_fixture", std.bytes.of_str("{\"id\":\"sub_fixture\",\"client\":\"fixture\",\"until\":${t3.core.now_ms() + 60000}}"))
+    t3.memory.Memory.put("mcp-hook-run:sub_fixture", std.bytes.of_str(r#"{"queue":[{"event":{"id":"notice"}}]}"#))
+    t3.store.tx { db => let _ = db.exec("update auth_sessions set revoked_at = ?1 where session_id = 'fixture'", [.Text(t3.core.now_iso())])? }?
+    assert !t3.mcp.signed_in("fixture")
+    t3.mcp_events.tick(t3.core.now_ms())
+    let reply = t3.jobs.Jobs.try_take(box) ?? std.bytes.Bytes.new()
+    let last = std.text.from_utf8_lossy(reply.view_of())
+    assert last.contains("events/terminated") && !last.contains("events/event")
+    t3.mcp_webhooks.tick(t3.core.now_ms())
+    assert t3.memory.Memory.get("mcp-hook-run:sub_fixture") is .None
+    assert t3.memory.Memory.keys("mcp-hook-run:end-").len() == 1
+}
+
+priv fn secret_story(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError, std.sys.IoError } {
+    let t = "cards"
+    t3.store.tx { db =>
+        let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p1', 'p', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])?
+    }?
+    let make = r#"{"createdBy":"user","creationSource":"web","projectId":"p1","title":"Cards","modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6"},"runtimeMode":"full-access","interactionMode":"default","branch":null,"worktreePath":null}"#
+    assert send("thread.create", t, make)?.starts_with("cmd-")
+    let who = t3.tools.Caller { thread: t.clone(), session: "synthetic", instance: "claudeAgent", capabilities: ["orchestration"] }
+    mcp_permissions(who)?
+    let open = t3.js(r#"{"label":"Example","reason":"fixture","clientRequestId":"one","timeoutMs":1000}"#)
+    assert ask_secret(who, open)?.str("code") == "parent_not_active"
+    say(t, "fixture")?
+    assert ask_secret(who, t3.js("{}"))?.str("code") == "invalid_request"
+    assert ask_secret(who, t3.js(r#"{"requestId":"missing"}"#))?.str("code") == "invalid_request"
+    let other = who.clone()
+    other.instance = "another"
+    assert ask_secret(other, open)?.str("code") == "parent_not_active"
+    let pending = ask_secret(who, open)?
+    let id = pending.str("requestId")
+    assert pending.str("status") == "pending" && pending.has("note") && id.starts_with("turn-item:secret-request:")
+    assert ask_secret(who, open)?.str("requestId") == id
+    let card = t3.orch.one("turn_items", "turn_item_id", id)?
+    assert card.str("providerInstanceId") == who.instance && card.str("projectId") == "p1"
+    let collect = t3.js("{}")
+    collect.sets("requestId", id)
+    assert ask_secret(who, collect)?.str("status") == "pending"
+    let save = t3.js(r#"{"type":"save","secret":"synthetic-card-marker"}"#)
+    let reference = t3.js(r#"{"type":"reference","reference":{"provider":"fixture","reference":"nothing"}}"#)
+    assert answer_secret(id, reference)? == "providers:manage"
+    // A card from another project cannot be answered or collected in this one.
+    t3.store.tx { db =>
+        let _ = db.exec("update orchestration_v2_projection_turn_items set payload_json = json_set(payload_json, '$.projectId', 'another') where turn_item_id = ?", [.Text(id.clone())])?
+    }?
+    assert answer_secret(id, save)? == "agent_stopped"
+    assert ask_secret(who, collect)?.str("code") == "invalid_request"
+    // Complete only the projection. This isolated test never starts a provider.
+    t3.store.tx { db =>
+        let _ = db.exec("update orchestration_v2_projection_turn_items set payload_json = ? where turn_item_id = ?", [.Text(card.json()), .Text(id.clone())])?
+        let _ = db.exec("update orchestration_v2_projection_runs set status = 'completed', payload_json = json_set(payload_json, '$.status', 'completed') where run_id = ?", [.Text(card.str("runId"))])?
+    }?
+    let rows = t3.shell_rows.read(t3.store.Store.reader(), " AND t.thread_id = ?1", [.Text(t.clone())])?
+    assert rows.len() == 1 && t3.js(t3.doc.get(rows[0].fields, "pendingRuntimeRequest")).str("id") == id
+    assert answer_secret(id, save)? == "done"
+    assert answer_secret(id, save)? == "already_answered"
+    let wake = t3.orch.one("messages", "message_id", "message:secret-request:$id")?
+    assert t3.cards.secret_wake(wake) && wake.str("text").contains(id) && wake.str("notification.sourceRunId") == card.str("runId")
+    assert wake.str("runId") != card.str("runId")
+    // A later turn cannot change what the user agreed to. A consumed reference is gone.
+    collect.sets("delivery", "file")
+    let saved = ask_secret(who, collect)?
+    let ref = saved.str("secretRef")
+    assert saved.str("status") == "saved" && ref.starts_with("secret-ref:") && !saved.has("file")
+    assert (try t3.secret_cards.consume(ref, "another")) is .Err(_)
+    assert ((try t3.secret_cards.consume(ref, "p1")).ok() ?? "") == "synthetic-card-marker"
+    assert (try t3.secret_cards.consume(ref, "p1")) is .Err(_)
+    assert ask_secret(who, collect)?.str("code") == "orchestration_error"
+    let fields = t3.js(r#"{"label":"Names","reason":"fixture","fields":[{"name":"one","label":"One"},{"name":"two","label":"Two","optional":true}]}"#)
+    let file_id = ask_secret(who, fields)?.str("requestId")
+    assert file_id.len > 0 && answer_secret(file_id, save)? == "fields_mismatch"
+    assert answer_secret(file_id, t3.js(r#"{"type":"save","values":{"one":"synthetic-card-marker"}}"#))? == "done"
+    collect.sets("requestId", file_id)
+    collect.sets("delivery", "secretRef")
+    let files = ask_secret(who, collect)?
+    let path = files.str("files.one")
+    assert !files.has("secretRef") && !files.has("files.two") && path.len > 0
+    assert (std.sys.Fs.read_text(path) ?? "") == "synthetic-card-marker" && (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+    assert ask_secret(who, collect)?.str("files.one") == path
+    let late = ask_secret(who, fields)?.str("requestId")
+    t3.store.tx { db =>
+        let _ = db.exec("update orchestration_v2_projection_turn_items set payload_json = json_set(payload_json, '$.startedAt', '2000-01-01T00:00:00.000Z') where turn_item_id = ?", [.Text(late.clone())])?
+    }?
+    collect.sets("requestId", late)
+    assert ask_secret(who, collect)?.str("code") == "invalid_request"
+    assert answer_secret(late, save)? == "request_expired"
+    assert t3.orch.one("turn_items", "turn_item_id", late)?.str("secretStatus") == "cancelled"
+    assert t3.orch.one("messages", "message_id", "message:secret-request:$late")?.is_null()
+    let decline = ask_secret(who, fields)?.str("requestId")
+    assert answer_secret(decline, t3.js(r#"{"type":"decline"}"#))? == "done"
+    collect.sets("requestId", decline)
+    assert ask_secret(who, collect)?.str("status") == "declined"
+    assert t3.orch.one("messages", "message_id", "message:secret-request:$decline")?.str("notification.outcome") == "cancelled"
+    let pasted = ask_secret(who, t3.js(r#"{"value":"  synthetic-card-marker  ","clientRequestId":"paste"}"#))?
+    assert pasted.str("status") == "saved" && (std.sys.Fs.read_text(pasted.str("file")) ?? "") == "  synthetic-card-marker  "
+    for table in ["orchestration_events", "orchestration_v2_effect_outbox", "orchestration_v2_projection_turn_items", "orchestration_v2_projection_messages"] {
+        assert t3.orch.count("select count(*) from $table where instr(payload_json, ?1) > 0", [.Text("synthetic-card-marker")])? == 0
+    }
+    assert t3.orch.count("select count(*) from orchestration_command_receipts where instr(error, ?1) > 0", [.Text("synthetic-card-marker")])? == 0
+}
+
+test "S2 cards: open, retry, answer after the run, collect, expire and redact" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-cards-${t3.core.uuid()}"
+        for d in ["work", "userdata/secrets", "userdata/attachments"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "laptop", started: t3.core.now_iso(), env: [] }
+        let key = t3.auth.secret("$dir/userdata", "server-signing-key")?
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(key), t3.app.App.Live } {
+            secret_story("$dir/work")?
+        }
+    }
+}
+
 priv fn story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     let t = "thread-1"
     t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p1', 'p', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
@@ -63,22 +247,22 @@ priv fn story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     for _ in 0..150 { if t3.memory.Memory.keys("stream:late:").len() == 0 { break }; std.sys.Clock.sleep(std.time.millis(20)) }
     assert t3.memory.Memory.keys("stream:late:").len() == 0 && t3.orch.count("select count(*) from orchestration_v2_projection_messages where message_id = ?", [.Text("late")])? == 0
 
-    // Cards belong to the turn that asks, and an answered one stays answered.
+    // Cards belong to the turn that asks, and a closed one stays closed.
     say(t, "slow one")?
     let r2 = t3.ids.run(t, 2)
     assert wait("select count(*) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.activeAttemptId') = u.run_attempt_id where r.run_id = ? and u.status = 'running'", r2)?
     let root = t3.orch.one("runs", "run_id", r2)?.str("rootNodeId")
     assert send("secret_request.record", t, card(r2, root, "pending"))?.starts_with("cmd-")
     assert t3.orch.one("turn_items", "turn_item_id", "card")?.str("status") == "waiting"
-    assert send("secret_request.record", t, card(r2, root, "saved"))?.starts_with("cmd-")
     assert send("secret_request.record", t, card(r2, root, "cancelled"))?.starts_with("cmd-")
-    assert t3.orch.one("turn_items", "turn_item_id", "card")?.str("secretStatus") == "saved"
-    // An open one closes when the person writes into the turn, but not when the server does.
+    assert send("secret_request.record", t, card(r2, root, "saved"))?.starts_with("refused:")
+    assert t3.orch.one("turn_items", "turn_item_id", "card")?.str("secretStatus") == "cancelled"
+    // Durable cards stay open through a steer by either the person or the server.
     assert send("secret_request.record", t, card(r2, root, "pending").replace("\"card\"", "\"card2\""))?.starts_with("cmd-")
-    for (who, then) in [("agent", "pending"), ("user", "cancelled")] {
+    for who in ["agent", "user"] {
         let s = t3.js("{\"attachments\":[],\"creationSource\":\"web\",\"text\":\"psst\",\"createdBy\":\"$who\",\"messageId\":\"psst-$who\",\"dispatchMode\":{\"type\":\"steer_active\",\"targetRunId\":${t3.q(r2)}}}")
         assert send("message.dispatch", t, s.json())?.starts_with("cmd-")
-        assert t3.orch.one("turn_items", "turn_item_id", "card2")?.str("secretStatus") == then
+        assert t3.orch.one("turn_items", "turn_item_id", "card2")?.str("secretStatus") == "pending"
     }
 
     // Clients send only an intent: "auto" joins the running turn, a command waits for its own.

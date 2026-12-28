@@ -234,17 +234,17 @@ pub fn tick(now: i64) needs { t3.World } {
         let r = kept("mcp-hook-run:$key")
         if c.int("until") <= now || (c.bool("over") && t3.memory.Memory.get("mcp-hook:${c.str("id")}") is .Some(_)) { drop(key); continue }
         if r.is_null() || r.int("due") > now || t3.memory.Memory.get("mcp-hook-busy:$key") is .Some(_) { continue }
+        // A retry may already have events in its queue when the session ends.
+        if !c.bool("over") && !t3.mcp.signed_in(c.str("client")) {
+            drop(key)
+            let last = "end-${t3.core.uuid()}"
+            c.setb("over", true)
+            keep("mcp-hook-run:$last", t3.js("{\"tries\":0,\"due\":0,\"queue\":[{\"over\":true}]}"))
+            keep("mcp-hook:$last", c)
+            continue
+        }
         if r.get("queue").len() == 0 {
             if c.bool("over") { drop(key); continue }
-            if !t3.mcp.signed_in(c.str("client")) {
-                // It ends before it says so, so that a client that signs in again starts afresh.
-                drop(key)
-                let last = "end-${t3.core.uuid()}"
-                c.setb("over", true)
-                keep("mcp-hook-run:$last", t3.js("{\"tries\":0,\"due\":0,\"queue\":[{\"over\":true}]}"))
-                keep("mcp-hook:$last", c)
-                continue
-            }
             if r.str("read") == t3.milestones.now() { continue }
         }
         // Each holds a thread for up to 10 seconds when its endpoint is silent; the others wait for the next second.
@@ -260,6 +260,7 @@ pub fn deliver(key: str) needs { t3.World } {
         let r = kept("mcp-hook-run:$key")
         let c = kept("mcp-hook:$key")
         if r.is_null() || c.is_null() || t3.jobs.Jobs.stopped() { return }
+        if !c.bool("over") && !t3.mcp.signed_in(c.str("client")) { return }
         let queue = r.get("queue")
         if queue.len() == 0 {
             if c.bool("over") || r.str("read") == t3.milestones.now() { return }

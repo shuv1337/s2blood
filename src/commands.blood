@@ -115,7 +115,7 @@ pub fn dispatch(v: t3.V) -> Result<Done, t3.orch.Refused> needs { t3.World } fai
         "thread.delete" | "thread.archive" | "thread.unarchive" => { for x in move family(id, kind == "thread.delete")? { ids.push(x) } }
         "thread.fork" => ids.push(v.str("sourceThreadId"))
         "thread.stop" => if v.has("cancelledTask") { ids.push(v.str("cancelledTask.parentThreadId")) }
-        "message.dispatch" | "thread.metadata.update" | "runtime-request.respond" => { let t = t3.orch.thread(id)?; if t.str("lineage.relationshipToParent") == "subagent" { ids.push(t.str("lineage.parentThreadId")) } }
+        "message.dispatch" | "thread.metadata.update" | "runtime-request.respond" | "secret_request.record" => { let t = t3.orch.thread(id)?; if t.str("lineage.relationshipToParent") == "subagent" { ids.push(t.str("lineage.parentThreadId")) } }
         _ => {}
     }
     let began = t3.spans.now()
@@ -218,6 +218,7 @@ priv fn quiet(v: t3.V) -> bool {
     match v.str("type") {
         "thread.background-work.settle" | "thread.visit" | "thread.pull-request-watch.checks-reopen" | "thread.pull-request.watch" | "thread.interrupt.unresponsive" | "thread.stop" | "subagent.stop" | "thread.guest-share.close" | "queued-run.reorder" | "thread.group.set" => true,
         "run.interrupt" => v.bool("allowAlreadySettled"),
+        "secret_request.record" => v.str("secretStatus") == "pending",
         "delegated_task.completion-delivery.acknowledge" => !v.has("observedByRunId"),
         "thread.delete" => v.bool("onlyIfUnused"),
         _ => false,
@@ -518,6 +519,7 @@ priv fn adopt(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t
     let root = t3.projects.root(project)?
     if root.len == 0 { fail p.no("Thread $id cannot move to missing project $project.") }
     if t.str("worktreePath") != root { fail p.no("Thread $id does not work in $root.") }
+    if t.str("projectId") != project { t3.cards.close_secrets(mut p)? }
     t.sets("projectId", project)
     t.setn("worktreePath")
     t.sets("updatedAt", p.now)
@@ -532,6 +534,7 @@ priv fn remove(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
     t.setn("titleRegeneration")
     t.sets("updatedAt", now)
     p.thread_event("thread.deleted", t)
+    t3.cards.close_secrets(mut p)?
     let runs = t3.orch.all("runs", p.thread)?
     let open: Vec<t3.V> = []
     for i in 0..runs.len() {

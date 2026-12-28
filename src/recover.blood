@@ -198,6 +198,7 @@ pub fn closed(mut p: t3.orch.Plan, session: str, how: str) needs { t3.World } fa
 }
 /// Ends an open item with its node, and with the agent it stands for.
 priv fn finished(mut p: t3.orch.Plan, i: t3.V, status: str, inst: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if i.str("type") == "secret_request" && i.has("providerInstanceId") && i.str("secretStatus") == "pending" { return }
     let x = i.clone()
     x.sets("status", status)
     x.sets("completedAt", p.now)
@@ -440,7 +441,7 @@ priv fn clean(thread: str, live: t3.V, shut: bool, mut again: Vec<t3.events.Effe
         let machine = !own && !m.has("notification") && !m.has("delegatedCompletion") && (m.has("scheduledTaskId") || m.str("creationSource") == "mcp")
         // The person's own first prompt goes again only around a planned restart.
         let first = own && r.int("ordinal") == 1 && runs.len() == 1 && runs[0].str("status") == "starting" && !runs[0].has("startedAt") && !r.bool("queueHeld") && asks.len() == 0 && (shut || t3.orch.count("select count(*) from orchestration_v2_effect_outbox where command_id = ? and status = 'pending' and attempt_count = 0 and created_at >= ?", [.Text("command:restart-resend:${r.str("id")}"), .Text(t3.core.iso(t3.core.now_ms() - 300000))])? > 0)
-        if fresh && on && (machine || first) && blocked(t, r, false, now)?.len == 0 && !stopped(t, r)? && t3.orch.count("select count(*) from orchestration_v2_effect_outbox where command_id = ? and attempt_count > 0", [.Text("command:restart-resend:${r.str("id")}")])? < 3 {
+        if fresh && (t3.cards.secret_wake(m) || (on && (machine || first))) && blocked(t, r, false, now)?.len == 0 && !stopped(t, r)? && t3.orch.count("select count(*) from orchestration_v2_effect_outbox where command_id = ? and attempt_count > 0", [.Text("command:restart-resend:${r.str("id")}")])? < 3 {
             p.emit("run.updated", r, r.str("id"), "", "", r.str("providerInstanceId"))
             restarted(mut p, r)?
             again.push(t3.events.Effect { kind: "provider-turn.start", payload: t3.js("{\"type\":\"provider-turn.start\",\"runId\":${t3.q(r.str("id"))}}").bytes(), id: "effect:restart-resend:${r.str("id")}:command:runtime-reconcile:$trigger:$thread:$now", thread: thread.clone(), command: "command:restart-resend:${r.str("id")}" })
@@ -462,6 +463,7 @@ priv fn clean(thread: str, live: t3.V, shut: bool, mut again: Vec<t3.events.Effe
     for r in hold {
         n += 1
         let m = t3.orch.one("messages", "message_id", r.str("userMessageId"))?
+        if t3.cards.secret_wake(m) { continue }
         if m.str("notification.source.kind") == "monitor" && m.str("createdBy") == "agent" && m.str("creationSource") == "provider" { gone.push(r.clone()); continue }
         if r.bool("queueHeld") && !held { continue }
         let x = r.clone()
@@ -516,6 +518,7 @@ priv fn clean(thread: str, live: t3.V, shut: bool, mut again: Vec<t3.events.Effe
             let k = i.str("type")
             if k == "user_message" && unsent.any({ u => u.str("id") == id }) { continue }
             if nodes.holds(i.str("nodeId")) || i.str("origin") == "app_owned" || k == "link_request" || k == "feedback_request" || k == "handoff_request" { continue }
+            if k == "secret_request" && i.has("providerInstanceId") && i.str("secretStatus") == "pending" { continue }
             if i.str("status") == "pending" && ((k == "user_message" && (i.str("inputIntent") == "steer" || i.str("inputIntent") == "promoted_queued_to_steer")) || (k == "notification" && i.has("source.launchedThreadId"))) { continue }
             if r.str("status") == "waiting" || k == "subagent" { let w = of_item(i); if !w.is_null() { put(mut lists, r.str("providerThreadId"), w); if i.has("nativeItemRef.nativeId") { named.push(i.get("nativeItemRef.nativeId")) } } }
             finished_item(mut p, i, r)
