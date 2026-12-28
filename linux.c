@@ -314,6 +314,11 @@ int t3_close_from(posix_spawn_file_actions_t *actions, int from) {
     return add ? add(actions, from) : 0;
 }
 
+// Use glibc's child-only working-directory action without changing the server's cwd.
+int t3_child_dir(posix_spawn_file_actions_t *actions, const char *path) {
+    return posix_spawn_file_actions_addchdir_np(actions, path);
+}
+
 // Signals, and the end of a process, as `kevent` tells them: a handler puts the signal's number into a pipe, a `pidfd` tells of
 // the process, and `epoll` waits for both. 0 in the pipe is a process that was gone already.
 static int heard[2] = {-1, -1};

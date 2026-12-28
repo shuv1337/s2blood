@@ -11,6 +11,7 @@ pub shareable extern service Fds {
     @target(os = "linux") fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2";
     /// `linux.c`.
     @target(os = "linux") fn close_from(actions: std.sys.SpawnActions, from: i32) -> i32 = "t3_close_from";
+    @target(os = "linux") fn child_dir(mut actions: std.sys.SpawnActions, @ptr path: [u8]) -> i32 = "t3_child_dir";
 }
 
 pub struct Child {
@@ -46,8 +47,11 @@ pub fn spawn(argv: Vec<str>, cwd: str, env: Vec<str>) -> Child needs { Os } fail
     let _ = std.sys.ProcSys.actions_dup(mut actions, c.write, 2)
     if std.os.linux() { let _ = Fds.close_from(actions, 3) }
     if cwd.len > 0 {
-        // Blood 0.0.25 selects the platform's spawn action in std.sys.
-        let code = std.sys.actions_dir(mut actions, cwd)
+        // The ProcSys binding is Darwin-only in Blood 0.0.25.
+        if cwd.contains("\0") { fail std.os.Errno { code: 22 } }
+        let code = if std.os.linux() {
+            Fds.child_dir(mut actions, std.bytes.of_str("$cwd\0"))
+        } else { std.sys.ProcSys.actions_dir(mut actions, cwd)? }
         if code != 0 { fail std.os.Errno { code } }
     }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
