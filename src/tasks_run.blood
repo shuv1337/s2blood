@@ -29,6 +29,7 @@ fn opt(s: str) -> t3.sqlite.Val { if s.len == 0 { .Null } else { .Text(s.clone()
 
 /// Runs a task once. `trigger` is `scheduled`, `manual` or `webhook`; `slot` is the time a scheduled run is for.
 pub fn run(task: t3.V, trigger: str, delivery: str = "", prompt: str = "", slot: i64 = 0) -> Ran needs { t3.World } {
+    if t3.fixture.on() { return Ran { task: task.clone(), why: t3.fixture.text("scheduled task run") } }
     let started = t3.core.now_ms()
     let id = task.str("id")
     let key = "tasks:active:$id"
@@ -325,6 +326,7 @@ priv fn gate(t: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
 
 /// Every second: starts what is due, and follows the runs that have not ended.
 pub fn tick(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.fixture.on() { return }
     // Text compares like the times do, but for years past 9999, which sort first and are read again below.
     for r in t3.orch.rows("select json_object('id', task_id, 'at', next_run_at) from scheduled_tasks where enabled = 1 and next_run_at is not null and next_run_at <= ? and last_run_status <> 'running'", [.Text(t3.core.iso(now))])? {
         let at = t3.tasks_schedule.parse(r.str("at")) ?? continue
@@ -343,6 +345,7 @@ priv fn outcomes(thread: str, now: i64) needs { t3.World } fails { t3.sqlite.Sql
 
 /// The job `scheduled-tasks.run`: a task whose time has come.
 pub fn due(id: str) needs { t3.World } {
+    if t3.fixture.on() { return }
     let _: Option<i64> = try {
         let t = t3.tasks_store.find(t3.store.Store.reader(), id, "")?
         let now = t3.core.now_ms()
@@ -406,6 +409,7 @@ priv fn settle(args: [t3.sqlite.Val], sql: str, first: str) needs { t3.World } f
 /// Before the first connection: ends runs that were under way when the server stopped, or lets them run again
 /// when nothing was sent.
 pub fn recover() needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.fixture.on() { return }
     let now = t3.core.now_ms()
     for row in t3.orch.rows("${t3.tasks_store.rows_sql()} where last_run_status = 'running'", [])? {
         let once = "run_count = run_count + case when ?4 = 1 then 0 when exists (select 1 from scheduled_task_webhook_pending where task_id is ?1 and state = 'running' and delivery_id = scheduled_tasks.last_run_webhook_delivery_id) then 0 else 1 end"

@@ -60,3 +60,63 @@ test "S2Code custom homes reject upstream paths and linked product or state file
         assert std.sys.Fs.read_text("$safe/.product-identity")? == "s2code\n"
     }
 }
+
+priv fn parsed(argv: Vec<str>) -> Option<t3.cli_parse.Args> {
+    match t3.cli_parse.parse(t3.cli_parse.commands(), argv) {
+        .Run(a) => .Some(a)
+        _ => .None
+    }
+}
+
+test "T3CODE_HOME and desktop t3Home are explicit homes, and guarded CLI commands check them" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test, t3.procs.Kernel } {
+        let dir = "/tmp/t3b-home-explicit-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/home")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Env.Test.set("HOME", "$dir/home")
+        let serve = match parsed(["serve"]) { .Some(a) => a, .None => { assert false; return } }
+        let theme = match parsed(["theme", "set", "ember", "--base-dir", "$dir/custom"]) { .Some(a) => a, .None => { assert false; return } }
+        let env_set = match parsed(["environment", "name", "Box"]) { .Some(a) => a, .None => { assert false; return } }
+        let env_show = match parsed(["environment", "name"]) { .Some(a) => a, .None => { assert false; return } }
+        let doc_fix = match parsed(["doctor", "--fix", "--base-dir", "$dir/custom"]) { .Some(a) => a, .None => { assert false; return } }
+        let doc_dry = match parsed(["doctor", "--dry-run", "--fix"]) { .Some(a) => a, .None => { assert false; return } }
+        let theme_show = match parsed(["theme", "show"]) { .Some(a) => a, .None => { assert false; return } }
+        let auth_create = match parsed(["auth", "pairing", "create"]) { .Some(a) => a, .None => { assert false; return } }
+        let auth_list = match parsed(["auth", "pairing", "list"]) { .Some(a) => a, .None => { assert false; return } }
+        let pair = match parsed(["pair"]) { .Some(a) => a, .None => { assert false; return } }
+        let theme_env = match parsed(["theme", "set", "ember"]) { .Some(a) => a, .None => { assert false; return } }
+        let doc_fix_env = match parsed(["doctor", "--fix"]) { .Some(a) => a, .None => { assert false; return } }
+
+        std.sys.Env.Test.set("T3CODE_HOME", "$dir/.t3")
+        let from_env = t3.cli.place(serve)
+        assert from_env.explicit && from_env.given is .None && from_env.base == "$dir/.t3"
+        let from_env_why = try { t3.product_home.check(from_env, false)?; "" } catch { t3.cli.Mistake { message, .. } => message, _ => ? }
+        assert from_env_why.contains("upstream .t3")
+
+        std.sys.Env.Test.unset("T3CODE_HOME")
+        let from_desktop = t3.cli.place_from(serve, "$dir/.t3")
+        assert from_desktop.explicit && from_desktop.given is .None && from_desktop.base == "$dir/.t3"
+        let desktop_why = try { t3.product_home.check(from_desktop, false)?; "" } catch { t3.cli.Mistake { message, .. } => message, _ => ? }
+        assert desktop_why.contains("upstream .t3")
+
+        let from_flag = t3.cli.place(theme)
+        assert from_flag.explicit && from_flag.given == .Some("$dir/custom") && from_flag.base == "$dir/custom"
+        let flag_why = try { t3.product_home.check(from_flag, false)?; "" } catch { t3.cli.Mistake { message, .. } => message, _ => ? }
+        assert flag_why.len == 0
+
+        assert t3.cli_run.mutates(theme) && t3.cli_run.mutates(env_set) && t3.cli_run.mutates(doc_fix)
+        assert !t3.cli_run.mutates(env_show) && !t3.cli_run.mutates(doc_dry) && !t3.cli_run.mutates(theme_show)
+        assert t3.cli_run.mutates(auth_create) && !t3.cli_run.mutates(auth_list)
+        assert t3.cli_run.checks_home(theme) && t3.cli_run.checks_home(env_set) && t3.cli_run.checks_home(doc_fix)
+        assert t3.cli_run.claims_home(theme) && t3.cli_run.claims_home(env_set) && t3.cli_run.claims_home(doc_fix)
+        assert t3.cli_run.claims_home(auth_create) && !t3.cli_run.claims_home(pair)
+
+        std.sys.Env.Test.set("T3CODE_HOME", "$dir/.t3")
+        for a in [theme_env.clone(), env_set.clone(), doc_fix_env.clone()] {
+            let p = t3.cli.place(a)
+            let why = try { t3.product_home.check(p, false)?; "" } catch { t3.cli.Mistake { message, .. } => message, _ => ? }
+            assert why.contains("upstream .t3")
+        }
+    }
+}
+}

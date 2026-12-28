@@ -28,6 +28,7 @@ pub fn rpc(c: t3.rpc.Call) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.
 }
 
 pub fn start() needs { t3.World } {
+    if t3.fixture.on() { return }
     publish()
     let now = t3.core.now_ms()
     due(RECLAIM, now + MINUTE)
@@ -40,6 +41,7 @@ priv fn stamp() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/compacte
 priv fn due(kind: str, at: i64) needs { t3.World } { t3.memory.Memory.put(kind, std.bytes.of_str("$at").view_of()) }
 
 pub fn tick(now: i64) needs { t3.World } {
+    if t3.fixture.on() { return }
     for kind in [RECLAIM, COMPACT] {
         let at = t3.memory.Memory.get(kind) ?? continue
         if now < (std.text.parse_i64(std.bytes.Bytes.into_str_lossy(move at)) ?? now) { continue }
@@ -49,6 +51,7 @@ pub fn tick(now: i64) needs { t3.World } {
 }
 
 pub fn background(kind: str) -> bool needs { t3.World } {
+    if t3.fixture.on() { return true }
     match kind {
         "storage.reclaim" => { let _ = try reclaim(); publish(); due(kind, t3.core.now_ms() + MINUTE) }
         "storage.compact" => {
@@ -154,6 +157,7 @@ priv fn request() -> t3.rpc.Reply needs { t3.World } fails { Refused, t3.sqlite.
 
 /// Repairs the database when a client asked for it. Call it once every job and agent has ended.
 pub fn at_exit() needs { t3.World } {
+    if t3.fixture.on() { return }
     if !t3.memory.Memory.remove("storage:repair") { return }
     let why = "Database compaction failed. Check that no other process has the database open and enough disk space is available.".clone()
     let short = (try room()).ok() ?? .None
@@ -168,6 +172,7 @@ pub fn at_exit() needs { t3.World } {
 /// Forgets old history, rewrites the file so that it shrinks on its own from now on, and fills the
 /// search tables again. Nothing else may use the database meanwhile. `said` hears each step as it starts.
 pub fn repair(said: |str|) -> t3.storage_db_prune.Gone needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.fixture.on() { fail t3.fixture.sql("database repair") }
     said("Removing superseded events")
     let gone = t3.storage_db_prune.prune(t3.core.now_ms(), true)?
     said("Rewriting the database file")

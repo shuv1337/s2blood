@@ -28,12 +28,20 @@ pub layer Keys.Live(signing_key: Vec<u8>): Keys {
     fn signing() -> Vec<u8> { signing_key.clone() }
 }
 
-/// Reads a 32-byte secret, creating it with owner-only access the first time.
-pub fn secret(state: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+/// Reads a secret that already exists, without creating one.
+pub fn existing_secret(state: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let path = "$state/secrets/$name.bin"
-    let have = try std.sys.Fs.read(path)
-    if move have is .Ok(bytes) { if bytes.len() >= 32 { return bytes } }
+    let have: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if have is .Some(bytes) { if bytes.len() >= 32 { return .Some(bytes) } }
+    .None
+}
+
+/// Reads a 32-byte secret, creating it with owner-only access the first time.
+pub fn secret(state: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    if existing_secret(state, name) is .Some(bytes) { return bytes }
     let fresh = std.sys.Random.bytes(32)?
+    if t3.fixture.readonly() { return fresh }
+    let path = "$state/secrets/$name.bin"
     std.sys.Fs.make_dir_all("$state/secrets")?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
     defer std.sys.Fs.close_quiet(move fd)

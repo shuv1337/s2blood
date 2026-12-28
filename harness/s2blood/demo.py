@@ -94,6 +94,36 @@ def validate(root, smoke, binary):
     return assets, bench, manifest, receipts
 
 
+def harden(root, settings):
+    """Reassert every hardened fixture setting; the server may rewrite or normalize the file."""
+    settings.update({
+        "environmentName": "S2Blood local test",
+        "defaultRuntimeMode": "approval-required",
+        "defaultModelSelection": {"instanceId": "benchMock", "model": "bench-fixed"},
+        "agentFeedback": {"mode": "off"},
+        "enablePreviewTunnel": False,
+        "enableAgentBrowserAccess": False,
+        "keepAwakeWhileAgentsWork": False,
+        "telemetryTier": "off",
+        "enableProviderUpdateChecks": False,
+        "autoUpdateProviders": False,
+    })
+    settings["mcpServers"] = {}
+    settings["textGenerators"] = {}
+    instances = settings.setdefault("providerInstances", {})
+    for name, provider in instances.items():
+        if name != "benchMock":
+            provider["enabled"] = False
+        provider["usageAccess"] = "denied"
+    overrides = settings.get("projectSettingsOverrides")
+    if isinstance(overrides, dict):
+        for project in overrides.values():
+            if isinstance(project, dict):
+                project.pop("providerInstances", None)
+                project.pop("mcpServers", None)
+    return settings
+
+
 def configure(root, helpers):
     env = helpers.private_env(root, str(NODE))
     env.update({"T3CODE_ENVIRONMENT_MACHINE_KIND": "server", "GIT_TERMINAL_PROMPT": "0",
@@ -106,14 +136,7 @@ def configure(root, helpers):
     state.mkdir(mode=0o700)
     helpers.write_fixture_settings(state, str(NODE))
     path = state / "userdata/settings.json"
-    settings = read(path)
-    settings.update({"environmentName": "S2Blood local test", "defaultRuntimeMode": "approval-required",
-                     "defaultModelSelection": {"instanceId": "benchMock", "model": "bench-fixed"},
-                     "agentFeedback": {"mode": "off"}, "enablePreviewTunnel": False,
-                     "enableAgentBrowserAccess": False, "keepAwakeWhileAgentsWork": False})
-    for p in settings["providerInstances"].values():
-        p["usageAccess"] = "denied"
-    save(path, settings)
+    save(path, harden(root, read(path)))
     workspace = root / "workspace"
     workspace.mkdir(mode=0o700)
     (workspace / "README.md").write_text(
@@ -131,7 +154,13 @@ def configure(root, helpers):
 
 
 def settings_ok(root):
-    settings = read(root / "state/userdata/settings.json")
+    path = root / "state/userdata/settings.json"
+    settings = read(path)
+    original = json.dumps(settings, sort_keys=True)
+    harden(root, settings)
+    if json.dumps(settings, sort_keys=True) != original:
+        save(path, settings)
+    settings = read(path)
     instances = settings["providerInstances"]
     check({k for k,v in instances.items() if v["enabled"]} == {"benchMock"}, "Unexpected enabled provider")
     active = instances["benchMock"]

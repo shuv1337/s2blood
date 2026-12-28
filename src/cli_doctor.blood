@@ -17,7 +17,7 @@ priv struct Look {
 
 priv fn count(db: t3.sqlite.Db, name: str) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { t3.store.int(db, "pragma $name", [])? }
 
-priv fn look(path: str) -> Look needs { t3.sqlite.Lib, std.sys.Fs } fails { t3.sqlite.SqlError } {
+priv fn look(path: str) -> Look needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError } {
     let db = t3.sqlite.Db.open(path, true)?
     defer db.close()
     let page = count(db, "page_size")?
@@ -31,7 +31,7 @@ priv fn look(path: str) -> Look needs { t3.sqlite.Lib, std.sys.Fs } fails { t3.s
 priv fn before(path: str) -> str { "${std.path.parent(path) ?? "."}/state.sqlite" }
 
 /// Counts what is in the old database alone.
-priv fn missing(path: str, mut l: Look) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+priv fn missing(path: str, mut l: Look) needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError } {
     let db = t3.sqlite.Db.open(before(path), true)?
     defer db.close()
     let _ = db.exec("attach database ? as now", [.Text(path.clone())])?
@@ -109,7 +109,8 @@ priv fn repairs(l: Look) -> Vec<Repair> {
 }
 
 pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) needs { t3.cli.Hands } fails { t3.cli.Mistake, t3.sqlite.SqlError, std.sys.IoError } {
-    if !a.on("dry-run") { t3.cli.folders(p.base, p.state)? }
+    let readonly = t3.fixture.on()
+    if !a.on("dry-run") && !readonly { t3.cli.folders(p.base, p.state)? }
     settings(p)?
     let path = "${p.state}/statev2.sqlite"
     if !((try std.sys.Fs.exists(path)) is .Ok(true)) { fail t3.cli.no("DatabaseMissingError", "No existing T3 Code database was found in this data directory.") }
@@ -133,6 +134,7 @@ pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) needs { t3.cli.Hands } fails {
         chosen = t3.cli_prompt.pick("Choose repairs to run", options) ?? []
     }
     if chosen.len() == 0 { return t3.cli.say(if a.on("fix") { "No recommended repairs; nothing changed." } else { "No repairs selected; nothing changed." }) }
+    if readonly { fail t3.fixture.refuse("t3 doctor repairs") }
     if chosen.contains("database") { reclaim(p, path, l)? }
     if chosen.contains("legacy") { forget(path)?; t3.cli.say("\nDeleted the database from before 0.1.0.") }
 }
@@ -141,10 +143,10 @@ priv fn named(r: Repair) -> str { if r.wanted { "${r.title} (recommended)" } els
 priv fn kept(l: Look) -> str { "The current database is missing legacy records. Projects missing: ${l.projects}. Threads missing: ${l.threads}. Keep the old database for recovery." }
 
 /// Refuses a database whose tables this build does not know.
-priv fn ours(path: str) needs { t3.sqlite.Lib } fails { t3.cli.Mistake } { let why = t3.cli_helper.foreign(path); if why.len > 0 { fail t3.cli.no("MigrationError", why) } }
+priv fn ours(path: str) needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.cli.Mistake } { let why = t3.cli_helper.foreign(path); if why.len > 0 { fail t3.cli.no("MigrationError", why) } }
 
 /// Refuses while anything else has the file open, even without using it: in WAL mode an exclusive lock needs that.
-priv fn alone(path: str) needs { t3.sqlite.Lib } fails { t3.cli.Mistake } {
+priv fn alone(path: str) needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.cli.Mistake } {
     let busy = t3.cli.no("DatabaseInUseError", "Stop the T3 Code server and desktop app, including any version before 0.1.0, before repairing the database.")
     let failed = t3.cli.no("DatabaseCompactError", "Database compaction failed. Check that no other process has the database open and enough disk space is available.")
     let db = t3.sqlite.Db.open(path, false) catch { t3.sqlite.SqlError { .. } => fail failed }
@@ -158,6 +160,7 @@ priv fn clock(since: u64) -> str needs { std.sys.Clock } {
 }
 
 priv fn reclaim(p: t3.cli.Place, path: str, l: Look) needs { t3.cli.Hands } fails { t3.cli.Mistake, t3.sqlite.SqlError } {
+    if t3.fixture.on() { fail t3.fixture.refuse("database repair") }
     // Before the background service stops for nothing.
     room(path)?
     t3.cli.say("\nReclaiming database space. Each step is shown as it starts.")
@@ -180,7 +183,7 @@ priv fn room(path: str) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
     }
 }
 
-priv fn opened(path: str) -> t3.store.Connections needs { t3.sqlite.Lib } fails { t3.cli.Mistake } {
+priv fn opened(path: str) -> t3.store.Connections needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.cli.Mistake } {
     t3.store.Connections.as_is(path) catch { t3.sqlite.SqlError { .. } => fail t3.cli.no("DatabaseCompactError", "Database compaction failed. Check that no other process has the database open and enough disk space is available.") }
 }
 

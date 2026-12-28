@@ -1,0 +1,81 @@
+/// The fixture safety switch: `T3B_FIXTURE_READONLY=1` turns every process into a strict
+/// reader of its data directory. No SQLite write, migration, checkpoint, background job or
+/// external probe is allowed while it is set.
+namespace t3.fixture
+
+pub const ENV: str = "T3B_FIXTURE_READONLY"
+
+/// The switch is off unless its exact value is `1` (surrounding whitespace ignored).
+pub fn enabled_value(v: Option<str>) -> bool { ((v ?? "").trim().clone()) == "1" }
+
+/// Reads this process's environment without depending on `std.sys.Env`, which cannot be carried
+/// by shareable layers or parallel closures. Linux exposes it in `/proc/self/environ`; elsewhere
+/// `env` prints the same names and values.
+pub fn readonly() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read("/proc/self/environ")
+    if raw is .Some(b) {
+        let all = std.text.from_utf8_lossy(b.view_of())
+        for entry in std.text.split(all, "\0") {
+            let eq = entry.find("=") ?? continue
+            if entry[0..t3.cut.at(entry, eq)].clone() == ENV { return enabled_value(.Some(entry[t3.cut.at(entry, eq + 1)..entry.len].clone())) }
+        }
+        return false
+    }
+    let c = std.sys.command("/usr/bin/env")
+    let out: Option<std.sys.Output> = try std.sys.Process.run(c)
+    if out is .Some(o) {
+        for line in std.text.split(std.text.from_utf8_lossy(o.stdout), "\n") {
+            let l = line.trim().clone()
+            let eq = l.find("=") ?? continue
+            if l[0..t3.cut.at(l, eq)].clone() == ENV { return enabled_value(.Some(l[t3.cut.at(l, eq + 1)..l.len].clone())) }
+        }
+    }
+    false
+}
+
+/// The environment parsed once at startup into `t3.core.Config.readonly`.
+pub fn env_readonly() -> bool needs { std.sys.Env } { enabled_value(std.sys.Env.var(ENV)) }
+
+/// The switch as seen by code that has the config service; tests can set `Config.readonly`
+/// without changing the process environment.
+pub fn on() -> bool needs { t3.core.Cfg, std.sys.Fs, std.sys.Process } { t3.core.Cfg.get().readonly || readonly() }
+
+pub fn text(action: str) -> str {
+    "T3B_FIXTURE_READONLY=1: $action is disabled in read-only fixture mode."
+}
+
+/// A CLI refusal in the user's terms.
+pub fn refuse(action: str) -> t3.cli.Mistake {
+    t3.cli.Mistake { message: text(action), tag: "ReadOnlyFixtureError" }
+}
+
+/// A database refusal with SQLite's readonly result code.
+pub fn sql(action: str) -> t3.sqlite.SqlError {
+    t3.sqlite.SqlError { code: 8, message: text(action) }
+}
+
+/// A typed RPC failure with one message.
+pub fn rpc(action: str) -> t3.rpc.Reply {
+    t3.rpc.failed("ReadOnlyFixtureError", text(action))
+}
+
+/// Read RPCs are served; writes as well as probes and side-effecting maintenance are refused.
+pub fn blocks_rpc(tag: str) -> bool {
+    match t3.scopes.required(tag) {
+        .Some(scope) => {
+            // These two carry write scopes in the original but only query the local delivery log.
+            if tag == "scheduledTasks.listWebhookDeliveries" || tag == "scheduledTasks.getWebhookDelivery" { return false }
+            if !scope.ends_with(":read") { return true }
+            if " server.refreshProviders server.refreshUsageRates server.reportClientActivity server.discoverSourceControl server.searchAcpRegistry server.getNpmRelease server.checkSecretSource server.checkOtlpEndpoint ".contains(" $tag ") { return true }
+            false
+        }
+        .None => false
+    }
+}
+
+/// HTTP methods other than reads are refused; webhook and relay paths are refused outright.
+pub fn blocks_http(method: str, path: str) -> bool {
+    if path.starts_with("/api/hooks") || path.starts_with("/api/connect/") || path.starts_with("/api/t3-connect/") { return true }
+    let m = std.text.ascii_upper_str(method)
+    !(m == "GET" || m == "HEAD" || m == "OPTIONS")
+}

@@ -175,7 +175,7 @@ priv fn watch(c: t3.rpc.Call, options: std.json.Value) -> t3.rpc.Reply needs { t
     // Leaving defaults out needs a client with the same ones.
     if wants(o, "omitKeybindings") || t3.shape.str_at(o, "keybindingsDefaultsDigest") != KEYBINDINGS_DIGEST { o = t3.shape.without(o, "keybindingsOverridesOnly") }
     if t3.shape.str_at(o, "settingsDefaultsDigest") != SETTINGS_DIGEST { o = t3.shape.without(o, "sparseSettings") }
-    if t3.core.now_ms() - t3.environment.discovered_at() > 60_000 { t3.jobs.Jobs.start("config.discover", "") }
+    if !t3.fixture.on() && t3.core.now_ms() - t3.environment.discovered_at() > 60_000 { t3.jobs.Jobs.start("config.discover", "") }
     if wants(o, "hostPressure") { let _ = t3.pressure.sample() }
     lock()
     defer unlock()
@@ -278,7 +278,7 @@ pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World 
     let v = std.json.Value.parse_bytes(p.raw()?)?
     match c.tag {
         "server.getConfig" => {
-            if t3.environment.discovered_at() == 0 { t3.environment.discover() }
+            if !t3.fixture.on() && t3.environment.discovered_at() == 0 { t3.environment.discover() }
             let config = full(t3.shape.empty(), t3.auth.has(c.session.scopes, "providers:manage"), c.session.direct, c.session.capabilities)
             .Ok(t3.json.bytes(config.encode()))
         }
@@ -333,6 +333,7 @@ pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.Wor
 
 /// Runs this module's background job; `false` when `kind` is not its own.
 pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    if t3.fixture.on() { return true }
     if kind == "otlp.export" { t3.otlp.export(arg); return true }
     if kind == "config.logs" { t3.protocol_log.tidy(300_000); return true }
     if kind != "config.discover" { return false }
@@ -345,6 +346,14 @@ pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
 
 /// Runs once before the server accepts connections.
 pub fn start() needs { t3.World } {
+    if t3.fixture.on() {
+        t3.environment.start()
+        let _ = t3.settings.reload()
+        let _ = t3.settings.changed("config")
+        let _ = t3.themes.reload()
+        let _ = t3.keybindings.reload()
+        return
+    }
     let cfg = t3.core.Cfg.get()
     t3.environment.start()
     let _ = t3.settings.reload()
@@ -364,6 +373,7 @@ pub fn start() needs { t3.World } {
 
 /// Runs once a second, on one shared task: start a job for anything slow.
 pub fn tick(now: i64) needs { t3.World } {
+    if t3.fixture.on() { return }
     t3.spans.flush()
     t3.protocol_log.flush()
     if t3.memory.Memory.claim("config:logs:${now / 300_000}", []) {

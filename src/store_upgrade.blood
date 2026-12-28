@@ -17,6 +17,7 @@ pub fn first(path: str) -> str { std.path.join(std.path.parent(path) ?? ".", "st
 
 /// Makes the database at `path` from the first generation's, when there is none yet. That one stays as it is.
 pub fn take_over(path: str) needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process, std.sys.Random } fails { t3.sqlite.SqlError } {
+    if t3.fixture.readonly() { return }
     let dir = std.path.parent(path) ?? "."
     let old = first(path)
     abandoned(dir)
@@ -50,7 +51,7 @@ priv fn abandoned(dir: str) needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// Whether the database at `path` is older than this build.
-pub fn due(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs } {
+pub fn due(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let db = t3.sqlite.Db.open(path, true) catch { t3.sqlite.SqlError { .. } => return false }
     defer db.close()
@@ -62,7 +63,8 @@ pub fn due(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs } {
 priv fn level(db: t3.sqlite.Db) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { t3.store.int(db, "select max(migration_id) from effect_sql_migrations", [])? }
 
 /// Runs every migration that is missing, each in its own transaction: a restart goes on after the last one that ended.
-pub fn run(db: t3.sqlite.Db, told: Atomic<u64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+pub fn run(db: t3.sqlite.Db, told: Atomic<u64>) needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError } {
+    if t3.fixture.readonly() { fail t3.fixture.sql("database migration") }
     let have = level(db)?
     if have == t3.schema.LEVEL { t3.schema_fork.run(db)?; return }
     if have > t3.schema.LEVEL { fail t3.sqlite.SqlError { code: 1, message: "database is at migration $have, this server needs ${t3.schema.LEVEL}" } }

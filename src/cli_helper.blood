@@ -65,7 +65,7 @@ fn remaining(marker: str, now: i64) -> str {
 }
 
 /// Whether another process has the lock in this file.
-priv fn held(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs } {
+priv fn held(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } {
     let db = t3.sqlite.Db.open(path, false) catch { t3.sqlite.SqlError { .. } => return false }
     defer db.close()
     try { db.script("BEGIN EXCLUSIVE")?; false } catch { t3.sqlite.SqlError { code, .. } => code == 5 }
@@ -134,7 +134,7 @@ pub fn check_history(db: t3.sqlite.Db) -> str needs { t3.sqlite.Lib } fails { t3
     t3.store_upgrade.search_guard(db, latest)?
 }
 
-priv fn history(path: str) -> Option<str> needs { t3.sqlite.Lib } {
+priv fn history(path: str) -> Option<str> needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } {
     let db = t3.sqlite.Db.open(path, true) catch { t3.sqlite.SqlError { .. } => return .None }
     defer db.close()
     .Some(check_history(db) catch { t3.sqlite.SqlError { message, .. } => message })
@@ -190,10 +190,10 @@ priv fn renumbered(have: Vec<(i64, str)>) -> Option<Vec<(i64, str)>> {
 }
 
 /// The same for the database at `path`; one that cannot be read is for its caller to refuse.
-pub fn foreign(path: str) -> str needs { t3.sqlite.Lib } { history(path) ?? "" }
+pub fn foreign(path: str) -> str needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } { history(path) ?? "" }
 
 /// Why this build cannot open the database at `path`, "" when it can or none is there yet.
-pub fn unusable(path: str) -> str needs { t3.sqlite.Lib, std.sys.Fs } {
+pub fn unusable(path: str) -> str needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } {
     let gone = missing(path)
     if gone.len > 0 { return gone }
     // The first generation of T3 Code kept everything in another file, which `t3.store_upgrade` takes over.
@@ -214,7 +214,7 @@ priv fn missing(path: str) -> str needs { std.sys.Fs } {
 priv const FIRST: i64 = 55
 
 /// What this version says about taking over a database from the version that runs now.
-priv fn preflight(path: str, protocol: i64) -> t3.V needs { t3.sqlite.Lib, std.sys.Fs } {
+priv fn preflight(path: str, protocol: i64) -> t3.V needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } {
     let v = t3.core.VERSION
     if protocol != 3 && protocol != 4 {
         return blocked("The installed service launcher speaks protocol $protocol, but t3@$v requires protocol 4. On the server machine, install this exact CLI: `curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION=$v sh`. Check that `t3 --version` prints $v and that `which -a t3` lists no older t3 (such as an npm or nvm install) first, then run `~/.local/bin/t3 service install` (the installer's default path). Updating the desktop app does not update this CLI, and `t3 service update` only repairs the service with whichever CLI runs it.")

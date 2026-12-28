@@ -46,7 +46,8 @@ pub fn run(a: t3.cli_parse.Args, client: str) needs { Needs } fails { std.sys.Io
     t3.cli_env.check("")?
     let boot = sent(a)?
     let at = t3.cli.place_from(a, text(boot, "t3Home"))
-    t3.product_home.check(at, true)?
+    let readonly = t3.fixture.env_readonly()
+    t3.product_home.check(at, !readonly)?
     let dev = first(a, "dev-url", "VITE_DEV_SERVER_URL", "") ?? ""
     if dev.len > 0 { let u: Option<std.url.Url> = try std.url.parse(dev); if u is .Some(x) { dev = x.href() } }
     // A home nobody typed keeps development apart from the real data.
@@ -71,14 +72,18 @@ pub fn run(a: t3.cli_parse.Args, client: str) needs { Needs } fails { std.sys.Io
     let quiet = headless || t3.cli_parse.truth(first(a, "no-browser", "T3CODE_NO_BROWSER", text(boot, "noBrowser")) ?? (if mode == "desktop" { "true" } else { "false" }))
     if client.len == 0 { fail refuse("Pass --client DIR, the built web client.") }
     if project && cwd != cwd.trim_end() { fail refuse("Project paths cannot end in whitespace. Rename the folder or start T3 Code from another directory.") }
-    t3.cli.folder(cwd)?
-    t3.cli.folders(at.base, at.state)?
-    let service: Option<(str, bool)> = if managed { Option.None } else { t3.cli_owner.service(at.state, at.home) }
+    if !readonly {
+        t3.cli.folder(cwd)?
+        t3.cli.folders(at.base, at.state)?
+    } else if !((try std.sys.Fs.exists(cwd)) is .Ok(true)) {
+        fail refuse("T3B_FIXTURE_READONLY=1: working directory $cwd does not exist and read-only fixture mode will not create it.")
+    }
+    let service: Option<(str, bool)> = if managed || readonly { Option.None } else { t3.cli_owner.service(at.state, at.home) }
     t3.cli_owner.clear(service)?
-    let lock = t3.cli.own(at.state)? ?? fail t3.cli.owned(at.state)
-    defer lock.close()
+    let lock: Option<t3.sqlite.Db> = if readonly { Option.None } else { .Some(t3.cli.own(at.state)? ?? fail t3.cli.owned(at.state)) }
+    defer { if lock is .Some(l) { l.close() } }
     if t3.cli_owner.legacy(at.state) { fail t3.cli.owned(at.state) }
-    let here = t3.cli_owner.claim(at.state, (try std.sys.Env.hostname()).ok() ?? "")
+    let here: Option<t3.sqlite.Db> = if readonly { Option.None } else { provide { t3.core.Cfg.Live(t3.core.Config { base: at.base.clone(), state: at.state.clone(), client: client.clone(), cwd: cwd.clone(), home: at.home.clone(), environment_id: "", label: "", machine: "", started: "", env: [] }) } { t3.cli_owner.claim(at.state, (try std.sys.Env.hostname()).ok() ?? "") } }
     defer { if here is .Some(h) { h.close() } }
     // Again under the lock: an update may have begun meanwhile.
     t3.cli_owner.clear(service)?
@@ -107,8 +112,8 @@ pub fn run(a: t3.cli_parse.Args, client: str) needs { Needs } fails { std.sys.Io
     }
     let bound = match t3.policy.bind_address(policy.doc, t3.cli.host_of(given, lan), lan) { .Ok(h) => h, .Err(why) => fail refuse(why) }
     let cfg = t3.core.Config {
-        host: bound, port: port ?? 3773, base: at.base.clone(), state: at.state.clone(), client: client.clone(),
-        cwd, home: at.home.clone(), environment_id: t3.environment.identity(at.state)?, label: name, machine: kind, zone, started: t3.core.now_iso(),
+        host: bound, port: port ?? 3773, base: at.base.clone(), state: at.state.clone(), client: client.clone(), readonly,
+        cwd, home: at.home.clone(), environment_id: t3.environment.identity(at.state, readonly)?, label: name, machine: kind, zone, started: t3.core.now_iso(),
         env, mode, dev_url: dev.clone(), dev_token: token, desktop_token: text(boot, "desktopBootstrapToken"), desktop_secret: text(boot, "desktopBootstrapSecret"), desktop_readiness: text(boot, "desktopReadinessSecret"), lan, pipes: pipes(boot),
         tailscale_port: if tailscale { https } else { 0 }, managed, log_level: t3.cli.log_level(a),
         log_sockets: t3.cli_parse.truth(t3.cli.setting(a, "log-websocket-events", "T3CODE_LOG_WS_EVENTS") ?? (if dev.len > 0 { "true" } else { "false" })),
@@ -174,18 +179,23 @@ pub fn live(state: str) -> Option<Live> needs { std.sys.Fs, std.sys.Process, t3.
     .Some(Live { pid: r.pid, origin: r.origin })
 }
 
-priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys.IoError, t3.sqlite.SqlError, std.os.Errno, t3.auth.Denied } {
+priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys.IoError, t3.sqlite.SqlError, std.os.Errno, t3.auth.Denied, t3.cli.Mistake } {
     let cfg = p.cfg
     defer std.sys.Net.close_quiet(move listener)
     let file = "${cfg.state}/statev2.sqlite"
-    t3.store_upgrade.take_over(file)?
-    if t3.store_upgrade.due(file) { provide { t3.core.Cfg.Live(cfg) } { t3.server_starting.upgrade(listener, file)? } }
-    let conns = t3.store.Connections.open(file)?
-    defer conns.close()
-    let key = t3.auth.secret(cfg.state, "server-signing-key")?
-    provide {
-        t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(key), t3.app.App.Live, t3.trust.Roots,
-    } {
+    provide { t3.core.Cfg.Live(cfg.clone()) } {
+        if !cfg.readonly {
+            t3.store_upgrade.take_over(file)?
+            if t3.store_upgrade.due(file) { t3.server_starting.upgrade(listener, file)? }
+        } else if t3.store_upgrade.due(file) {
+            fail t3.cli.no("ReadOnlyFixtureError", "T3B_FIXTURE_READONLY=1: database $file needs migrations, which are disabled in read-only fixture mode. The database was not changed.")
+        }
+        let conns = t3.store.Connections.open(file, cfg.readonly)?
+        defer conns.close()
+        let key = if cfg.readonly { t3.auth.existing_secret(cfg.state, "server-signing-key") ?? (std.sys.Random.bytes(32) catch { std.os.Errno { .. } => [] }) } else { t3.auth.secret(cfg.state, "server-signing-key")? }
+        provide {
+            t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(key), t3.app.App.Live, t3.trust.Roots,
+        } {
         t3.policy.install(p.policy)
         t3.event_log.begin()?
         t3.auth.prepare_fixed()?
@@ -201,10 +211,10 @@ priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys
                 let how = ending.load(.Acquire)
                 if how > 0 { leave(how, cfg.state, owner) }
             }
-            t3.agent_scopes.begin()
+            if !cfg.readonly { t3.agent_scopes.begin() }
             t3.app.begin()
             let clock = fork { tick(ending, cfg.state, p.launcher, owner, p.keeper) }
-            if p.project { t3.cli_bootstrap.open(cfg.cwd) }
+            if p.project && !cfg.readonly { t3.cli_bootstrap.open(cfg.cwd) }
             let hello = fork { try { announce(p)? } catch { _ => std.sys.Stdio.eprintln("t3: no pairing code could be made") } }
             let mend = fork {
                 let turn: u64 = 0
@@ -223,12 +233,17 @@ priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys
             t3.cli.unpublish(cfg.state, owner)
             ended?
         }
+        }
     }
 }
 
 /// Writes down what the agents were doing, puts everything away and ends the program. Whoever comes second waits for the first.
 priv fn leave(how: u64, state: str, owner: str) needs { t3.World } {
     if !t3.memory.Memory.claim("server:leaving", []) { std.sys.Clock.sleep(std.time.seconds(10)) }
+    if t3.fixture.on() {
+        t3.cli.unpublish(state, owner)
+        std.sys.Process.exit(if how == 2 { 130 } else { 0 })
+    }
     // A client's request is no job: a command it runs for an answer nobody waits for (`Options.leaves`) looks up every 200 ms.
     std.sys.Clock.sleep(std.time.millis(250))
     t3.runs.stop()
@@ -247,6 +262,10 @@ priv fn leave(how: u64, state: str, owner: str) needs { t3.World } {
 /// Says that the server is ready, and how to get in.
 priv fn announce(p: Plan) needs { t3.World } fails { t3.sqlite.SqlError, std.os.Errno, t3.auth.Denied } {
     let cfg = p.cfg
+    if cfg.readonly {
+        if p.headless { t3.cli.say("T3 Code server is ready in read-only fixture mode.\nConnection string: ${t3.cli.address(cfg.host, cfg.port, cfg.lan)}\n") }
+        return
+    }
     let served: Option<str> = if cfg.tailscale_port > 0 { t3.cli_tailscale.start(cfg) } else { Option.None }
     if p.headless {
         t3.cli.say(if cfg.managed { t3.cli.ready_managed(cfg) } else { t3.cli.ready(cfg, served, startup_code()?) })
@@ -274,7 +293,7 @@ priv fn tick(ending: Atomic<u64>, state: str, launcher: i32, owner: str, keeper:
     // One that ended before we listened is not our parent any more.
     if keeper > 0 { t3.signals.until(q, keeper); if parent() != keeper { std.sys.Process.exit(137) } }
     let lock = "$state/server-owner.sqlite"
-    let first = inode(lock)
+    let first = if t3.core.Cfg.get().readonly { 0u64 } else { inode(lock) }
     let told = false
     let turn: u64 = 0
     while !t3.jobs.Jobs.stopped() {
@@ -301,10 +320,10 @@ priv fn tick(ending: Atomic<u64>, state: str, launcher: i32, owner: str, keeper:
             t3.jobs.Jobs.stop()
             std.sys.Clock.sleep(std.time.seconds(5))
             std.sys.Stdio.eprintln("[${t3.cli.clock(t3.core.Cfg.get().zone)}] WARN (#1): backend shutdown timed out after launcher loss")
-            t3.agents.oc_end_own()
+            if !t3.fixture.readonly() { t3.agents.oc_end_own() }
             std.sys.Process.exit(1)
         }
-        if turn % 5 == 0 && !told && inode(lock) != first {
+        if !t3.core.Cfg.get().readonly && turn % 5 == 0 && !told && inode(lock) != first {
             told = true
             t3.cli.log("ERROR", "Server ownership lock at $lock was deleted or replaced. Another server may now share this T3 home. Stop any other server using this home, then restart this server. Do not delete server-owner.sqlite while a server is running.")
         }

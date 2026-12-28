@@ -74,7 +74,7 @@ pub shareable service Jobs {
     fn names(prefix: str) -> Vec<str>;
 }
 
-pub layer Jobs.Live: Jobs {
+pub layer Jobs.Live: Jobs needs { t3.core.Cfg, std.sys.Fs, std.sys.Process } {
     let over: Atomic<u64> = Atomic.new<u64>(0)
     let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
     defer drop_queue(move queue)
@@ -83,8 +83,8 @@ pub layer Jobs.Live: Jobs {
     // The name of each box, "" while it is free.
     let owners: Mutex<Vec<str>> = Mutex.new(new_owners())
 
-    fn start(kind: str, arg: str) { let _ = queue.send(Job { kind: kind.clone(), arg: arg.clone() }) }
-    fn offer(kind: str, arg: str) -> bool { queue.send(Job { kind: kind.clone(), arg: arg.clone() }) is .Ok(_) }
+    fn start(kind: str, arg: str) { if t3.fixture.on() { return }; let _ = queue.send(Job { kind: kind.clone(), arg: arg.clone() }) }
+    fn offer(kind: str, arg: str) -> bool { if t3.fixture.on() { return false }; queue.send(Job { kind: kind.clone(), arg: arg.clone() }) is .Ok(_) }
     fn next() -> Option<Job> { if (try queue.recv()) is .Ok(j) { .Some(j) } else { .None } }
     fn stop() {
         over.store(1, .Release)
@@ -229,7 +229,7 @@ test "jobs beyond their share wait for one to end, and agents' never do" {
 
 test "a box used again after the end began is not waited for" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { Jobs.Live } {
+        provide { t3.core.Cfg.Live(t3.core.Config { base: "", state: "", client: "", cwd: "/", home: "/", environment_id: "", label: "", machine: "", started: "", env: [] }), Jobs.Live } {
             Jobs.stop()
             assert Jobs.open("early")
             Jobs.close("early")
