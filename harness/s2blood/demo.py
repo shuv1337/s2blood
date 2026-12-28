@@ -98,7 +98,7 @@ def configure(root, helpers):
     env = helpers.private_env(root, str(NODE))
     env.update({"T3CODE_ENVIRONMENT_MACHINE_KIND": "server", "GIT_TERMINAL_PROMPT": "0",
                 "T3CODE_TAILSCALE_SERVE": "false", "T3CODE_LAN": "false",
-                "T3CODE_NO_BROWSER": "true", "BLOOD_THREADS": "2"})
+                "T3CODE_NO_BROWSER": "true"})
     check(not set(os.listdir(root / "tools")).intersection(helpers.EXTERNAL_TOOLS), "Unsafe tool path")
     check(env["T3CODE_TELEMETRY_ENABLED"] == "false" and env["T3CODE_OTEL_SDK_DISABLED"] == "true"
           and env["T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD"] == "false", "Missing opt-outs")
@@ -197,7 +197,10 @@ def restrict(root, program, *args):
     def grant(rights, path):
         target = Path(path)
         if target.exists():
-            cmd.extend(["--landlock-rule", f"path-beneath:{rights}:{target.resolve()}"])
+            # setpriv must resolve /proc/self in the process that will exec the server.
+            if target.parent != Path("/proc/self"):
+                target = target.resolve()
+            cmd.extend(["--landlock-rule", f"path-beneath:{rights}:{target}"])
 
     ro = "read-file,read-dir"
     rw = ro + ",write-file,remove-dir,remove-file,make-dir,make-reg,make-sock,make-fifo,make-sym,refer,truncate"
@@ -209,6 +212,19 @@ def restrict(root, program, *args):
                  "/proc/meminfo", "/proc/cpuinfo", "/proc/loadavg", "/proc/stat", "/proc/uptime",
                  "/proc/self/stat", "/proc/self/status", "/dev/urandom", "/dev/random"):
         grant("read-file", path)
+    # Blood needs the cgroup's task budget to schedule all of the server's long-lived jobs.
+    tree = Path("/sys/fs/cgroup")
+    groups = Path("/proc/self/cgroup").read_text().splitlines()
+    relative = next((line[4:] for line in groups if line.startswith("0::/")), None)
+    check(relative is not None, "Expected the host's unified cgroup hierarchy")
+    local = (tree / relative).resolve()
+    check(local.is_relative_to(tree), "Unexpected cgroup path")
+    grant("read-file", "/proc/self/cgroup")
+    grant("read-file", "/proc/self/mountinfo")
+    while local.is_relative_to(tree):
+        for counter in ("pids.max", "pids.current"):
+            grant("read-file", local / counter)
+        local = local.parent
     grant("read-file,write-file", "/dev/null")
     for path in (root / "t3b", root / "tools/bash", "/usr/lib/ld-linux-x86-64.so.2",
                  *(Path("/usr/bin") / name for name in TOOLS)):

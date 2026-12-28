@@ -50,8 +50,7 @@ separate.
 
 ```bash
 # Set ref to the full frozen commit recorded by the coordinator.
-"$astra/bin/build19" "${ref:?}"
-"$astra/bin/test19" "$ref"
+"$astra/bin/build19" "${ref:?}" && "$astra/bin/test19" "$ref"
 ```
 
 The test wrapper writes synthetic requests and native output in its printed
@@ -92,9 +91,17 @@ Some histories before migration 188 need the stock Markdown reindexer. The
 native server refuses to modify affected databases. Use stock on a separate
 copy first. Never point these commands at live user data.
 
-The 0.0.25 side port uses `build25`, `test25` and `025-$ref`, with its own
-revision and checksum. The live source directory and Git checkout are never
-used as the server's data directory.
+Check the 18 home directory fixtures against S2Code's ownership rules with
+the same frozen executable and the exact release hash.
+
+```bash
+nice -n 19 taskset -c 0,1 python -I -B "$astra/bin/test-homes" "019-$ref" "${release_sha:?}"
+```
+
+The 0.0.25 side port uses `test25`, `build25` and `025-$ref`, with its own
+revision, lock, dependencies and checksum. On Linux it uses the glibc
+working-directory action from the platform adapter for child processes.
+Keep the source directory and the server's data directory separate.
 
 ## Run matched browser and load tests
 
@@ -111,6 +118,38 @@ uses a new server process and synthetic database. Inspect the actual browser
 journey separately from the concurrency 1 and 8 HTTP results. Only the measured
 host, data, transport and mock workload are covered by those results.
 
+The .19 timing used harness v20 at `a840309af5a9a28115564343ae504b4701d76038`.
+Harness v23 at `3f7ea71f88b7dacf67a3d10e39d4b5b2c87d853a` checks listener
+ownership after the socket is bound, including when access to a child file
+descriptor is transiently denied. Use a single pinned harness for both
+arms, smoke, measurement and staging. For .25, replace `019-` with `025-`
+in the binary path and supply that release’s commit and checksum.
+
+For either version, use the registered host gate and an isolated network
+namespace with only loopback up. Start from the sprint paths above in Bash.
+Use a separate run directory for each attempt. These commands assume the
+reviewed stock package and client tree are already present.
+
+```bash
+run="repeat-$(TZ=America/Los_Angeles date +%Y%m%d-%H%M%S)-$$"
+smoke="$sprint/bench/smoke-$run"
+timing="$sprint/bench/timing-$run"
+shared=(--stock "$stock" --candidate "$astra/run/019-${ref:?}/t3b"
+        --candidate-commit "$ref" --candidate-sha256 "${release_sha:?}"
+        --stock-build "$sprint/bench/stock-build-reviewed/receipt.json"
+        --stock-fixture "$sprint/bench/sol-stock-schema/generated" --gate-wait 300 --admit-load 4.8)
+python -B "$suite/bench.py" preflight &&
+python -B "$suite/bench.py" smoke "${shared[@]}" --out "$smoke" &&
+python -B "$suite/bench.py" measure "${shared[@]}" --smoke "$smoke" --out "$timing" \
+  --pair-start-wait 1800 --max-pair-attempts 12 &&
+python -B "$suite/bench.py" summarize "$timing"
+```
+
+A run needs 12 complete pairs and passing correctness checks. Review all
+guardrails and paired intervals in `summary.json` before drawing conclusions.
+Keep the manifest, admission and status logs, raw per-request CSV files, and
+resource traces together with the summary.
+
 ## Operate a verified local demo
 
 After testing, use a fresh private directory directly under the sprint and
@@ -119,6 +158,12 @@ receipt hashes, binds a reserved high port on `127.0.0.1`, runs in a separate
 tmux session, and checks the listener's owner. The verification command
 pairs an isolated browser, creates a project and thread, sends through the
 stock composer, checks the mock reply and reloads the page.
+
+The Linux launcher reads its own cgroup and mount information plus the
+`pids.max` and `pids.current` files in its cgroup and ancestors. Blood
+uses those limits to schedule background jobs. Without those read rules,
+the server can bind its socket and still stall before the first HTTP reply.
+Keep the scope to those files and private fixture directories.
 
 Use an empty directory for each synthetic base. The fixture helper creates
 the S2Code ownership marker before writing settings. An occupied custom
@@ -129,12 +174,18 @@ removes the profile when the check ends.
 
 ```bash
 demo=harness/s2blood/demo.py
-root="$sprint/demo-01"
+# Use a fresh path. Stage creates it and refuses an existing session.
+root="$sprint/demo-$(date +%s)"
 python -I -B "$demo" stage "$root" --smoke "${smoke:?}" --binary "$astra/run/019-$ref/t3b"
 python -I -B "$demo" start "$root"
 python -I -B "$demo" verify "$root"
 python -I -B "$demo" status "$root"
 ```
+
+If the sprint handoff gives a staged directory with a `control` command,
+skip staging. Run `"$root/control" status` or `"$root/control" pair` there.
+The wrapper selects the launcher from the matching source revision.
+Use `"$root/control" stop` to shut down only that demo.
 
 Use `status` for the current localhost address and PID. In a private local
 local terminal, run `python -I -B "$demo" pair "$root"` and open the

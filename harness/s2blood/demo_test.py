@@ -45,6 +45,7 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
     for name in demo.WORK:
         assert (root / name).is_dir() and (root / name).stat().st_mode & 0o777 == 0o700
     assert env["HOME"] == str(root / "home") and env["PATH"] == str(root / "tools")
+    assert "BLOOD_THREADS" not in env
     assert not {"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "T3CODE_DEV_AUTH_TOKEN"} & set(env)
     print("PASS fresh synthetic home, XDG, no host profile, only local mock, telemetry off")
 
@@ -64,6 +65,8 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
     output = run(demo.NODE, "-e", """
       const fs = require('node:fs');
       fs.readFileSync('README.md');
+      fs.readFileSync('/proc/self/stat');
+      fs.readFileSync('/proc/self/status');
       fs.writeFileSync('allowed.txt','ok');
       function denied(f) {
         try { f(); return false; } catch (e) { return ['EACCES','EPERM'].includes(e.code); }
@@ -72,9 +75,31 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
         denied(()=>fs.readFileSync(process.argv[1])),
         denied(()=>fs.writeFileSync(process.argv[2],'changed')),
         denied(()=>fs.readFileSync('/usr/bin/true')),
+        denied(()=>fs.readFileSync('/proc/' + process.ppid + '/stat')),
+        denied(()=>fs.readFileSync('/proc/' + process.ppid + '/status')),
       ]))
     """, outside, root / "fixture/mock-acp.mjs")
-    assert json.loads(output) == [True, True, True]
+    assert json.loads(output) == [True, True, True, True, True]
+    print("PASS Landlock allows the launched process stats and denies the supervisor stats")
+    group = next(row[4:] for row in Path("/proc/self/cgroup").read_text().splitlines() if row.startswith("0::/"))
+    tree = Path("/sys/fs/cgroup")
+    current = tree / group
+    counters = [directory / name for directory in (current, *current.parents)
+                if directory.is_relative_to(tree) for name in ("pids.max", "pids.current")
+                if (directory / name).is_file()]
+    rules = demo.restrict(root, demo.NODE)
+    assert "path-beneath:read-file:/proc/self/cgroup" in rules
+    assert "path-beneath:read-file:/proc/self/mountinfo" in rules
+    expected = {"path-beneath:read-file:" + str(path) for path in counters}
+    assert counters and {rule for rule in rules if ":/sys/fs/cgroup" in rule} == expected
+    assert run(demo.NODE, "-e", """
+      const fs = require("node:fs");
+      fs.readFileSync("/proc/self/cgroup");
+      fs.readFileSync("/proc/self/mountinfo");
+      for (const file of process.argv.slice(1)) fs.readFileSync(file);
+      process.stdout.write("ok");
+    """, *counters) == "ok"
+    print("PASS cgroup task budget metadata is available through file-specific read rules")
     assert (root / "workspace/allowed.txt").read_text() == "ok"
     assert demo.digest(root / "fixture/mock-acp.mjs") == demo.digest(source / "mock-acp.mjs")
     print("PASS Landlock workspace writes, fixture immutability, unrelated file and executable denial")
