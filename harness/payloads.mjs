@@ -15,10 +15,31 @@ if (what === "make") {
       default: return pick(JUNK); } };
   const out = []; for (const [tag, m] of methods) { const a = toCodecJson(m.payloadSchema).ast; for (const j of [null, {}, [], "x"]) out.push(`${tag}\t${JSON.stringify(j)}`); const n = /updateSettings|dispatchCommand|scheduledTasks.upsert|persistChat|createUrl/.test(tag) ? 400 : 25; for (let i = 0; i < n; i++) out.push(`${tag}\t${JSON.stringify(gen(a, 0))}`); }
   writeFileSync(file, out.join("\n") + "\n"); console.log(out.length, "payloads");
-} else {
-  const cases = readFileSync(file, "utf8").trimEnd().split("\n"), got = readFileSync(`${dir}/payloads.out`, "utf8").trimEnd().split("\n"); let same = 0, right = 0; const odd = {};
+} else if (what === "check") {
+  const cases = readFileSync(file, "utf8").trimEnd().split("\n");
+  const got = readFileSync(`${dir}/payloads.out`, "utf8").trimEnd().split("\n");
   if (got.length !== cases.length) throw new Error("unexpected number of native replies");
-  cases.forEach((l, i) => { const t = l.indexOf("\t"), tag = l.slice(0, t), json = l.slice(t + 1), a = wrong(tag, "payload", JSON.parse(json)), b = JSON.parse(got[i] ?? '"nothing"').slice(0, 700); if (a === "") right++; if (a === b) same++; else (odd[tag] ??= []).push([json, a, b]); });
-  if (same !== cases.length) process.exitCode = 1;
-  console.log(`${same} of ${cases.length} same (${right} of them right)`); for (const [t, l] of Object.entries(odd).slice(0, 14)) { const [j, a, b] = l.sort((x, y) => x[0].length - y[0].length)[0]; console.log(`${t} x${l.length} ${j.slice(0, 700)}\n   orig  ${JSON.stringify(a).slice(0, 500)}\n   blood ${JSON.stringify(b).slice(0, 500)}`); }
+  const seen = new Set(), differences = [];
+  let accepted = 0, decisionMismatches = 0;
+  for (const [index, line] of cases.entries()) {
+    const tab = line.indexOf("\t"), tag = line.slice(0, tab);
+    if (tab < 0 || !methods.has(tag)) throw new Error(`Unknown RPC at line ${index + 1}`);
+    seen.add(tag);
+    const stock = wrong(tag, "payload", JSON.parse(line.slice(tab + 1)), Infinity);
+    const native = JSON.parse(got[index]);
+    if (typeof native !== "string") throw new Error(`Bad reply at line ${index + 1}`);
+    if (!stock) accepted++;
+    if (Boolean(stock) !== Boolean(native)) decisionMismatches++;
+    if (stock !== native) differences.push({line: index + 1, tag, stock, native});
+  }
+  const report = {
+    methods: seen.size, samples: cases.length, accepted, rejected: cases.length - accepted,
+    exact: cases.length - differences.length, decisionMismatches,
+    messageMismatches: differences.length - decisionMismatches
+  };
+  console.log(JSON.stringify(report));
+  writeFileSync(`${dir}/payloads-check.json`, JSON.stringify({...report, differences}, null, 2) + "\n");
+  if (differences.length || seen.size !== methods.size) process.exitCode = 1;
+} else {
+  throw new Error("usage: node harness/payloads.mjs make [SEED] | check");
 }

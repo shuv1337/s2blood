@@ -12,11 +12,11 @@ export const toCodecJson = fromSource?.Schema.toCodecJson ?? named("toCodecJson"
 if (!toCodecJson || !decode) throw new Error("the Schema chunk changed: " + Object.values(S).map((v) => v?.name).filter(Boolean).slice(0, 400).join(" "));
 export const methods = Object.values(C).find((v) => v?.requests instanceof Map && v.requests.has("orchestration.subscribeThread")).requests;
 const made = new Map();
-export function wrong(tag, what, json) {
+export function wrong(tag, what, json, maxChars = 700) {
   const m = methods.get(tag); if (!m) return `no method ${tag}`;
   const stream = m.successSchema?.success !== undefined && String(Object.keys(m.successSchema)[0]).includes("StreamSchema");
   const schema = what === "payload" ? m.payloadSchema : what === "error" ? (stream ? m.successSchema.error : m.errorSchema) : stream ? (what === "value" ? m.successSchema.success : undefined) : m.successSchema;
   if (!schema) return "";
   const key = `${tag} ${what}`; if (!made.has(key)) made.set(key, decode(toCodecJson(schema)));
-  try { made.get(key)(json); return ""; } catch (e) { return String(e.message ?? e).slice(0, 700); }
+  try { made.get(key)(json); return ""; } catch (e) { return String(e.message ?? e).slice(0, maxChars); }
 }
