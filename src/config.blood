@@ -274,7 +274,7 @@ priv fn asked(ty: str, v: std.json.Value) -> std.json.Value fails { std.json.Bad
 
 /// Answers this module's RPC methods; `.Unknown` for any other.
 pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
-    if !(" server.getConfig subscribeServerConfig subscribeServerLifecycle server.getSettings server.updateSettings server.upsertKeybinding server.removeKeybinding server.probe server.getNpmRelease server.reportClientActivity server.checkSecretSource server.checkOtlpEndpoint server.updateServer server.updateServerWithProgress server.commitDesktopUpdate shell.openInEditor subscribeHtmlPreviewTheme server.getTraceDiagnostics ".contains(" ${c.tag} ")) { return .Unknown }
+    if !(" server.getConfig subscribeServerConfig subscribeServerLifecycle server.getSettings server.setTelemetryTier server.reportClientError server.updateSettings server.upsertKeybinding server.removeKeybinding server.probe server.getNpmRelease server.reportClientActivity server.checkSecretSource server.checkOtlpEndpoint server.updateServer server.updateServerWithProgress server.commitDesktopUpdate shell.openInEditor subscribeHtmlPreviewTheme server.getTraceDiagnostics ".contains(" ${c.tag} ")) { return .Unknown }
     let v = std.json.Value.parse_bytes(p.raw()?)?
     match c.tag {
         "server.getConfig" => {
@@ -284,6 +284,11 @@ pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World 
         }
         "subscribeServerConfig" => watch(c, asked("watchConfig", v)?)
         "subscribeServerLifecycle" => lifecycle(c)
+        "server.setTelemetryTier" => {
+            let _ = asked("(tier:telemetry,updatedAt?:isotime,source?:'fleet_sync,raise?:bool)", v)?
+            .Ok(t3.json.bytes(t3.analytics.OFF))
+        }
+        "server.reportClientError" => .Ok(t3.json.bytes("false"))
         "server.getSettings" => .Ok(t3.json.bytes(t3.settings.for_client(c.session.capabilities).encode()))
         "server.updateSettings" => update_settings(c, asked("updateSettings", v)?)?
         "server.upsertKeybinding" | "server.removeKeybinding" => change_shortcut(c.tag, v)?
@@ -329,7 +334,6 @@ pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.Wor
 /// Runs this module's background job; `false` when `kind` is not its own.
 pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
     if kind == "otlp.export" { t3.otlp.export(arg); return true }
-    if kind == "analytics.send" { t3.analytics.run(); return true }
     if kind == "config.logs" { t3.protocol_log.tidy(300_000); return true }
     if kind != "config.discover" { return false }
     if !t3.memory.Memory.claim("config:discovering", "1") { return true }
@@ -347,7 +351,6 @@ pub fn start() needs { t3.World } {
     let _ = t3.settings.changed("config")
     t3.fast_checkout.settings_changed()
     t3.otlp.start()
-    t3.analytics.start()
     t3.protocol_log.tidy()
     t3.spans.say("server.listening", "Info", "Listening on http://${t3.hosts.in_url(cfg.host)}:${cfg.port}")
     if (try t3.keybindings.sync()) is .Err(e) { t3.spans.say("server.config", "Warn", "keybindings: ${e.detail}") }

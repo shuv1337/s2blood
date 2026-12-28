@@ -519,3 +519,21 @@ pub fn pass_on(arg: str) needs { t3.World } {
 
 fn gone(t: t3.V, share: str) -> bool { t.has("archivedAt") || t.has("deletedAt") || t.get("guestShare").str("id") != share }
 fn say(box: str, json: str) -> bool needs { t3.jobs.Jobs } { t3.jobs.Jobs.post(box, std.bytes.of_str(event(json))) }
+
+/// Active guest links, newest expiry first. The list carries no URLs or credentials.
+pub fn shared() -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let rows = t3.orch.rows("""
+        select json_object('threadId',thread_id,'shareId',json_extract(payload_json,'$.guestShare.id'),
+                           'title',title,'guestName',json_extract(payload_json,'$.guestShare.guestName'))
+        from orchestration_v2_projection_threads indexed by orchestration_v2_projection_threads_guest_share_idx
+        where case when json_valid(payload_json) then json_extract(payload_json,'$.guestShare.id') end is not null
+          and json_extract(payload_json,'$.guestShare.expiresAt') > ?
+          and deleted_at is null
+        order by json_extract(payload_json,'$.guestShare.expiresAt') desc
+        """, [.Text(t3.core.now_iso())])?
+    let out = t3.js("{}")
+    let shares = t3.js("[]")
+    for row in rows { shares.push(row) }
+    out.set("shares", shares)
+    .Ok(out.bytes())
+}
