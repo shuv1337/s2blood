@@ -144,7 +144,11 @@ fn bounded(id: str, req: t3.server.Request) -> t3.server.Response needs { t3.Wor
     let headers = "etag: W/$etag\r\ncache-control: private, no-cache\r\n"
     let known = (req.header("if-none-match") ?? "").trim()
     if known == "*" || known.contains(etag) { return t3.server.Response { status: 304, headers: "${headers}vary: Accept-Encoding\r\n", body: std.bytes.Bytes.new() } }
-    t3.server.Response { headers, body: move body }
+    // Keep the ETag stable over restarts, but give a fresh reader this run's identity.
+    let wire = std.bytes.Bytes.with_capacity(body.len() + 34)
+    wire.push_str("{\"eventLogId\":${std.json.encode(t3.event_log.id())},")
+    wire.push_bytes(body.view_of()[1..body.len()])
+    t3.server.Response { headers, body: move wire }
 }
 
 fn history(id: str, q: str) -> t3.server.Response needs { t3.World } fails { t3.sqlite.SqlError, t3.timeline.Problem } {
@@ -179,6 +183,7 @@ pub fn gone(id: str) -> str {
 fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
     let id = p.field("threadId")?.as_str()?
     let after: Option<i64> = p.opt_i64("afterSequence")?
+    let run = p.opt_str("eventLogId")?
     if (after ?? 0) < 0 { return .Die("afterSequence is not valid.") }
     let window = p.bool_or("acceptBoundedSnapshot", false)?
     let shape = t3.snapshot.Shape {
@@ -194,7 +199,7 @@ fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.Worl
     let bad: Option<t3.rpc.Reply> = .None
     if !t3.live.expect(w) { bad = .Some(failed(id, "Failed while streaming orchestration V2 thread $id", false)) } else {
         t3.read.view { db =>
-            if after is .Some(from) { if replay(db, mut w, from, mut b)? { return } }
+            if after is .Some(from) { if t3.event_log.holds(run, from) && replay(db, mut w, from, mut b)? { return } }
             open(db, mut w, window, want, shape, mut b)?
         } catch {
             t3.timeline.Problem.Missing => { bad = .Some(failed(id, "Failed to load orchestration V2 thread $id", true)) }
@@ -205,7 +210,7 @@ fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.Worl
         let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid)
         return r
     }
-    if p.bool_or("requestCompletionMarker", false)? { t3.json.raw(mut b, std.bytes.of_str("{\"kind\":\"synchronized\"}")) }
+    if p.bool_or("requestCompletionMarker", false)? { t3.event_log.synchronized(mut b, run, .None) }
     t3.hub.Hub.release(c.slot, c.rid, b.view_of(), 0)
     t3.live.follow(w)
     .Stream

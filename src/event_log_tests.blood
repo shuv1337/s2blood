@@ -1,0 +1,28 @@
+namespace t3.event_log
+
+test "event log cursors survive a restart only through the next start sequence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib } {
+        let dir = "/tmp/t3b-event-log-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.store.Store.Live(conns) } {
+            let first = provide { t3.memory.Memory.Live } {
+                begin()?
+                let run = id()
+                assert run.len == 16 && holds(.Some(run.clone()), 10)
+                assert !holds(.Some("missing"), 0) && !holds(.Some(""), 0)
+                assert holds(.None, 0)
+                run
+            }
+            provide { t3.memory.Memory.Live } {
+                begin()?
+                assert first != id() && holds(.Some(first.clone()), 0) && !holds(.Some(first.clone()), 1)
+                let b = std.bytes.Bytes.new()
+                synchronized(mut b, .Some(first), .Some(3))
+                assert std.bytes.Bytes.into_str_lossy(move b) == "{\"kind\":\"synchronized\",\"throughSequence\":3,\"eventLogId\":\"${id()}\"}"
+            }
+        }
+    }
+}

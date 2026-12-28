@@ -206,6 +206,12 @@ fn list(l: Loaded) -> t3.shell_wire.List {
     t3.shell_wire.List { head: head(l.seq), projects: .Some(project_fields(l.projects)), threads: row_fields(l.rows), archived: true, before: l.before.clone(), seq: l.seq, counts: l.counts.clone(), tail: [] }
 }
 
+fn active(l: Loaded) -> t3.shell_wire.List needs { t3.memory.Memory } {
+    let out = list(l)
+    out.head.push(t3.doc.Field { key: "eventLogId", raw: std.json.encode(t3.event_log.id()) })
+    out
+}
+
 /// Names the repositories a list of projects carries; a client that sends it back has them already.
 fn digest(v: Vec<t3.shell_rows.Project>) -> str {
     let b = std.bytes.Bytes.new()
@@ -232,10 +238,10 @@ fn probe(all: Vec<t3.shell_rows.Project>) needs { t3.World } {
 fn snapshot_page(query: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
     let after: i64 = std.text.parse_i64(t3.core.query(query, "resumeFrom") ?? "") ?? -1
     let db = t3.store.Store.reader()
-    if after >= 0 && resumable(db, after, t3.events.sequence(db)?)? { return t3.json.bytes("{\"resumable\":true}") }
+    if after >= 0 && resumable(db, after, t3.events.sequence(db)?, t3.core.query(query, "eventLogId"))? { return t3.json.bytes("{\"resumable\":true}") }
     let l = t3.read.view { db => load(db, flag(query, "omitIdleSubagents"), flag(query, "omitOlderSettled"))? }?
     probe(l.projects)
-    let out = list(l)
+    let out = active(l)
     out.tail.push(t3.doc.Field { key: "projectIdentities", raw: std.json.encode(digest(l.projects)) })
     t3.shell_wire.encode(out, flag(query, "compactShell"), flag(query, "compactIds"), false)
 }
@@ -392,7 +398,8 @@ fn changes(db: t3.sqlite.Db, after: i64, through: i64) -> Vec<Change> needs { t3
 }
 
 /// Whether what changed after a cursor can still be sent instead of the whole list.
-fn resumable(db: t3.sqlite.Db, after: i64, head: i64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+fn resumable(db: t3.sqlite.Db, after: i64, head: i64, run: Option<str>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !t3.event_log.holds(run, after) { return false }
     if after == head { return true }
     if after > head || after < t3.store.int(db, "select max(last_sequence) from orchestration_v2_projection_metadata where projection_name = 'event-log-pruned-through'", [])? { return false }
     let range = [t3.sqlite.Val.Int(after)]
@@ -405,7 +412,8 @@ fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.Worl
     let b = std.bytes.Bytes.new()
     b.push_str("o${c.slot} {")
     t3.json.kstr(mut b, "rid", c.rid)
-    for k in ["afterSequence", "httpSnapshotFallback", "knownProjectIdentities", "requestCompletionMarker", "omitIdleSubagents", "omitOlderSettled", "compactShell", "compactIds", "acceptShellDeltas"] {
+    let _ = p.opt_str("eventLogId")?
+    for k in ["afterSequence", "eventLogId", "httpSnapshotFallback", "knownProjectIdentities", "requestCompletionMarker", "omitIdleSubagents", "omitOlderSettled", "compactShell", "compactIds", "acceptShellDeltas"] {
         if p.get_field(k)? is .Some(v) { t3.json.kraw(mut b, k, v.raw()?) }
     }
     t3.json.end_obj(mut b)
@@ -617,11 +625,12 @@ fn snapshot(mut w: Watcher, mut b: std.bytes.Bytes) -> i64 needs { t3.World } fa
         hold(mut w, r)
     }
     for r in l.rows { let g = gap(w, r); if g != "" { w.absent.push(g) } }
-    t3.json.raw(mut b, t3.shell_wire.encode(list(l), w.compact, w.ids, true).view_of())
+    let base = active(l)
+    t3.json.raw(mut b, t3.shell_wire.encode(base, w.compact, w.ids, true).view_of())
     // The client keeps a repository it knew unless told that there is none now.
     let gone: Vec<str> = []
     for p in l.projects { if p.resolved && t3.doc.get(p.fields, "repositoryIdentity") == "null" { gone.push(p.root.clone()) } }
-    if gone.len() > 0 { marked(mut w, l.projects, gone, list(l), mut b) }
+    if gone.len() > 0 { marked(mut w, l.projects, gone, base, mut b) }
     probe(l.projects)
     l.seq
 }
@@ -678,8 +687,9 @@ fn welcome(message: str) -> Watcher needs { t3.World } fails { t3.sqlite.SqlErro
     let after: i64 = std.text.parse_i64(t3.doc.get(p, "afterSequence")) ?? -1
     let db = t3.store.Store.reader()
     let end = t3.events.sequence(db)?
-    let marker = "{\"kind\":\"synchronized\"}"
-    if after >= 0 && resumable(db, after, end)? {
+    let run: Option<str> = if t3.doc.has(p, "eventLogId") { .Some(t3.doc.unquote(t3.doc.get(p, "eventLogId"))) } else { .None }
+    let through: Option<i64> = .None
+    if after >= 0 && resumable(db, after, end, run)? {
         let projects = t3.shell_rows.projects(db, "", [])?
         probe(projects)
         let known = t3.doc.unquote(t3.doc.get(p, "knownProjectIdentities")) == digest(projects)
@@ -690,7 +700,7 @@ fn welcome(message: str) -> Watcher needs { t3.World } fails { t3.sqlite.SqlErro
         if after < end {
             let c = changes(db, after, end)?
             deliver(mut w, c, rows_of(db, c)?, after, mut b)?
-            marker = "{\"kind\":\"synchronized\",\"throughSequence\":$end}"
+            through = .Some(end)
         }
     } else if after >= 0 && on(p, "httpSnapshotFallback") {
         // The client fetches the list over HTTP and subscribes again.
@@ -700,7 +710,7 @@ fn welcome(message: str) -> Watcher needs { t3.World } fails { t3.sqlite.SqlErro
     } else {
         w.after = snapshot(mut w, mut b)?
     }
-    if w.marker { t3.json.raw(mut b, std.bytes.of_str(marker)) }
+    if w.marker { t3.event_log.synchronized(mut b, run, through) }
     if b.len() > 0 { t3.hub.Hub.push(w.slot, w.rid, b.view_of()) }
     w
 }

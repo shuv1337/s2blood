@@ -61,6 +61,18 @@ priv fn watch() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError, t3.
     assert call(slot, "orchestration.subscribeShell", "\"1\"", "{\"requestCompletionMarker\":true,\"acceptShellDeltas\":true}")? is .Stream
     let list = until(slot, "synchronized")
     assert list.contains("\"kind\":\"snapshot\"") && list.contains("\"title\":\"One\"")
+    let run = t3.event_log.id()
+    assert run.len == 16 && list.contains("\"eventLogId\":\"$run\"")
+    // A restored database can have the same sequence and an unrelated log.
+    assert call(slot, "orchestration.subscribeShell", "\"31\"", "{\"afterSequence\":$seq,\"eventLogId\":\"lost\",\"httpSnapshotFallback\":true}")? is .Stream
+    assert until(slot, "snapshot-required").contains("snapshot-required")
+    assert call(slot, "orchestration.subscribeShell", "\"32\"", "{\"afterSequence\":$seq,\"eventLogId\":\"$run\",\"requestCompletionMarker\":true}")? is .Stream
+    assert until(slot, "synchronized").contains("{\"kind\":\"synchronized\"}")
+    assert t3.hub.Hub.unsubscribe(slot, "\"32\"")
+    assert call(slot, "orchestration.subscribeThread", "\"33\"", "{\"threadId\":\"t\",\"afterSequence\":$seq,\"eventLogId\":\"lost\",\"requestCompletionMarker\":true}")? is .Stream
+    let restored = until(slot, "synchronized")
+    assert restored.contains("\"kind\":\"snapshot\"") && restored.contains("\"eventLogId\":\"$run\"")
+    assert t3.hub.Hub.unsubscribe(slot, "\"33\"")
     // Someone new on the same socket slot and id takes the place of who left.
     assert t3.hub.Hub.unsubscribe(slot, "\"1\"")
     assert call(slot, "orchestration.subscribeShell", "\"1\"", "{\"requestCompletionMarker\":true,\"acceptShellDeltas\":true}")? is .Stream
@@ -111,6 +123,7 @@ test "a change reaches the clients that watch" {
         defer conns.close()
         let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: "/", home: "/", environment_id: "", label: "", machine: "", started: "", env: [] }
         provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([1, 2]) } {
+            t3.event_log.begin()?
             scope {
                 let jobs = fork { t3.jobs.supervise() }
                 t3.threads.start()
