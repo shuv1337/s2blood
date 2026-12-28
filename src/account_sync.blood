@@ -1,0 +1,113 @@
+/// Exchange account quota states over a linked client's MCP session. Only an origin's
+/// own states travel over the link. The local ledger never relays one peer's report to another.
+namespace t3.account_sync
+
+priv const ACCOUNT: str = "(account:n<128,driver:slug,spent:bool,changedAt:s,resetAt?:s,origin:(environmentId:n,label:n<256),message?:n<2000)"
+priv const ONE: str = r#"SELECT account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message
+  FROM provider_account_usage_limits WHERE account = ?"#
+priv const LOCAL: str = r#"SELECT * FROM (
+    SELECT account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message
+    FROM provider_account_usage_limits WHERE origin_environment_id = ?
+    ORDER BY changed_at DESC LIMIT 1000
+  ) ORDER BY account"#
+priv const SAVE: str = r#"INSERT INTO provider_account_usage_limits
+  (account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message,applied,checked)
+  VALUES (?,?,?,?,?,?,?,?,0,'{}')
+  ON CONFLICT(account) DO UPDATE SET
+    driver=excluded.driver,spent=excluded.spent,changed_at=excluded.changed_at,reset_at=excluded.reset_at,
+    origin_environment_id=excluded.origin_environment_id,origin_label=excluded.origin_label,
+    message=excluded.message,applied=excluded.applied,checked=excluded.checked"#
+priv const PRUNE: str = r#"DELETE FROM provider_account_usage_limits WHERE account IN (
+    SELECT account FROM (
+      SELECT account,ROW_NUMBER() OVER (PARTITION BY origin_environment_id ORDER BY changed_at DESC,account) AS position
+      FROM provider_account_usage_limits
+    ) WHERE position > 1000
+  );
+  DELETE FROM provider_account_usage_limits WHERE account IN (
+    SELECT account FROM provider_account_usage_limits ORDER BY changed_at DESC,account LIMIT -1 OFFSET 5000
+  );"#
+
+/// Read the same fields as ProviderAccountUsageLimitRecord, omitting optional nulls.
+priv fn record(st: t3.sqlite.Stmt) -> t3.V needs { t3.sqlite.Lib } {
+    let item = t3.js("{}")
+    item.sets("account", st.text(0))
+    item.sets("driver", st.text(1))
+    item.setb("spent", st.i64(2) == 1)
+    item.sets("changedAt", st.text(3))
+    if !st.is_null(4) { item.sets("resetAt", st.text(4)) }
+    let origin = t3.js("{}")
+    origin.sets("environmentId", st.text(5))
+    origin.sets("label", st.text(6))
+    item.set("origin", origin)
+    if !st.is_null(7) { item.sets("message", st.text(7)) }
+    if !t3.tool_args.canonical(item.str("changedAt")) || (item.has("resetAt") && !t3.tool_args.canonical(item.str("resetAt"))) { return t3.js_null() }
+    t3.V { raw: t3.shape.decode(ACCOUNT, item.raw) ?? .Null }
+}
+
+priv fn optional(v: t3.V, key: str) -> t3.sqlite.Val { if v.has(key) { .Text(v.str(key)) } else { .Null } }
+
+/// Discard resets already in the past and clocks more than five minutes ahead.
+priv fn accepted(v: t3.V, now: str, limit: str) -> bool {
+    !v.is_null() && v.str("changedAt") <= limit && (!v.bool("spent") || !v.has("resetAt") || v.str("resetAt") > now)
+}
+
+/// The caller's authenticated label replaces the label a record supplies. A tie belongs to
+/// the larger origin id. A duplicate cannot clear a previous application's checked accounts.
+priv fn merge(db: t3.sqlite.Db, from: str, label: str, records: t3.V, now: str, limit: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let one = db.prepare(ONE)?
+    defer one.finish()
+    let save = db.prepare(SAVE)?
+    defer save.finish()
+    for n in 0..records.len() {
+        let r = records.item(n)
+        if r.str("origin.environmentId") != from || !accepted(r, now, limit) { continue }
+        one.bind(1, .Text(r.str("account")))?
+        let current = if one.step()? { record(one) } else { t3.js_null() }
+        one.reset()
+        if accepted(current, now, limit) {
+            let before = current.str("changedAt")
+            let after = r.str("changedAt")
+            if after < before || (after == before && from <= current.str("origin.environmentId")) { continue }
+        }
+        save.bind_all([.Text(r.str("account")), .Text(r.str("driver")), .Int(if r.bool("spent") { 1 } else { 0 }),
+            .Text(r.str("changedAt")), optional(r, "resetAt"), .Text(from.clone()), .Text(label.clone()), optional(r, "message")])?
+        let _ = save.step()?
+        save.reset()
+    }
+}
+
+priv fn local(db: t3.sqlite.Db, here: str) -> t3.V needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(LOCAL)?
+    defer st.finish()
+    st.bind(1, .Text(here.clone()))?
+    let out = t3.js("[]")
+    while st.step()? {
+        let r = record(st)
+        if !r.is_null() { out.push(r) }
+    }
+    out
+}
+
+pub fn exchange(who: t3.tools.Caller, input: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !who.linked || !who.links || who.client == "" || who.thread != "" { return .Unknown }
+    let full = who.access == "full-access" && (who.runtime == "" || who.runtime == "full-access") && (who.ceiling == "" || who.ceiling == "full-access")
+    if !full || (who.interaction != "" && who.interaction != "default") {
+        return t3.tools.failed("capability_denied", "Only a full-access linked environment can exchange account states.")
+    }
+    let here = t3.core.Cfg.get().environment_id
+    let from = input.str("from")
+    let label = t3.shape.trim(t3.acp_probe.clip(who.label, 256))
+    let ms = t3.core.now_ms()
+    let now = t3.core.iso(ms)
+    let limit = t3.core.iso(ms + 300000)
+    let records = t3.store.tx { db =>
+        if from != here { merge(db, from, if label.len > 0 { label } else { from }, input.get("records"), now, limit)? }
+        let _ = db.exec("DELETE FROM provider_account_usage_limits WHERE spent=1 AND reset_at<=?", [.Text(now.clone())])?
+        db.script(PRUNE)?
+        local(db, here)?
+    }?
+    let result = t3.js("{}")
+    result.sets("environmentId", here)
+    result.set("records", records)
+    .Ok(result.bytes())
+}
