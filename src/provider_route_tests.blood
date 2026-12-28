@@ -1,0 +1,196 @@
+/// Synthetic provider snapshots. These tests never launch a provider.
+namespace t3.provider_route
+
+priv fn seats() -> Inputs {
+    let settings = t3.js(r#"{"modelAliasesEnabled":true,"modelAliases":[{"name":"fast","candidates":[{"instanceId":"a","model":"test-model","options":[{"id":"effort","value":"low"}]},{"instanceId":"b","model":"test-model","options":[{"id":"effort","value":"high"}]}]}],"providerInstances":{"a":{"driver":"codex","disableOnUsageLimit":true,"enabled":true},"b":{"driver":"codex","disableOnUsageLimit":true,"enabled":true}}}"#)
+    let a = t3.js(r#"{"instanceId":"a","driver":"codex","enabled":true,"installed":true,"status":"ready","auth":{"status":"unknown"},"models":[{"slug":"test-model","aliases":["fastest"]}],"supportedRuntimeModes":["approval-required"],"usageLimits":{"windows":[{"id":"primary","usedPercent":50}]}}"#)
+    let b = a.clone()
+    b.sets("instanceId", "b")
+    b.set("usageLimits", t3.js(r#"{"windows":[{"id":"primary","usedPercent":10}]}"#))
+    let providers: Vec<t3.V> = [a, b]
+    Inputs { settings, project: "p", mode: "approval-required", providers, now: 1700000000000 }
+}
+
+priv fn selected() -> t3.V { t3.js(r#"{"instanceId":"a","model":"test-model","options":[{"id":"effort","value":"low"}]}"#) }
+
+priv fn mark_spent(mut e: Inputs) {
+    let all = e.settings.get("providerInstances")
+    let a = all.get("a")
+    a.setb("enabled", false)
+    a.set("usageLimitDisabled", t3.js(r#"{"at":"2023-11-14T22:13:20.000Z","message":"Usage limit reached."}"#))
+    all.set("a", a)
+    e.settings.set("providerInstances", all)
+}
+
+test "routing: wire accepts alias and explicit pick, strips server decisions" {
+    let sent = t3.js(r#"{"type":"message.dispatch","commandId":"c","threadId":"t","messageId":"m","createdBy":"user","creationSource":"mcp","text":"hello","attachments":[],"dispatchMode":{"type":"start_immediately"},"modelAlias":"fast","modelSelectionExplicit":true,"modelRouting":{"alias":"forged"},"namedInstance":{"allowPoolFailover":true},"movedOffSpentInstanceId":"a","launchResolved":true}"#)
+    let decoded = t3.command_types.decode(sent).ok() ?? t3.js_null()
+    assert decoded.str("modelAlias") == "fast" && decoded.bool("modelSelectionExplicit")
+    for key in ["modelRouting", "namedInstance", "movedOffSpentInstanceId", "launchResolved"] { assert !decoded.defined(key) }
+    for bad in ["", "x.y", "_bad", "-bad", "UP", "123456789012345678901234567890123"] {
+        sent.sets("modelAlias", bad)
+        assert t3.command_types.decode(sent) is .Err(_)
+    }
+    let launch = t3.js(r#"{"commandId":"new","projectId":"p","title":"Test","modelSelection":{"instanceId":"a","model":"test-model"},"runtimeMode":"approval-required","interactionMode":"default","workspaceStrategy":{"type":"root"},"initialMessage":{"text":"hi","attachments":[],"modelAlias":"m-2_x","modelRouting":{"alias":"forged"}},"namedInstance":{}}"#)
+    let request = t3.command_types.launch(launch).ok() ?? t3.js_null()
+    assert request.str("initialMessage.modelAlias") == "m-2_x" && !request.has("initialMessage.modelRouting") && !request.has("namedInstance")
+}
+
+test "routing: alias candidate options survive the pool and later exact seats take precedence" {
+    provide { std.sys.Random.Live, t3.memory.Memory.Live } {
+        let e = seats()
+        let c = t3.js(r#"{"modelSelection":{"instanceId":"unknown","model":"other"},"deliveryIntent":"auto"}"#)
+        assert resolve(e, t3.js_null(), true, "fast", mut c) is .None
+        assert c.str("modelSelection.instanceId") == "b" && c.get("modelSelection.options").item(0).str("value") == "low"
+        assert c.bool("modelSelectionExplicit") && !c.has("deliveryIntent")
+        assert c.str("modelRouting.rationale") == "First choice." && c.str("modelRouting.at") == t3.core.iso(e.now)
+        let seat = c.get("modelSelection")
+        assert resolve(e, seat, false, "fast", mut c) is .None
+        assert c.str("modelSelection.instanceId") == "b" && c.get("modelSelection.options").item(0).str("value") == "high"
+        assert c.str("modelRouting.rationale") == "Kept on current seat."
+        let turn = t3.send.Turn { thread: t3.js("{}"), c, model: seat, driver: "codex", ordinal: 1, run: "r", attempt: "attempt", node: "root", home: "home" }
+        assert turn.run_entity("queued", t3.core.iso(e.now)).str("modelRouting.alias") == "fast"
+    }
+}
+
+test "routing: unavailable aliases decline safely without storing provider diagnostics" {
+    let e = seats()
+    let c = t3.js("{}")
+    e.settings.setb("modelAliasesEnabled", false)
+    assert select_alias(e, "fast", t3.js_null(), true, mut c) is .Some(off) && off.message.contains("off in Labs")
+    e.settings.setb("modelAliasesEnabled", true)
+    assert select_alias(e, "missing", t3.js_null(), true, mut c) is .Some(bad) && bad.name == "ThreadManagementModelAliasUnavailableError"
+    e.providers[0].sets("status", "error")
+    e.providers[0].sets("message", "provider-only-diagnostic")
+    assert select_alias(e, "fast", t3.js_null(), true, mut c) is .None
+    assert c.str("modelSelection.instanceId") == "b" && c.str("modelRouting.rationale").starts_with("Skipped a")
+    assert !c.json().contains("provider-only-diagnostic")
+    e.providers[1].sets("availability", "unavailable")
+    e.providers[1].sets("unavailableReason", "private-diagnostic")
+    assert select_alias(e, "fast", t3.js_null(), true, mut c) is .Some(denied) && !denied.message.contains("diagnostic")
+}
+
+test "routing: implicit peer affinity, deliberate switches and disabled project overrides" {
+    provide { std.sys.Random.Live, t3.memory.Memory.Live } {
+        let e = seats()
+        let seat = selected()
+        seat.sets("instanceId", "b")
+        let c = t3.js("{}")
+        c.set("modelSelection", selected())
+        assert resolve(e, seat, false, "", mut c) is .None && c.str("modelSelection.instanceId") == "b"
+        c.set("modelSelection", selected())
+        c.setb("modelSelectionExplicit", true)
+        assert resolve(e, seat, false, "", mut c) is .None && c.str("modelSelection.instanceId") == "a"
+        c.del("modelSelectionExplicit")
+        e.settings.set("projectSettingsOverrides", t3.js(r#"{"p":{"providerInstances":{"a":{"enabled":false}}}}"#))
+        assert resolve(e, seat, false, "", mut c) is .None && c.str("modelSelection.instanceId") == "a"
+        assert !enabled(e, "a")
+        mark_spent(mut e)
+        e.settings.set("projectSettingsOverrides", t3.js(r#"{"p":{"providerInstances":{"a":{"enabled":true}}}}"#))
+        assert !enabled(e, "a")
+        assert resolve(e, seat, false, "", mut c) is .None && c.str("modelSelection.instanceId") == "b"
+        assert c.str("movedOffSpentInstanceId") == "a"
+    }
+}
+
+test "routing: named instances stay bound, spent replacements preserve model options and secret ownership" {
+    provide { std.sys.Random.Live, t3.memory.Memory.Live } {
+        let e = seats()
+        let c = t3.js(r#"{"namedInstance":{"allowPoolFailover":false}}"#)
+        c.set("modelSelection", selected())
+        assert resolve(e, t3.js_null(), true, "", mut c) is .None && c.str("modelSelection.instanceId") == "a"
+        mark_spent(mut e)
+        assert resolve(e, t3.js_null(), true, "", mut c) is .Some(bad) && bad.name == "ThreadManagementProviderInstanceUnavailableError"
+        c.set("namedInstance", t3.js(r#"{"allowPoolFailover":true}"#))
+        assert resolve(e, t3.js_null(), true, "", mut c) is .None && c.str("modelSelection.instanceId") == "b"
+        assert c.get("modelSelection.options").same(selected().get("options"))
+        let record = t3.js("{}")
+        let model = selected()
+        assert move_spent(e, mut record, mut model, true) is .Some(_) && model.str("instanceId") == "a"
+        assert move_spent(e, mut record, mut model, false) is .None && model.str("instanceId") == "b"
+        assert record.str("movedOffSpentInstanceId") == "a"
+    }
+}
+
+test "routing: exact models, runtime support and availability limit pool membership" {
+    let e = seats()
+    let b = e.providers[1].clone()
+    for patch in [r#"{"models":[{"slug":"other","aliases":["test-model"]}]}"#, r#"{"supportedRuntimeModes":["full-access"]}"#, r#"{"driver":"claudeAgent"}"#, r#"{"auth":{"status":"unauthenticated"}}"#, r#"{"enabled":false}"#, r#"{"installed":false}"#, r#"{"status":"error"}"#, r#"{"availability":"unavailable"}"#, r#"{"usageLimits":{"windows":[{"id":"primary","usedPercent":100}]}}"#] {
+        e.providers[1] = b.clone()
+        e.providers[1].merge(t3.js(patch))
+        assert pick(e, selected(), false, 0) == ""
+    }
+    e.providers[1] = b.clone()
+    e.providers[1].del("usageLimits")
+    assert pick(e, selected(), true, 0) == "a"
+    assert pick(e, selected(), false, 0) == "b"
+    e.providers[1].set("usageLimits", t3.js(r#"{"windows":[{"id":"primary","usedPercent":100,"resetsAt":"2023-01-01T00:00:00.000Z"}]}"#))
+    assert pick(e, selected(), true, 0) == "b"
+}
+
+test "routing: independently rotate tied starts per driver in instance-id order" {
+    provide { std.sys.Random.Live, t3.memory.Memory.Live } {
+        let e = seats()
+        let usage = e.providers[0].get("usageLimits")
+        e.providers[1].set("usageLimits", usage)
+        let a = e.providers[0].clone()
+        e.providers[0] = e.providers[1].clone()
+        e.providers[1] = a
+        for expected in ["a", "b", "a"] {
+            for driver in ["codex", "claudeAgent"] {
+                let instances = e.settings.get("providerInstances")
+                for id in ["a", "b"] {
+                    let config = instances.get(id)
+                    config.sets("driver", driver)
+                    instances.set(id, config)
+                }
+                e.settings.set("providerInstances", instances)
+                for i in 0..e.providers.len() { e.providers[i].sets("driver", driver) }
+                let c = t3.js("{}")
+                c.set("modelSelection", selected())
+                assert resolve(e, t3.js_null(), true, "", mut c) is .None
+                assert c.str("modelSelection.instanceId") == expected
+            }
+        }
+    }
+}
+
+test "routing: model-specific quota sources, credits, latest blocking reset and alternative sources" {
+    let e = seats()
+    let p = e.providers[0].clone()
+    let usage = t3.js(r#"{"windows":[{"id":"primary","usedPercent":100,"resetsAt":"2030-01-01T00:00:00.000Z"},{"id":"secondary","usedPercent":100,"resetsAt":"2031-01-01T00:00:00.000Z"},{"id":"individual","usedPercent":30}]}"#)
+    p.set("usageLimits", usage)
+    let plan = quota(p, "test-model", e.now)
+    assert plan.exhausted && plan.reset == "2031-01-01T00:00:00.000Z"
+    usage.setb("creditsPastPlanLimits", true)
+    p.set("usageLimits", usage)
+    let credits = quota(p, "test-model", e.now)
+    assert !credits.exhausted && credits.used == 100.0 && credits.extra == 30.0
+    p.set("usageLimits", t3.js(r#"{"creditsPastPlanLimits":true,"windows":[{"id":"primary","usedPercent":100},{"id":"individual","usedPercent":100}]}"#))
+    assert quota(p, "test-model", e.now).exhausted
+    p.sets("driver", "cursor")
+    p.set("usageLimits", t3.js(r#"{"windows":[{"id":"apiPercentUsed","usedPercent":100},{"id":"autoPercentUsed","usedPercent":10}]}"#))
+    assert quota(p, "standard", e.now).exhausted && !quota(p, "auto", e.now).exhausted
+    p.sets("driver", "claudeAgent")
+    p.set("usageLimits", t3.js(r#"{"windows":[{"id":"seven_day_opus","usedPercent":100},{"id":"five_hour","usedPercent":10},{"id":"monthly_spend","usedPercent":100}]}"#))
+    assert quota(p, "opus", e.now).exhausted && !quota(p, "sonnet", e.now).exhausted
+    p.sets("driver", "opencode")
+    p.set("usageLimits", t3.js(r#"{"windows":[{"id":"go_test","usedPercent":100},{"id":"other","usedPercent":100,"providerIds":["other"]}]}"#))
+    assert quota(p, "opencode-go/model", e.now).exhausted && !quota(p, "ordinary/model", e.now).exhausted
+}
+
+test "routing: auto-disable requires an explicit nonretryable quota error" {
+    let now = "2023-11-14T22:13:20.000Z"
+    let f = t3.js(r#"{"class":"usage_limit","message":"Limit reached.","resetAt":"2031-01-01T00:00:00.000Z"}"#)
+    assert note(f, now).is_null()
+    f.setn("retryable")
+    assert note(f, now).is_null()
+    f.setb("retryable", true)
+    assert note(f, now).is_null()
+    f.setb("retryable", false)
+    let n = note(f, now)
+    assert n.str("message") == "Limit reached." && n.str("at") == now && n.str("resetAt") == f.str("resetAt")
+    assert !n.has("account") && !n.has("reportedBy")
+    f.sets("class", "provider_error")
+    assert note(f, now).is_null()
+}

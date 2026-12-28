@@ -42,57 +42,90 @@ priv fn offers(p: t3.V, model: str, aliases: bool) -> bool {
 /// Codex plans count before optional credits. Credits alone count when there is no plan.
 struct Rank { used: f64, extra: f64, exhausted: bool, reset: str }
 
+/// A source is exhausted until every one of its spent windows has refilled.
+/// Alternative sources unblock the model as soon as the first one has room.
+struct Source {
+    peak: f64 = -1.0,
+    blocked_until: i64 = 0,
+    reset: str = "",
+}
+
+priv fn window(mut source: Source, w: t3.V, now: i64) {
+    let used = t3.dom.num(w.raw, "usedPercent") ?? return
+    let reset = t3.core.parse_iso(w.str("resetsAt"))
+    if reset > 0 && reset <= now { used = 0.0 }
+    if used > source.peak { source.peak = used }
+    if used < 100.0 { return }
+    let until = if reset > 0 { reset } else { 999999999999999 }
+    if until > source.blocked_until {
+        source.blocked_until = until
+        source.reset = if reset > 0 { w.str("resetsAt") } else { "" }
+    }
+}
+
 priv fn quota(p: t3.V, model: str, now: i64) -> Rank {
     let driver = p.str("driver")
+    let slug = model.clone()
+    if driver == "antigravity" && model == "antigravity-default" {
+        let models = p.get("models")
+        for i in 0..models.len() {
+            if models.item(i).get("aliases").holds(model) { slug = models.item(i).str("slug"); break }
+        }
+    }
     let all = p.get("usageLimits.windows")
+    let windows: Vec<t3.V> = []
     let plan = false
     let api = false
     let auto = false
-    for i in 0..all.len() {
-        let id = all.item(i).str("id")
-        if driver == "codex" && (id == "primary" || id == "secondary") { plan = true }
-        if driver == "claudeAgent" && (id == "five_hour" || id == "seven_day") { plan = true }
-        if id == "apiPercentUsed" { api = true }
-        if id == "autoPercentUsed" { auto = true }
-    }
-    let credits = driver == "codex" && p.bool("usageLimits.creditsPastPlanLimits")
-    let use_auto = driver == "cursor" && (model.starts_with("auto") || model.starts_with("default") || model.starts_with("grok") || model.starts_with("composer"))
-    let peak: f64 = -1.0
-    let cap: f64 = -1.0
+    let total = false
     for i in 0..all.len() {
         let w = all.item(i)
         let id = w.str("id")
-        if w.has("modelIds") && !w.get("modelIds").holds(model) { continue }
-        if w.has("providerIds") && !w.get("providerIds").holds(model[0..t3.cut.at(model, model.find("/") ?? model.len)]) { continue }
-        let used = t3.dom.num(w.raw, "usedPercent") ?? continue
-        let reset = t3.core.parse_iso(w.str("resetsAt"))
-        if reset > 0 && reset <= now { used = 0.0 }
+        if driver == "codex" && (id == "primary" || id == "secondary") { plan = true }
+        if driver == "claudeAgent" && (id == "five_hour" || id == "seven_day") { plan = true }
+        if w.has("modelIds") && !w.get("modelIds").holds(slug) { continue }
+        if w.has("providerIds") && !w.get("providerIds").holds(slug[0..t3.cut.at(slug, slug.find("/") ?? slug.len)]) { continue }
+        if id == "apiPercentUsed" { api = true }
+        if id == "autoPercentUsed" { auto = true }
+        if id == "totalPercentUsed" { total = true }
+        windows.push(w)
+    }
+    let credits = driver == "codex" && p.bool("usageLimits.creditsPastPlanLimits")
+    let use_total = driver == "cursor" && total && (!api || !auto)
+    let use_auto = driver == "cursor" && !use_total && (model.starts_with("auto") || model.starts_with("default") || model.starts_with("grok") || model.starts_with("composer"))
+    let primary = Source {}
+    let other = Source {}
+    for w in windows {
+        let id = w.str("id")
         if driver == "codex" {
-            if credits && id != "primary" && id != "secondary" && used > cap { cap = used }
+            if credits && id != "primary" && id != "secondary" { window(mut other, w, now) }
             if plan && id == "individual" { continue }
         }
         if driver == "claudeAgent" && ((plan && id == "monthly_spend") || (id.starts_with("seven_day_") && !t3.usage_limits.scoped_id(model)[10..].contains(id[t3.cut.at(id, 10)..id.len]))) { continue }
         if driver == "opencode" && id.starts_with("go_") && !model.starts_with("opencode-go/") { continue }
         if driver == "cursor" {
-            if api && auto {
-                if use_auto && id == "autoPercentUsed" && used > cap { cap = used }
-                if id != "apiPercentUsed" { continue }
-            } else if id != "totalPercentUsed" { continue }
+            if use_auto && id == "autoPercentUsed" { window(mut other, w, now) }
+            if id != (if use_total { "totalPercentUsed" } else { "apiPercentUsed" }) { continue }
         }
         if driver == "antigravity" {
-            if id.starts_with("gemini-") && (model.starts_with("claude-") || model.starts_with("gpt-")) { continue }
-            if id.starts_with("3p-") && model.starts_with("gemini-") { continue }
+            if id.starts_with("gemini-") && (slug.starts_with("claude-") || slug.starts_with("gpt-")) { continue }
+            if id.starts_with("3p-") && slug.starts_with("gemini-") { continue }
         }
-        if used > peak { peak = used }
+        window(mut primary, w, now)
     }
-    if use_auto && cap >= 0.0 && (peak < 0.0 || cap < peak) { peak = cap }
-    let blocked = t3.usage_limits.exhausted(p.raw, now, model)
-    let reset = if blocked is .Some(w) { t3.dom.text(w, "resetsAt") } else { "" }
-    Rank { used: if peak < 0.0 { 1000000.0 } else { peak }, extra: if credits && cap > 0.0 { cap } else { 0.0 }, exhausted: blocked is .Some(_) && (!credits || cap >= 100.0), reset }
+    let peak = primary.peak
+    if use_auto && other.peak >= 0.0 && (peak < 0.0 || other.peak < peak) { peak = other.peak }
+    let earlier = (credits || use_auto) && other.blocked_until < primary.blocked_until
+    Rank {
+        used: if peak < 0.0 { 1000000.0 } else { peak },
+        extra: if credits && other.peak > 0.0 { other.peak } else { 0.0 },
+        exhausted: primary.blocked_until > 0 && (!(credits || use_auto) || other.blocked_until > 0),
+        reset: if earlier { other.reset } else { primary.reset },
+    }
 }
 
 /// Reasons can become durable routing history. Never include provider process diagnostics here.
-priv fn issue(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
+priv fn unfit(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
     let id = selection.str("instanceId")
     let model = selection.str("model")
     if spent(e.settings, id) { return "was turned off at its usage limit" }
@@ -106,6 +139,12 @@ priv fn issue(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
     if alias && p.str("status") != "ready" { return "is not ready" }
     if e.mode.len > 0 && p.get("supportedRuntimeModes").len() > 0 && !p.get("supportedRuntimeModes").holds(e.mode) { return "does not offer this runtime mode" }
     if !offers(p, model, alias) { return "does not offer this model" }
+    ""
+}
+priv fn issue(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
+    let problem = unfit(e, p, selection, alias)
+    if problem.len > 0 { return problem }
+    let model = selection.str("model")
     let r = quota(p, model, e.now)
     if r.exhausted { return if r.reset.len > 0 { "is out of quota for $model until ${r.reset}" } else { "is out of quota for $model" } }
     ""
@@ -183,8 +222,9 @@ priv fn pick(e: Inputs, requested: t3.V, include_requested: bool, rotation: u64)
         if (!include_requested && id == source) || p.str("driver") != driver || pool(e.settings, id) != driver { continue }
         let selection = requested.clone()
         selection.sets("instanceId", id)
-        if issue(e, p, selection, false).len > 0 { continue }
+        if unfit(e, p, selection, false).len > 0 { continue }
         let r = quota(p, requested.str("model"), e.now)
+        if r.exhausted { continue }
         if tied.len() > 0 && (r.used > used || (r.used == used && r.extra > extra)) { continue }
         if r.used != used || r.extra != extra { tied.clear() }
         used = r.used
