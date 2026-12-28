@@ -133,11 +133,20 @@ priv const MESSAGES: str = "orchestration_v2_projection_messages"
 pub fn search_guard(db: t3.sqlite.Db, have: i64) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     if have >= 188 || have < 53 { return "" }
     if have < 55 && t3.store.int(db, "select count(*) from sqlite_schema where name = '$MESSAGES'", [])? == 0 { return "" }
-    let quote = if have >= 81 { "search_text is not null" } else { "instr(payload_json, 't3-citation://') > 0" }
+    let stored = if have >= 81 { "search_text is not null" } else { "instr(payload_json, 't3-citation://') > 0" }
     let escape = if have < 181 {
-        "or $quote or instr(payload_json, '\\\\') > 0 or instr(payload_json, '&#9') > 0"
+        "or $stored or instr(payload_json, '\\\\') > 0 or instr(payload_json, '&#9') > 0"
     } else { "" }
-    let affected = t3.store.int(db, "select exists(select 1 from $MESSAGES where streaming = 0 and (instr(payload_json, '`') > 0 $escape) and json_valid(payload_json) and json_type(payload_json, '$$.text') = 'text')", [])?
+    // The stock migrations select by raw JSON, but messageSearchIndex.decodeSearchText
+    // stores null unless it decodes an escape or a citation. Bare backticks do neither.
+    let affected = t3.store.int(db, """
+        select exists(select 1 from (
+          select $stored as was, json_extract(payload_json, '$$.text') as body
+          from $MESSAGES where streaming = 0 and (instr(payload_json, '`') > 0 $escape)
+            and json_valid(payload_json) and json_type(payload_json, '$$.text') = 'text'
+        ) where was or instr(body, char(92)) > 0 or instr(body, '&#91;') > 0 or instr(body, '&#93;') > 0
+          or instr(body, '[Assistant quote](t3-citation://v1/') > 0)
+        """, [])?
     if affected == 0 { "" } else { "S2Code needs to reindex Markdown messages. Run stock S2Code migrations through 188 on a separate copy first." }
 }
 

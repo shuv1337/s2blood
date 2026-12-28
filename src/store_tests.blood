@@ -76,15 +76,21 @@ test "older databases with settled Markdown migrations pending require stock fir
         defer db.close()
         db.script(t3.schema.SQL)?
         db.script("delete from effect_sql_migrations where migration_id > 180; insert into orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) values ('m', 't', 'user', 0, 't', 't', json_object('text','ordinary'))")?
-        assert t3.cli_helper.check_history(db)? == ""
-        for text in ["[label\\_](url)", "&#91;"] {
+        for text in ["ordinary", "`inline`", "&#97;"] {
+            let _ = db.exec("update orchestration_v2_projection_messages set payload_json = json_object('text',?1)", [t3.sqlite.Val.Text(text.clone())])?
+            assert t3.cli_helper.check_history(db)? == ""
+            assert t3.store_upgrade.search_guard(db, 187)? == ""
+        }
+        for text in ["[label\\_](url)", "&#91;", "&#93;"] {
             let _ = db.exec("update orchestration_v2_projection_messages set payload_json = json_object('text',?1)", [t3.sqlite.Val.Text(text.clone())])?
             assert t3.cli_helper.check_history(db)?.contains("stock S2Code")
             assert t3.store_upgrade.search_guard(db, 181)? == ""
         }
         db.script("update orchestration_v2_projection_messages set payload_json = json_object('text','ordinary'), search_text = 'old'")?
         assert t3.cli_helper.check_history(db)?.contains("stock S2Code")
-        db.script("update orchestration_v2_projection_messages set payload_json = json_object('text','`inline`'), search_text = null")?
+        db.script("update orchestration_v2_projection_messages set payload_json = json_object('text','`inline`')")?
+        assert t3.store_upgrade.search_guard(db, 187)?.contains("stock S2Code")
+        db.script("update orchestration_v2_projection_messages set payload_json = json_object('text','`inline` &#91;'), search_text = null")?
         assert t3.store_upgrade.search_guard(db, 187)?.contains("stock S2Code")
         assert t3.store_upgrade.search_guard(db, 188)? == ""
         assert (try t3.store_upgrade.run(db, Atomic.new(0u64))) is .Err(_)
