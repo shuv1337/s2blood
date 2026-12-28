@@ -116,17 +116,28 @@ priv fn blocked(why: str) -> t3.V {
     v
 }
 
-/// The migrations a database went through, as (number, name). `None` when it cannot be read.
-priv fn history(path: str) -> Option<Vec<(i64, str)>> needs { t3.sqlite.Lib } {
+/// The same validation for read-only preflight and for a database opened directly.
+pub fn check_history(db: t3.sqlite.Db) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let fork = t3.schema_fork.head(db)?
+    let written: Vec<(i64, str)> = []
+    if t3.store.int(db, "select count(*) from sqlite_master where type = 'table' and name = 'effect_sql_migrations'", [])? > 0 {
+        let rows = db.prepare("select migration_id, name from effect_sql_migrations order by migration_id")?
+        defer rows.finish()
+        while rows.step()? { written.push((rows.i64(0), rows.text(1))) }
+    }
+    if written.len() == 0 {
+        return if fork == 0 { "" } else { "The S2Code fork ledger has no upstream history. Use a complete database copy." }
+    }
+    let reason = strange(written, known())
+    if reason.len > 0 { return reason }
+    let latest = written[written.len() - 1].0
+    t3.store_upgrade.search_guard(db, latest)?
+}
+
+priv fn history(path: str) -> Option<str> needs { t3.sqlite.Lib } {
     let db = t3.sqlite.Db.open(path, true) catch { t3.sqlite.SqlError { .. } => return .None }
     defer db.close()
-    let out: Vec<(i64, str)> = []
-    try {
-        if t3.store.int(db, "select count(*) from sqlite_master where type = 'table' and name = 'effect_sql_migrations'", [])? == 0 { return .Some(out) }
-        let rows = t3.js(t3.store.text(db, "select json_group_array(json_array(migration_id, name)) from (select * from effect_sql_migrations order by migration_id)", [])? ?? "[]")
-        for i in 0..rows.len() { out.push((rows.item(i).item(0).raw.as_i64() ?? 0, rows.item(i).item(1).raw.as_str() ?? "")) }
-        .Some(out)
-    } catch { t3.sqlite.SqlError { .. } => .None }
+    .Some(check_history(db) catch { t3.sqlite.SqlError { message, .. } => message })
 }
 
 /// The migrations this build knows, read from its own schema.
@@ -179,7 +190,7 @@ priv fn renumbered(have: Vec<(i64, str)>) -> Option<Vec<(i64, str)>> {
 }
 
 /// The same for the database at `path`; one that cannot be read is for its caller to refuse.
-pub fn foreign(path: str) -> str needs { t3.sqlite.Lib } { if history(path) is .Some(have) { strange(have, known()) } else { "" } }
+pub fn foreign(path: str) -> str needs { t3.sqlite.Lib } { history(path) ?? "" }
 
 /// Why this build cannot open the database at `path`, "" when it can or none is there yet.
 pub fn unusable(path: str) -> str needs { t3.sqlite.Lib, std.sys.Fs } {
@@ -215,7 +226,7 @@ priv fn preflight(path: str, protocol: i64) -> t3.V needs { t3.sqlite.Lib, std.s
         file = if (std.path.file_name(path) ?? "") == "statev2.sqlite" { t3.store_upgrade.first(path) } else { "" }
         if file.len > 0 && !(std.sys.Fs.exists(file) ?? false) { file = "" }
     }
-    let why = if file.len == 0 { "" } else { strange(history(file) ?? return blocked("Could not read this database to confirm t3@$v supports it."), known()) }
+    let why = if file.len == 0 { "" } else { history(file) ?? return blocked("Could not read this database to confirm t3@$v supports it.") }
     if why.len > 0 { return blocked(why) }
     let out = t3.js("{\"status\":\"ready\"}")
     out.sets("version", v); out.seti("launcherProtocol", protocol)

@@ -9,8 +9,8 @@ pub struct Step { at: u64, of: u64, long: bool }
 /// What `run` tells while it works, packed into one number so that another task can look at it.
 pub fn Step.of(packed: u64) -> Option<Step> { if packed == 0 { .None } else { .Some(Step { at: packed & 0xffff, of: (packed >> 16) & 0xffff, long: packed >> 32 != 0 }) } }
 
-priv const LONG: [i64; 25] = [60, 62, 64, 66, 68, 69, 72, 73, 81, 82, 85, 86, 88, 92, 94, 95, 99, 130, 133, 134, 139, 149, 153, 161, 163]
-priv fn long(id: i64) -> bool { for x in LONG { if x == id { return true } }; id == 165 || id == 168 }
+priv const LONG: [i64; 32] = [60, 62, 64, 66, 68, 69, 72, 73, 81, 82, 85, 86, 88, 92, 94, 95, 99, 130, 133, 134, 139, 149, 153, 161, 163, 165, 168, 181, 184, 185, 186, 188]
+priv fn long(id: i64) -> bool { for x in LONG { if x == id { return true } }; false }
 
 /// The database of the first generation of T3 Code, beside the one at `path`.
 pub fn first(path: str) -> str { std.path.join(std.path.parent(path) ?? ".", "state.sqlite") }
@@ -54,7 +54,9 @@ pub fn due(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let db = t3.sqlite.Db.open(path, true) catch { t3.sqlite.SqlError { .. } => return false }
     defer db.close()
-    (level(db) catch { t3.sqlite.SqlError { .. } => t3.schema.LEVEL }) < t3.schema.LEVEL
+    try { level(db)? < t3.schema.LEVEL || t3.schema_fork.head(db)? < t3.schema_steps.FORK.len } catch {
+        t3.sqlite.SqlError { .. } => false
+    }
 }
 
 priv fn level(db: t3.sqlite.Db) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { t3.store.int(db, "select max(migration_id) from effect_sql_migrations", [])? }
@@ -62,8 +64,11 @@ priv fn level(db: t3.sqlite.Db) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite
 /// Runs every migration that is missing, each in its own transaction: a restart goes on after the last one that ended.
 pub fn run(db: t3.sqlite.Db, told: Atomic<u64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let have = level(db)?
-    if have == t3.schema.LEVEL { return }
+    if have == t3.schema.LEVEL { t3.schema_fork.run(db)?; return }
     if have > t3.schema.LEVEL { fail t3.sqlite.SqlError { code: 1, message: "database is at migration $have, this server needs ${t3.schema.LEVEL}" } }
+    let why = search_guard(db, have)?
+    if why.len > 0 { fail t3.sqlite.SqlError { code: 1, message: why } }
+    let _ = t3.schema_fork.head(db)?
     db.script("PRAGMA temp_store = FILE")?
     let steps = std.text.split(t3.schema_steps.SQL, "--@")
     if preview(db, steps)? { have = level(db)? }
@@ -80,10 +85,14 @@ pub fn run(db: t3.sqlite.Db, told: Atomic<u64>) needs { t3.sqlite.Lib } fails { 
         db.script("BEGIN IMMEDIATE")?
         errdefer { let _ = try db.script("ROLLBACK") }
         let _ = db.exec("insert into effect_sql_migrations (migration_id, name) values (?, ?)", [.Int(id), .Text(name.clone())])?
-        try { statements(db, sql)?; by_hand(db, id)? } catch { t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: "migration ${id}_$name: $message" } }
+        try {
+            if id > 173 { db.script(sql)? } else { statements(db, sql)? }
+            by_hand(db, id)?
+        } catch { t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: "migration ${id}_$name: $message" } }
         db.script("COMMIT")?
     }
     db.script("PRAGMA temp_store = MEMORY")?
+    t3.schema_fork.run(db)?
 }
 
 /// The number and the SQL of one part of `t3.schema_steps.SQL`.
@@ -119,6 +128,19 @@ priv fn preview(db: t3.sqlite.Db, steps: Vec<str>) -> bool needs { t3.sqlite.Lib
 
 priv const MESSAGES: str = "orchestration_v2_projection_messages"
 
+/// Stock 181 and 188 re-parse Markdown in settled messages. Require stock to perform
+/// those transforms before writing to an older database that actually has candidate rows.
+pub fn search_guard(db: t3.sqlite.Db, have: i64) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    if have >= 188 || have < 53 { return "" }
+    if have < 55 && t3.store.int(db, "select count(*) from sqlite_schema where name = '$MESSAGES'", [])? == 0 { return "" }
+    let quote = if have >= 81 { "search_text is not null" } else { "instr(payload_json, 't3-citation://') > 0" }
+    let escape = if have < 181 {
+        "or $quote or instr(payload_json, '\\\\') > 0 or instr(payload_json, '&#9') > 0"
+    } else { "" }
+    let affected = t3.store.int(db, "select exists(select 1 from $MESSAGES where streaming = 0 and (instr(payload_json, '`') > 0 $escape) and json_valid(payload_json) and json_type(payload_json, '$$.text') = 'text')", [])?
+    if affected == 0 { "" } else { "S2Code needs to reindex Markdown messages. Run stock S2Code migrations through 188 on a separate copy first." }
+}
+
 /// The part of a migration that is not SQL.
 priv fn by_hand(db: t3.sqlite.Db, id: i64) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     match id {
@@ -153,6 +175,17 @@ priv fn by_hand(db: t3.sqlite.Db, id: i64) needs { t3.sqlite.Lib } fails { t3.sq
         }
         163 => rows(db, "select rowid as x, coalesce(search_text, json_extract(payload_json, '$$.text')) from $MESSAGES where streaming = 0 and length(cast(coalesce(search_text, payload_json) as blob)) > length(coalesce(search_text, payload_json)) and json_valid(payload_json) and json_type(payload_json, '$$.text') = 'text'",
             "update $MESSAGES set cjk_bigrams = ?2 where rowid = ?1", t3.plain.cjk_pairs)?
+        // The stock migrator recreates both search indexes' triggers with a narrower UPDATE OF list.
+        // The generator checks that 180 exactly repeats the triggers in 130 and 163.
+        180 => {
+            for part in std.text.split(t3.schema_steps.SQL, "--@") {
+                let (source, script) = step(part) ?? continue
+                if source != 130 && source != 163 { continue }
+                for sql in std.text.split(script, "\n--;\n") {
+                    if sql.starts_with("DROP TRIGGER ") || sql.starts_with("CREATE TRIGGER ") { db.script(sql)? }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -262,6 +295,8 @@ test "a first-generation database becomes one of today's, and stays as it was it
         defer db.close()
         run(db, Atomic.new(0u64))?
         assert level(db)? == t3.schema.LEVEL
+        assert t3.schema_fork.head(db)? == 9
+        assert t3.store.int(db, "select count(*) from sqlite_schema where type = 'trigger' and sql like '%AFTER UPDATE OF deleted_at, archived_at, payload_json ON orchestration_v2_projection_threads%'", [])? == 4
         assert t3.store.text(db, "select group_concat(settled_at) from (select settled_at from projection_threads order by thread_id limit 2)", [])? == .Some("2026-08-01T00:00:00.000Z,2026-08-05T00:00:00.000Z")
         assert t3.store.text(db, "select host || '/' || repository || '#' || number from projection_thread_pull_requests", [])? == .Some("github.com/a/b#3")
         assert t3.store.text(db, "select group_concat(event_id) from orchestration_events where event_type like 'project.%'", [])? == .Some("migration:39:project:p:baseline")

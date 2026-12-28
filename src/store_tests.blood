@@ -9,7 +9,7 @@ priv fn put(db: t3.sqlite.Db, id: str) needs { t3.sqlite.Lib } fails { t3.sqlite
 test "a new database gets the whole schema; a failed transaction leaves nothing" {
     provide { std.sys.Host, t3.sqlite.Lib } {
         let dir = t3.core.scratch("store-test")?
-        let conns = Connections.open("$dir/a.sqlite") catch { t3.sqlite.SqlError { message, .. } => { std.sys.Stdio.eprintln("OPEN: $message"); return } }
+        let conns = Connections.open("$dir/a.sqlite")?
         defer conns.close()
         provide { Store.Live(conns) } {
             assert int(Store.reader(), "select count(*) from sqlite_schema where sql like '%json_extract%'", [])? > 20
@@ -29,5 +29,67 @@ test "a new database gets the whole schema; a failed transaction leaves nothing"
             assert out.to_str()? == "{\"id\":\"kept\",\"q\":\"a\\\"b\"}"
         }
         std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "S2Code checks both migration histories and finishes a pending fork after upstream" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        assert t3.cli_helper.check_history(db)? == ""
+        assert t3.schema_fork.head(db)? == 9
+        assert int(db, "select count(*) from orchestration_v2_projection_metadata where projection_name like 'event-log-run:%'", [])? == 0
+        db.script("delete from shuv_fork_sql_migrations where migration_id = 9; drop table orchestration_v2_body_archive")?
+        assert t3.schema_fork.head(db)? == 8
+        t3.store_upgrade.run(db, Atomic.new(0u64))?
+        t3.store_upgrade.run(db, Atomic.new(0u64))?
+        assert t3.schema_fork.head(db)? == 9
+        assert int(db, "select count(*) from orchestration_v2_body_archive", [])? == 0
+        db.script("insert into shuv_fork_sql_migrations (migration_id, name) values (10,'Future')")?
+        assert (try t3.cli_helper.check_history(db)) is .Err(_)
+        db.script("delete from shuv_fork_sql_migrations where migration_id = 10; update shuv_fork_sql_migrations set name = 'Other' where migration_id = 9")?
+        assert (try t3.cli_helper.check_history(db)) is .Err(_)
+        db.script("update shuv_fork_sql_migrations set name = 'ThreadBodyArchive' where migration_id = 9; delete from shuv_fork_sql_migrations where migration_id = 4")?
+        assert (try t3.cli_helper.check_history(db)) is .Err(_)
+        db.script("insert into shuv_fork_sql_migrations (migration_id, name) values (4,'PeerLinkFence'); delete from effect_sql_migrations where migration_id = 181")?
+        assert t3.cli_helper.check_history(db)?.contains("181_RefreshEscapeSearchText")
+    }
+}
+
+test "a failed fork migration rolls back DDL and receipts together" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        // Leave the existing index name occupied so step 9 fails after creating the table.
+        db.script("delete from shuv_fork_sql_migrations where migration_id = 9; drop table orchestration_v2_body_archive; create index orchestration_v2_body_archive_state_idx on effect_sql_migrations(name)")?
+        assert (try t3.store_upgrade.run(db, Atomic.new(0u64))) is .Err(_)
+        assert t3.schema_fork.head(db)? == 8
+        assert int(db, "select count(*) from sqlite_schema where name = 'orchestration_v2_body_archive'", [])? == 0
+    }
+}
+
+test "older databases with settled Markdown migrations pending require stock first" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        db.script("delete from effect_sql_migrations where migration_id > 180; insert into orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) values ('m', 't', 'user', 0, 't', 't', json_object('text','ordinary'))")?
+        assert t3.cli_helper.check_history(db)? == ""
+        for text in ["[label\\_](url)", "&#91;"] {
+            let _ = db.exec("update orchestration_v2_projection_messages set payload_json = json_object('text',?1)", [t3.sqlite.Val.Text(text.clone())])?
+            assert t3.cli_helper.check_history(db)?.contains("stock S2Code")
+            assert t3.store_upgrade.search_guard(db, 181)? == ""
+        }
+        db.script("update orchestration_v2_projection_messages set payload_json = json_object('text','ordinary'), search_text = 'old'")?
+        assert t3.cli_helper.check_history(db)?.contains("stock S2Code")
+        db.script("update orchestration_v2_projection_messages set payload_json = json_object('text','`inline`'), search_text = null")?
+        assert t3.store_upgrade.search_guard(db, 187)?.contains("stock S2Code")
+        assert t3.store_upgrade.search_guard(db, 188)? == ""
+        assert (try t3.store_upgrade.run(db, Atomic.new(0u64))) is .Err(_)
+        assert int(db, "select max(migration_id) from effect_sql_migrations", [])? == 180
+        db.script("update orchestration_v2_projection_messages set streaming = 1")?
+        assert t3.cli_helper.check_history(db)? == ""
     }
 }

@@ -1,0 +1,33 @@
+/// S2Code tracks its own schema changes separately from upstream's migration numbers.
+namespace t3.schema_fork
+
+/// A watermark alone would silently skip missing or differently named steps.
+pub fn head(db: t3.sqlite.Db) -> u64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    if t3.store.int(db, "select count(*) from sqlite_schema where type = 'table' and name = 'shuv_fork_sql_migrations'", [])? == 0 { return 0 }
+    let st = db.prepare("select migration_id, name from shuv_fork_sql_migrations order by migration_id")?
+    defer st.finish()
+    let n: u64 = 0
+    while st.step()? {
+        let id = st.i64(0)
+        if n >= t3.schema_steps.FORK.len || id != n.to_i64() + 1 || st.text(1) != t3.schema_steps.FORK[n].0 {
+            fail t3.sqlite.SqlError { code: 1, message: "Unsupported S2Code fork migration at id $id. Use the S2Code build that wrote this database." }
+        }
+        n += 1
+    }
+    n
+}
+
+/// Stock applies all pending fork steps in one transaction, after the upstream steps.
+pub fn run(db: t3.sqlite.Db) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let have = head(db)?
+    if have == t3.schema_steps.FORK.len { return }
+    db.script("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.script("ROLLBACK") }
+    db.script(t3.schema_steps.FORK_TABLE)?
+    for i in have..t3.schema_steps.FORK.len {
+        let (name, sql) = t3.schema_steps.FORK[i].clone()
+        if sql.len > 0 { db.script(sql)? }
+        let _ = db.exec("insert into shuv_fork_sql_migrations (migration_id, name) values (?, ?)", [.Int(i.to_i64() + 1), .Text(name)])?
+    }
+    db.script("COMMIT")?
+}
