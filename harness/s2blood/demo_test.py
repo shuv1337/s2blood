@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Light offline checks for the operator script. No server, browser or network needed."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+spec = importlib.util.spec_from_file_location("s2demo", Path(__file__).with_name("demo.py"))
+demo = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(demo)
+source = Path(sys.argv[1]).resolve()
+os.umask(0o077)
+with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
+    base = Path(directory)
+    outside = base / "excluded.txt"
+    outside.write_text("Not part of the fixture")
+    root = base / "test"
+    root.mkdir()
+    (root / "fixture").mkdir()
+    (root / "client").mkdir()
+    for name in demo.FIXTURE:
+        shutil.copyfile(source / name, root / "fixture" / name)
+    helpers = demo.harness(root / "fixture")
+    env = demo.configure(root, helpers)
+    demo.settings_ok(root)
+    for name in demo.WORK:
+        assert (root / name).is_dir() and (root / name).stat().st_mode & 0o777 == 0o700
+    assert env["HOME"] == str(root / "home") and env["PATH"] == str(root / "tools")
+    assert not {"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "T3CODE_DEV_AUTH_TOKEN"} & set(env)
+    print("PASS fresh synthetic home, XDG, no host profile, only local mock, telemetry off")
+
+    def run(*args, stdin=""):
+        p = subprocess.run(demo.restrict(root, *args), env=env, input=stdin,
+                           cwd=root / "workspace", capture_output=True, text=True, timeout=6)
+        if p.returncode:
+            # Commands here use only test-created data.
+            raise RuntimeError(f"{args[0]} returned {p.returncode}: " + p.stderr[:240])
+        return p.stdout
+
+    assert run(env["SHELL"], "-ilc", 'printf "%s" "$PATH"') == env["PATH"]
+    assert run("/usr/bin/git", "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+    assert run("/usr/bin/date", "+%Z").strip() in {"PDT", "PST"}
+    print("PASS filtered login shell, isolated git fixture, local time")
+    # Verify what a real allowlisted child can read and write under the demo's Landlock rules.
+    output = run(demo.NODE, "-e", """
+      const fs = require('node:fs');
+      fs.readFileSync('README.md');
+      fs.writeFileSync('allowed.txt','ok');
+      function denied(f) {
+        try { f(); return false; } catch (e) { return ['EACCES','EPERM'].includes(e.code); }
+      }
+      process.stdout.write(JSON.stringify([
+        denied(()=>fs.readFileSync(process.argv[1])),
+        denied(()=>fs.writeFileSync(process.argv[2],'changed')),
+        denied(()=>fs.readFileSync('/usr/bin/true')),
+      ]))
+    """, outside, root / "fixture/mock-acp.mjs")
+    assert json.loads(output) == [True, True, True]
+    assert (root / "workspace/allowed.txt").read_text() == "ok"
+    assert demo.digest(root / "fixture/mock-acp.mjs") == demo.digest(source / "mock-acp.mjs")
+    print("PASS Landlock workspace writes, fixture immutability, unrelated file and executable denial")
+    path = root / "state/userdata/settings.json"
+    settings = demo.read(path)
+    config = settings["providerInstances"]["benchMock"]["config"]
+    init = {"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":1}}
+    result = run(config["commandPath"], *config["commandArgs"], stdin=json.dumps(init)+"\n")
+    assert json.loads(result)["result"]["protocolVersion"] == 1
+    print("PASS mock ACP initialization over local stdio")
+    for change in ("config", "active", "project", "telemetry"):
+        copy = json.loads(json.dumps(settings))
+        if change == "config":
+            copy["providerInstances"]["benchMock"]["config"]["commandPath"] = "unapproved"
+        if change == "active":
+            copy["providerInstances"]["codex"]["enabled"] = True
+        if change == "project":
+            copy["projectSettingsOverrides"] = {"p":{"providerInstances":{"other":{"enabled":True}}}}
+        if change == "telemetry":
+            copy["telemetryTier"] = "full"
+        demo.save(path, copy)
+        try:
+            demo.settings_ok(root)
+        except RuntimeError:
+            continue
+        raise AssertionError("Unexpected settings allowed: " + change)
+    demo.save(path, settings)
+    print("PASS reject command changes, additional providers, project overrides and reporting")
+    assert demo.SCOPES == ("orchestration:read", "orchestration:operate")
+    assert all("#token=" not in str(arg) for arg in demo.tmux(root, "new-session"))
+    print("PASS scoped pairing policy, no pairing material in tmux command")
