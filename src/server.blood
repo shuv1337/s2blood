@@ -329,6 +329,20 @@ pub fn run(listener: std.os.Fd, lan: bool) needs { std.sys.Net, std.sys.Fs, std.
         wires: new_wires(),
     }
     defer close_lines(move lines)
+    provide { Workers.Live(lines) } { accept_loop(listener, lan, mut poller, lines) }
+}
+
+/// Keep the service dependencies and channels on the enclosing server frame.
+/// Only a request's completion token varies from one launch to the next.
+priv shareable service Workers {
+    fn serve(id: u64);
+}
+
+priv layer Workers.Live(lines: Lines): Workers needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Sockets, t3.hub.Hub, t3.jobs.Jobs, App, std.sys.Poll } {
+    fn serve(id: u64) { begin(id, lines) }
+}
+
+priv fn accept_loop(listener: std.os.Fd, lan: bool, mut poller: std.sys.Poller, lines: Lines) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, Sockets, t3.hub.Hub, t3.jobs.Jobs, App, Workers } {
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..RPC_WORKERS { workers.push_linear(fork { work(lines, false) }) }
@@ -429,7 +443,7 @@ pub fn run(listener: std.os.Fd, lan: bool) needs { std.sys.Net, std.sys.Fs, std.
                     pass(lines.ready, Parked { fd: move fd, slot: .None, rest: rx, lasts })
                     id = token
                 }
-                let task = fork { begin(id, lines) }
+                let task = fork { Workers.serve(id) }
                 if short > 0 { short -= 1; slowly.push_linear(move task) } else { open.push_linear(Open { id, task: move task }) }
             }
         }
