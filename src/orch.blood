@@ -151,8 +151,34 @@ pub fn row(sql: str, args: [t3.sqlite.Val]) -> t3.V needs { t3.World } fails { t
 }
 pub fn count(sql: str, args: [t3.sqlite.Val]) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), sql, args)? }
 
+/// S2Code's threadTouch writes only the timestamp column. Preserve the payload
+/// timestamp if a legacy column is invalid, as ProjectionStore.decodeThreadRow does.
+pub fn overlay_updated_at(mut fields: Vec<t3.doc.Field>, column: str) {
+    if column == "" || t3.doc.get(fields, "updatedAt") == std.json.encode(column) { return }
+    let ms = t3.core.parse_iso(column)
+    if ms != 0 || (try std.time.parse_rfc3339(column)) is .Ok(_) {
+        t3.doc.set(mut fields, "updatedAt", std.json.encode(t3.core.iso(ms)))
+    }
+}
+
+/// Read a single thread through the caller's existing snapshot.
+pub fn thread_json(db: t3.sqlite.Db, id: str) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("select payload_json, updated_at from orchestration_v2_projection_threads where thread_id = ?1")?
+    defer st.finish()
+    st.bind(1, .Text(id.clone()))?
+    if !st.step()? { return .None }
+    let body = st.text(0)
+    let column = st.text(1)
+    if t3.doc.text(body, "updatedAt") == column { return .Some(body) }
+    let fields = t3.doc.fields(body)
+    overlay_updated_at(mut fields, column)
+    .Some(t3.doc.encode(fields))
+}
+
 /// The stored thread, deleted ones included; `null` when the id was never used.
-pub fn thread(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { one("threads", "thread_id", id)? }
+pub fn thread(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.js(thread_json(t3.store.Store.reader(), id)? ?? return t3.js_null())
+}
 /// One stored entity by its id.
 pub fn one(table: str, key: str, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
     row("select payload_json from orchestration_v2_projection_$table where $key = ?", [.Text(id.clone())])?

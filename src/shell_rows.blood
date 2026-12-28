@@ -64,7 +64,7 @@ pub fn list_of(ids: Vec<str>) -> str {
 
 /// The rows of `t` that match `where`, which starts with ` AND`.
 pub fn read(db: t3.sqlite.Db, where: str, args: [t3.sqlite.Val]) -> Vec<Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
-    let rows = table(db, "${t3.shell_sql.ROWS}$where$OLDEST_CHANGE_FIRST", args, 34)?
+    let rows = table(db, "${t3.shell_sql.ROWS}$where$OLDEST_CHANGE_FIRST", args, 37)?
     let out: Vec<Row> = []
     if rows.len() == 0 { return out }
     let ids: Vec<str> = []
@@ -72,8 +72,8 @@ pub fn read(db: t3.sqlite.Db, where: str, args: [t3.sqlite.Val]) -> Vec<Row> nee
     let running: Vec<str> = []
     for r in rows {
         ids.push(r[0].clone())
-        if r[2] == "1" { forked.push(r[0].clone()) }
-        if r[13] == "running" { running.push(r[12].clone()) }
+        if r[3] == "1" { forked.push(r[0].clone()) }
+        if r[15] == "running" { running.push(r[14].clone()) }
     }
     let list = t3.sqlite.Val.Text(list_of(ids))
     let forks = if forked.len() == 0 { [] } else { forks_of(db, list_of(forked))? }
@@ -87,7 +87,7 @@ pub fn read(db: t3.sqlite.Db, where: str, args: [t3.sqlite.Val]) -> Vec<Row> nee
         let count: i64 = 0
         for c in counts { if c[0] == r[0] { count = std.text.parse_i64(c[1]) ?? 0; break } }
         let visible = count
-        if r[2] == "1" {
+        if r[3] == "1" {
             let seen: Vec<str> = []
             let id = r[0].clone()
             loop {
@@ -170,17 +170,19 @@ priv fn later(a: str, b: str) -> bool { std.text.cmp(a, b) is .Greater }
 
 /// The request or card the thread waits on, as its summary.
 priv fn waiting_for(r: Vec<str>) -> str {
-    let request = r[28].clone()
+    let request = r[30].clone()
     let since = t3.doc.text(request, "createdAt")
     let card = ""
     let card_at = ""
-    for i in 29..31 {
+    // Live secret, durable secret and link. A newer, already answered card
+    // must not hide one of another kind that still asks for input.
+    for i in 31..34 {
         let item = r[i].clone()
         if item == "" { continue }
         let started = t3.doc.text(item, "startedAt")
         let at = if started == "" { t3.doc.text(item, "updatedAt") } else { started }
         // After the run, a durable card stops asking when the user has moved on.
-        if i == 30 && r[32] != "" && later(r[32], at) { continue }
+        if i != 31 && r[35] != "" && later(r[35], at) { continue }
         if card == "" || later(t3.doc.text(item, "updatedAt"), t3.doc.text(card, "updatedAt")) { card = item; card_at = at }
     }
     if card != "" && t3.doc.raw(card, "nodeId") != "null" && (request == "" || t3.doc.text(request, "kind") == "user_input") && (request == "" || !later(since, card_at)) {
@@ -193,35 +195,38 @@ priv fn waiting_for(r: Vec<str>) -> str {
 
 priv fn row(r: Vec<str>, providers: Vec<Vec<t3.doc.Field>>, open: Vec<Open>, count: i64, visible: i64) -> Row {
     let t = t3.doc.fields(r[1])
-    let latest = r[4].clone()
-    let status = if r[4] == "" { "idle" } else { r[5].clone() }
-    let asked = r[6].clone()
-    let started = r[7].clone()
-    let ended = r[8].clone()
-    let stop = bit(r[9])
-    let wake = bit(r[10])
-    let quiet = r[11] != "" && !t3.tool.replied(r[11])
-    let failed = failure(r[20], r[19])
+    t3.orch.overlay_updated_at(mut t, r[2])
+    let latest = r[5].clone()
+    let status = if r[5] == "" { "idle" } else { r[6].clone() }
+    let asked = r[7].clone()
+    let started = r[8].clone()
+    let ended = r[9].clone()
+    let stop = bit(r[10])
+    let wake = bit(r[11])
+    let quiet = r[12] != "" && !t3.tool.replied(r[12])
+    let denied = bit(r[13])
+    let failed = failure(r[22], r[21])
     // A usage limit holds the queue, so its run stays the one shown.
-    if r[21] != "" && r[27] != "" && failure(r[27], r[19]).class == "\"usage_limit\"" {
-        failed = failure(r[27], r[19])
-        latest = r[21].clone()
+    if r[23] != "" && r[29] != "" && failure(r[29], r[21]).class == "\"usage_limit\"" {
+        failed = failure(r[29], r[21])
+        latest = r[23].clone()
         status = "failed"
-        asked = r[22].clone()
-        started = r[23].clone()
-        ended = r[24].clone()
-        stop = bit(r[25])
-        wake = bit(r[26])
+        asked = r[24].clone()
+        started = r[25].clone()
+        ended = r[26].clone()
+        stop = bit(r[27])
+        wake = bit(r[28])
         quiet = false
+        denied = "false"
     }
     let active = t3.doc.unquote(t3.doc.get(t, "activeProviderThreadId"))
-    let tasks = background(providers, open, active, latest != "", status, r[12] != "", t3.doc.items(t3.doc.get(t, "pullRequests")))
+    let tasks = background(providers, open, active, latest != "", status, r[14] != "", t3.doc.items(t3.doc.get(t, "pullRequests")))
     let running = if status == "rolled_back" { 0 } else { subagents(providers, open, active) }
-    let activity = r[15].clone()
-    let since = r[16].clone()
-    if activity == "" && r[17] != "" {
-        activity = if r[17] == "pending" { "starting" } else if r[17] == "running" || r[17] == "waiting" { r[17].clone() } else { "" }
-        if activity != "" { since = r[18].clone() }
+    let activity = r[17].clone()
+    let since = r[18].clone()
+    if activity == "" && r[19] != "" {
+        activity = if r[19] == "pending" { "starting" } else if r[19] == "running" || r[19] == "waiting" { r[19].clone() } else { "" }
+        if activity != "" { since = r[20].clone() }
     }
     let pending = waiting_for(r)
 
@@ -240,9 +245,10 @@ priv fn row(r: Vec<str>, providers: Vec<Vec<t3.doc.Field>>, open: Vec<Open>, cou
     add(mut o, "latestRunStopRequested", stop)
     add(mut o, "latestRunBackgroundWake", wake)
     add(mut o, "latestRunQuiet", "$quiet")
-    add(mut o, "activeRunId", t3.doc.quote(r[12]))
-    add(mut o, "blockedOnThreadWait", "${r[13] == "running" && waits_for_thread(open, r[12])}")
-    if r[14] == "1" { add(mut o, "handoffBlocked", "true") }
+    add(mut o, "latestRunPermissionDenied", denied)
+    add(mut o, "activeRunId", t3.doc.quote(r[14]))
+    add(mut o, "blockedOnThreadWait", "${r[15] == "running" && waits_for_thread(open, r[14])}")
+    if r[16] == "1" { add(mut o, "handoffBlocked", "true") }
     add(mut o, "activityRunStatus", t3.doc.quote(activity))
     add(mut o, "activityRunStartedAt", t3.doc.quote(since))
     add(mut o, "status", std.json.encode(status))
@@ -255,9 +261,9 @@ priv fn row(r: Vec<str>, providers: Vec<Vec<t3.doc.Field>>, open: Vec<Open>, cou
     for m in t3.doc.items(t3.doc.raw(t3.doc.get(t, "guestShare"), "messages")) { if t3.doc.text(m, "status") == "pending" { guests += 1 } }
     add(mut o, "pendingGuestMessageCount", "$guests")
     add(mut o, "latestVisibleMessage", "null")
-    add(mut o, "latestUserMessageAt", t3.doc.quote(r[31]))
-    add(mut o, "latestUserAuthoredMessageAt", t3.doc.quote(r[32]))
-    add(mut o, "hasActionableProposedPlan", bit(r[33]))
+    add(mut o, "latestUserMessageAt", t3.doc.quote(r[34]))
+    add(mut o, "latestUserAuthoredMessageAt", t3.doc.quote(r[35]))
+    add(mut o, "hasActionableProposedPlan", bit(r[36]))
     let b = std.bytes.Bytes.new()
     let helpers = running > 0
     t3.json.arr(mut b)
@@ -273,6 +279,7 @@ priv fn row(r: Vec<str>, providers: Vec<Vec<t3.doc.Field>>, open: Vec<Open>, cou
     optional(mut o, t, "group")
     if t3.doc.get(t, "tags") != "[]" { optional(mut o, t, "tags") }
     optional(mut o, t, "toolOverrides")
+    copy(mut o, t, "lastResultAt")
     copy(mut o, t, "lastVisitedAt")
     // Counts another version wrote in a shape of its own read as none.
     add(mut o, "opens", if t3.search.opens_of(t3.doc.get(t, "opens")) is .Some(_) { t3.doc.get(t, "opens") } else { "null" })

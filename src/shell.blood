@@ -86,6 +86,8 @@ struct Entry {
     project: str,
     subagent: bool,
     listed: bool,
+    /// Only the first pass counts workflow steps toward a separate cutoff.
+    workflow: bool = false,
     parent: str,
     root: str,
     settled: str,
@@ -96,6 +98,14 @@ struct Entry {
 }
 
 fn old(e: Entry, before: str) -> bool { e.listed && e.settled != "" && std.text.cmp(e.settled, before) is .Less }
+
+/// Older settled counts use the 25 newest listed threads. The initial selection
+/// of workflow steps also counts other steps so a burst of steps stays bounded.
+fn settled_cut(mut times: Vec<str>) -> str {
+    if times.len() == 0 { return "" }
+    times.sort()
+    times[if times.len() > NEWEST_SETTLED_KEPT { times.len() - NEWEST_SETTLED_KEPT } else { 0 }].clone()
+}
 
 /// Subagents that work or have remote tasks, and every subagent above them.
 fn chain(all: Vec<Entry>, every: bool) -> Vec<str> {
@@ -124,7 +134,7 @@ fn above(all: Vec<Entry>, kept: Vec<str>) -> Vec<str> {
     out
 }
 
-fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { t3.World } fails { t3.sqlite.SqlError } {
+fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { std.sys.Clock, t3.sqlite.Lib, t3.memory.Memory } fails { t3.sqlite.SqlError } {
     let seq = t3.events.sequence(db)?
     let projects = t3.shell_rows.projects(db, "", [])?
     if !idle && !settled {
@@ -132,21 +142,31 @@ fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { t3.World 
     }
     let now = t3.core.now_iso()
     let index: Vec<Entry> = []
-    for r in t3.shell_rows.table(db, t3.shell_sql.INDEX, [], 16)? {
+    let times: Vec<str> = []
+    let steps: Vec<str> = []
+    for r in t3.shell_rows.table(db, t3.shell_sql.INDEX, [], 17)? {
         let subagent = r[2] == "subagent"
+        // Treat steps as listed only while selecting rows. Actual rows use the full lineage.
+        let listed = !subagent && r[5] != "1"
+        let workflow = r[6] == "1"
+        let at = if r[10] == "settled" { r[11].clone() } else { "" }
+        // Delegated threads count towards the newest settled ones, though they are never older.
+        if listed && at != "" {
+            if workflow { steps.push(at.clone()) } else { times.push(at.clone()) }
+        }
         index.push(Entry {
-            id: r[0].clone(), project: r[1].clone(), subagent, listed: !subagent && r[5] != "1", parent: r[3].clone(), root: r[4].clone(),
-            settled: if r[9] == "settled" && (r[6] == "" || r[7] == "") { r[10].clone() } else { "" },
-            kept: r[11] != "" || r[13] != "" || r[0].starts_with("thread:import:"), live: r[14] == "1", remote: r[15] == "1",
+            id: r[0].clone(), project: r[1].clone(), subagent, listed, workflow, parent: r[3].clone(), root: r[4].clone(),
+            settled: if r[7] == "" || r[8] == "" { at } else { "" },
+            kept: r[12] != "" || r[14] != "" || r[0].starts_with("thread:import:"), live: r[15] == "1", remote: r[16] == "1",
         })
     }
-    // Delegated threads count towards the newest settled ones, though they are never older.
-    let times: Vec<str> = t3.shell_rows.column(db, "select json_extract(payload_json, '$.settledAt') from orchestration_v2_projection_threads where deleted_at is null and archived_at is null and json_extract(payload_json, '$.settledOverride') = 'settled' and json_extract(payload_json, '$.settledAt') is not null and json_extract(payload_json, '$.lineage.relationshipToParent') is not 'subagent' and json_extract(payload_json, '$.lineage.sideChat') is not 1 order by 1 desc limit $NEWEST_SETTLED_KEPT", [])?
-    let before = if times.len() == 0 { "" } else { times[times.len() - 1].clone() }
+    if steps.len() > 0 { for at in times { steps.push(at.clone()) } }
+    let before = settled_cut(mut times)
+    let step_before = settled_cut(mut steps)
     let nested: Vec<str> = []
     let counts: Vec<t3.shell_wire.Count> = []
     for e in index {
-        if old(e, before) {
+        if !e.workflow && old(e, before) {
             let raw = std.json.encode(e.project)
             let known = false
             for i in 0..counts.len() { if counts[i].project == raw { counts[i].n += 1; known = true } }
@@ -160,7 +180,8 @@ fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { t3.World 
     let ancestors = above(index, helpers)
     let ids: Vec<str> = []
     for e in index {
-        let take = if e.subagent { t3.shell_rows.holds(helpers, e.id) } else { !settled || !old(e, before) || e.kept || e.live || e.remote || t3.shell_rows.holds(ancestors, e.id) || t3.shell_rows.holds(nested, e.id) }
+        let cutoff = if e.workflow { step_before.clone() } else { before.clone() }
+        let take = if e.subagent { t3.shell_rows.holds(helpers, e.id) } else { !settled || !old(e, cutoff) || e.kept || e.live || e.remote || t3.shell_rows.holds(ancestors, e.id) || t3.shell_rows.holds(nested, e.id) }
         if take { ids.push(e.id.clone()) }
     }
     let rows = t3.shell_rows.read(db, " AND t.archived_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))])?
@@ -265,7 +286,31 @@ fn family(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.jso
     .Ok(t3.shell_wire.encode(t3.shell_wire.List { head: sequence_only(l.seq), projects: .None, threads: row_fields(l.rows), counts: .None, tail: [] }, p.bool_or("compactShell", false)?, p.bool_or("compactIds", false)?, false))
 }
 
-const OLDER: str = "from orchestration_v2_projection_threads t where t.deleted_at is null and t.archived_at is null and json_extract(t.payload_json, '$.lineage.relationshipToParent') is not 'subagent' and json_extract(t.payload_json, '$.lineage.sideChat') is not 1 and json_extract(t.payload_json, '$.settledOverride') = 'settled' and (json_extract(t.payload_json, '$.delegatedFrom.environmentId') is null or json_extract(t.payload_json, '$.delegatedFrom.threadId') is null) and (?3 is null or t.project_id in (select value from json_each(?3))) and (json_extract(t.payload_json, '$.settledAt') < ?1 or ?2 is not null and json_extract(t.payload_json, '$.settledAt') = ?1 and t.thread_id > ?2)"
+/// Match the indexed expressions in S2Code 176. A legacy row without a root ID
+/// takes the original json_extract path, including its malformed-JSON error.
+fn settled_field(path: str) -> str {
+    let raw = "json_extract(t.payload_json, '$$.$path')"
+    "case when (case when json_valid(t.payload_json) then json_extract(t.payload_json, '$$.lineage.rootThreadId') end) is null then $raw else case when json_valid(t.payload_json) then $raw end end"
+}
+
+fn older_source(scoped: bool) -> str {
+    let index = if scoped { "orchestration_v2_projection_threads_project_settled_idx" } else { "orchestration_v2_projection_threads_active_shell_idx" }
+    let project = if scoped { "and t.project_id in (select value from json_each(?3))" } else { "" }
+    """
+    from (
+        select t.thread_id, t.project_id, ${settled_field("settledAt")} as settled_at,
+            ${settled_field("delegatedFrom.environmentId")} as environment_id,
+            ${settled_field("delegatedFrom.threadId")} as source_thread
+        from orchestration_v2_projection_threads t indexed by $index
+        where t.deleted_at is null and t.archived_at is null
+            and ${settled_field("lineage.relationshipToParent")} is not 'subagent'
+            and ${settled_field("lineage.sideChat")} is not 1
+            and ${settled_field("lineage.workflowStep")} is not 1
+            and ${settled_field("settledOverride")} = 'settled' $project
+    ) t where (t.environment_id is null or t.source_thread is null)
+        and (t.settled_at < ?1 or ?2 is not null and t.settled_at = ?1 and t.thread_id > ?2)
+    """
+}
 
 /// The rows of these threads, in this order.
 fn in_order(db: t3.sqlite.Db, ids: Vec<str>) -> Vec<t3.shell_rows.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
@@ -291,18 +336,19 @@ fn older(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json
     let limit = p.field("limit")?.as_i64()?
     let ms = t3.core.parse_iso(p.field("before")?.field("settledAt")?.as_str()?)
     if limit < 0 || limit > 50 || ms == 0 { return .Die("The page is not valid.") }
-    let args: Vec<t3.sqlite.Val> = [t3.sqlite.Val.Text(t3.core.iso(ms)), text_or_null(p.field("before")?.opt_str("threadId")?), t3.sqlite.Val.Null]
-    if p.get_field("projectIds")? is .Some(v) { args[2] = t3.sqlite.Val.Text(std.text.from_utf8_lossy(v.raw()?)) }
+    let args: Vec<t3.sqlite.Val> = [t3.sqlite.Val.Text(t3.core.iso(ms)), text_or_null(p.field("before")?.opt_str("threadId")?)]
+    if p.get_field("projectIds")? is .Some(v) { args.push(t3.sqlite.Val.Text(std.text.from_utf8_lossy(v.raw()?))) }
+    let source = older_source(args.len() == 3)
     let counts: Vec<t3.shell_wire.Count> = []
     let seq: i64 = 0
     let rows = t3.read.view { db =>
         seq = t3.events.sequence(db)?
         let out: Vec<t3.shell_rows.Row> = []
         if limit == 0 {
-            for r in t3.shell_rows.table(db, "select t.project_id, count(*) $OLDER group by t.project_id", args.view_of(), 2)? { counts.push(t3.shell_wire.Count { project: std.json.encode(r[0]), n: std.text.parse_i64(r[1]) ?? 0 }) }
+            for r in t3.shell_rows.table(db, "select t.project_id, count(*) $source group by t.project_id", args.view_of(), 2)? { counts.push(t3.shell_wire.Count { project: std.json.encode(r[0]), n: std.text.parse_i64(r[1]) ?? 0 }) }
             return out
         }
-        let ids = t3.shell_rows.column(db, "select t.thread_id $OLDER order by json_extract(t.payload_json, '$.settledAt') desc, t.thread_id limit $limit", args.view_of())?
+        let ids = t3.shell_rows.column(db, "select t.thread_id $source order by t.settled_at desc, t.thread_id limit $limit", args.view_of())?
         in_order(db, ids)?
     }?
     .Ok(t3.shell_wire.encode(t3.shell_wire.List { head: sequence_only(seq), projects: .None, threads: row_fields(rows), counts: .Some(counts), tail: [] }, p.bool_or("compactShell", false)?, p.bool_or("compactIds", false)?, false))
