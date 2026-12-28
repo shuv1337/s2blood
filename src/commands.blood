@@ -96,6 +96,7 @@ pub struct Done {
     wake: bool = false,
     /// Runs it ended itself, each with its thread; "" for the run where it only held a queued one.
     ended: Vec<(str, str)> = [],
+    starts_queued: bool = false,
 }
 
 /// Carries out one command. A repeat of an accepted one answers as the first time did.
@@ -192,9 +193,11 @@ priv fn once(v: t3.V, id: str, ids: Vec<str>) -> Result<Done, t3.orch.Refused> n
             }
             if e.kind != "run.updated" { continue }
             let r = t3.js_bytes(e.payload.view_of())
+            // Moving the saved place of a promotion does not end a turn.
+            if r.str("status") == "cancelled" && r.has("queuePosition") { continue }
             if r.str("status") == "queued" { if r.bool("queueHeld") { ended.push((e.thread.clone(), "")) } } else if !t3.orch.active(r.str("status")) { ended.push((e.thread.clone(), r.str("id"))) }
         }
-        .Ok(Done { sequence: p.commit()?, wake, ended })
+        .Ok(Done { sequence: p.commit()?, wake, ended, starts_queued: p.starts_queued })
     } catch {
         t3.orch.Refused { name, message, cause, what, via } => {
             let e = t3.orch.Refused { name, message, cause, what, via }
@@ -232,6 +235,7 @@ priv fn after(v: t3.V, id: str, d: Done) needs { t3.World } fails { t3.sqlite.Sq
         "thread.runtime-mode.set" => { if t3.policy.max_mode() != "" { let _ = t3.queue.start_next(id)? } }
         "queue.resume" => { let _ = t3.queue.start_next(id, "", "", true)?; }
         "queued-run.start" => { let _ = t3.queue.start_next(id, "", v.str("runId"), true)?; }
+        "queued-message.promote-to-steer" => { if d.starts_queued { let _ = t3.queue.start_next(id, "", v.str("queuedRunId"), true)? } }
         "thread.pull-request-watch.sync" | "thread.pull-request.watch" | "thread.pull-request.unlink" => { if !d.replayed { t3.runs.drain(id)? } }
         "message.dispatch" => { if v.has("steerFollowUpOfRunId") && !d.replayed { t3.runs.drain(id)? } }
         "thread.handoff.update" => { if v.str("expected") == "pending" && (!v.has("handoff") || v.str("handoff.state") == "failed") && !d.replayed { t3.runs.drain(id)? } }

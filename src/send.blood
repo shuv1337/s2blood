@@ -108,13 +108,10 @@ pub fn goal_stops(m: t3.V, instance: str, run: t3.V) -> bool needs { t3.World } 
 }
 /// A message that takes the running turn's place: it goes first, the others move down, and `run` is stopped.
 /// Without `run` it only goes first.
-pub fn overtake(mut p: t3.orch.Plan, runs: Vec<t3.V>, id: str, run: str, why: str) needs { t3.World } fails { t3.sqlite.SqlError } {
-    let at = 2
-    for q in move t3.queue.order(runs)? {
-        if q.str("id") == id || t3.orch.one("messages", "message_id", q.str("userMessageId"))?.has("delegatedCompletion") { continue }
-        if q.int("queuePosition") != at { q.seti("queuePosition", at); p.run_event("run.updated", q, q, q.str("rootNodeId")) }
-        at += 1
-    }
+pub fn overtake(mut p: t3.orch.Plan, runs: Vec<t3.V>, moving: t3.V, run: str, why: str, released: bool = false) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let changed = t3.queue.moves(runs, moving, t3.js_null(), true)
+    if released && t3.orch.find(changed, moving.str("id")).is_null() { p.run_event("run.updated", moving, moving, moving.str("rootNodeId")) }
+    for q in changed { p.run_event("run.updated", q, q, q.str("rootNodeId")) }
     if run.len == 0 { return }
     let c = t3.js("{}")
     c.sets("runId", run)
@@ -349,8 +346,12 @@ pub fn reachable(t: t3.V) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.
     }
 }
 
+priv fn client_send(c: t3.V) -> bool {
+    !c.has("steerFollowUpOfRunId") && c.str("createdBy") == "user" && (c.str("creationSource") == "web" || c.str("creationSource") == "mobile") && !c.has("scheduledTaskId")
+}
+
 /// `message.dispatch`.
-pub fn message(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+pub fn message(mut p: t3.orch.Plan, answer: bool = false) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let c = p.cmd.clone()
     let id = p.thread.clone()
     let t = p.known()?
@@ -431,12 +432,12 @@ pub fn message(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
     if !behind.is_null() && !c.has("steerFollowUpOfRunId") && park.len == 0 && !c.has("modelSelection") && !mode.has("stop") && !follows(c) && !wake { model = t3.queue.tail_model(t, runs)? }
     goal_allowed(p, c, model.str("instanceId"))?
     if c.has("outputSchema") { askable(p, c, c.get("outputSchema"))? }
-    let person = !c.has("steerFollowUpOfRunId") && c.str("createdBy") == "user" && (c.str("creationSource") == "web" || c.str("creationSource") == "mobile") && !c.has("scheduledTaskId")
+    let person = client_send(c) && !answer
     let held = false
     let released = false
     for i in 0..runs.len() {
         if runs[i].str("status") != "queued" || !runs[i].bool("queueHeld") { continue }
-        if person && !worktree_missing(t, last) {
+        if person && (released || (!held && !t3.queue.setup_pending(t, runs))) {
             let r = runs[i].clone()
             r.setb("queueHeld", false)
             p.run_event("run.updated", r, r)
@@ -444,7 +445,12 @@ pub fn message(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
             released = true
         } else { held = true }
     }
-    if !behind.is_null() { queue(mut p, t, runs, homes, active, behind, c, model, follow, park, missing || (held && !released && !wake && !mode.bool("skips")), plan, mode)?; return }
+    if !behind.is_null() {
+        // Answering a question leaves earlier messages paused. Stop still pauses the answer.
+        let skips = held && !busy.is_null() && (answer || wake) && !stopping(busy.str("id"))?
+        queue(mut p, t, runs, homes, active, behind, c, model, follow, park, missing || (held && !released && !skips && !mode.bool("skips")), plan, mode)?
+        return
+    }
     start(mut p, t, runs, homes, active, c, model, follow, if kind == "defer_start" { mode.get("workspaceStrategy") } else { t3.js_null() }, kind == "defer_start", plan)?
 }
 
@@ -469,7 +475,14 @@ priv fn resumable(p: t3.orch.Plan, c: t3.V, runs: Vec<t3.V>) needs { t3.World } 
 /// A continuation the server sent for a run that is no longer the latest does nothing, nor does what a stopped turn never read,
 /// other than news of a launched thread.
 priv fn stale(c: t3.V, t: t3.V, runs: Vec<t3.V>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
-    if c.has("steerFollowUpOfRunId") && !c.has("notification.source.launchedThreadId") && stopping(c.str("steerFollowUpOfRunId"))? { return true }
+    if c.has("steerFollowUpOfRunId") {
+        // Another recovery pass may already have moved this message. Only its source turn can requeue it.
+        let source = c.str("steerFollowUpOfRunId")
+        if t3.orch.find(runs, source).is_null() || c.str("dispatchMode.type") != "queue_after_active" { return true }
+        let m = t3.orch.one("messages", "message_id", c.str("messageId"))?
+        if m.str("threadId") != t.str("id") || m.str("runId") != source { return true }
+        if !c.has("notification.source.launchedThreadId") && stopping(source)? { return true }
+    }
     let of = c.str("restartContinuationOfRunId")
     if of.len == 0 || t.str("id").len == 0 { return false }
     t3.queue.latest_executed(runs).str("id") != of
@@ -575,13 +588,16 @@ priv fn resolve(p: t3.orch.Plan, c: t3.V, t: t3.V, runs: Vec<t3.V>) -> t3.V need
             ended = u.str("status") == "completed" || (k == "restart_active" && u.has("status") && u.str("status") != "pending" && u.str("status") != "running")
         }
         if s == "completed" || ended || (k == "restart_active" && !r.is_null() && !t3.orch.active(s)) { m = now }
-        else if stopping(m.str("targetRunId"))? { if auto { m = queue.clone() } else if k == "restart_active" { m = now } }
+        else if stopping(m.str("targetRunId"))? {
+            if auto || (c.str("deliveryIntent") == "steer" && c.str("dispatchMode.type") != "steer_active" && client_send(c)) { m = queue.clone() }
+            else if k == "restart_active" { m = now }
+        }
         else if auto && c.str("createdBy") == "agent" {
             for q in runs {
                 if q.str("status") != "queued" || q.bool("queueHeld") { continue }
                 let old = !q.has("steerWhenReadyRunId") && t3.core.parse_iso(p.now) - t3.core.parse_iso(q.str("requestedAt")) >= 300000
                 let e = t3.orch.one("messages", "message_id", q.str("userMessageId"))?
-                let own = !q.bool("explicitQueue") && e.str("createdBy") == "agent" && e.str("linkedSender.environmentId") == c.str("linkedSender.environmentId") && (if c.has("linkedSender") { e.str("linkedSender.threadId") == c.str("linkedSender.threadId") } else { e.str("senderThreadId") == c.str("senderThreadId") })
+                let own = !q.bool("explicitQueue") && e.str("createdBy") == "agent" && !e.has("notification") && !e.has("delegatedCompletion") && e.str("linkedSender.environmentId") == c.str("linkedSender.environmentId") && (if c.has("linkedSender") { e.str("linkedSender.threadId") == c.str("linkedSender.threadId") } else { e.str("senderThreadId") == c.str("senderThreadId") })
                 if old || own { m = queue.clone() }
             }
         }
@@ -643,12 +659,6 @@ priv fn resolve(p: t3.orch.Plan, c: t3.V, t: t3.V, runs: Vec<t3.V>) -> t3.V need
     join
 }
 
-/// Whether a queued run's message was a steer sent before `item`: it keeps the place it had in that turn.
-priv fn said_before(q: t3.V, item: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
-    let i = t3.orch.one("turn_items", "turn_item_id", t3.ids.message_item(q.str("userMessageId")))?
-    i.str("type") == "user_message" && !item.is_null() && i.int("ordinal") < item.int("ordinal")
-}
-
 /// Puts the message behind the run that is active.
 priv fn queue(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, homes: Vec<t3.V>, active: t3.V, behind: t3.V, c: t3.V, model: t3.V, follow: bool, park: str, hold: bool, plan: t3.V, mode: t3.V) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let u = turn(t, c, model, runs)
@@ -668,22 +678,20 @@ priv fn queue(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, homes: Vec<t3.V>, a
     let from = t3.orch.find(runs, c.str("steerFollowUpOfRunId"))
     // News of a launched thread that a Stop overtook waits for the person, as everything else does after Stop.
     if hold || from.str("status") == "cancelled" || (!from.is_null() && stopping(from.str("id"))?) { r.setb("queueHeld", true) }
-    let place: i64 = 0
-    // A message the running turn did not take goes ahead of everything sent after it.
+    // A queued message that the running turn did not take keeps its place and request time.
     let item = t3.orch.one("turn_items", "turn_item_id", t3.ids.message_item(c.str("messageId")))?
     if item.str("threadId") != p.thread { item = t3.js_null() }
-    let after = c.defined("steerFollowUpAfterRunOrdinal")
-    for q in runs { if q.str("status") == "queued" && (!after || q.int("ordinal") <= c.int("steerFollowUpAfterRunOrdinal") || said_before(q, item)?) { let at = position(q); if at > place { place = at } } }
-    r.seti("queuePosition", if mode.has("stop") { 1 } else { place + 1 })
-    p.run_event("run.created", r, r, u.node)
-    if after {
-        for q in runs {
-            if q.str("status") != "queued" || position(q) < place + 1 { continue }
-            let n = q.clone()
-            n.seti("queuePosition", position(q) + 1)
-            p.run_event("run.updated", n, n)
-        }
+    let promoted = if c.has("steerFollowUpOfRunId") { t3.queue.promotion(runs, c.str("messageId")) } else { t3.js_null() }
+    if promoted.has("requestedAt") { r.set("requestedAt", promoted.get("requestedAt")) }
+    if promoted.has("queuePosition") { r.set("queuePosition", promoted.get("queuePosition")) }
+    else if c.has("steerFollowUpAfterRunOrdinal") {
+        let after = c.int("steerFollowUpAfterRunOrdinal")
+        // A position must still be an exact integer on the wire.
+        if after < 0 || after > 4503599626 { fail p.no("Invalid steer follow-up run ordinal.") }
+        r.seti("queuePosition", t3.queue.steer_position(promoted, after, item.int("ordinal")))
     }
+    else { r.seti("queuePosition", t3.queue.last_position(u.ordinal)) }
+    p.run_event("run.created", r, r, u.node)
     finish_plan(mut p, plan)
     let folder = if behind.str("status") == "preparing" || (behind.str("status") != "running" && worktree_missing(t, behind)) { "" } else { folder(p, t, inst)? }
     u.body(mut p, r, folder, follow, t3.js_null())
@@ -706,9 +714,8 @@ priv fn queue(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, homes: Vec<t3.V>, a
         item.sets("updatedAt", p.now)
         p.run_event("turn-item.updated", item, r, u.node)
     }
-    if mode.has("stop") { overtake(mut p, runs, u.run, mode.str("stop"), mode.str("why"))? }
+    if mode.has("stop") { overtake(mut p, runs, r, mode.str("stop"), mode.str("why"))? }
 }
-pub fn position(r: t3.V) -> i64 { if r.has("queuePosition") { r.int("queuePosition") } else { r.int("ordinal") } }
 
 /// Starts a turn, handing the conversation over when it changes provider or continues another thread's.
 priv fn start(mut p: t3.orch.Plan, t0: t3.V, runs: Vec<t3.V>, homes: Vec<t3.V>, active0: t3.V, c: t3.V, model: t3.V, follow: bool, strategy: t3.V, wait: bool, plan: t3.V) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {

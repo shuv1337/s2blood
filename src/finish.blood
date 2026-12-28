@@ -371,7 +371,8 @@ pub fn refresh(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
 
 /// Sends again what no agent read before its turn ended (`requeueUnreadSteers`).
 pub fn unread(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
-    let again: Vec<t3.V> = []
+    let again: Vec<(i64, t3.V)> = []
+    let runs: Vec<t3.V> = []
     for i in move t3.orch.rows("""
         select i.payload_json from orchestration_v2_projection_turn_items i join orchestration_v2_projection_runs r on r.run_id = i.run_id
         where i.thread_id = ? and i.status = 'pending' and r.status in ('completed','failed','interrupted','cancelled')
@@ -387,16 +388,34 @@ pub fn unread(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
         if i.str("type") == "user_message" && t3.send.stopping(run)? { lost(thread, i, m, run)?; continue }
         // Its first steer says what was queued before it was sent; one promoted from the queue also keeps its place there.
         let sent = t3.orch.row("select payload_json from orchestration_v2_effect_outbox where thread_id = ? and effect_type = 'provider-turn.steer' and json_extract(payload_json,'$.messageId') = ? order by rowid limit 1", [.Text(thread.clone()), .Text(m.str("id"))])?
-        let runs = t3.orch.all("runs", thread)?
+        if runs.len() == 0 { runs = t3.orch.all("runs", thread)? }
         let after = if sent.has("steerFollowUpAfterRunOrdinal") { sent.int("steerFollowUpAfterRunOrdinal") } else { t3.orch.next_ordinal(runs) - 1 }
-        for r in runs { if r.str("userMessageId") == m.str("id") && r.int("ordinal") - 1 < after { after = r.int("ordinal") - 1 } }
+        let place = t3.queue.steer_position(t3.queue.promotion(runs, m.str("id")), after, i.int("ordinal"))
         let model = if m.bool("followsThreadSelection") || m.has("notification.source.launchedThreadId") { t3.js_null() } else if sent.has("modelSelection") { sent.get("modelSelection") } else { t3.orch.find(runs, run).get("modelSelection") }
         let at = again.len()
-        while at > 0 && again[at - 1].int("steerFollowUpAfterRunOrdinal") > after { at -= 1 }
-        let _ = try again.insert(at, t3.effects.follow_up(m, run, thread, "command:unread-steer:$run:${m.str("id")}", after, model))
+        while at > 0 && again[at - 1].0 > place { at -= 1 }
+        let c = t3.effects.follow_up(m, run, thread, "command:unread-steer:$run:${m.str("id")}", after, model)
+        let _ = try again.insert(at, (place, c))
     }
     // Each one starts the queue once it is stored, so earlier places go first.
-    for c in again { if t3.commands.dispatch(c)? is .Err(r) { std.sys.Stdio.eprintln("steer not sent again: ${r.text()}") } }
+    for (_, cmd) in again {
+        let c = cmd.clone()
+        let retry = false
+        let projection = false
+        loop {
+            if t3.commands.dispatch(c)? is .Err(r) {
+                // Older servers stored planning failures. Only a confirmed rejection permits a new id.
+                if !retry && r.name == "OrchestratorCommandPreviouslyRejectedError" {
+                    retry = true
+                    c.sets("commandId", "command:unread-steer-retry:${cmd.str("steerFollowUpOfRunId")}:${cmd.str("messageId")}")
+                    continue
+                }
+                if !projection && r.name == "OrchestratorProjectionError" { projection = true; continue }
+                std.sys.Stdio.eprintln("steer not sent again: ${r.text()}")
+            }
+            break
+        }
+    }
 }
 
 /// A steer the person's own Stop overtook is not sent again behind their back; they are told instead.

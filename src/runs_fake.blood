@@ -77,6 +77,18 @@ pub fn session(id: str) needs { t3.World } {
                 begin(mut f, i)
                 continue
             }
+            // The queue test moves other messages while this promotion awaits its reply.
+            "steer" if i.str("message.messageId") == "queue-decline" => {
+                while !t3.jobs.Jobs.stopped() && t3.memory.Memory.get("runs:hold-decline") is .Some(_) { std.sys.Clock.sleep(std.time.millis(5)) }
+                t3.adapter.answer(m.str("reply"), false, t3.json.bytes(r#"{"_tag":"ProviderAdapterSteerDeclinedError","detail":"Needs its own turn."}"#).view_of())
+                continue
+            }
+            "finishUnread" => {
+                t3.adapter.answer(m.str("reply"), true, t3.json.bytes("null").view_of())
+                f.unread = []
+                finish(mut f)
+                continue
+            }
             "steer" => {
                 f.bytes += i.get("message.text").json().len.to_i64()
                 f.unread.push(i.str("message.messageId"))

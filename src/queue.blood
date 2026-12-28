@@ -11,7 +11,7 @@ pub fn released(thread: str, id: str) needs { t3.World } fails { t3.sqlite.SqlEr
     for r in runs { if r.str("status") == "queued" && r.bool("queueHeld") { any = true } }
     if !any || latest_executed(runs).str("id") != id || t3.send.stopping(id)? { return }
     let t = t3.orch.thread(thread)?
-    for r in runs { if !t.has("worktreePath") && (r.str("status") == "failed" || r.str("status") == "interrupted") && !r.has("startedAt") && r.str("workspacePreparation.type") == "worktree" { return } }
+    if setup_pending(t, runs) { return }
     let p = t3.orch.system(thread)
     for r in runs {
         if r.str("status") != "queued" || !r.bool("queueHeld") { continue }
@@ -71,7 +71,50 @@ pub fn order(runs: Vec<t3.V>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.
     }
     out
 }
-priv fn ahead(a: t3.V, b: t3.V) -> bool { let x = t3.send.position(a); let y = t3.send.position(b); x < y || (x == y && a.int("ordinal") < b.int("ordinal")) }
+priv fn position(r: t3.V) -> i64 { if r.has("queuePosition") { r.int("queuePosition") } else { r.int("ordinal") } }
+priv fn ahead(a: t3.V, b: t3.V) -> bool { let x = position(a); let y = position(b); x < y || (x == y && a.int("ordinal") < b.int("ordinal")) }
+
+/// A steer may come back after another message was queued or moved. Leave room between runs
+/// for both those moves and the steers sent in a turn (`QueuedRunOrder.ts`).
+pub fn last_position(ordinal: i64) -> i64 { ordinal * 2000000 }
+pub fn steer_position(promoted: t3.V, after: i64, item: i64) -> i64 {
+    if promoted.has("queuePosition") { return promoted.int("queuePosition") }
+    last_position(after) + 1000000 + item % 1000000
+}
+/// The latest turn from which this message was promoted. Runs are in ordinal order.
+pub fn promotion(runs: Vec<t3.V>, message: str) -> t3.V {
+    let i = runs.len()
+    while i > 0 { i -= 1; if runs[i].str("userMessageId") == message { return runs[i].clone() } }
+    t3.js_null()
+}
+
+/// Runs whose position changes when `moving` goes first or just before `before` (null for the end).
+/// A promotion that is still out keeps its place, even though its old run is cancelled.
+pub fn moves(runs: Vec<t3.V>, moving: t3.V, before: t3.V, first: bool = false) -> Vec<t3.V> {
+    let sorted: Vec<t3.V> = []
+    for r in runs {
+        if r.str("id") == moving.str("id") || (r.str("status") != "queued" && !r.has("queuePosition")) { continue }
+        let at = sorted.len()
+        while at > 0 && ahead(r, sorted[at - 1]) { at -= 1 }
+        let _ = try sorted.insert(at, r.clone())
+    }
+    let at = sorted.len()
+    if first { at = 0 }
+    else if !before.is_null() { for i in 0..sorted.len() { if sorted[i].str("id") == before.str("id") { at = i; break } } }
+    let _ = try sorted.insert(at, moving.clone())
+    let target = if first || before.is_null() { 0 } else { position(before) - 1 }
+    let changed: Vec<t3.V> = []
+    let previous: i64 = 0
+    for i in 0..sorted.len() {
+        let wanted = if i == at { target } else { position(sorted[i]) }
+        previous = if wanted > previous { wanted } else { previous + 1 }
+        if sorted[i].int("queuePosition") == previous { continue }
+        let n = sorted[i].clone()
+        n.seti("queuePosition", previous)
+        changed.push(n)
+    }
+    changed
+}
 
 /// The model a message queued now runs on: the last queued message's own choice, else the thread's.
 pub fn tail_model(t: t3.V, runs: Vec<t3.V>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
@@ -128,11 +171,11 @@ pub fn limited_run(thread: str, runs: Vec<t3.V>) -> t3.V needs { t3.World } fail
 pub fn cancel(mut p: t3.orch.Plan, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } { cancel_all(mut p, [run.clone()])? }
 
 /// Cancels runs that have not started, and the preparation of a folder one of them waits for.
-pub fn cancel_all(mut p: t3.orch.Plan, runs: Vec<t3.V>) needs { t3.World } fails { t3.sqlite.SqlError } {
+pub fn cancel_all(mut p: t3.orch.Plan, runs: Vec<t3.V>, promoted: bool = false) needs { t3.World } fails { t3.sqlite.SqlError } {
     for run in runs {
         let r = run.clone()
         cancelled(mut r, p.now)
-        r.setn("queuePosition")
+        if !promoted { r.setn("queuePosition") }
         p.run_event("run.updated", r, r, r.str("rootNodeId"))
     }
     for r in runs {
@@ -186,39 +229,41 @@ priv fn off(t: t3.V, inst: str) -> bool needs { t3.World } {
     (s.get("providerInstances").defined(inst) || s.get("projectSettingsOverrides").get_key(t.str("projectId")).get("providerInstances").defined(inst)) && !t3.instances.allowed(t.str("projectId"), inst)
 }
 
+/// A later turn may have ended while an earlier failed worktree setup still blocks the queue.
+pub fn setup_pending(t: t3.V, runs: Vec<t3.V>) -> bool {
+    if t.has("worktreePath") { return false }
+    for r in runs { if t3.send.worktree_missing(t, r) { return true } }
+    false
+}
+
+priv fn available(p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, inst: str, active: bool) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    if limited(p.thread, runs, inst, if active { p.now.clone() } else { "" })? { fail p.no("Continue the limited thread before resuming its queue.") }
+    if p.kind != "queue.resume" && off(t, inst) { fail p.no("Provider instance $inst is disabled for this project. Choose another provider or enable it before sending this message.") }
+    if setup_pending(t, runs) { fail p.no("Retry worktree setup or choose a workspace before resuming the queue.") }
+}
+
 /// Lets a held queue go on; `queued-run.start` also puts one message first.
 priv fn resume(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let t = t3.orch.known(p.thread)?
     t3.send.moved(t)?
     if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread ${p.thread} is not active.") }
     let runs = t3.orch.all("runs", p.thread)?
-    let own: Vec<t3.V> = []
-    let first = t3.js_null()
     let start = p.kind == "queued-run.start"
-    let busy = false
-    for r in runs { if t3.orch.active(r.str("status")) { busy = true } }
-    for r in move order(runs)? {
-        let m = message_of(r)?
-        if start && r.str("id") == p.cmd.str("runId") { if !m.is_null() && !m.has("delegatedCompletion") && !m.has("notification") { first = r.clone() } }
-        else if !start || !(m.has("delegatedCompletion") || m.has("notification")) { own.push(r.clone()) }
+    let list = order(runs)?
+    let first = if start { t3.orch.find(list, p.cmd.str("runId")) } else if list.len() > 0 { list[0].clone() } else { t3.js_null() }
+    let message = if first.is_null() { t3.js_null() } else { message_of(first)? }
+    if start && (message.is_null() || message.has("delegatedCompletion") || message.has("notification") || runs.any(|r| t3.orch.active(r.str("status")))) {
+        fail p.no("A queued user message can only be sent now while the thread is stopped.")
     }
-    if start && (first.is_null() || busy) { fail p.no("A queued user message can only be sent now while the thread is stopped.") }
-    let next = if start { first.clone() } else if own.len() > 0 { own[0].clone() } else { t3.js_null() }
-    if !next.is_null() {
-        let inst = next.str("providerInstanceId")
-        let last = latest_executed(runs)
-        if last.str("providerInstanceId") == inst && failure(last)?.str("class") == "usage_limit" { fail p.no("Continue the limited thread before resuming its queue.") }
-        if off(t, inst) { fail p.no("Provider instance $inst is disabled for this project. Choose another provider or enable it before sending this message.") }
-        if t3.send.worktree_missing(t, last) { fail p.no("Retry worktree setup or choose a workspace before resuming the queue.") }
-    }
+    let inst = if first.is_null() || t3.send.follows(message) { t.str("modelSelection.instanceId") } else { first.str("providerInstanceId") }
+    available(p, t, runs, inst, false)?
     let any = false
-    let places: Vec<str> = []
-    if start { places.push(first.str("id")); for r in own { places.push(r.str("id")) } }
+    let changed: Vec<t3.V> = if start { moves(runs, first, t3.js_null(), true) } else { [] }
     for r in runs {
         if r.str("status") != "queued" { continue }
-        let n = r.clone()
+        let n = t3.orch.find(changed, r.str("id"))
+        if n.is_null() { n = r.clone() }
         n.setb("queueHeld", false)
-        for i in 0..places.len() { if places[i] == n.str("id") { n.seti("queuePosition", i.to_i64() + 1) } }
         p.run_event("run.updated", n, n)
         any = true
     }
@@ -228,36 +273,30 @@ priv fn resume(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
 priv fn reorder(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let _ = p.known()?
     let id = p.cmd.str("runId")
-    let list = order(t3.orch.all("runs", p.thread)?)?
-    let auto: Vec<t3.V> = []
+    let runs = t3.orch.all("runs", p.thread)?
+    let list = order(runs)?
     let own: Vec<t3.V> = []
-    let it = t3.js_null()
-    for r in list {
-        if message_of(r)?.has("delegatedCompletion") {
-            if r.str("id") == id { fail p.no("Automatic completion deliveries cannot be reordered.") }
-            if r.str("id") == p.cmd.str("beforeRunId") { fail p.no("Queued messages cannot be reordered ahead of automatic completion delivery.") }
-            auto.push(r.clone())
-        } else if r.str("id") == id { it = r.clone() } else { own.push(r.clone()) }
-    }
+    let it = t3.orch.find(list, id)
     if it.is_null() { fail p.no("Run $id is not queued.") }
+    let m = message_of(it)?
+    if m.has("delegatedCompletion") || m.has("notification") { fail p.no("Automatic completion deliveries cannot be reordered.") }
+    let from: u64 = 0
+    for r in list {
+        let message = message_of(r)?
+        if message.has("delegatedCompletion") || message.has("notification") {
+            if r.str("id") == p.cmd.str("beforeRunId") { fail p.no("Queued messages cannot be reordered ahead of automatic completion delivery.") }
+        } else if r.str("id") == id { from = own.len() } else { own.push(r.clone()) }
+    }
     let at = own.len()
     if p.cmd.has("beforeRunId") {
         let to = p.cmd.str("beforeRunId")
-        if to == id { return }
         let found = false
         for i in 0..own.len() { if own[i].str("id") == to { at = i; found = true; break } }
         if !found { fail p.no("Queue target $to is not queued.") }
     }
-    let _ = try own.insert(at, it)
-    let n: i64 = 0
-    for r in auto { n += 1; place(mut p, r, n) }
-    for r in own { n += 1; place(mut p, r, n) }
-}
-priv fn place(mut p: t3.orch.Plan, r: t3.V, n: i64) {
-    if r.has("queuePosition") && r.int("queuePosition") == n { return }
-    let x = r.clone()
-    x.seti("queuePosition", n)
-    p.run_event("run.updated", x, x, x.str("rootNodeId"))
+    if from == at { return }
+    let before = if at < own.len() { own[at].clone() } else { t3.js_null() }
+    for r in move moves(runs, it, before) { p.run_event("run.updated", r, r, r.str("rootNodeId")) }
 }
 
 priv fn edit(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
@@ -308,6 +347,14 @@ priv fn edit(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3
     if gone.len() > 0 { let e = t3.js(r#"{"type":"attachment.cleanup"}"#); e.set("attachmentIds", gone); e.setb("skipReferenced", true); p.effect(e) }
 }
 
+/// Only the selected message is released by Send now.
+priv fn release(p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, inst: str, mut r: t3.V) -> bool needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    if !r.bool("queueHeld") { return false }
+    available(p, t, runs, inst, runs.any(|x| t3.orch.active(x.str("status"))))?
+    r.setb("queueHeld", false)
+    true
+}
+
 priv fn promote(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let t = t3.orch.known(p.thread)?
     if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread ${p.thread} is not active.") }
@@ -328,11 +375,12 @@ priv fn promote(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused,
     let chosen = if t3.send.follows(m) { t.get("modelSelection") } else { r.get("modelSelection") }
     if c.bool("unattended") && (alone || t3.send.slash(m) || !t3.send.joins(p, runs, c.str("targetRunId"), chosen, m.get("attachments").len() > 0)?) { fail p.no("The current turn can't take this message as is, so it stays queued.") }
     // A compacting turn takes no words, so the message skips the compaction instead.
-    if first.get("attachments").len() == 0 && std.text.ascii_lower_str(first.str("text").trim()) == "/compact" {
+    let starts = r.bool("queueHeld") && !target.is_null() && !live
+    if starts || (first.get("attachments").len() == 0 && std.text.ascii_lower_str(first.str("text").trim()) == "/compact") {
         t3.send.goal_allowed(p, m, inst)?
-        r.seti("queuePosition", 1)
-        p.run_event("run.updated", r, r, r.str("rootNodeId"))
-        t3.send.overtake(mut p, runs, id, if live && !t3.send.stopping(target.str("id"))? { target.str("id") } else { "" }, "Skipped compaction to send a queued message")?
+        let released = release(p, t, runs, inst, mut r)?
+        p.starts_queued = starts
+        t3.send.overtake(mut p, runs, r, if live && !t3.send.stopping(target.str("id"))? { target.str("id") } else { "" }, "Skipped compaction to send a queued message", released)?
         return
     }
     if r.bool("freshContext") { fail p.no("A message that starts a fresh session can't steer the current turn.") }
@@ -342,11 +390,10 @@ priv fn promote(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused,
         t3.send.goal_allowed(p, m, inst)?
         let stops = t3.send.goal_stops(m, inst, target)?
         let ahead = ""
-        for q in move order(runs)? { if ahead.len == 0 && !message_of(q)?.has("delegatedCompletion") { ahead = q.str("id") } }
-        if !stops && ahead == id { fail p.no(if t3.send.slash(m) { "Commands can't be sent into a running turn; it will run next." } else { "Skills can't join a running turn; this message will run when the turn ends." }) }
-        r.seti("queuePosition", 1)
-        p.run_event("run.updated", r, r, r.str("rootNodeId"))
-        t3.send.overtake(mut p, runs, id, if stops { target.str("id") } else { "" }, "Stopped to apply /goal")?
+        for q in move order(runs)? { let msg = message_of(q)?; if !msg.has("delegatedCompletion") && !msg.has("notification") { ahead = q.str("id"); break } }
+        if !stops && ahead == id && !r.bool("queueHeld") { fail p.no(if t3.send.slash(m) { "Commands can't be sent into a running turn; it will run next." } else { "Skills can't join a running turn; this message will run when the turn ends." }) }
+        let released = release(p, t, runs, inst, mut r)?
+        t3.send.overtake(mut p, runs, r, if stops { target.str("id") } else { "" }, "Stopped to apply /goal", released)?
         return
     }
     let s = target.str("status")
@@ -359,7 +406,7 @@ priv fn promote(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused,
         p.run_event("run.updated", r, r, r.str("rootNodeId"))
         return
     }
-    cancel(mut p, r)?
+    cancel_all(mut p, [r.clone()], true)?
     let say = t3.js("{}")
     say.merge(m)
     say.set("messageId", m.get("id"))
@@ -431,10 +478,9 @@ priv fn next(mut p: t3.orch.Plan, ended: str, only: str, asked: bool) -> str nee
     if t3.reviews_wake.stale(t, m)? { cancel(mut p, r)?; return STALE.clone() }
     let less = t3.reviews_wake.current(t, m)?
     if !less.is_null() { m = less; m.sets("updatedAt", p.now); p.run_event("message.updated", m, r, r.str("rootNodeId")) }
-    let last = latest_executed(runs)
     let model = if t3.send.follows(m) { t.get("modelSelection") } else { r.get("modelSelection") }
     let inst = model.str("instanceId")
-    if t3.send.worktree_missing(t, last) { if ended.len > 0 { hold_all(mut p, runs) }; return "" }
+    if setup_pending(t, runs) { if ended.len > 0 { hold_all(mut p, runs) }; return "" }
     if !t.has("worktreePath") && t3.projects.root(t.str("projectId"))?.len == 0 { return "" }
     if !asked && limited(p.thread, runs, inst, p.now)? { return "" }
     if off(t, inst) { hold_all(mut p, runs); return "" }
@@ -540,4 +586,39 @@ test "queue: an unfinished run is the latest, then the one that ended last" {
     assert latest_executed(runs).str("id") == "a"
     runs.push(t3.js(r#"{"id":"d","ordinal":4,"status":"running","completedAt":null}"#))
     assert latest_executed(runs).str("id") == "d"
+}
+
+test "queue: a move preserves in-flight promotions and leaves room for unread steers" {
+    let one = t3.js(r#"{"id":"one","ordinal":2,"queuePosition":4000000,"status":"queued"}"#)
+    let two = t3.js(r#"{"id":"two","ordinal":3,"queuePosition":6000000,"status":"cancelled","userMessageId":"m"}"#)
+    let three = t3.js(r#"{"id":"three","ordinal":4,"queuePosition":8000000,"status":"queued"}"#)
+    let four = t3.js(r#"{"id":"four","ordinal":5,"queuePosition":10000000,"status":"queued"}"#)
+    let runs: Vec<t3.V> = [one.clone(), two.clone(), three.clone(), four.clone()]
+    let moved = moves(runs, four, three)
+    assert moved.len() == 1 && moved[0].str("id") == "four" && position(moved[0]) == 7999999
+    assert steer_position(promotion(runs, "m"), 5, 1000007) == 6000000
+    assert steer_position(t3.js_null(), 3, 1000007) == 7000007
+    assert last_position(6) == 12000000
+    let end = moves(runs, one, t3.js_null())
+    assert end.len() == 1 && position(end[0]) == 10000001
+    let front = moves(runs, three, t3.js_null(), true)
+    assert front.len() == 1 && position(front[0]) == 1
+    let after = t3.js(r#"{"id":"after","ordinal":6,"queuePosition":7000007,"status":"cancelled","userMessageId":"m"}"#)
+    runs.push(after)
+    assert steer_position(promotion(runs, "m"), 6, 2000008) == 7000007
+}
+
+test "queue: legacy missing and null positions fall back to ordinals and only collisions move" {
+    let a = t3.js(r#"{"id":"a","ordinal":1,"status":"queued"}"#)
+    let b = t3.js(r#"{"id":"b","ordinal":2,"status":"queued","queuePosition":null}"#)
+    let c = t3.js(r#"{"id":"c","ordinal":3,"status":"cancelled","queuePosition":null}"#)
+    let d = t3.js(r#"{"id":"d","ordinal":4,"status":"queued","queuePosition":8}"#)
+    let e = t3.js(r#"{"id":"e","ordinal":5,"status":"cancelled","queuePosition":3}"#)
+    let f = t3.js(r#"{"id":"f","ordinal":6,"status":"queued","queuePosition":12}"#)
+    assert position(a) == 1 && position(b) == 2
+    let changes = moves([b.clone(), a.clone(), c, d, e, f.clone()], f, b)
+    assert changes.len() == 4
+    for (i, id) in [(0u64, "a"), (1u64, "f"), (2u64, "b"), (3u64, "e")] {
+        assert changes[i].str("id") == id && changes[i].int("queuePosition") == i.to_i64() + 1
+    }
 }

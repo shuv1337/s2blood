@@ -293,7 +293,7 @@ priv fn family(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     assert send("thread.stop", t, "{}")?.starts_with("cmd-")
 }
 
-priv fn stage(nested: bool) -> bool needs { std.sys.Host, t3.sqlite.Lib, std.tasks.Tasks, t3.child.Os, t3.procs.Kernel, pty.PtySys } fails { t3.sqlite.SqlError, std.sys.IoError, std.os.Errno } {
+priv fn stage(nested: bool, queued: bool = false) -> bool needs { std.sys.Host, t3.sqlite.Lib, std.tasks.Tasks, t3.child.Os, t3.procs.Kernel, pty.PtySys } fails { t3.sqlite.SqlError, std.sys.IoError, std.os.Errno } {
     let dir = "/tmp/t3b-runs-${t3.core.uuid()}"
     for d in ["work", "userdata/secrets", "userdata/attachments"] { std.sys.Fs.make_dir_all("$dir/$d")? }
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -306,7 +306,7 @@ priv fn stage(nested: bool) -> bool needs { std.sys.Host, t3.sqlite.Lib, std.tas
         scope {
             let jobs = fork { supervise() }
             t3.runs.start()
-            let failed = try { if nested { family("$dir/work")? } else { story("$dir/work")? } }
+            let failed = try { if queued { queue_story("$dir/work")? } else if nested { family("$dir/work")? } else { story("$dir/work")? } }
             t3.jobs.Jobs.stop()
             std.tasks.Task.join_ok(move jobs)
             good = failed is .Ok(_)
@@ -321,4 +321,129 @@ test "runs: a turn, its cards, guests, a far task and a move, with a pretend age
 
 test "runs: a task under a task, and what was queued behind a stop, with a pretend agent" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert stage(true)? }
+}
+
+priv fn queued_message(t: str, id: str, text: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let m = t3.js(SAY)
+    m.sets("messageId", id)
+    m.sets("text", text)
+    m.set("dispatchMode", t3.js(r#"{"type":"queue_after_active"}"#))
+    assert send("message.dispatch", t, m.json())?.starts_with("cmd-")
+}
+
+priv fn promote(t: str, queued: str, target: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.js("{}")
+    c.sets("queuedRunId", queued)
+    c.sets("targetRunId", target)
+    assert send("queued-message.promote-to-steer", t, c.json())?.starts_with("cmd-")
+}
+
+priv fn reorder(t: str, run: str, before: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.js("{}")
+    c.sets("runId", run)
+    if before.len > 0 { c.sets("beforeRunId", before) } else { c.setn("beforeRunId") }
+    send("queued-run.reorder", t, c.json())?
+}
+
+priv fn queue_story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('qp', 'p', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
+    let make = r#"{"createdBy":"user","creationSource":"web","projectId":"qp","title":"T","modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6"},"runtimeMode":"full-access","interactionMode":"default","branch":null,"worktreePath":null}"#
+    let live = "select count(*) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.activeAttemptId') = u.run_attempt_id where r.run_id = ? and u.status = 'running'"
+    let queued = "select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'queued'"
+    let stopped = "select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'interrupted'"
+    let t = "queue-order"
+    let active = t3.ids.run(t, 1)
+    assert send("thread.create", t, make)?.starts_with("cmd-")
+    say(t, "slow first")?
+    assert wait(live, active)?
+    for (id, text) in [("one", "one"), ("queue-decline", "slow two"), ("three", "three"), ("four", "four")] { queued_message(t, id, text)? }
+    let first = t3.ids.run(t, 2)
+    let second = t3.ids.run(t, 3)
+    let third = t3.ids.run(t, 4)
+    let fourth = t3.ids.run(t, 5)
+    let old = t3.orch.one("runs", "run_id", second)?
+    assert old.int("queuePosition") == 6000000
+    t3.memory.Memory.put("runs:hold-decline", [])
+    promote(t, second, active)?
+    assert wait("select count(*) from orchestration_v2_effect_outbox where thread_id = ? and effect_type = 'provider-turn.steer' and status = 'running'", t)?
+    assert state(second)? == "cancelled"
+    assert t3.orch.one("run_attempts", "attempt_id", old.str("activeAttemptId"))?.str("status") == "cancelled"
+    assert t3.orch.one("nodes", "node_id", old.str("rootNodeId"))?.str("status") == "cancelled"
+    assert reorder(t, third, first)?.starts_with("cmd-")
+    assert reorder(t, first, fourth)?.starts_with("cmd-")
+    let _ = t3.memory.Memory.remove("runs:hold-decline")
+    let again = t3.ids.run(t, 6)
+    assert wait(queued, again)?
+    let order = t3.queue.order(t3.orch.all("runs", t)?)?
+    assert order.len() == 4 && order[0].str("id") == third && order[1].str("id") == first && order[2].str("id") == again && order[3].str("id") == fourth
+    assert order[2].str("requestedAt") == old.str("requestedAt") && order[2].int("queuePosition") == old.int("queuePosition")
+    let item = t3.orch.one("turn_items", "turn_item_id", t3.ids.message_item("queue-decline"))?
+    assert item.str("inputIntent") == "queued_turn" && item.str("runId") == again && item.str("status") == "pending"
+    // Even with another command id, a stale retry cannot move a message twice.
+    let m = t3.orch.one("messages", "message_id", "queue-decline")?
+    let obsolete = t3.effects.follow_up(m, active, t, "command:obsolete", 5, t3.js_null())
+    assert t3.commands.dispatch(obsolete)? is .Ok(_)
+    assert t3.orch.all("runs", t)?.len() == 6
+
+    let notice = r#"{"messageId":"notice","text":"news","attachments":[],"createdBy":"agent","creationSource":"server","dispatchMode":{"type":"queue_after_active"},"notification":{"source":{"kind":"background_task"},"outcome":"updated","summary":"news"}}"#
+    assert send("message.dispatch", t, notice)?.starts_with("cmd-")
+    let automatic = t3.ids.run(t, 7)
+    assert reorder(t, automatic, "")? == "refused: Automatic completion deliveries cannot be reordered."
+    assert reorder(t, first, automatic)? == "refused: Queued messages cannot be reordered ahead of automatic completion delivery."
+    assert reorder(t, first, first)? == "refused: Queue target $first is not queued."
+    let cancel = t3.js(r#"{"type":"queued-run.cancel","commandId":"command:drop-four"}"#)
+    cancel.sets("threadId", t)
+    cancel.sets("runId", fourth)
+    assert t3.commands.dispatch(cancel)? is .Ok(_)
+    assert t3.commands.dispatch(cancel)? is .Ok(_)
+    assert state(fourth)? == "cancelled" && !t3.orch.one("runs", "run_id", fourth)?.has("queuePosition")
+    assert send("queued-run.cancel", t, cancel.json())? == "refused: Run $fourth is not queued."
+    assert send("thread.stop", t, "{}")?.starts_with("cmd-")
+    assert wait(stopped, active)?
+    assert t3.orch.one("runs", "run_id", again)?.bool("queueHeld")
+    promote(t, again, active)?
+    assert wait(live, again)?
+    assert t3.orch.one("runs", "run_id", third)?.bool("queueHeld")
+    assert send("thread.stop", t, "{}")?.starts_with("cmd-")
+    assert wait(stopped, again)?
+
+    // A turn ends without consuming a steer. An old rejection uses one stable retry id.
+    let q = "queue-retry"
+    assert send("thread.create", q, make)?.starts_with("cmd-")
+    say(q, "slow first")?
+    let run = t3.ids.run(q, 1)
+    assert wait(live, run)?
+    queued_message(q, "before", "slow before")?
+    let steer = t3.js(SAY)
+    steer.sets("messageId", "unread")
+    steer.sets("text", "slow unread")
+    steer.sets("deliveryIntent", "steer")
+    assert send("message.dispatch", q, steer.json())?.starts_with("cmd-")
+    assert wait("select count(*) from orchestration_v2_effect_outbox where thread_id = ? and effect_type = 'provider-turn.steer' and status = 'succeeded'", q)?
+    queued_message(q, "after", "after")?
+    t3.store.tx { db =>
+        let _ = db.exec("insert into orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error) values (?1,'thread',?2,'message.dispatch','t',0,'rejected','earlier refusal')", [.Text("command:unread-steer:$run:unread"), .Text(q.clone())])?
+    }?
+    let session = t3.send.session_of(t3.orch.one("runs", "run_id", run)?)?.str("id")
+    assert t3.adapter.call(session, "finishUnread", t3.json.bytes("{}").view_of(), 5000) is .Ok(_)
+    let before = t3.ids.run(q, 2)
+    let unread = t3.ids.run(q, 4)
+    assert wait(live, before)? && wait(queued, unread)?
+    assert t3.orch.count("select count(*) from orchestration_command_receipts where command_id = ? and status = 'accepted'", [.Text("command:unread-steer-retry:$run:unread")])? == 1
+    t3.finish.unread(q)?
+    let left = t3.queue.order(t3.orch.all("runs", q)?)?
+    assert left.len() == 2 && left[0].str("id") == unread && left[1].str("userMessageId") == "after"
+    assert left[0].int("queuePosition") >= 5000000 && left[0].int("queuePosition") < 6000000
+    promote(q, unread, before)?
+    assert wait("select count(*) = 2 from orchestration_v2_effect_outbox where thread_id = ? and effect_type = 'provider-turn.steer' and status = 'succeeded'", q)?
+    assert t3.adapter.call(session, "finishUnread", t3.json.bytes("{}").view_of(), 5000) is .Ok(_)
+    let twice = t3.ids.run(q, 5)
+    assert wait(live, twice)? && state(t3.ids.run(q, 3))? == "queued"
+    assert t3.orch.one("runs", "run_id", twice)?.str("userMessageId") == "unread"
+    assert send("thread.stop", q, "{}")?.starts_with("cmd-")
+    assert wait(stopped, twice)?
+}
+
+test "runs: declined and unread steers survive reordering, cancellation and a rejected retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert stage(false, true)? }
 }
