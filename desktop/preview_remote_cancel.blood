@@ -1,0 +1,37 @@
+namespace s2blood.desktop;
+
+priv fn remote_exercise_cancel(grant:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut scene:ui.Scene<RemoteMsg>,mut s:RemoteUi,shot:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    try {
+        remote_click(mut w,mut scene,mut s,90,44)
+        if s.action!="select" {return 3}
+        let c=remote_bind(grant,mut s)?
+        defer s2blood.preview_remote_close(move c)
+        remote_render(mut w,mut scene,s,true)
+        if !w.screenshot("${shot}.before.png") || s.cancel_job!="" {return 4}
+        remote_click(mut w,mut scene,mut s,455,229)
+        if s.cancel_job=="" || !remote_held(s,s.cancel_job) {return 5}
+        let selected=s.cancel_job.clone()
+        remote_render(mut w,mut scene,s,true)
+        remote_click(mut w,mut scene,mut s,855,147)
+        if s.action!="cancel" {return 6}
+        remote_apply(mut c,mut s)?
+        if s.cancel_sequence==0 || s.cancel_job!="" || remote_held(s,selected) {return 7}
+        let synced=false
+        for _ in 0u64..8u64 {
+            let p=s2blood.preview_remote_progress(mut c,true)? ?? {fail s2blood.ComposerError.Invalid}
+            s.cursor=p.sequence
+            if s.cursor>=s.cancel_sequence {synced=true;break}
+        }
+        if !synced {return 8}
+        remote_render(mut w,mut scene,s,true)
+        if !w.screenshot(shot) {return 9}
+        let proof=std.json.object()
+        proof.push("sequence",std.json.Value.from_u64(s.cancel_sequence))
+        proof.push("ack",std.json.Value.from_u64(s.cursor))
+        proof.push("selected",uj(selected))
+        proof.push("data",s.data.clone())
+        std.sys.Stdio.write_out("${std.json.encode(proof.finish())}\n")?
+        0
+    } catch {_=>2}
+}

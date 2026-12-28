@@ -1,0 +1,540 @@
+namespace s2blood.desktop;
+
+priv enum RemoteMsg {Select,Rotate,Queue,Start,Stop,Archive,MoveEarlier,MoveEnd,CancelHeld,SelectHeld{job:str},PickA,PickB,Attach,Approve,Deny,Edit{value:str}}
+priv struct RemoteUi {
+    thread:str, data:std.json.Value=.Null, draft:str="", job:str="", phase:str="",
+    notice:str="Select this explicit loopback grant", action:str="", cursor:u64=0, serial:u64=0, connected:bool=false,
+    file_a:str="",file_b:str="",chosen:str="",upload_offset:u64=0,upload_size:u64=0,uploading:bool=false,
+    cancel_job:str="",cancel_sequence:u64=0,archived:bool=false,archive_sequence:u64=0,reorder_sequence:u64=0,
+    image_draft:std.json.Value=.Null,
+    approval_id:str="",observed_approval:str="",responded_key:str="",responded_sequence:u64=0,
+    confirm_start:bool=false, rotatable:bool=false, fenced:bool=false, reconnect_base:u64=0, reconnect_items:u64=0, reconnect_snapshot:bool=false
+}
+priv fn remote_active(s:RemoteUi)->bool {s.connected && !s.archived}
+priv fn remote_archive_allowed(s:RemoteUi)->bool {
+    if !s.connected || s.uploading || s.fenced {return false}
+    let .List{items}=ufield(s.data,"jobs") else {return false}
+    for row in items.view_of() {
+        let phase=ustr(row,"status")
+        if phase=="claimed" || phase=="running" || phase=="stop-requested" || phase=="finishing" {return false}
+    }
+    true
+}
+priv fn remote_approval_allowed(s:RemoteUi)->bool {
+    remote_active(s) && !s.fenced && s.phase=="running" && s.confirm_start && s.approval_id!="" && s.approval_id==s.observed_approval
+}
+priv fn remote_held(s:RemoteUi,job:str)->bool {
+    if !remote_active(s) || job=="" {return false}
+    if ufield(s.data,"jobs") is .List{items} {
+        for j in items.view_of() {
+            if ustr(j,"id")==job && ustr(j,"thread")==s.thread && ustr(j,"status")=="held" {return true}
+        }
+    }
+    false
+}
+// Start next only applies to the run composed in this window. A competing
+// reorder must neither skip an earlier job nor substitute a different run.
+priv fn remote_start_allowed(s:RemoteUi)->bool {
+    if s.phase!="held" || !remote_held(s,s.job) {return false}
+    let order=ufield(s.data,"queueOrder")
+    if order is .List{items} {return items.len()!=0 && items[0].as_str()==.Some(s.job.clone())}
+    // Earlier preview roots have no ranks. Their held order is chronological.
+    if !(order is .Null) {return false}
+    if ufield(s.data,"jobs") is .List{items} {
+        for row in items.view_of() {
+            if ustr(row,"thread")==s.thread && ustr(row,"status")=="held" {return ustr(row,"id")==s.job}
+        }
+    }
+    false
+}
+priv fn remote_before(s:RemoteUi,job:str)->Option<str> {
+    if !remote_held(s,job) {return .None}
+    if ufield(s.data,"queueOrder") is .List{items} {
+        for i in 1u64..items.len() {if items[i].as_str()==.Some(job.clone()) {return items[i-1].as_str()}}
+    }
+    .None
+}
+priv fn remote_has_next(s:RemoteUi,job:str)->bool {
+    if !remote_held(s,job) {return false}
+    if ufield(s.data,"queueOrder") is .List{items} {
+        for i in 0u64..items.len() {if i+1<items.len() && items[i].as_str()==.Some(job.clone()) {return true}}
+    }
+    false
+}
+priv fn remote_job_order(s:RemoteUi)->Vec<std.json.Value> {
+    let rows=Vec<std.json.Value>.new()
+    let .List{items}=ufield(s.data,"jobs") else {return move rows}
+    if ufield(s.data,"queueOrder") is .List{items:order} {
+        for id in order.view_of() {
+            let job=id.as_str() ?? ""
+            for row in items.view_of() {if ustr(row,"id")==job && ustr(row,"status")=="held" {rows.push(row.clone())}}
+        }
+        for row in items.view_of() {if ustr(row,"status")!="held" {rows.push(row.clone())}}
+    } else {for row in items.view_of() {rows.push(row.clone())}}
+    move rows
+}
+priv fn remote_on(mut s:RemoteUi,move message:RemoteMsg,move cmd:ui.Cmds<RemoteMsg>)->ui.Cmds<RemoteMsg> {
+    match move message {
+        .Select=>{s.action="select"},
+        .Rotate=>{if s.rotatable {s.action="rotate"}},
+        .PickA=>{if remote_active(s) && !s.uploading {s.chosen=s.file_a.clone()}},
+        .PickB=>{if remote_active(s) && !s.uploading {s.chosen=s.file_b.clone()}},
+        .Attach=>{if remote_active(s) && !s.uploading && s.chosen!="" {s.action="attach"}},
+        .Approve=>{if remote_approval_allowed(s) {s.action="accept"}},
+        .Deny=>{if remote_approval_allowed(s) {s.action="decline"}},
+
+
+        .Queue=>{if remote_active(s) && s.phase!="running" && s.phase!="claimed" && s2blood.valid_scoped_prompt(s.draft) {s.action="queue"}},
+        .Start=>{if remote_start_allowed(s) {s.action="start"}},
+        .Archive=>{if remote_archive_allowed(s) {s.action=if s.archived {"reopen"} else {"archive"}}},
+        .MoveEarlier=>{if remote_before(s,s.cancel_job) is .Some {s.action="earlier"}},
+        .MoveEnd=>{if remote_has_next(s,s.cancel_job) {s.action="end"}},
+        .SelectHeld{job}=>{if remote_held(s,job) {s.cancel_job=move job}},
+        .CancelHeld=>{if remote_held(s,s.cancel_job) {s.action="cancel"}},
+        .Stop=>{if remote_active(s) && s.phase=="running" && s.confirm_start && !s.fenced {s.action="stop"}},
+        .Edit{value}=>{if remote_active(s) && s2blood.scoped_draft_allowed(value) {s.draft=move value}},
+    }
+    move cmd
+}
+priv fn remote_button(mut v:ui.View<RemoteMsg>,id:str,label:str,op:RemoteMsg,w:f32,enabled:bool) {
+    let style=v.style(ui.Style{bg:.Some(ink(if enabled {0x265c50} else {0x39454c})),radius:7.0})
+    let text=v.style(ui.Style{color:.Some(ink(0xf1f8f5)),font:ui.Font.sized(15.0,ui.FACE_SEMIBOLD)})
+    v.row(id,ui.Box{w:.Fixed(w),h:.Fixed(43.0),style,align:.Center,justify:.Center}) {mut v=>
+        if enabled {v.on_click(op.clone())}
+        v.text("label",label,text)
+    }
+}
+priv fn remote_draw(s:RemoteUi,mut v:ui.View<RemoteMsg>) {
+    let bg=v.style(ui.Style{bg:.Some(ink(0x101922)),pad:ui.Insets.all(20.0)})
+    let card=v.style(ui.Style{bg:.Some(ink(0x1b2d35)),pad:ui.Insets.all(14.0),radius:10.0})
+    let h=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(27.0,ui.FACE_SEMIBOLD)})
+    let normal=v.style(ui.Style{color:.Some(ink(0xe5edf0)),font:ui.Font.sized(17.0,ui.FACE_REGULAR)})
+    let small=v.style(ui.Style{color:.Some(ink(0xa0e9c6)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    v.col("remote",ui.Box{w:.Fill,h:.Fill,gap:12.0,style:bg}) {mut v=>
+        v.row("header",ui.Box{w:.Fill,h:.Fixed(52.0),align:.Center,gap:18.0}) {mut v=>
+            remote_button(mut v,"scope",if s.connected {"Reconnect selected"} else {"Open ${s.thread}"},.Select,192.0,true)
+            if s.rotatable {remote_button(mut v,"rotate","Use renewed grant",.Rotate,176.0,true)}
+            v.text("title","S2Blood · Scoped loopback workspace",h)
+        }
+        v.row("status-row",ui.Box{w:.Fill,h:.Fixed(27.0),align:.Center}) {mut v=>
+            v.text("sync","${s.thread} · Confirmed event ${s.cursor} · ${s.notice}",small)
+        }
+        v.row("compose",ui.Box{w:.Fill,h:.Fixed(43.0),gap:10.0}) {mut v=>
+            v.field("prompt","Enter a synthetic prompt",s.draft,ui.FieldSpec{w:.Fixed(410.0),h:.Fixed(43.0)},|move value| .Edit{value:move value})
+            remote_button(mut v,"queue","Queue",.Queue,105.0,remote_active(s) && s2blood.valid_scoped_prompt(s.draft) && (s.phase=="" || s.phase=="completed" || s.phase=="stopped"))
+            remote_button(mut v,"start","Start next",.Start,114.0,remote_start_allowed(s))
+            remote_button(mut v,"stop","Stop owned",.Stop,120.0,remote_active(s) && s.phase=="running" && s.confirm_start && !s.fenced)
+            remote_button(mut v,"cancel","Cancel selected",.CancelHeld,135.0,remote_held(s,s.cancel_job))
+        }
+        if s.file_a!="" {
+            v.row("files",ui.Box{w:.Fill,h:.Fixed(43.0),gap:10.0,align:.Center}) {mut v=>
+                remote_button(mut v,"file-a",s.file_a,.PickA,180.0,remote_active(s) && !s.uploading)
+                remote_button(mut v,"file-b",s.file_b,.PickB,180.0,remote_active(s) && !s.uploading)
+                remote_button(mut v,"attach","Attach selected",.Attach,142.0,remote_active(s) && !s.uploading && s.chosen!="")
+                v.text("file-progress",if s.uploading {"${s.upload_offset} / ${s.upload_size} bytes acknowledged"} else if s.chosen!="" {"Selected: ${s.chosen}"} else {"Private local files"},small)
+            }
+        }
+        if s.approval_id!="" {
+            v.row("approval",ui.Box{w:.Fill,h:.Fixed(43.0),gap:10.0,align:.Center}) {mut v=>
+                remote_button(mut v,"allow","Approve once",.Approve,154.0,remote_approval_allowed(s))
+                remote_button(mut v,"deny","Deny",.Deny,110.0,remote_approval_allowed(s))
+                v.text("inert-approval","Pending · fixed inert fixture; no command will execute",small)
+            }
+        }
+        v.row("layout",ui.Box{w:.Fill,h:.Fixed(if s.file_a=="" && s.approval_id=="" {335.0} else {287.0}),gap:12.0}) {mut v=>
+            v.col("rail",ui.Box{w:.Fixed(200.0),h:.Fill,style:card,gap:9.0}) {mut v=>
+                v.text("grants","AUTHORIZED WORKSPACE",small)
+                if ufield(s.data,"threads") is .List{items} {
+                    if items.len()==1 {
+                        v.text("thread",ustr(items[0],"title"),normal)
+                        v.text("provider",ustr(items[0],"provider"),small)
+                        if s.archived {v.text("archived","ARCHIVED",small)}
+                        remote_button(mut v,"archive",if s.archived {"Reopen thread"} else {"Archive thread"},.Archive,160.0,remote_archive_allowed(s))
+                        if ufield(s.data,"queueOrder") is .List {
+                            remote_button(mut v,"earlier","Move earlier",.MoveEarlier,160.0,remote_before(s,s.cancel_job) is .Some)
+                            remote_button(mut v,"end","Move to end",.MoveEnd,160.0,remote_has_next(s,s.cancel_job))
+                        }
+                    }
+                }
+            }
+            v.col("timeline",ui.Box{w:.Fill,h:.Fill,style:card,gap:11.0}) {mut v=>
+                v.text("cap","NATIVE TIMELINE · SCOPED RECEIPTS",small)
+                {
+                    let items=remote_job_order(s)
+                    for i in 0..std.num.min(items.len(),4u64) {
+                        let j=items[i];let id=ustr(j,"id")
+                        if ustr(j,"thread")!=s.thread {continue}
+                        let status=ustr(j,"status")
+                        let display=if id==s.job && s.fenced {"Last seen ${status} (fenced)"} else {status.clone()}
+                        if status=="held" {
+                            let label=if s.cancel_job==id {"Selected queued"} else {"Select queued"}
+                            let row=v.style(ui.Style{bg:.Some(ink(if s.cancel_job==id {0x265c50} else {0x263c45})),radius:6.0})
+                            v.row(id,ui.Box{w:.Fill,h:.Fixed(30.0),style:row,align:.Center}) {mut v=>
+                                if s.connected {v.on_click(.SelectHeld{job:id.clone()})}
+                                v.text("held","${label} · ${ustr(j,"prompt")}",normal)
+                            }
+                        } else {v.text(id,"${display} · ${ustr(j,"provider")} · ${ustr(j,"prompt")}",normal)}
+                        if ustr(j,"reply")!="" {v.text("${id}-reply",ustr(j,"reply"),small)}
+                    }
+                }
+                if ufield(s.data,"attachments") is .List{items} {
+                    for i in 0..std.num.min(items.len(),3u64) {
+                        let f=items[i]
+                        if ustr(f,"thread")==s.thread {v.text(ustr(f,"id"),"Verified attachment · ${ustr(f,"name")}",small)}
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn remote_render(mut w:ui.Window,mut view:ui.Scene<RemoteMsg>,s:RemoteUi,off:bool) needs {ui.WindowHost} {
+    view.invalidate()
+    let kind=view.step_host_with(s,mut w,remote_draw)
+    if off {let _=w.present_offscreen(mut view,kind,false)}
+    else {let _=w.present(mut view,kind,false)}
+}
+priv fn remote_event(mut w:ui.Window,mut view:ui.Scene<RemoteMsg>,mut s:RemoteUi,k:u32,a:i32,b:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    let e=ui.engine.HostEvent{kind:k,mods:0,a,b,t_ns:std.sys.Clock.now()}
+    let _=w.route_event_with(e,mut view,mut s,remote_draw,remote_on)
+}
+priv fn remote_click(mut w:ui.Window,mut view:ui.Scene<RemoteMsg>,mut s:RemoteUi,x:i32,y:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    remote_event(mut w,mut view,mut s,ui.engine.EV_DOWN,x*16,y*16)
+    remote_event(mut w,mut view,mut s,ui.engine.EV_UP,x*16,y*16)
+}
+priv fn remote_update(mut c:s2blood.PreviewRemote,mut s:RemoteUi)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    let data=s2blood.preview_remote_detail(mut c)?
+    let current=""
+    if ufield(data,"jobs") is .List{items} {
+        for i in 0..items.len() {if ustr(items[i],"id")==s.job {current=ustr(items[i],"status")}}
+    }
+    s.approval_id=""
+    if ufield(data,"approvals") is .List{items} {
+        for i in 0..items.len() {
+            let a=items[i]
+            if ustr(a,"run")==s.job && ustr(a,"stage")=="pending" {s.approval_id=ustr(a,"id")}
+        }
+    }
+    let .List{items:threads}=ufield(data,"threads") else {fail .Invalid}
+    if threads.len()!=1 || ustr(threads[0],"id")!=s.thread {fail .Invalid}
+    s.archived=ufield(threads[0],"archived").as_bool() ?? {fail s2blood.ComposerError.Invalid}
+    s.data=move data
+    s.phase=move current
+    if s.connected && !remote_held(s,s.cancel_job) {s.cancel_job=""}
+    s.fenced=s.job!="" && (s.phase=="claimed" || s.phase=="running" || s.phase=="stop-requested" || s.phase=="finishing") &&
+             ustr(s.data,"activeOwner")!=s.job
+    if s.fenced {s.notice="Run is fenced here · no restart or Stop";s.confirm_start=false}
+    if s.phase=="stopped" || s.phase=="completed" {s.notice="Durable terminal verified";s.confirm_start=false}
+}
+priv fn remote_bind(g:s2blood.PreviewRemoteGrant,mut s:RemoteUi)->s2blood.PreviewRemote
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Random} fails {s2blood.ComposerError} {
+    s.action="";s.connected=false;s.cancel_job=""
+    let base=s.cursor
+    let c=s2blood.preview_remote_connect(g,if base==0 {.None} else {.Some(base)})?
+    errdefer s2blood.preview_remote_close(move c)
+    let resume=base!=0
+    if resume {s.reconnect_base=base;s.reconnect_items=0;s.reconnect_snapshot=false}
+    let synced=false
+    for _ in 0u64..20u64 {
+        let p=s2blood.preview_remote_progress(mut c,true)? ?? {fail s2blood.ComposerError.Invalid}
+        s.cursor=p.sequence
+        if p.snapshot || p.items>0 {s.observed_approval=p.approval.clone()}
+        if resume {s.reconnect_items+=p.items;s.reconnect_snapshot=p.snapshot || s.reconnect_snapshot}
+        if !p.snapshot && p.items==0 {synced=true;break}
+    }
+    if !synced || (resume && s.reconnect_snapshot) {fail s2blood.ComposerError.Invalid}
+    remote_update(mut c,mut s)?
+    s.connected=true
+    if !s.fenced {s.notice=if resume {"Resumed ${s.reconnect_items} missing events"} else {"Granted scope verified"}}
+    move c
+}
+priv fn remote_renew(next:s2blood.PreviewRemoteGrant,mut prior:s2blood.PreviewRemoteGrant,mut state:RemoteUi)->s2blood.PreviewRemote
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Process,std.sys.Random} fails {s2blood.ComposerError} {
+    if state.action!="rotate" || next.thread!=prior.thread {fail .Invalid}
+    let c=remote_bind(next,mut state)?
+    prior=next.clone()
+    move c
+}
+priv fn remote_apply(mut c:s2blood.PreviewRemote,mut s:RemoteUi)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    let action=s.action.clone();s.action=""
+    if action=="earlier" || action=="end" {
+        let selected=s.cancel_job.clone()
+        let before=remote_before(s,selected)
+        let can_end=remote_has_next(s,selected)
+        let seen=std.json.encode(ufield(s.data,"queueOrder"))
+        remote_update(mut c,mut s)?
+        if seen!=std.json.encode(ufield(s.data,"queueOrder")) || !remote_held(s,selected) ||
+           (action=="earlier" && (before is .None || remote_before(s,selected)!=before)) ||
+           (action=="end" && (!can_end || !remote_has_next(s,selected))) {s.cancel_job="";s.notice="Queue changed; select again";return}
+        s.serial+=1
+        let id="ui-order-${std.sys.Clock.now()}-${s.serial}"
+        s.reorder_sequence=s2blood.preview_remote_reorder(mut c,id,selected,if action=="earlier" {before} else {.None})?
+        remote_update(mut c,mut s)?
+        if !remote_held(s,selected) || (action=="end" && remote_has_next(s,selected)) {fail .Invalid}
+        if action=="earlier" {
+            let .List{items}=ufield(s.data,"queueOrder") else {fail .Invalid}
+            let exact=false
+            for i in 0u64..items.len() {if i+1<items.len() && items[i].as_str()==.Some(selected.clone()) && items[i+1].as_str()==before {exact=true}}
+            if !exact {fail .Invalid}
+        }
+        s.notice="Scoped queue order confirmed";return
+    }
+    if action=="archive" || action=="reopen" {
+        let prior=s.archived
+        remote_update(mut c,mut s)?
+        if !remote_archive_allowed(s) || prior!=s.archived || prior!=(action=="reopen") {fail .Invalid}
+        s.serial+=1
+        let id="ui-life-${std.sys.Clock.now()}-${s.serial}"
+        s.archive_sequence=s2blood.preview_remote_action(mut c,action,id,"","")?
+        remote_update(mut c,mut s)?
+        if s.archived!=(action=="archive") {fail .Invalid}
+        s.draft="";s.cancel_job="";s.chosen="";s.image_draft=.Null
+        s.notice=if s.archived {"Scoped thread archived"} else {"Scoped thread reopened"}
+        return
+    }
+    if s.archived {return}
+    if action=="accept" || action=="decline" {
+        if !remote_approval_allowed(s) {fail .Invalid}
+        s.serial+=1
+        let key="ui-decision-${std.sys.Clock.now()}-${s.serial}"
+        let seq=s2blood.preview_remote_decide(mut c,key,s.approval_id,action)?
+        s.responded_key=move key;s.responded_sequence=seq
+        s.notice="Decision accepted; waiting for provider receipt"
+        remote_update(mut c,mut s)?
+        return
+    }
+    if action=="cancel" {
+        let requested=s.cancel_job.clone()
+        remote_update(mut c,mut s)?
+        if !remote_held(s,requested) {s.notice="Queue item is no longer held";return}
+        s.serial+=1
+        let key="ui-cancel-${std.sys.Clock.now()}-${s.serial}"
+        s.cancel_sequence=s2blood.preview_remote_action(mut c,"cancel",key,requested,"")?
+        remote_update(mut c,mut s)?
+        s.cancel_job=""
+        if s.job==requested && s.phase=="cancelled" {s.job="";s.phase=""}
+        s.notice="Cancelled queued item at ${s.cancel_sequence}"
+        return
+    }
+    if action!="queue" && action!="start" && action!="stop" {return}
+    if action=="start" {
+        remote_update(mut c,mut s)?
+        if !remote_start_allowed(s) {s.notice="Queue changed · this job is no longer next";return}
+    }
+    s.serial+=1
+    let id="ui-${std.sys.Clock.now()}-${s.serial}"
+    let job=if action=="queue" {"run-${id}"} else {s.job.clone()}
+    let seq=s2blood.preview_remote_action(mut c,action,id,job,s.draft,if action=="queue" {s.image_draft.clone()} else {.Null})?
+    if action=="queue" {s.job=move job;s.draft="";s.image_draft=.Null}
+    if action=="start" {s.confirm_start=true}
+    s.notice="Accepted ${action} at ${seq}; awaiting scoped result"
+    remote_update(mut c,mut s)?
+}
+priv fn remote_wait(mut c:s2blood.PreviewRemote,mut s:RemoteUi,want:str)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    for _ in 0u64..60u64 {
+        remote_update(mut c,mut s)?
+        if s.phase==want {return}
+        std.sys.Clock.sleep(std.time.millis(14))
+    }
+    fail s2blood.ComposerError.Invalid
+}
+priv fn remote_exercise_start(grant:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,shot:str,drive:str)->s2blood.PreviewRemote
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process} fails {s2blood.ComposerError} {
+    remote_click(mut w,mut v,mut s,90,44)
+    if s.action!="select" {fail .Invalid}
+    let first=remote_bind(grant,mut s)?
+    errdefer s2blood.preview_remote_close(move first)
+    remote_render(mut w,mut v,s,true)
+    remote_click(mut w,mut v,mut s,70,147)
+    remote_event(mut w,mut v,mut s,ui.engine.EV_TEXT,0,if drive=="stop" || drive=="recover-fence" {65} else {66})
+    if s.draft!=(if drive=="stop" || drive=="recover-fence" {"A"} else {"B"}) {fail .Invalid}
+    remote_render(mut w,mut v,s,true)
+    remote_click(mut w,mut v,mut s,475,147)
+    if s.action!="queue" {fail .Invalid}
+    remote_apply(mut first,mut s)?
+    remote_render(mut w,mut v,s,true)
+    remote_click(mut w,mut v,mut s,584,147)
+    if s.action!="start" {fail .Invalid}
+    remote_apply(mut first,mut s)?
+    remote_wait(mut first,mut s,"running")?
+    remote_render(mut w,mut v,s,true)
+    if !w.screenshot("${shot}.running.png") {fail .Invalid}
+    move first
+}
+priv fn remote_exercise_stop(grant:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,shot:str)
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process} fails {s2blood.ComposerError} {
+    let resumed=remote_bind(grant,mut s)?
+    defer s2blood.preview_remote_close(move resumed)
+    if s.reconnect_base==0 || s.reconnect_items<3 || s.reconnect_snapshot || s.phase!="running" {fail .Invalid}
+    remote_render(mut w,mut v,s,true)
+    if !w.screenshot("${shot}.resumed.png") {fail .Invalid}
+    // Let an independent simultaneously-started seat reach observed running before this test's Stop.
+    std.sys.Clock.sleep(std.time.millis(140))
+    remote_update(mut resumed,mut s)?
+    if s.phase!="running" {fail .Invalid}
+    remote_click(mut w,mut v,mut s,702,147)
+    if s.action!="stop" {fail .Invalid}
+    remote_apply(mut resumed,mut s)?
+    remote_wait(mut resumed,mut s,"stopped")?
+}
+priv fn remote_exercise(grant:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,shot:str,drive:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let stage="connect or submit"
+    try {
+        let first=remote_exercise_start(grant,mut w,mut v,mut s,shot,drive)?
+        if drive=="stop" {
+            // The first ACK is durable; this test deliberately leaves all new frames unacknowledged.
+            remote_click(mut w,mut v,mut s,90,44)
+            s2blood.preview_remote_close(move first)
+            if s.action!="select" {return 7}
+            stage="resume or stop"
+            remote_exercise_stop(grant,mut w,mut v,mut s,shot)?
+        } else {
+            defer s2blood.preview_remote_close(move first)
+            stage="normal terminal"
+            remote_wait(mut first,mut s,"completed")?
+        }
+        remote_render(mut w,mut v,s,true)
+        if !w.screenshot(shot) {return 2}
+        let o=std.json.object();o.push("data",s.data.clone());o.push("ack",std.json.Value.from_u64(s.cursor))
+        o.push("reconnectBase",std.json.Value.from_u64(s.reconnect_base));o.push("reconnectItems",std.json.Value.from_u64(s.reconnect_items))
+        o.push("reconnectSnapshot",.Bool{value:s.reconnect_snapshot})
+        std.sys.Stdio.write_out("${std.json.encode(o.finish())}\n")?
+        0
+    } catch {_=>{std.sys.Stdio.eprintln("Remote UI fixture failed: ${stage}");2}}
+}
+priv fn remote_window(shot:str,drive:str,replace_path:str="",file_root:str="",file_a:str="",file_b:str="")->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    try {
+        let grant=s2blood.preview_remote_grant()?
+        if file_root!="" {s2blood.preview_local_file_choices(file_root,file_a,file_b)?}
+        let s=RemoteUi{thread:grant.thread.clone(),rotatable:replace_path!="",file_a:file_a.clone(),file_b:file_b.clone()}
+        let mode:ui.SurfaceMode=if shot=="" {.Standard{start_hidden:false,min_w_pt:900.0,min_h_pt:540.0}} else {.Headless{scale:.Scale1x}}
+        let w=ui.Window.open(980.0,540.0,"S2Blood · Scoped loopback",.Dark,mode)
+        if !w.is_open() {return 2}
+        defer w.close()
+        let scene=ui.Scene.open<RemoteMsg>(512u64,980.0,540.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        remote_render(mut w,mut scene,s,shot!="")
+        if shot!="" {
+            if drive=="reorder-held" {return remote_exercise_reorder(grant,mut w,mut scene,mut s,shot)}
+            if drive=="archive-reopen" {return remote_exercise_archive(grant,mut w,mut scene,mut s,shot)}
+            if drive=="cancel-held" {return remote_exercise_cancel(grant,mut w,mut scene,mut s,shot)}
+            if drive=="accept" || drive=="decline" {return remote_approval_exercise(grant,mut w,mut scene,mut s,shot,drive)}
+            if drive=="attach" || drive=="observe" {return remote_file_exercise(grant,mut w,mut scene,mut s,shot,drive,file_root)}
+            if replace_path!="" {return remote_exercise_restart(grant,mut w,mut scene,mut s,shot,drive,replace_path)}
+            return remote_exercise(grant,mut w,mut scene,mut s,shot,drive)
+        }
+        let connection:Option<s2blood.PreviewRemote>=.None
+        let transfer:Option<RemoteFileTransfer>=.None
+        let events=std.buf.filled<ui.engine.HostEvent>(24u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+        loop {
+            let pending=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,24u64)
+            if !w.poll_inputs_with(16u64,mut pending,mut scene,mut s,ui.OutlineText{},remote_draw,remote_on) {break}
+            if s.action=="rotate" {
+                let abandoned=transfer is .Some
+                let renewed:Option<s2blood.PreviewRemoteGrant>=try s2blood.preview_remote_rotated(replace_path,grant)
+                if renewed is .Some(next) {
+                    if abandoned {transfer=.None;s.uploading=false;s.chosen=""}
+                    if move connection is .Some(c) {s2blood.preview_remote_close(move c)}
+                    connection=try remote_renew(next,mut grant,mut s)
+                    if connection is .None {s.connected=false;s.notice="Renewed grant refused; no commands replayed"}
+                    else if abandoned && !s.fenced {s.notice="Interrupted upload discarded; choose again"}
+                } else {s.action="";s.notice="New private grant missing, unchanged or not for this thread"}
+                scene.invalidate()
+            } else if s.action=="select" {
+                let abandoned=transfer is .Some
+                if abandoned {transfer=.None;s.uploading=false;s.chosen=""}
+                if move connection is .Some(c) {s2blood.preview_remote_close(move c)}
+                connection=try remote_bind(grant,mut s)
+                if connection is .None {s.notice="Reconnect refused; no commands replayed";s.connected=false}
+                else if abandoned && !s.fenced {s.notice="Interrupted upload discarded; choose again"}
+                scene.invalidate()
+            } else if move connection is .Some(c) {
+                let then=s.cursor
+                let outcome:Option<bool>=try {
+                    if s.action=="attach" {
+                        let id="upload-${std.sys.Clock.now()}"
+                        transfer=.Some(remote_file_begin(mut c,mut s,file_root,id)?)
+                        true
+                    } else if s.action!="" {remote_apply(mut c,mut s)?;true}
+                    else if transfer is .Some(file) {
+                        if remote_file_step(mut c,mut s,file)? {transfer=.None}
+                        true
+                    } else {
+                        if s2blood.preview_remote_progress(mut c,false)? is .Some(progress) {
+                            s.cursor=progress.sequence
+                            if progress.snapshot || progress.items>0 {s.observed_approval=progress.approval.clone()}
+                            remote_update(mut c,mut s)?
+                        }
+                        false
+                    }
+                }
+                if outcome is .None {
+                    s2blood.preview_remote_close(move c)
+                    connection=.None;s.connected=false
+                    if s.uploading {transfer=.None;s.uploading=false;s.chosen="";s.notice="Upload interrupted; no automatic retry"}
+                    else {s.notice="Transport outcome uncertain; nothing replayed"}
+                } else {connection=.Some(move c)}
+                if outcome!=.Some(false) || then!=s.cursor {scene.invalidate()}
+            } else {connection=.None}
+            let k=scene.step_host_with(s,mut w,remote_draw)
+            if !(k is ui.engine.FrameKind.Idle) {let _=w.present(mut scene,k,false)}
+        }
+        if move connection is .Some(c) {s2blood.preview_remote_close(move c)}
+        0
+    } catch {_=>2}
+}
+
+priv fn remote_exercise_restart(grant:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,
+                                shot:str,drive:str,path:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    let stage="initial native start"
+    try {
+        let first=remote_exercise_start(grant,mut w,mut v,mut s,shot,drive)?
+        // Harness kills the isolated daemon/coordinator after seeing the initial running frames.
+        // Availability probing does not connect, submit or rotate; the native action below does.
+        defer s2blood.preview_remote_close(move first)
+        stage="replacement grant"
+        let fresh:Option<s2blood.PreviewRemoteGrant>=.None
+        let end=std.sys.Clock.now()+4600000000u64
+        while std.sys.Clock.now()<end {
+            fresh=try s2blood.preview_remote_rotated(path,grant)
+            if fresh is .Some {break}
+            std.sys.Clock.sleep(std.time.millis(16))
+        }
+        let .Some(next)=fresh else {return 10}
+        // The actual user-facing Renewed Grant button is still the only triggering action.
+        remote_click(mut w,mut v,mut s,282,44)
+        if s.action!="rotate" {return 11}
+        stage="resume of renewed scope"
+        let prior=grant.clone()
+        let c=remote_renew(next,mut prior,mut s)?
+        defer s2blood.preview_remote_close(move c)
+        if s.reconnect_base!=1 || s.reconnect_items<3 || s.reconnect_snapshot {return 12}
+        stage="fence and terminal"
+        if drive=="recover-fence" {
+            if !s.fenced || s.phase!="running" || s.confirm_start || s.notice!="Run is fenced here · no restart or Stop" {return 13}
+            remote_render(mut w,mut v,s,true)
+            remote_click(mut w,mut v,mut s,584,147)
+            if s.action!="" {return 14}
+            remote_click(mut w,mut v,mut s,702,147)
+            if s.action!="" {return 15}
+        } else {
+            remote_wait(mut c,mut s,"completed")?
+            if s.fenced {return 16}
+        }
+        remote_render(mut w,mut v,s,true)
+        if !w.screenshot(shot) {return 17}
+        let o=std.json.object();o.push("data",s.data.clone());o.push("ack",std.json.Value.from_u64(s.cursor))
+        o.push("replayed",std.json.Value.from_u64(s.reconnect_items))
+        o.push("fenced",.Bool{value:s.fenced});o.push("notice",uj(s.notice))
+        std.sys.Stdio.write_out("${std.json.encode(o.finish())}\n")?
+        0
+    } catch {_=>{std.sys.Stdio.eprintln("Remote recovery fixture failed: ${stage}");2}}
+}

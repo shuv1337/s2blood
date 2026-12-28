@@ -1,0 +1,167 @@
+namespace s2blood.desktop;
+
+priv enum HistoryAction { Previous, Next, Earlier, Later }
+priv struct HistoryWindow { rows:std.json.Value, thread:u64=0, page:u64=0 }
+priv fn history_count(s:HistoryWindow)->u64 {
+    let .List{items}=s.rows else {return 0}
+    let n=0u64
+    for r in items.view_of() {if stock_label(r,"kind")=="thread" {n+=1}}
+    n
+}
+priv fn history_thread(s:HistoryWindow)->std.json.Value {
+    let .List{items}=s.rows else {return .Null}
+    let n=0u64
+    for r in items.view_of() {
+        if stock_label(r,"kind")=="thread" {
+            if n==s.thread {return r.clone()}
+            n+=1
+        }
+    }
+    .Null
+}
+priv fn history_feed(s:HistoryWindow)->Vec<std.json.Value> {
+    let out=Vec<std.json.Value>.new()
+    let id=stock_label(history_thread(s),"id")
+    let parent=""
+    let .List{items}=s.rows else {return move out}
+    for r in items.view_of() {
+        let kind=stock_label(r,"kind")
+        if kind=="message" {parent=if stock_label(r,"parent")==id {stock_label(r,"id")} else {""}}
+        if (stock_label(r,"parent")==id && kind!="thread") || (kind=="attachment" && parent!="" && stock_label(r,"parent")==parent) {out.push(r.clone())}
+    }
+    move out
+}
+priv fn history_input(mut s:HistoryWindow,move event:HistoryAction,move cmds:ui.Cmds<HistoryAction>)->ui.Cmds<HistoryAction> {
+    match event {
+        .Previous=>{if s.thread>0 {s.thread-=1;s.page=0}}
+        .Next=>{if s.thread+1<history_count(s) {s.thread+=1;s.page=0}}
+        .Earlier=>{if s.page>0 {s.page-=1}}
+        .Later=>{if (s.page+1)*4<history_feed(s).len() {s.page+=1}}
+    }
+    move cmds
+}
+priv fn history_button(mut v:ui.View<HistoryAction>,key:str,label:str,move action:HistoryAction) {
+    let style=v.style(ui.Style{bg:.Some(ink(0x253e48)),radius:7.0})
+    let text=v.style(ui.Style{color:.Some(ink(0xe0f1f5)),font:ui.Font.sized(14.0,ui.FACE_SEMIBOLD)})
+    v.row(key,ui.Box{w:.Fixed(170.0),h:.Fixed(40.0),align:.Center,justify:.Center,style:style}) {mut v=>
+        v.on_click(action.clone())
+        v.text("name",label,text)
+    }
+}
+priv fn history_caption(row:std.json.Value)->str {
+    let x=stock_field(row,"payload")
+    match stock_label(row,"kind") {
+        "message"=>"Message / ${stock_label(x,"role")}"
+        "turn-item"=>"Tool or turn item / ${stock_label(x,"type")} / ${stock_label(x,"status")}"
+        "approval-history"=>"Historical approval / ${stock_label(x,"status")} / ${stock_label(x,"decision")}"
+        "attachment"=>"Attachment / ${stock_label(stock_field(x,"descriptor"),"mimeType")}"
+        _=>""
+    }
+}
+priv fn history_body(row:std.json.Value)->str {
+    let x=stock_field(row,"payload")
+    match stock_label(row,"kind") {
+        "message"=>stock_label(x,"text")
+        "turn-item"=>if stock_label(x,"output")!="" {stock_label(x,"output")} else if stock_label(x,"text")!="" {stock_label(x,"text")} else {stock_label(x,"prompt")}
+        "approval-history"=>"Recorded decision only. Cannot resume or approve."
+        "attachment"=>stock_label(stock_field(x,"descriptor"),"name")
+        _=>""
+    }
+}
+priv fn history_draw(s:HistoryWindow,mut v:ui.View<HistoryAction>) {
+    let base=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(26.0)})
+    let box=v.style(ui.Style{bg:.Some(ink(0x202f39)),pad:ui.Insets.all(10.0),radius:9.0})
+    let heading=v.style(ui.Style{color:.Some(ink(0xe8f5fa)),font:ui.Font.sized(28.0,ui.FACE_SEMIBOLD)})
+    let label=v.style(ui.Style{color:.Some(ink(0x9ddcad)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    let body=v.style(ui.Style{color:.Some(ink(0xe8f1f1)),font:ui.Font.sized(15.0,ui.FACE_REGULAR)})
+    let thread=history_thread(s)
+    let display=stock_field(thread,"payload")
+    let project="Unknown project"
+    if s.rows is .List{items} {
+        for r in items.view_of() {
+            if stock_label(r,"kind")=="project" && stock_label(r,"id")==stock_label(thread,"parent") {
+                project=stock_label(stock_field(r,"payload"),"title")
+            }
+        }
+    }
+    let model=stock_field(display,"modelSelection")
+    let feed=history_feed(s)
+    v.col("archive",ui.Box{w:.Fill,h:.Fill,gap:11.0,style:base}) {mut v=>
+        v.text("banner","Frozen synthetic history · Read-only",heading)
+        v.row("browse",ui.Box{w:.Fill,h:.Fixed(40.0),gap:12.0}) {mut v=>
+            history_button(mut v,"previous","Previous thread",.Previous)
+            history_button(mut v,"next","Next thread",.Next)
+            history_button(mut v,"earlier","Earlier records",.Earlier)
+            history_button(mut v,"later","Later records",.Later)
+        }
+        v.text("thread",stock_label(display,"title"),heading)
+        let tag=if stock_label(display,"archivedAt")!="" {"ARCHIVED"} else {"HISTORICAL"}
+        v.text("meta","${tag}  ·  ${stock_label(model,"instanceId")}  /  ${stock_label(model,"model")}  ·  Records ${s.page*4+1} / ${feed.len()}",label)
+        for i in 0u64..4u64 {
+            let offset=s.page*4+i
+            if offset<feed.len() {
+                let r=feed[offset]
+                v.col("row-${i}",ui.Box{w:.Fill,gap:4.0,style:box}) {mut v=>
+                    v.text("category",history_caption(r),label)
+                    v.text("content",history_body(r),body)
+                }
+            }
+        }
+    }
+}
+priv fn history_paint(mut w:ui.Window,mut scene:ui.Scene<HistoryAction>,s:HistoryWindow,off:bool)->bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let step=scene.step_host_with(s,mut w,history_draw)
+    if step is ui.engine.FrameKind.Idle {return false}
+    if off {let _=w.present_offscreen(mut scene,step,false)}
+    else {let _=w.present(mut scene,step,false)}
+    true
+}
+pub fn history_window(root:str,stem:str)->u8 needs {ui.WindowHost,s2blood.Sqlite,std.os.Libc,std.sys.FsSys,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    try {
+        let archive=s2blood.read_synthetic_history(root)?
+        let state=HistoryWindow{rows:stock_field(archive,"items")}
+        if history_count(state)==0 {return 2}
+        let off=stem!=""
+        let surface:ui.SurfaceMode=if off {.Headless{scale:.Scale1x}} else {.Standard{start_hidden:false,min_w_pt:820.0,min_h_pt:560.0}}
+        let window=ui.Window.open(960.0,640.0,"S2Blood · Read-only history",.Dark,surface)
+        if !window.is_open() {return 2}
+        defer window.close()
+        let scene=ui.Scene.open<HistoryAction>(256u64,960.0,640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        if !history_paint(mut window,mut scene,state,off) {return 2}
+        if off {
+            let names=["initial","next-page","archived"]
+            let positions=[0i32,650i32,275i32]
+            let proof=std.buf.new<std.json.Value>()
+            for i in 0u64..3u64 {
+                if i!=0 {
+                    let t=std.sys.Clock.now()
+                    let down=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:positions[i]*16,b:86*16,t_ns:t}
+                    let up=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:positions[i]*16,b:86*16,t_ns:t+1}
+                    let _=window.route_event_with(down,mut scene,mut state,history_draw,history_input)
+                    let _=window.route_event_with(up,mut scene,mut state,history_draw,history_input)
+                    if !history_paint(mut window,mut scene,state,true) {return 2}
+                }
+                if (i==1 && state.page!=1) || (i==2 && (state.thread!=1 || state.page!=0)) || !window.screenshot("${stem}.${names[i]}.png") {return 2}
+                let receipt=std.json.object()
+                receipt.push("thread",history_thread(state))
+                let feed=history_feed(state)
+                let records=std.buf.new<std.json.Value>()
+                for j in 0u64..4u64 {let ix=state.page*4+j;if ix<feed.len() {records.push(feed[ix].clone())}}
+                receipt.push("records",.List{items:move records})
+                proof.push(receipt.finish())
+            }
+            std.sys.Stdio.write_out("${std.json.encode(std.json.Value.List{items:move proof})}\n")?
+        } else {
+            let events=std.buf.filled<ui.engine.HostEvent>(20u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+            loop {
+                let e=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0,20)
+                if !window.poll_inputs_with(16u64,mut e,mut scene,mut state,ui.OutlineText{},history_draw,history_input) {break}
+                let _=history_paint(mut window,mut scene,state,false)
+            }
+        }
+        0
+    } catch {_=>2}
+}

@@ -1,0 +1,127 @@
+namespace s2blood.desktop;
+
+priv enum ApprovalPick { AlphaAccept, AlphaDecline, BetaAccept, BetaDecline }
+priv struct ApprovalPanel {
+    alpha:u8=0
+    beta:u8=0
+    intent:u8=0
+}
+priv fn approval_on(mut s:ApprovalPanel,move m:ApprovalPick,move cmds:ui.Cmds<ApprovalPick>)->ui.Cmds<ApprovalPick> {
+    match move m {
+        .AlphaAccept=>{if s.alpha==0 {s.intent=1}},
+        .AlphaDecline=>{if s.alpha==0 {s.intent=2}},
+        .BetaAccept=>{if s.alpha!=0 && s.beta==0 {s.intent=3}},
+        .BetaDecline=>{if s.alpha!=0 && s.beta==0 {s.intent=4}},
+    }
+    move cmds
+}
+priv fn approval_button(mut v:ui.View<ApprovalPick>,key:str,label:str,move m:ApprovalPick,accept:bool) {
+    let skin=v.style(ui.Style{bg:.Some(ink(if accept {0x295c4e} else {0x583b45})),radius:7.0})
+    let tx=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(14.0,ui.FACE_SEMIBOLD)})
+    v.row(key,ui.Box{w:.Fixed(140.0),h:.Fixed(40.0),style:skin,align:.Center,justify:.Center}) {mut v=>
+        v.on_click(m.clone())
+        v.text("label",label,tx)
+    }
+}
+priv fn approval_label(n:u8)->str {
+    if n==1 {"APPROVED — NO ACTION EXECUTED"} else if n==2 {"DENIED — GATE REMAINS CLOSED"} else {"PENDING OWNER DECISION"}
+}
+priv fn approval_draw(s:ApprovalPanel,mut v:ui.View<ApprovalPick>) {
+    let root=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(26.0)})
+    let panel=v.style(ui.Style{bg:.Some(ink(0x202f39)),pad:ui.Insets.all(16.0),radius:12.0})
+    let heading=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(26.0,ui.FACE_SEMIBOLD)})
+    let state=v.style(ui.Style{color:.Some(ink(0xa0e9c6)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    v.col("approvals",ui.Box{w:.Fill,h:.Fill,gap:16.0,style:root}) {mut v=>
+        v.text("head","Execution approvals",heading)
+        v.text("hint","Synthetic only · decisions write receipts, never run tools",state)
+        v.col("alpha",ui.Box{w:.Fill,h:.Fixed(150.0),gap:12.0,style:panel}) {mut v=>
+            v.text("name","Alpha",heading)
+            v.text("state",approval_label(s.alpha),state)
+            if s.alpha==0 {
+                v.row("actions",ui.Box{w:.Fill,h:.Fixed(40.0),gap:12.0}) {mut v=>
+                    approval_button(mut v,"accept","Approve once",.AlphaAccept,true)
+                    approval_button(mut v,"deny","Deny",.AlphaDecline,false)
+                }
+            }
+        }
+        v.col("beta",ui.Box{w:.Fill,h:.Fixed(150.0),gap:12.0,style:panel}) {mut v=>
+            v.text("name","Beta",heading)
+            v.text("state",approval_label(s.beta),state)
+            if s.alpha!=0 && s.beta==0 {
+                v.row("actions",ui.Box{w:.Fill,h:.Fixed(40.0),gap:12.0}) {mut v=>
+                    approval_button(mut v,"accept","Approve once",.BetaAccept,true)
+                    approval_button(mut v,"deny","Deny",.BetaDecline,false)
+                }
+            }
+        }
+    }
+}
+priv fn approval_paint(mut w:ui.Window,mut scene:ui.Scene<ApprovalPick>,s:ApprovalPanel,hide:bool)->bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let kind=scene.step_host_with(s,mut w,approval_draw)
+    if kind is ui.engine.FrameKind.Idle {return false}
+    if hide {let _=w.present_offscreen(mut scene,kind,false)}
+    else {let _=w.present(mut scene,kind,false)}
+    true
+}
+priv fn approval_click(mut w:ui.Window,mut scene:ui.Scene<ApprovalPick>,mut s:ApprovalPanel,x:i32,y:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    let t=std.sys.Clock.now()
+    let down=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:x*16,b:y*16,t_ns:t}
+    let up=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:x*16,b:y*16,t_ns:t+1}
+    let _=w.route_event_with(down,mut scene,mut s,approval_draw,approval_on)
+    let _=w.route_event_with(up,mut scene,mut s,approval_draw,approval_on)
+}
+priv fn approval_ui_loop(mut c:s2blood.ScopedClient,mut w:ui.Window,mut scene:ui.Scene<ApprovalPick>,mut s:ApprovalPanel,ordinal:u64,shot:bool)
+    ->bool needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} {
+    try {
+        if shot {approval_click(mut w,mut scene,mut s,if ordinal==1 {90} else {270},if ordinal==1 {220} else {383})}
+        else {
+            let events=std.buf.filled<ui.engine.HostEvent>(20u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+            let deadline=std.sys.Clock.now()+3300000000u64
+            while s.intent==0 && std.sys.Clock.now()<deadline {
+                let e=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0,20)
+                if !w.poll_inputs_with(16u64,mut e,mut scene,mut s,ui.OutlineText{},approval_draw,approval_on) {return false}
+            }
+        }
+        let intent=s.intent
+        s.intent=0
+        if ordinal==1 && (intent==1 || intent==2) {
+            s2blood.approval_actor_decide(mut c,intent==1,3)?
+            s.alpha=intent
+        } else if ordinal==2 && (intent==3 || intent==4) {
+            s2blood.approval_actor_decide(mut c,intent==3,4)?
+            s.beta=intent-2
+        } else {return false}
+        if !approval_paint(mut w,mut scene,s,shot) {return false}
+        s2blood.approval_actor_painted(mut c)?
+        true
+    } catch {_=>false}
+}
+pub fn run_approval_desktop(stem:str)->u8
+    needs {ui.WindowHost,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    try {
+        let (one,two,_)=s2blood.scoped_handoffs(false)?
+        let a=s2blood.shared_composer_open(one,0)?
+        let a_ok=try {s2blood.approval_load(mut a,1)?;true} catch {_=>false}
+        if !a_ok {let _=s2blood.scoped_close(move a);return 2}
+        let b=try {s2blood.shared_composer_open(two,1)?} catch {_=>{let _=s2blood.scoped_close(move a);return 2}}
+        let b_ok=try {s2blood.approval_load(mut b,2)?;true} catch {_=>false}
+        let off=stem!=""
+        let surface:ui.SurfaceMode=if off {.Headless{scale:.Scale1x}} else {.Standard{start_hidden:false,min_w_pt:840.0,min_h_pt:540.0}}
+        let w=ui.Window.open(900.0,560.0,"S2Blood · Execution approvals",.Dark,surface)
+        defer w.close()
+        let scene=ui.Scene.open<ApprovalPick>(256u64,900.0,560.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let s=ApprovalPanel{}
+        let ready=b_ok && w.is_open() && approval_paint(mut w,mut scene,s,off) && (!off || w.screenshot("${stem}.pending.png"))
+        let alpha=ready && approval_ui_loop(mut a,mut w,mut scene,mut s,1,off)
+        let alpha_closed=s2blood.scoped_close(move a)
+        let beta=alpha && alpha_closed && approval_ui_loop(mut b,mut w,mut scene,mut s,2,off)
+        let beta_closed=s2blood.scoped_close(move b)
+        if !beta || !beta_closed || (off && !w.screenshot("${stem}.resolved.png")) {return 2}
+        std.sys.Stdio.write_out("{\"alpha\":${s.alpha},\"beta\":${s.beta},\"actionsExecuted\":0}\n")?
+        0
+    } catch {_=>2}
+}

@@ -1,0 +1,26 @@
+namespace s2blood.desktop;
+
+// Drive the same event reducer as a real click, with no UI host or transport.
+test "restart replay remote Start next refuses a different queue head" {
+    let jobs="[{\"id\":\"mine\",\"thread\":\"alpha\",\"status\":\"held\",\"provider\":\"acp\"},{\"id\":\"gated\",\"thread\":\"alpha\",\"status\":\"held\",\"provider\":\"codex-approval\"}]"
+    let s=RemoteUi{thread:"alpha",connected:true,job:"mine",phase:"held"}
+    s.data=std.json.Value.parse("{\"jobs\":${jobs},\"queueOrder\":[\"mine\",\"gated\"]}")?
+    let _=remote_on(mut s,.Start,ui.Cmds.new<RemoteMsg>())
+    assert s.action=="start"
+    s.action=""
+    // A competing reorder keeps the composed job held but moves it behind
+    // one gated at queue time. Neither job should start from this click.
+    s.data=std.json.Value.parse("{\"jobs\":${jobs},\"queueOrder\":[\"gated\",\"mine\"]}")?
+    let _=remote_on(mut s,.Start,ui.Cmds.new<RemoteMsg>())
+    assert s.action=="" && s.job=="mine" && s.phase=="held"
+    let _=remote_on(mut s,.SelectHeld{job:"mine"},ui.Cmds.new<RemoteMsg>())
+    let _=remote_on(mut s,.CancelHeld,ui.Cmds.new<RemoteMsg>())
+    assert s.action=="cancel" && s.cancel_job=="mine"
+    s.action=""
+    s.data=std.json.Value.parse("{\"jobs\":${jobs}}")?
+    let _=remote_on(mut s,.Start,ui.Cmds.new<RemoteMsg>())
+    assert s.action=="start"
+    s.action="";s.job="gated"
+    let _=remote_on(mut s,.Start,ui.Cmds.new<RemoteMsg>())
+    assert s.action==""
+}

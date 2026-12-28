@@ -1,0 +1,111 @@
+namespace s2blood.desktop;
+
+priv enum TranscriptPick { Before, After }
+priv struct TranscriptWindow {
+    before:std.json.Value
+    after:std.json.Value
+    restored:bool=false
+}
+priv fn stock_label(v:std.json.Value,key:str)->str {
+    let .Object{keys,values}=v else {return ""}
+    for i in 0..keys.len() {if keys[i]==key {return values[i].as_str() ?? ""}}
+    ""
+}
+priv fn stock_field(v:std.json.Value,key:str)->std.json.Value {
+    let .Object{keys,values}=v else {return .Null}
+    for i in 0..keys.len() {if keys[i]==key {return values[i].clone()}}
+    .Null
+}
+priv fn transcript_on(mut s:TranscriptWindow,move m:TranscriptPick,move cmds:ui.Cmds<TranscriptPick>)->ui.Cmds<TranscriptPick> {
+    s.restored=m is .After
+    move cmds
+}
+priv fn transcript_button(mut v:ui.View<TranscriptPick>,key:str,label:str,move m:TranscriptPick,chosen:bool) {
+    let skin=v.style(ui.Style{bg:.Some(ink(if chosen {0x286649} else {0x263643})),radius:7.0})
+    let text=v.style(ui.Style{color:.Some(ink(0xd5f0e8)),font:ui.Font.sized(14.0,ui.FACE_SEMIBOLD)})
+    v.row(key,ui.Box{w:.Fixed(170.0),h:.Fixed(40.0),align:.Center,justify:.Center,style:skin}) {mut v=>
+        v.on_click(m.clone())
+        v.text("name",label,text)
+    }
+}
+priv fn stock_transcript_draw(s:TranscriptWindow,mut v:ui.View<TranscriptPick>) {
+    let bg=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(26.0)})
+    let panel=v.style(ui.Style{bg:.Some(ink(0x202f39)),pad:ui.Insets.all(12.0),radius:9.0})
+    let heading=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(28.0,ui.FACE_SEMIBOLD)})
+    let title=v.style(ui.Style{color:.Some(ink(0xa0e9c6)),font:ui.Font.sized(12.0,ui.FACE_SEMIBOLD)})
+    let text=v.style(ui.Style{color:.Some(ink(0xe2edf0)),font:ui.Font.sized(16.0,ui.FACE_REGULAR)})
+    let value=if s.restored {s.after.clone()} else {s.before.clone()}
+    let seq=stock_field(value,"sequence").as_u64() ?? 0u64
+    v.col("transcript",ui.Box{w:.Fill,h:.Fill,gap:10.0,style:bg}) {mut v=>
+        v.text("heading","Stock S2Code transcript",heading)
+        v.row("toggle",ui.Box{w:.Fill,h:.Fixed(40.0),gap:12.0}) {mut v=>
+            transcript_button(mut v,"before","Before reconnect",.Before,!s.restored)
+            transcript_button(mut v,"after","After reconnect",.After,s.restored)
+        }
+        v.text("sequence","${stock_label(value,"threadId")}   /   CURSOR ${seq}",title)
+        if stock_field(value,"timeline") is .List{items} {
+            for item in items.view_of() {
+                let id=stock_label(item,"id")
+                let status=stock_label(item,"status")
+                let body=stock_label(item,"body")
+                let kind=stock_label(item,"type")
+                let num=stock_field(item,"ordinal").as_u64() ?? 0u64
+                v.col(id,ui.Box{w:.Fill,gap:4.0,style:panel}) {mut v=>
+                    v.text("label","${num}   ${kind}   /   ${status}",title)
+                    let j=0u64
+                    for line in std.text.split(body,"\n") {
+                        if j<6 {v.text("body-${j}",line,text)}
+                        j+=1
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn stock_transcript_paint(mut w:ui.Window,mut scene:ui.Scene<TranscriptPick>,s:TranscriptWindow,off:bool)->bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let kind=scene.step_host_with(s,mut w,stock_transcript_draw)
+    if kind is ui.engine.FrameKind.Idle {return false}
+    if off {let _=w.present_offscreen(mut scene,kind,false)}
+    else {let _=w.present(mut scene,kind,false)}
+    true
+}
+pub fn stock_transcript_native(stem:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Clock,std.sys.Poll,std.sys.Random,std.sys.Stdio,std.sys.Process} {
+    try {
+        let (before,after)=s2blood.stock_thread_harness("thread-v2")?
+        let state=TranscriptWindow{before:move before,after:move after}
+        let off=stem!=""
+        let surface:ui.SurfaceMode=if off {.Headless{scale:.Scale1x}} else {.Standard{start_hidden:false,min_w_pt:840.0,min_h_pt:580.0}}
+        let window=ui.Window.open(960.0,640.0,"S2Blood · Pinned stock transcript",.Dark,surface)
+        if !window.is_open() {return 2}
+        defer window.close()
+        let scene=ui.Scene.open<TranscriptPick>(256u64,960.0,640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        if !stock_transcript_paint(mut window,mut scene,state,off) {return 2}
+        if off {
+            if !window.screenshot("${stem}.before.png") {return 2}
+            let now=std.sys.Clock.now()
+            let down=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:295*16,b:85*16,t_ns:now}
+            let up=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:295*16,b:85*16,t_ns:now+1}
+            let _=window.route_event_with(down,mut scene,mut state,stock_transcript_draw,transcript_on)
+            let _=window.route_event_with(up,mut scene,mut state,stock_transcript_draw,transcript_on)
+            if !state.restored || !stock_transcript_paint(mut window,mut scene,state,true) ||
+               !window.screenshot("${stem}.after.png") {return 2}
+        } else {
+            let events=std.buf.filled<ui.engine.HostEvent>(20u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+            let end=std.sys.Clock.now()+8000000000u64
+            while std.sys.Clock.now()<end {
+                let e=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0,20)
+                if !window.poll_inputs_with(16u64,mut e,mut scene,mut state,ui.OutlineText{},stock_transcript_draw,transcript_on) {break}
+                let _=stock_transcript_paint(mut window,mut scene,state,false)
+            }
+        }
+        let result=std.json.object()
+        result.push("checkpoint",state.before.clone())
+        result.push("full",state.after.clone())
+        std.sys.Stdio.write_out("${std.json.encode(result.finish())}\n")?
+        0
+    } catch {_=>2}
+}

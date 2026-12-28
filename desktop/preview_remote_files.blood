@@ -1,0 +1,135 @@
+namespace s2blood.desktop;
+
+priv struct RemoteFileTransfer {id:str,file:s2blood.PreviewLocalFile}
+priv fn remote_file_begin(mut c:s2blood.PreviewRemote,mut s:RemoteUi,root:str,id:str)->RemoteFileTransfer
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Fs,std.os.Libc,std.sys.FsSys}
+    fails {s2blood.ComposerError} {
+    if s.action!="attach" || s.chosen=="" || (s.chosen!=s.file_a && s.chosen!=s.file_b) {fail .Invalid}
+    let b=s2blood.preview_local_file(root,s.chosen)?
+    s.action=""
+    s.uploading=true;s.upload_size=b.size;s.upload_offset=0
+    let next=s2blood.preview_remote_file_begin(mut c,id,b)?
+    s.upload_offset=next
+    s.notice="Sending selected local file"
+    RemoteFileTransfer{id:id.clone(),file:move b}
+}
+priv fn remote_file_step(mut c:s2blood.PreviewRemote,mut s:RemoteUi,file:RemoteFileTransfer)->bool
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    if s.upload_offset<s.upload_size {s.upload_offset=s2blood.preview_remote_file_step(mut c,file.id,file.file,s.upload_offset)?}
+    if s.upload_offset!=s.upload_size {return false}
+    remote_update(mut c,mut s)?
+    let matched=false
+    if ufield(s.data,"attachments") is .List{items} {
+        for i in 0..items.len() {
+            let a=items[i]
+            if ustr(a,"id")==file.id && ustr(a,"name")==file.file.label && ustr(a,"sha256")==file.file.digest {matched=true}
+        }
+    }
+    if !matched {fail .Invalid}
+    s.uploading=false;s.chosen=""
+    if file.file.label.ends_with(".png") {
+        let image=std.json.object();image.push("id",uj(file.id));image.push("type",uj("image"))
+        image.push("mimeType",uj("image/png"));image.push("name",uj(file.file.label))
+        image.push("sizeBytes",std.json.Value.from_u64(file.file.size))
+        s.image_draft=image.finish()
+    }
+    s.notice="Linked ${file.file.label} · ${file.file.size} verified bytes"
+    true
+}
+priv fn remote_file_pointer(mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi)
+    needs {ui.WindowHost,std.sys.Clock} fails {s2blood.ComposerError} {
+    remote_render(mut w,mut v,s,true)
+    remote_click(mut w,mut v,mut s,288,200)
+    if s.chosen!=s.file_b {fail .Invalid}
+    remote_render(mut w,mut v,s,true)
+    remote_click(mut w,mut v,mut s,464,200)
+    if s.action!="attach" {fail .Invalid}
+}
+priv fn remote_file_interrupted(g:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,root:str,shot:str)
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Fs,std.os.Libc,std.sys.FsSys}
+    fails {s2blood.ComposerError} {
+    remote_click(mut w,mut v,mut s,90,44)
+    if s.action!="select" {fail .Invalid}
+    let c=remote_bind(g,mut s)?
+    defer s2blood.preview_remote_close(move c)
+    remote_file_pointer(mut w,mut v,mut s)?
+    let selected=remote_file_begin(mut c,mut s,root,"ui-discarded-proof")?
+    if remote_file_step(mut c,mut s,selected)? || s.upload_offset!=3072 {fail .Invalid}
+    remote_render(mut w,mut v,s,true)
+    if !w.screenshot("${shot}.partial.png") {fail .Invalid}
+}
+priv fn remote_file_exercise(g:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,shot:str,drive:str,root:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    try {
+        if drive=="observe" {
+            remote_click(mut w,mut v,mut s,90,44)
+            if s.action!="select" {return 3}
+            let sibling=remote_bind(g,mut s)?
+            defer s2blood.preview_remote_close(move sibling)
+            std.sys.Clock.sleep(std.time.millis(800))
+            if (try {let _=s2blood.preview_remote_file_status(mut sibling,"ui-complete-proof")?;true} catch {_=>false}) {return 4}
+            if !s2blood.preview_remote_foreign_file_probe(mut sibling) {return 4}
+            remote_update(mut sibling,mut s)?
+            let .List{items}=ufield(s.data,"attachments") else {return 5}
+            if items.len()!=0 {return 5}
+        } else if s.file_b.ends_with(".png") {
+            remote_click(mut w,mut v,mut s,90,44)
+            if s.action!="select" {return 6}
+            let peer=remote_bind(g,mut s)?
+            defer s2blood.preview_remote_close(move peer)
+            remote_file_pointer(mut w,mut v,mut s)?
+            let file=remote_file_begin(mut peer,mut s,root,"ui-complete-proof")?
+            if !remote_file_step(mut peer,mut s,file)? || s.image_draft is .Null {return 7}
+            remote_render(mut w,mut v,s,true)
+            remote_click(mut w,mut v,mut s,70,147)
+            remote_event(mut w,mut v,mut s,ui.engine.EV_TEXT,0,65)
+            remote_render(mut w,mut v,s,true)
+            remote_click(mut w,mut v,mut s,475,147)
+            if s.action!="queue" {return 8}
+            remote_apply(mut peer,mut s)?
+            remote_render(mut w,mut v,s,true)
+            remote_click(mut w,mut v,mut s,584,147)
+            if s.action!="start" {return 9}
+            remote_apply(mut peer,mut s)?
+            let verified=false
+            for _ in 0u64..90u64 {
+                remote_update(mut peer,mut s)?
+                if s.phase=="completed" {verified=true;break}
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            if !verified {return 12}
+        } else {
+            remote_file_interrupted(g,mut w,mut v,mut s,root,shot)?
+            // Simulated socket loss is a real close with one acknowledged partial chunk; no retry.
+            s.uploading=false;s.chosen="";s.notice="Interrupted upload was not linked"
+            remote_render(mut w,mut v,s,true)
+            remote_click(mut w,mut v,mut s,90,44)
+            if s.action!="select" {return 6}
+            let resumed=remote_bind(g,mut s)?
+            defer s2blood.preview_remote_close(move resumed)
+            if (try {let _=s2blood.preview_remote_file_status(mut resumed,"ui-discarded-proof")?;true} catch {_=>false}) {return 7}
+            remote_update(mut resumed,mut s)?
+            let .List{items}=ufield(s.data,"attachments") else {return 8}
+            if items.len()!=0 {return 8}
+            s.notice="Interrupted upload discarded; choose again"
+            remote_file_pointer(mut w,mut v,mut s)?
+            let file=remote_file_begin(mut resumed,mut s,root,"ui-complete-proof")?
+            let done=false
+            for _ in 0u64..23u64 {
+                if remote_file_step(mut resumed,mut s,file)? {done=true;break}
+            }
+            if !done {return 9}
+            // Explicit read only. Never send a job or link a second time.
+            let confirmed=s2blood.preview_remote_file_status(mut resumed,"ui-complete-proof")?
+            if ustr(confirmed,"state")!="complete" {return 10}
+            let committed=s2blood.preview_remote_progress(mut resumed,true)? ?? {return 10}
+            if committed.snapshot || committed.sequence!=s.cursor+1 || committed.items!=1 {return 10}
+            s.cursor=committed.sequence
+        }
+        remote_render(mut w,mut v,s,true)
+        if !w.screenshot(shot) {return 11}
+        let o=std.json.object();o.push("data",s.data.clone());o.push("notice",uj(s.notice));o.push("ack",std.json.Value.from_u64(s.cursor))
+        std.sys.Stdio.write_out("${std.json.encode(o.finish())}\n")?
+        0
+    } catch {_=>{std.sys.Stdio.eprintln("Native attachment window refused");2}}
+}

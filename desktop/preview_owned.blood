@@ -1,0 +1,127 @@
+namespace s2blood.desktop;
+
+priv fn current_preview_job(s:PreviewUi)->str {
+    if ufield(s.data,"jobs") is .List{items} {
+        for i in 0..items.len() {
+            let j=items[i]
+            if ustr(j,"id")==s.owned_job && ustr(j,"thread")==s.owned_thread {return ustr(j,"status")}
+        }
+    }
+    ""
+}
+priv fn reload_preview_ui(root:str,owner:str,mut s:PreviewUi)
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    let next:Option<std.json.Value>=try window_snapshot(root,owner)
+    if next is .Some(v) {s.data=move v}
+}
+// An idle window can keep a previous queue indefinitely after a CLI reorder.
+// Refresh on each action. A changed target needs a new choice in the window.
+priv fn preview_target_current(root:str,owner:str,mut s:PreviewUi)->bool
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    let (prior,required)=next_local_job(s)
+    let next:Option<std.json.Value>=try window_snapshot(root,owner)
+    let .Some(data)=move next else {s.notice="Could not verify the next job · reload the queue";return false}
+    s.data=move data
+    let (job,approval)=next_local_job(s)
+    if job!=prior || approval!=required {
+        s.notice=if job=="" {"Queue changed · no held jobs"} else {"Queue changed · next job ${job}"}
+        return false
+    }
+    true
+}
+priv fn preview_launch_ui(root:str,owner:str,mut s:PreviewUi)->std.sys.IoChild
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys}
+    fails {s2blood.ComposerError} {
+    s.action=""
+    if !preview_target_current(root,owner,mut s) {fail .Invalid}
+    let (job,approval)=next_local_job(s)
+    if approval {s.notice="Use the scoped approval preview or cancel this job";fail .Invalid}
+    if job=="" || s.active=="" || s.owned_job!="" {fail .Invalid}
+    try {
+        let command=std.sys.command(std.sys.Process.self_path()?)
+        command.args=["--preview-owned-coordinator",root.clone(),owner.clone(),"--inert"]
+        command.env=.Some([])
+        command.timeout_ns=3800000000u64
+        let child=std.sys.spawn_io(command,std.sys.SpawnOptions{stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        errdefer std.sys.IoChild.abort(move child)
+        s.serial+=1
+        let line="{\"op\":\"start\",\"id\":\"ui-${std.sys.Clock.now()}-${s.serial}\",\"thread\":${std.json.encode(uj(s.active))},\"job\":${std.json.encode(uj(job))}}\n"
+        child.write_all(std.bytes.of_str(line).view_of())?
+        child.close_stdin()
+        s.owned_job=job.clone()
+        s.owned_thread=s.active.clone()
+        s.notice="Waiting for owned worker"
+        move child
+    } catch {_=>fail s2blood.ComposerError.Invalid}
+}
+priv fn preview_child_done(mut child:std.sys.IoChild)->bool needs {std.sys.Process} fails {std.sys.IoError} {
+    // The actual child status, not elapsed time, drives receipt consumption.
+    child.try_wait()? is .Some
+}
+priv fn preview_child_final(root:str,owner:str,mut s:PreviewUi,move child:std.sys.IoChild)->str
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    let bytes=std.bytes.Bytes.new()
+    let got:Option<u64>=try child.read_stdout_within(mut bytes,140000000u64)
+    let extra=std.bytes.Bytes.new()
+    let eof:Option<u64>=try child.read_stdout_within(mut extra,140000000u64)
+    let status:Option<std.sys.Exit>=try std.sys.IoChild.close_exit(move child)
+    let result=try {std.json.decode_value_bytes(bytes.view_of(),8)?} catch {_=>.Null}
+    let phase=ustr(result,"status")
+    for _ in 0u64..8u64 {
+        reload_preview_ui(root,owner,mut s)
+        if current_preview_job(s)==phase {break}
+        std.sys.Clock.sleep(std.time.millis(12))
+    }
+    let ok=got is .Some && eof==.Some(0u64) && status is .Some(.Code{code:0}) &&
+        (phase=="completed" || phase=="stopped") && current_preview_job(s)==phase
+    s.owned_job=""
+    s.owned_thread=""
+    s.notice=if ok {if phase=="stopped" {"Stopped · verified and reaped"} else {"Completed · verified and reaped"}}
+             else {"Worker outcome not verified; no automatic retry"}
+    if ok {phase} else {""}
+}
+priv fn finish_preview_smoke(root:str,owner:str,mut s:PreviewUi,mut w:ui.Window,mut scene:ui.Scene<PreviewMsg>,
+                            move child:std.sys.IoChild,stop:bool,shot:str)->str
+    needs {ui.WindowHost,s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys}
+    fails {s2blood.ComposerError} {
+    let sent=false
+    let end=std.sys.Clock.now()+2300000000u64
+    while std.sys.Clock.now()<end {
+        reload_preview_ui(root,owner,mut s)
+        if stop && !sent && current_preview_job(s)=="running" {
+            preview_render(mut w,mut scene,s,true)
+            if !w.screenshot("${shot}.running.png") {std.sys.IoChild.abort(move child);fail .Invalid}
+            preview_click(mut w,mut scene,mut s,710,421)
+            if s.action!="stop" {std.sys.IoChild.abort(move child);fail .Invalid}
+            apply_preview_ui(root,owner,mut s)
+            if s.notice!="Saved · stop" {std.sys.IoChild.abort(move child);fail .Invalid}
+            sent=true
+        }
+        let done:Option<bool>=try preview_child_done(mut child)
+        if done==.Some(true) {
+            let receipt=preview_child_final(root,owner,mut s,move child)
+            if sent!=stop {fail .Invalid}
+            return receipt
+        }
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+    std.sys.IoChild.abort(move child)
+    fail .Invalid
+}
+priv fn close_preview_ui(root:str,owner:str,mut s:PreviewUi,move child:std.sys.IoChild)
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    let end=std.sys.Clock.now()+1800000000u64
+    let sent=false
+    while std.sys.Clock.now()<end {
+        let d:Option<bool>=try preview_child_done(mut child)
+        if d==.Some(true) {let _=preview_child_final(root,owner,mut s,move child);return}
+        reload_preview_ui(root,owner,mut s)
+        if !sent && current_preview_job(s)=="running" {
+            s.active=s.owned_thread.clone();s.action="stop";apply_preview_ui(root,owner,mut s)
+            sent=s.notice=="Saved · stop"
+        }
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+    // Do not fabricate a stopped receipt if the native coordinator could not prove teardown.
+    std.sys.IoChild.abort(move child)
+}

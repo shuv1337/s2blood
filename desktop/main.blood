@@ -1,0 +1,438 @@
+namespace s2blood.desktop;
+
+@derive(Copy,Eq)
+priv enum Msg { Pick {index:u64}, Step, Play, Reset, Stop }
+priv struct Rail {
+    plan:s2blood.DesktopPlan
+    rows:Vec<s2blood.DesktopRow>
+    index:u64
+    selected:str
+    through:u64
+    synchronized:bool
+    activity:Vec<str>
+    live:bool = false
+    stop_requested:bool = false
+}
+
+priv fn initial(plan:s2blood.DesktopPlan)->Rail {
+    let selection=if plan.initial.len()>0 {plan.initial[0].id.clone()} else {""}
+    let a=Vec<str>.new()
+    a.push(if plan.wire {"Socket snapshot accepted at #${plan.sequence}"} else {"Snapshot loaded at #${plan.sequence}"})
+    Rail{plan:plan.clone(),rows:plan.initial.clone(),index:0,
+        selected:move selection,through:plan.sequence,synchronized:false,activity:move a}
+}
+priv fn row_position(s:Rail,id:str)->Option<u64> {
+    for i in 0..s.rows.len() {if s.rows[i].id==id {return .Some(i)}}
+    .None
+}
+priv fn advance(mut s:Rail)->bool {
+    if s.index>=s.plan.changes.len() {return false}
+    let event=s.plan.changes[s.index].clone()
+    s.index+=1
+    match move event {
+        .Upsert {row,sequence}=>{
+            if sequence<=s.through {return false}
+            s.through=sequence
+            s.activity.push("#${sequence}  Updated ${row.title}")
+            if row_position(s,row.id) is .Some(i) {s.rows[i]=move row}
+            else {s.rows.push(move row)}
+        },
+        .Remove {id,sequence}=>{
+            if sequence<=s.through {return false}
+            s.through=sequence
+            if row_position(s,id) is .Some(i) {
+                s.activity.push("#${sequence}  Removed ${s.rows[i].title}")
+                let keep=Vec<s2blood.DesktopRow>.new()
+                for k in 0..s.rows.len() {if k!=i {keep.push(s.rows[k].clone())}}
+                s.rows=move keep
+            } else {s.activity.push("#${sequence}  Confirmed absent")}
+            if s.selected==id {s.selected=if s.rows.len()>0 {s.rows[0].id.clone()} else {""}}
+        },
+        .Synchronized {through}=>{
+            if through<s.through {return false}
+            s.through=through
+            s.synchronized=true
+            s.activity.push("Caught up through #${through}")
+        },
+    }
+    true
+}
+priv fn on(mut s:Rail,move msg:Msg,move cmds:ui.Cmds<Msg>)->ui.Cmds<Msg> {
+    match move msg {
+        .Pick{index}=>{if index<s.rows.len() {s.selected=s.rows[index].id.clone()}},
+        .Step=>{let _=advance(mut s)},
+        .Play=>{while advance(mut s) {}},
+        .Reset=>{s=initial(s.plan)},
+        .Stop=>{if s.live {s.stop_requested=true}},
+    }
+    move cmds
+}
+priv fn ink(hex:u32)->ui.Color {ui.Color.from_rgb(hex,1.0)}
+priv fn text_style(mut v:ui.View<Msg>,hex:u32,size:f32,weight:u64)->ui.StyleId {
+    if weight==0 {v.style(ui.Style{color:.Some(ink(hex)),font:ui.Font.sized(size,ui.FACE_REGULAR)})}
+    else {v.style(ui.Style{color:.Some(ink(hex)),font:ui.Font.sized(size,ui.FACE_SEMIBOLD)})}
+}
+priv fn control(mut v:ui.View<Msg>,id:str,label:str,msg:Msg,primary:bool,disabled:bool) {
+    ui.kit.button(mut v,id,label,ui.kit.ButtonStyle {
+        kind:if primary {.Primary} else {.Secondary},size:.Md,radius:8.0,disabled:disabled
+    },.Dark,msg)
+}
+priv fn draw(s:Rail,mut v:ui.View<Msg>) {
+    let bg=v.style(ui.Style{bg:.Some(ink(0x11161c))})
+    let left=v.style(ui.Style{bg:.Some(ink(0x182129)),pad:ui.Insets.all(20.0)})
+    let right=v.style(ui.Style{pad:ui.Insets.all(30.0)})
+    let banner=v.style(ui.Style{bg:.Some(ink(0x1a2932)),radius:14.0,pad:ui.Insets.all(16.0)})
+    let log=v.style(ui.Style{bg:.Some(ink(0x182129)),radius:12.0,pad:ui.Insets.all(16.0)})
+    let tag=text_style(mut v,0x95e3c0,12.0,1)
+    let head=text_style(mut v,0xf2f7f7,32.0,1)
+    let med=text_style(mut v,0xf2f7f7,20.0,1)
+    let body=text_style(mut v,0xccdcdf,15.0,0)
+    let passive=text_style(mut v,0x9cb2bb,12.0,0)
+    let rail_header=text_style(mut v,0xccdcdf,12.0,1)
+    let ready= s.synchronized
+    v.row("desktop",ui.Box{w:.Fill,h:.Fill,style:bg}) {mut v=>
+        v.col("rail",ui.Box{w:.Fixed(290.0),h:.Fill,style:left,gap:14.0}) {mut v=>
+            v.text("brand","S2BLOOD",tag)
+            v.text("rail-heading","Sessions",med)
+            v.text("project",s.plan.project,body)
+            v.text("live-label","ACTIVE THREADS  /  ${s.rows.len()}",rail_header)
+            for i in 0..s.rows.len() {
+                let row=s.rows[i]
+                let chos=s.selected==row.id
+                let card=v.style(ui.Style{
+                    bg:.Some(ink(if chos {0x28443e} else {0x1c2930})),
+                    hover_bg:.Some(ink(0x304f47)),radius:9.0,pad:ui.Insets.all(10.0)
+                })
+                v.col("row-${row.id}",ui.Box{w:.Fill,h:.Fixed(60.0),gap:4.0,style:card}) {mut v=>
+                    v.on_click(.Pick{index:i})
+                    v.text("title",row.title,body)
+                    v.text("name",row.id,passive)
+                }
+            }
+            v.space()
+            v.text("scope","READ-ONLY SYNTHETIC WORKSPACE",passive)
+            v.text("platform","Native Blood / macOS",passive)
+        }
+        v.col("detail",ui.Box{w:.Fill,h:.Fill,style:right,gap:18.0}) {mut v=>
+            v.text("eyebrow",if s.plan.wire {"SESSION REVIEW  /  SCOPED LOOPBACK"} else {"SESSION REVIEW  /  DETACHED JOURNAL"},tag)
+            v.row("titlebar",ui.Box{w:.Fill,h:.Fixed(56.0),align:.Center}) {mut v=>
+                let title= if row_position(s,s.selected) is .Some(pos) {s.rows[pos].title.clone()} else {"No session selected"}
+                v.text("name",title,head)
+                v.space()
+                v.text("state",if ready {"SYNCHRONIZED"} else if s.live {"SUBSCRIBED"} else {"REPLAY READY"},tag)
+            }
+            v.col("snapshot",ui.Box{w:.Fill,gap:8.0,style:banner}) {mut v=>
+                v.text("snapshot-title","Shell replay",med)
+                v.text("snapshot-state","Cursor #${s.through} of #${s.plan.high_water}  ·  ${s.index} of ${s.plan.changes.len()} frames",body)
+                v.text("snapshot-meaning",if s.plan.wire {"Verified WebSocket snapshot and replay · no live provider"} else {"Verified SQLite journal · no provider connection or transcript access"},passive)
+            }
+            v.row("controls",ui.Box{w:.Fill,h:.Fixed(40.0),gap:10.0,align:.Center}) {mut v=>
+                if s.live {
+                    control(mut v,"stop","Stop stream",.Stop,false,false)
+                } else {
+                    control(mut v,"next","Step",.Step,false,ready)
+                    control(mut v,"complete","Replay to latest",.Play,true,ready)
+                    control(mut v,"reset","Reset view",.Reset,false,s.index==0)
+                }
+            }
+            v.col("log",ui.Box{w:.Fill,gap:11.0,style:log}) {mut v=>
+                v.text("activity","Session activity",med)
+                for i in 0..s.activity.len() {v.text("event-${i}",s.activity[i],body)}
+            }
+            v.space()
+            v.text("bottom",if s.live {"Scoped fixture stream remains connected while this window is open."} else if s.plan.wire {"Scoped fixture transport is closed. No live session can be started here."} else {"The timeline is a detached replay. No live session can be started here."},passive)
+        }
+    }
+}
+
+priv fn proof_click(mut sh:ui.Window,mut scene:ui.Scene<Msg>,mut state:Rail,x:i32,y:i32)
+    ->bool needs {ui.WindowHost,std.sys.Clock} {
+    let timestamp=std.sys.Clock.now()
+    let draw_kind=scene.step_host_with(state,mut sh,draw)
+    if !(draw_kind is ui.engine.FrameKind.Idle) {let _=sh.present(mut scene,draw_kind,false)}
+    let d=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0u32,a:x*16,b:y*16,t_ns:timestamp}
+    let u=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0u32,a:x*16,b:y*16,t_ns:timestamp+1}
+    let _=sh.route_event_with(d,mut scene,mut state,draw,on)
+    let _=sh.route_event_with(u,mut scene,mut state,draw,on)
+    true
+}
+
+priv fn launch(mut state:Rail,shot:str,hidden:bool)->u8 needs {ui.WindowHost,std.sys.Clock} {
+    let mode:ui.SurfaceMode=if shot!="" {.Headless{scale:.Scale1x}} else {
+        .Standard{start_hidden:hidden,min_w_pt:960.0,min_h_pt:640.0}
+    }
+    let sh=ui.Window.open(1120.0,700.0,"S2Blood",.Dark,mode)
+    if !sh.is_open() {return 2}
+    defer sh.close()
+    let scene=ui.Scene.open<Msg>(256u64,1120.0,700.0)
+    defer scene.close()
+    if shot!="" {
+        scene.prefer(.Instant)
+        let kind=scene.step_host_with(state,mut sh,draw)
+        if !(kind is ui.engine.FrameKind.Idle) {let _=sh.present_offscreen(mut scene,kind,false)}
+        return if sh.screenshot(shot) {0} else {1}
+    }
+    if hidden {
+        if !proof_click(mut sh,mut scene,mut state,120,249) || state.selected!="fixture-archive" {return 11}
+        if !proof_click(mut sh,mut scene,mut state,344,277) || state.through!=3 || state.selected!="fixture-live" {return 12}
+        if !proof_click(mut sh,mut scene,mut state,429,277) || state.through!=7 || !state.synchronized {return 13}
+        if !proof_click(mut sh,mut scene,mut state,549,277) || state.through!=2 || state.synchronized {return 14}
+        if !sh.post_event(ui.engine.EV_QUIT,0u32,0i32,0i32) {return 1}
+    }
+    sh.run_with(mut scene,mut state,16u64,draw,on)
+    if hidden && scene.frames==0 {1} else {0}
+}
+priv fn inspect(state:Rail)->u8 needs {std.sys.Stdio} {
+    let o=std.json.object()
+    let ids=std.buf.new<std.json.Value>()
+    let titles=std.buf.new<std.json.Value>()
+    for i in 0..state.rows.len() {
+        ids.push(.Str{value:state.rows[i].id.clone()})
+        titles.push(.Str{value:state.rows[i].title.clone()})
+    }
+    o.push("ids",.List{items:move ids})
+    o.push("titles",.List{items:move titles})
+    o.push("cursor",std.json.Value.from_u64(state.through))
+    o.push("synced",.Bool{value:state.synchronized})
+    o.push("selected",.Str{value:state.selected.clone()})
+    try {std.sys.Stdio.write_out("${std.json.encode(o.finish())}\n")?;0} catch {_=>2}
+}
+priv struct LiveReceipt { ok:bool, canceled:bool, cursor:u64, frames:u64, idle_ticks:u64 }
+
+priv fn live_paint(mut sh:ui.Window,mut scene:ui.Scene<Msg>,s:Rail,offscreen:bool) -> bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let kind=scene.step_host_with(s,mut sh,draw)
+    if kind is ui.engine.FrameKind.Idle {return false}
+    if offscreen {sh.present_offscreen(mut scene,kind,false)}
+    else {sh.present(mut scene,kind,false)}
+    true
+}
+priv fn live_window(mut peer:s2blood.DesktopLive,mode:str,shot:str) -> LiveReceipt
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} {
+    let state=initial(s2blood.desktop_live_initial(peer))
+    state.live=true
+    let off=shot!=""
+    let hidden=mode!="window"
+    let surface:ui.SurfaceMode=if off {.Headless{scale:.Scale1x}} else {
+        .Standard{start_hidden:hidden,min_w_pt:960.0,min_h_pt:640.0}
+    }
+    let sh=ui.Window.open(1120.0,700.0,"S2Blood · Scoped stream",.Dark,surface)
+    if !sh.is_open() {return LiveReceipt{ok:false,canceled:true,cursor:0,frames:0,idle_ticks:0}}
+    defer sh.close()
+    let scene=ui.Scene.open<Msg>(256u64,1120.0,700.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let events=std.buf.filled<ui.engine.HostEvent>(24u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+    let frames=0u64
+    let idle_ticks=0u64
+    let acked=live_paint(mut sh,mut scene,state,off)
+    if !acked || !(try s2blood.desktop_live_ack(mut peer)).is_ok() {
+        return LiveReceipt{ok:false,canceled:true,cursor:state.through,frames:frames,idle_ticks:idle_ticks}
+    }
+    frames+=1
+    let stop_at=std.sys.Clock.now()+4500000000u64
+    while std.sys.Clock.now()<stop_at {
+        // Native input is consumed before attempting a nonblocking socket poll.
+        // An accepted Stop leaves this loop without accepting another delta.
+        let pending=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,24u64)
+        let more=sh.poll_inputs_with(16u64,mut pending,mut scene,mut state,ui.OutlineText{},draw,on)
+        if !more || state.stop_requested {
+            return LiveReceipt{ok:true,canceled:!state.synchronized,cursor:state.through,frames:frames,idle_ticks:idle_ticks}
+        }
+        let change=try {s2blood.desktop_live_poll(mut peer)?}
+            catch {_=>return LiveReceipt{ok:false,canceled:true,cursor:state.through,frames:frames,idle_ticks:idle_ticks}}
+        if change is .Some(entry) {
+            state.plan.changes.push(move entry)
+            if !advance(mut state) || !live_paint(mut sh,mut scene,state,off) ||
+               !(try s2blood.desktop_live_ack(mut peer)).is_ok() {
+                return LiveReceipt{ok:false,canceled:true,cursor:state.through,frames:frames,idle_ticks:idle_ticks}
+            }
+            frames+=1
+            if mode=="cancel" && state.through==3 {
+                // Inject the test pointer through the real, hidden native window;
+                // use the very same Stop control as interactive mode.
+                let clicked=proof_click(mut sh,mut scene,mut state,359,277)
+                if !clicked || !state.stop_requested {return LiveReceipt{ok:false,canceled:true,cursor:state.through,frames:frames,idle_ticks:idle_ticks}}
+                return LiveReceipt{ok:true,canceled:true,cursor:state.through,frames:frames,idle_ticks:idle_ticks}
+            }
+            if hidden && state.synchronized {
+                let ok=shot=="" || sh.screenshot(shot)
+                return LiveReceipt{ok:ok,canceled:false,cursor:state.through,frames:frames,idle_ticks:idle_ticks}
+            }
+        } else {
+            idle_ticks+=1
+            if off {std.sys.Clock.sleep(std.time.millis(5))}
+        }
+    }
+    LiveReceipt{ok:state.synchronized,canceled:!state.synchronized,cursor:state.through,frames:frames,idle_ticks:idle_ticks}
+}
+
+priv fn run_live(mode:str,shot:str)->u8
+    needs {std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,ui.WindowHost} {
+    let peer=try {s2blood.desktop_live_open()?}
+        catch {_=>{std.sys.Stdio.eprintln("S2Blood desktop: timed fixture rejected");return 2}}
+    let result=live_window(mut peer,mode,shot)
+    let clean=s2blood.desktop_live_shutdown(move peer,result.canceled)
+    try {
+        let o=std.json.object()
+        o.push("fixture",.Bool{value:true})
+        o.push("cursor",std.json.Value.from_u64(result.cursor))
+        o.push("presented",std.json.Value.from_u64(result.frames))
+        o.push("idleTicks",std.json.Value.from_u64(result.idle_ticks))
+        o.push("canceled",.Bool{value:result.canceled})
+        o.push("closed",.Bool{value:clean})
+        std.sys.Stdio.write_out("${std.json.encode(o.finish())}\n")?
+        if result.ok && clean {0} else {1}
+    } catch {_=>2}
+}
+
+pub fn main()->u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Process} {
+    let args=std.os.args()
+    // Isolated research build only. Explicit mode; failures never fall through to plain WS.
+    if args.len()>=1 && args[0]=="--preview-wss" {
+        if args.len()==2 {return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {s2blood_wss_desk.launch(args[1],"","","")}}
+        if args.len()==4 && args[2]=="--renew" {return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {s2blood_wss_desk.launch(args[1],args[3],"","")}}
+        if args.len()==4 && args[2]=="--grant-file" {return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {s2blood_wss_desk.launch(args[1],"","",args[3])}}
+        if args.len()==6 && args[2]=="--grant-file" && args[4]=="--renew" {return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {s2blood_wss_desk.launch(args[1],args[5],"",args[3])}}
+        return 2
+    }
+    if args.len()>=1 && args[0]=="--preview-wss-smoke" {
+        if args.len()==4 {return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {s2blood_wss_desk.launch(args[1],args[2],args[3],"")}}
+        if args.len()==5 {return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {s2blood_wss_desk.launch(args[1],args[2],args[3],args[4])}}
+        return 2
+    }
+    if args.len()==5 && args[0]=="--preview-launcher" && args[4]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {preview_launcher(args[1],args[2],args[3],"","")}
+    }
+    if args.len()==7 && args[0]=="--preview-launcher-smoke" && args[6]=="--inert" &&
+       (args[4]=="history" || args[4]=="workspace") && args[5]!="" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {preview_launcher(args[1],args[2],args[3],args[4],args[5])}
+    }
+    if args.len()==3 && args[0]=="--synthetic-history" && args[2]=="--synthetic-only" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {history_window(args[1],"")}
+    }
+    if args.len()==4 && args[0]=="--synthetic-history-smoke" && args[3]=="--synthetic-only" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {history_window(args[1],args[2])}
+    }
+    if args.len()==2 && args[0]=="--preview-loopback" && args[1]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window("","")}
+    }
+    if args.len()==3 && args[0]=="--preview-loopback-recover" && args[2]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window("","",args[1])}
+    }
+    if args.len()==4 && args[0]=="--preview-loopback-ui-smoke" && args[3]=="--inert" && (args[2]=="stop" || args[2]=="complete" || args[2]=="cancel-held" || args[2]=="archive-reopen" || args[2]=="reorder-held") {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window(args[1],args[2])}
+    }
+    if args.len()==5 && args[0]=="--preview-loopback-recover-smoke" && args[4]=="--inert" &&
+       (args[2]=="recover-fence" || args[2]=="recover-sibling") {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window(args[1],args[2],args[3])}
+    }
+    if args.len()==5 && args[0]=="--preview-loopback-files" && args[4]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window("","","",args[1],args[2],args[3])}
+    }
+    if args.len()==6 && args[0]=="--preview-loopback-files-smoke" && args[5]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window(args[1],"attach","",args[2],args[3],args[4])}
+    }
+    if args.len()==3 && args[0]=="--preview-loopback-files-observer" && args[2]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window(args[1],"observe","")}
+    }
+    if args.len()==4 && args[0]=="--preview-loopback-approval-smoke" && args[3]=="--inert" && (args[2]=="accept" || args[2]=="decline") {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {remote_window(args[1],args[2],"")}
+    }
+    if args.len()==1 && args[0]=="opencode-preview-fixture-peer" {return s2blood.preview_opencode_peer()}
+    if args.len()==2 && args[0]=="provider-fixture-peer" && (args[1]=="workspace-queued-configured" || args[1]=="preview-active-configured" || args[1]=="preview-gated-configured") {return s2blood.provider_peer(args[1])}
+    if args.len()==2 && args[0]=="acp-fixture-peer" && (args[1]=="queued-configured" || args[1]=="preview-active-configured" || args[1]=="preview-gated-configured") {return s2blood.acp_inert_peer(args[1])}
+    if args.len()==4 && args[0]=="--preview-owned-coordinator" && args[3]=="--inert" {
+        return provide {std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {s2blood.preview_core(args[1],args[2],false)}
+    }
+    if args.len()==4 && args[0]=="--preview-inspect" && args[3]=="--inert" {
+        return provide {std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {preview_inspect(args[1],args[2])}
+    }
+    if args.len()==4 && args[0]=="--preview" && args[3]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {preview_window(args[1],args[2],"",0)}
+    }
+    if args.len()==5 && (args[0]=="--preview-shot" || args[0]=="--preview-ui-smoke" || args[0]=="--preview-ui-active-smoke" || args[0]=="--preview-ui-opencode-smoke" || args[0]=="--preview-ui-opencode-complete-smoke") && args[4]=="--inert" {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys,s2blood.Sqlite} {preview_window(args[1],args[2],args[3],if args[0]=="--preview-ui-opencode-complete-smoke" {4} else if args[0]=="--preview-ui-opencode-smoke" {3} else if args[0]=="--preview-ui-active-smoke" {2} else if args[0]=="--preview-ui-smoke" {1} else {0})}
+    }
+    if args.len()==3 && args[0]=="--integrated-workspace-provider-shot" && (args[1]=="codex" || args[1]=="acp") {
+        return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {workspace_native_fixture(args[2],true,false,if args[1]=="codex" {1} else {2})}
+    }
+    if args.len()==2 && (args[0]=="--integrated-workspace-shot" || args[0]=="--integrated-workspace-queue-shot" || args[0]=="--integrated-workspace-attachment-shot") && !args[1].is_empty() {return provide {ui.WindowHost,std.os.Libc,std.sys.FsSys} {workspace_native_fixture(args[1],args[0]=="--integrated-workspace-queue-shot",args[0]=="--integrated-workspace-attachment-shot",0)}}
+
+    if args.len()==2 && args[0]=="--lifecycle-fixture-shot" && !args[1].is_empty() {return provide {ui.WindowHost} {life_native_fixture(args[1])}}
+
+    if args.len()==1 && args[0]=="--approval-fixture" {
+        return provide {ui.WindowHost} {run_approval_desktop("")}
+    }
+    if args.len()==2 && args[0]=="--approval-fixture-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {run_approval_desktop(args[1])}
+    }
+    if args.len()==1 && args[0]=="--stock-thread-harness" {
+        return provide {ui.WindowHost} {stock_transcript_native("")}
+    }
+    if args.len()==2 && args[0]=="--stock-thread-harness-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {stock_transcript_native(args[1])}
+    }
+    if args.len()==3 && args[0]=="--gated-composer-shot" && !args[2].is_empty() &&
+       (args[1]=="approve" || args[1]=="deny") {
+        return provide {ui.WindowHost} {run_scoped_desktop(true,args[2],true,true,if args[1]=="approve" {1u8} else {2u8})}
+    }
+    if args.len()==1 && args[0]=="--persistent-composer-smoke" {
+        return provide {ui.WindowHost} {run_scoped_desktop(true,"",true,true,0)}
+    }
+    if args.len()==2 && args[0]=="--persistent-composer-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {run_scoped_desktop(true,args[1],true,true,0)}
+    }
+    if args.len()==1 && (args[0]=="--shared-composer" || args[0]=="--shared-composer-smoke") {
+        return provide {ui.WindowHost} {run_scoped_desktop(args[0]=="--shared-composer-smoke","",true,false,0)}
+    }
+    if args.len()==2 && args[0]=="--shared-composer-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {run_scoped_desktop(true,args[1],true,false,0)}
+    }
+    if args.len()==1 && (args[0]=="--scoped-composer" || args[0]=="--scoped-composer-smoke") {
+        return provide {ui.WindowHost} {run_scoped_desktop(args[0]=="--scoped-composer-smoke","",false,false,0)}
+    }
+    if args.len()==2 && args[0]=="--scoped-composer-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {run_scoped_desktop(true,args[1],false,false,0)}
+    }
+    if args.len()==1 && args[0]=="--active-composer" {return provide {ui.WindowHost} {run_composer("active-window","")}}
+    if args.len()==1 && args[0]=="--active-composer-smoke" {return provide {ui.WindowHost} {run_composer("active-stop","")}}
+    if args.len()==2 && args[0]=="--active-composer-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {run_composer("active-stop",args[1])}
+    }
+    if args.len()==1 && args[0]=="--composer" {return provide {ui.WindowHost} {run_composer("window","")}}
+    if args.len()==2 && args[0]=="--composer-smoke" && (args[1]=="complete" || args[1]=="stop") {
+        return provide {ui.WindowHost} {run_composer(args[1],"")}
+    }
+    if args.len()==2 && args[0]=="--composer-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {run_composer("complete",args[1])}
+    }
+    if args.len()==1 && args[0]=="--wire-live" {return provide {ui.WindowHost} {run_live("window","")}}
+    if args.len()==2 && args[0]=="--wire-live-smoke" && (args[1]=="complete" || args[1]=="cancel") {
+        return provide {ui.WindowHost} {run_live(args[1],"")}
+    }
+    if args.len()==2 && args[0]=="--wire-live-shot" && !args[1].is_empty() {
+        return provide {ui.WindowHost} {run_live("complete",args[1])}
+    }
+    let output=""
+    let final=false
+    let hidden=false
+    let info=false
+    let wire=false
+    if args.len()==0 {} else if args.len()==1 && args[0]=="--wire" {wire=true}
+    else if args.len()==1 && args[0]=="--wire-inspect" {wire=true;info=true;final=true}
+    else if args.len()==1 && args[0]=="--wire-native-smoke" {wire=true;hidden=true}
+    else if args.len()==2 && args[0]=="--wire-screenshot" && !args[1].is_empty() {wire=true;final=true;output=args[1].clone()}
+    else if args.len()==1 && args[0]=="--native-smoke" {hidden=true}
+    else if args.len()==2 && args[0]=="--inspect" && (args[1]=="cold" || args[1]=="latest") {
+        info=true;final=args[1]=="latest"
+    } else if args.len()==3 && args[0]=="--screenshot" && (args[1]=="cold" || args[1]=="latest") && !args[2].is_empty() {
+        final=args[1]=="latest";output=args[2].clone()
+    } else {return 2}
+    let plan=if wire {s2blood.desktop_wire_plan()} else {provide {s2blood.Sqlite,std.os.Libc,std.sys.FsSys} {s2blood.desktop_plan()}}
+    let .Some(value)=move plan else {std.sys.Stdio.eprintln(if wire {"S2Blood desktop: invalid or incomplete loopback fixture"} else {"S2Blood desktop needs a private synthetic shell journal. For an initialized workspace use --preview ROOT OWNER --inert."});return 2}
+    let state=initial(value)
+    if final {while advance(mut state) {}}
+    if info {return inspect(state)}
+    provide {ui.WindowHost} {launch(mut state,output,hidden)}
+}

@@ -1,0 +1,59 @@
+namespace s2blood.desktop;
+
+priv fn remote_wait_approval(mut c:s2blood.PreviewRemote,mut s:RemoteUi)
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    for _ in 0u64..60u64 {
+        remote_update(mut c,mut s)?
+        if s.approval_id!="" {return}
+        std.sys.Clock.sleep(std.time.millis(12))
+    }
+    fail .Invalid
+}
+priv fn remote_approval_pending(g:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,
+                               shot:str,decision:str)->str
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process} fails {s2blood.ComposerError} {
+    let first=remote_exercise_start(g,mut w,mut v,mut s,shot,decision)?
+    defer s2blood.preview_remote_close(move first)
+    remote_wait_approval(mut first,mut s)?
+    if remote_approval_allowed(s) {fail .Invalid}
+    remote_render(mut w,mut v,s,true)
+    if !w.screenshot("${shot}.pending.png") {fail .Invalid}
+    let req=s.approval_id.clone()
+    remote_click(mut w,mut v,mut s,90,44)
+    if s.action!="select" {fail .Invalid}
+    req
+}
+priv fn remote_approval_exercise(g:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut v:ui.Scene<RemoteMsg>,mut s:RemoteUi,
+                                shot:str,decision:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let stage="start and pending"
+    try {
+        let req=remote_approval_pending(g,mut w,mut v,mut s,shot,decision)?
+        stage="reconnect and event"
+        let c=remote_bind(g,mut s)?
+        defer s2blood.preview_remote_close(move c)
+        if s.reconnect_base!=1 || s.reconnect_items!=4 || s.reconnect_snapshot || s.approval_id!=req ||
+           s.observed_approval!=req || !remote_approval_allowed(s) {return 5}
+        remote_render(mut w,mut v,s,true)
+        if !w.screenshot("${shot}.ready.png") {return 6}
+        stage="native decision and terminal"
+        remote_click(mut w,mut v,mut s,if decision=="accept" {85} else {226},200)
+        if s.action!=decision {return 7}
+        remote_apply(mut c,mut s)?
+        remote_wait(mut c,mut s,if decision=="accept" {"completed"} else {"stopped"})?
+        if s.approval_id!="" || remote_approval_allowed(s) {return 8}
+        stage="single decision proof"
+        let same=s2blood.preview_remote_decide(mut c,s.responded_key,req,decision)?
+        if same!=s.responded_sequence {return 9}
+        let misplaced:Option<u64>=try s2blood.preview_remote_decide(mut c,"stale-reply-probe",req,decision)
+        if misplaced is .Some {return 10}
+        let changed:Option<u64>=try s2blood.preview_remote_decide(mut c,s.responded_key,req,if decision=="accept" {"decline"} else {"accept"})
+        if changed is .Some {return 11}
+        remote_render(mut w,mut v,s,true)
+        if !w.screenshot(shot) {return 12}
+        let report=std.json.object();report.push("data",s.data.clone());report.push("request",uj(req))
+        report.push("decision",uj(decision));report.push("ack",std.json.Value.from_u64(s.cursor))
+        std.sys.Stdio.write_out("${std.json.encode(report.finish())}\n")?
+        0
+    } catch {_=>{std.sys.Stdio.eprintln("Native approval fixture failed: ${stage}");2}}
+}
