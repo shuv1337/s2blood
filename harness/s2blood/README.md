@@ -81,6 +81,13 @@ and pass both integrity and foreign key checks. A permitted upgrade must retain
 the seeded message and match the stock schema and migration ledgers. Omitting
 both candidate arguments tests only the pristine upstream executable.
 
+Run the first command again with `--stock-readback` to take SQLite backups
+after project creation, rename and removal. The pinned S2Code persistence layer
+opens each backup. Its project store and event store must decode the sidebar
+state and all project events in order. These checks also verify that event
+and project identifiers survive each step. The stock migrations run only on
+the disposable backups.
+
 Some histories before migration 188 need the stock Markdown reindexer. The
 native server refuses to modify affected databases. Use stock on a separate
 copy first. Never point these commands at live user data.

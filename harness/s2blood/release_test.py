@@ -117,7 +117,7 @@ def compare_history(database, run, state, expected, case):
                       "before": [len(v) for v in before[0][1]], "after": [len(v) for v in after[0][1]]}))
 
 
-def exercise(root, fixture, upstream, candidate, initial, stock, expected, *, history=None):
+def exercise(root, fixture, upstream, candidate, initial, stock, expected, *, history=None, readback=None):
     for folder in ("fixture", "client"):
         (root / folder).mkdir(mode=0o700)
     for filename in demo.FIXTURE:
@@ -154,6 +154,11 @@ def exercise(root, fixture, upstream, candidate, initial, stock, expected, *, hi
     def project(action, *args):
         run("project", action, "--base-dir", state, work, *args)
         inspect(database)
+        if readback:
+            # Stock can migrate these snapshots. The native test continues on the original.
+            with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as src, \
+                    contextlib.closing(sqlite3.connect(root / ("readback-" + action + ".sqlite"))) as dest:
+                src.backup(dest)
 
     def permissions(kind, action, key, private, timestamp):
         def active():
@@ -222,6 +227,12 @@ def exercise(root, fixture, upstream, candidate, initial, stock, expected, *, hi
     check(reopen()[:2] == fresh[:2], "Schema drift after project mutations")
     if candidate:
         demo.settings_ok(root)
+    if readback:
+        result = subprocess.run([readback, Path(__file__).with_name("project-readback.mjs"), root],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=40, check=True)
+        receipt = json.loads(result.stdout)
+        check(receipt["stockReadback"] and len(receipt["observations"]) == 3, "Missing stock observations")
+        print(json.dumps({"initial": initial, **receipt}))
     print(json.dumps({"passed": True, "initial": initial, "objects": len(fresh[0]),
                       "migrations": [len(v) for v in fresh[1]], "offlinePairingRefused": True,
                       "pairingAndSession": {"scopes": demo.SCOPES, "ttl": 300,
@@ -237,7 +248,11 @@ def main():
     parser.add_argument("--candidate", help="019-<commit> or 025-<commit>")
     parser.add_argument("--candidate-sha256")
     parser.add_argument("--history", action="store_true", help="Run migration refusal and message preservation checks")
+    parser.add_argument("--stock-readback", action="store_true",
+                        help="Open disposable snapshots with stock's project and event stores")
     args = parser.parse_args()
+    if args.history and args.stock_readback:
+        parser.error("Run --history separately from --stock-readback")
     sprint = args.sprint.resolve(strict=True)
     artifacts = sprint / "astra/run"
     stock = sprint / "bench/sol-stock-schema/generated/statev2.sqlite"
@@ -257,7 +272,8 @@ def main():
     for case in cases:
         with tempfile.TemporaryDirectory(prefix="release-test-", dir=sprint / "astra") as name:
             exercise(Path(name), sprint / "bench-src/harness/s2code", upstream, candidate, case[0], stock,
-                     expected, history=case if args.history else None)
+                     expected, history=case if args.history else None,
+                     readback=sprint / "astra/bin/stock-node" if args.stock_readback else None)
 
 
 if __name__ == "__main__":
