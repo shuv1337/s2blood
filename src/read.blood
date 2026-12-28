@@ -1,9 +1,56 @@
 /// Reads that must agree with each other: one transaction on a connection of its own.
 namespace t3.read
 
-pub fn view<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, E } {
+/// Keep one compiled query on its own connection. The statement owns no results
+/// or bound values between calls, and closes before the connection.
+pub linear struct Reader {
+    pub db: t3.sqlite.Db,
+    priv sql: str,
+    priv plans: Vec<t3.sqlite.Stmt>,
+}
+
+pub fn Reader.own(db: t3.sqlite.Db) -> Reader {
+    Reader { db, sql: "", plans: Vec.new_linear<t3.sqlite.Stmt>() }
+}
+
+pub fn Reader.close(move reader: Reader) needs { t3.sqlite.Lib } {
+    let Reader { db, sql: _, plans } = move reader
+    std.Vec.drain_with(move plans) { move st => st.finish() }
+    db.close()
+}
+
+pub fn Reader.query<R>(mut r: Reader, sql: str, args: [t3.sqlite.Val], f: (t3.sqlite.Stmt) -> R from { f } fails E) -> R needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError, E } {
+    if r.sql != sql || r.plans.len_linear() == 0 {
+        if (try r.plans.swap_remove(0)) is .Ok(st) { st.finish() }
+        r.plans.push_linear(r.db.prepare(sql)?)
+        r.sql = sql.clone()
+    }
+    let st = r.plans.view_linear()
+    errdefer { let _ = try st[0].clear() }
+    st[0].bind_all(args)?
+    let result = f(st[0])?
+    st[0].clear()?
+    result
+}
+
+priv fn acquire() -> Reader needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError } {
+    if t3.store.Store.take_view() is .Some(reader) { return move reader }
     let db = t3.sqlite.Db.open("${t3.core.Cfg.get().state}/statev2.sqlite", true)?
-    defer db.close()
-    db.script("PRAGMA temp_store = MEMORY; BEGIN")?
-    f(db)?
+    errdefer db.close()
+    db.script("PRAGMA temp_store = MEMORY")?
+    Reader.own(db)
+}
+
+pub fn view<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, E } {
+    snapshot { mut reader => f(reader.db)? }?
+}
+
+pub fn snapshot<R>(f: (mut Reader) -> R from { f } fails E) -> R needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, E } {
+    let reader = acquire()?
+    errdefer reader.close()
+    reader.db.script("BEGIN")?
+    let result = f(mut reader)?
+    reader.db.script("ROLLBACK")?
+    t3.store.Store.release_view(move reader)
+    result
 }

@@ -43,6 +43,10 @@ pub fn table(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val], columns: i32) ->
     let st = db.prepare(sql)?
     defer st.finish()
     st.bind_all(args)?
+    collect(st, columns)?
+}
+
+priv fn collect(st: t3.sqlite.Stmt, columns: i32) -> Vec<Vec<str>> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let out: Vec<Vec<str>> = []
     while st.step()? {
         let r: Vec<str> = []
@@ -65,6 +69,16 @@ pub fn list_of(ids: Vec<str>) -> str {
 /// The rows of `t` that match `where`, which starts with ` AND`.
 pub fn read(db: t3.sqlite.Db, where: str, args: [t3.sqlite.Val]) -> Vec<Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let rows = table(db, "${t3.shell_sql.ROWS}$where$OLDEST_CHANGE_FIRST", args, 37)?
+    assemble(db, rows)?
+}
+
+/// Reuse the shell's large compiled selector on this snapshot reader.
+pub fn select(mut reader: t3.read.Reader, where: str, args: [t3.sqlite.Val]) -> Vec<Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let rows = reader.query("${t3.shell_sql.ROWS}$where$OLDEST_CHANGE_FIRST", args) { st => collect(st, 37)? }?
+    assemble(reader.db, rows)?
+}
+
+priv fn assemble(db: t3.sqlite.Db, rows: Vec<Vec<str>>) -> Vec<Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let out: Vec<Row> = []
     if rows.len() == 0 { return out }
     let ids: Vec<str> = []

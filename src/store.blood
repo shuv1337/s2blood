@@ -8,6 +8,9 @@ pub shareable service Store {
     /// The writer. Outside `tx`, use it only for a single statement.
     fn writer() -> t3.sqlite.Db;
     fn reader() -> t3.sqlite.Db;
+    /// These read connections belong to one multi-statement snapshot at a time.
+    fn take_view() -> Option<t3.read.Reader>;
+    fn release_view(move r: t3.read.Reader);
     fn lock();
     fn unlock();
 }
@@ -40,6 +43,9 @@ pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib } {
     // Holds one token while nobody writes.
     let gate: std.sync.Channel<u8> = new_gate()
     defer drop_gate(move gate)
+    // Start empty. Only views that completed and ended their transaction are kept.
+    let views: Mutex<Vec<t3.read.Reader>> = Mutex.new(Vec.new_linear<t3.read.Reader>())
+    defer drop_views(move views)
 
     fn writer() -> t3.sqlite.Db { c.writer }
     // A connection somebody is reading from shows what was true when they began, so an idle one is
@@ -52,9 +58,25 @@ pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib } {
     }
     fn lock() { let _ = try gate.recv() }
     fn unlock() { let _ = gate.send(1) }
+    fn take_view() -> Option<t3.read.Reader> {
+        views.with { mut v =>
+            let n = v.len_linear()
+            if n == 0 { return .None }
+            try v.swap_remove(n - 1)
+        }
+    }
+    fn release_view(move r: t3.read.Reader) {
+        views.with { mut v =>
+            if v.len_linear() >= READERS { r.close() } else { v.push_linear(move r) }
+        }
+    }
 }
 
 priv fn drop_gate(move c: std.sync.Channel<u8>) { std.sync.Channel.release(move c) }
+
+priv fn drop_views(move views: Mutex<Vec<t3.read.Reader>>) needs { t3.sqlite.Lib } {
+    std.Vec.drain_with(move (Mutex.into_inner(move views))) { move r => r.close() }
+}
 
 priv fn new_gate() -> std.sync.Channel<u8> {
     let c = std.sync.Channel.unbounded<u8>()
