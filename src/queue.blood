@@ -317,7 +317,11 @@ priv fn edit(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3
     if r.has("outputSchema") { t3.send.askable(p, new, r.get("outputSchema"))? }
     let parked = r.has("steerWhenReadyRunId") && (p.limited() || t3.send.slash(new))
     if c.has("modelSelection") || parked {
-        if c.has("modelSelection") { r.set("modelSelection", c.get("modelSelection")); r.set("providerInstanceId", c.get("modelSelection.instanceId")) }
+        if c.has("modelSelection") {
+            if r.has("modelRouting") && !t3.send.same_model(r.get("modelSelection"), c.get("modelSelection")) { r.setn("modelRouting") }
+            r.set("modelSelection", c.get("modelSelection"))
+            r.set("providerInstanceId", c.get("modelSelection.instanceId"))
+        }
         if parked { r.del("steerWhenReadyRunId") }
         p.run_event("run.updated", r, r, r.str("rootNodeId"))
     }
@@ -479,6 +483,7 @@ priv fn next(mut p: t3.orch.Plan, ended: str, only: str, asked: bool) -> str nee
     let less = t3.reviews_wake.current(t, m)?
     if !less.is_null() { m = less; m.sets("updatedAt", p.now); p.run_event("message.updated", m, r, r.str("rootNodeId")) }
     let model = if t3.send.follows(m) { t.get("modelSelection") } else { r.get("modelSelection") }
+    if t3.provider_route.recheck(t, mut r, mut model, t3.cards.secret_wake(m)) is .Some(_) { hold_all(mut p, runs); return "" }
     let inst = model.str("instanceId")
     if setup_pending(t, runs) { if ended.len > 0 { hold_all(mut p, runs) }; return "" }
     if !t.has("worktreePath") && t3.projects.root(t.str("projectId"))?.len == 0 { return "" }
@@ -489,6 +494,7 @@ priv fn next(mut p: t3.orch.Plan, ended: str, only: str, asked: bool) -> str nee
 
     let u = t3.send.turn(t, m, model, runs)
     u.c.set("messageId", m.get("id"))
+    if r.has("movedOffSpentInstanceId") { u.c.set("movedOffSpentInstanceId", r.get("movedOffSpentInstanceId")) }
     if r.bool("freshContext") { u.c.setb("freshContext", true) }
     u.run = r.str("id")
     u.attempt = r.str("activeAttemptId")
@@ -501,7 +507,9 @@ priv fn next(mut p: t3.orch.Plan, ended: str, only: str, asked: bool) -> str nee
     let since = if fresh { u.ordinal } else { t3.send.boundary(runs)? }
     let active = t3.send.conversation(t, runs, homes, m, fresh)?
     if !fresh && !active.is_null() && since > 0 && active.int("firstRunOrdinal") < since { active = t3.js_null() }
-    if !t3.send.same_model(t.get("modelSelection"), model) || t.str("providerInstanceId") != inst {
+    let routing = !t.get("modelRouting").same(r.get("modelRouting"))
+    if !t3.send.same_model(t.get("modelSelection"), model) || t.str("providerInstanceId") != inst || routing {
+        if routing { t.set("modelRouting", r.get("modelRouting")) }
         let same = t.str("providerInstanceId") == inst
         t.sets("providerInstanceId", inst)
         t.set("modelSelection", model)

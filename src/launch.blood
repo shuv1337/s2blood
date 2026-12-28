@@ -156,7 +156,15 @@ pub fn launch(v0: t3.V, check: bool = true) -> t3.V needs { t3.World } fails { F
     if root.len == 0 { fail failed(command, "resolve-project", "Project not found.") }
     if reuse && !v.has("threadId") { fail failed(command, "update-thread", "Reusing an existing thread requires a thread id.") }
     let was = t3.orch.row("select json_object('thread', aggregate_id, 'type', command_type, 'status', status) from orchestration_command_receipts where command_id = ?", [.Text(command.clone())])?
-    if was.is_null() && t3.commands.disabled(project, v.str("modelSelection.instanceId")) is .Some(e) { fail Failed { name: e.name.clone(), message: e.message.clone() } }
+    if was.is_null() {
+        if t3.provider_route.prepare(mut v, t3.js_null(), true)? is .Some(e) { fail Failed { name: e.name.clone(), message: e.message.clone() } }
+        if t3.commands.disabled(project, v.str("modelSelection.instanceId")) is .Some(e) { fail Failed { name: e.name.clone(), message: e.message.clone() } }
+    } else if was.str("status") == "accepted" && was.str("type") == "thread.create" {
+        // A prior attempt committed the seat. Finishing its message cannot rotate the pool again.
+        let prior = t3.orch.thread(was.str("thread"))?
+        if prior.has("modelSelection") { v.set("modelSelection", prior.get("modelSelection")) }
+        if prior.has("modelRouting") { v.set("modelRouting", prior.get("modelRouting")) }
+    }
     let thread = if v.has("threadId") { v.str("threadId") } else if was.str("status") == "accepted" && was.str("type") == "thread.create" { was.str("thread") } else { "thread:project:${t3.ids.enc(project)}:${t3.core.uuid()}" }
     if reuse && was.is_null() {
         let t = t3.orch.thread(thread)?
@@ -173,6 +181,8 @@ pub fn launch(v0: t3.V, check: bool = true) -> t3.V needs { t3.World } fails { F
     let say = t3.js_null()
     if v.has("initialMessage") {
         say = t3.js("{}")
+        say.setb("launchResolved", true)
+        for k in ["modelRouting", "movedOffSpentInstanceId", "namedInstance"] { if v.has(k) { say.set(k, v.get(k)) } }
         say.sets("messageId", if msg.has("messageId") { msg.str("messageId") } else { "message:thread:$thread:ordinal:1:${t3.core.uuid()}" })
         for k in ["text", "attachments"] { say.set(k, msg.get(k)) }
         for k in ["context", "scheduledTaskId", "senderThreadId", "linkedSender", "outputSchema"] { if msg.has(k) { say.set(k, msg.get(k)) } }
@@ -186,7 +196,7 @@ pub fn launch(v0: t3.V, check: bool = true) -> t3.V needs { t3.World } fails { F
         for k in ["projectId", "title", "modelSelection", "runtimeMode", "interactionMode"] { c.set(k, v.get(k)) }
         c.setq("branch", branch)
         c.setq("worktreePath", s.str("worktreePath"))
-        for k in ["group", "linkOrigin", "delegatedFrom", "toolOverrides", "reviewPullRequest", "importedNativeThread", "workflowRun", "titleRenamed", "createdBy", "creationSource"] { if v.has(k) { c.set(k, v.get(k)) } }
+        for k in ["modelRouting", "group", "linkOrigin", "delegatedFrom", "toolOverrides", "reviewPullRequest", "importedNativeThread", "workflowRun", "titleRenamed", "createdBy", "creationSource"] { if v.has(k) { c.set(k, v.get(k)) } }
         if !say.is_null() { let m = say.clone(); m.set("workspaceStrategy", s); c.set("initialMessage", m) }
     }
     let done = take(command, if reuse { "update-thread" } else { "create-thread" }, t3.commands.dispatch(c)?)?

@@ -1,0 +1,289 @@
+/// Local S2Code model aliases and quota pools. Only published provider snapshots participate.
+/// A project override cannot bring a quota-disabled account back into use.
+namespace t3.provider_route
+
+struct Inputs {
+    settings: t3.V,
+    providers: Vec<t3.V>,
+    project: str,
+    mode: str,
+    now: i64,
+}
+
+priv fn inputs(s: t3.V, project: str, mode: str) -> Inputs needs { t3.World } {
+    let providers: Vec<t3.V> = []
+    for x in move t3.provider_store.all() { providers.push(t3.V { raw: x }) }
+    Inputs { settings: s.clone(), project: project.clone(), mode: mode.clone(), providers, now: t3.core.now_ms() }
+}
+
+priv fn instance(s: t3.V, id: str) -> t3.V { s.get("providerInstances").get_key(id) }
+priv fn spent(s: t3.V, id: str) -> bool { instance(s, id).has("usageLimitDisabled") }
+priv fn pool(s: t3.V, id: str) -> str {
+    let own = instance(s, id)
+    if own.bool("disableOnUsageLimit") { own.str("driver") } else { "" }
+}
+priv fn peers(s: t3.V, left: str, right: str) -> bool {
+    let driver = pool(s, left)
+    left != right && driver.len > 0 && driver == pool(s, right)
+}
+priv fn enabled(e: Inputs, id: str) -> bool {
+    !spent(e.settings, id) && t3.settings.provider_enabled(e.settings.raw, e.project, id)
+}
+priv fn offers(p: t3.V, model: str, aliases: bool) -> bool {
+    let list = p.get("models")
+    for i in 0..list.len() {
+        let m = list.item(i)
+        if m.str("slug") == model || (aliases && m.get("aliases").holds(model)) { return true }
+    }
+    false
+}
+
+/// A pool prefers the lowest peak usage. Unknown usage sorts after measured usage.
+/// Codex plans count before optional credits. Credits alone count when there is no plan.
+struct Rank { used: f64, extra: f64, exhausted: bool, reset: str }
+
+priv fn quota(p: t3.V, model: str, now: i64) -> Rank {
+    let driver = p.str("driver")
+    let all = p.get("usageLimits.windows")
+    let plan = false
+    let api = false
+    let auto = false
+    for i in 0..all.len() {
+        let id = all.item(i).str("id")
+        if driver == "codex" && (id == "primary" || id == "secondary") { plan = true }
+        if driver == "claudeAgent" && (id == "five_hour" || id == "seven_day") { plan = true }
+        if id == "apiPercentUsed" { api = true }
+        if id == "autoPercentUsed" { auto = true }
+    }
+    let credits = driver == "codex" && p.bool("usageLimits.creditsPastPlanLimits")
+    let use_auto = driver == "cursor" && (model.starts_with("auto") || model.starts_with("default") || model.starts_with("grok") || model.starts_with("composer"))
+    let peak: f64 = -1.0
+    let cap: f64 = -1.0
+    for i in 0..all.len() {
+        let w = all.item(i)
+        let id = w.str("id")
+        if w.has("modelIds") && !w.get("modelIds").holds(model) { continue }
+        if w.has("providerIds") && !w.get("providerIds").holds(model[0..t3.cut.at(model, model.find("/") ?? model.len)]) { continue }
+        let used = t3.dom.num(w.raw, "usedPercent") ?? continue
+        let reset = t3.core.parse_iso(w.str("resetsAt"))
+        if reset > 0 && reset <= now { used = 0.0 }
+        if driver == "codex" {
+            if credits && id != "primary" && id != "secondary" && used > cap { cap = used }
+            if plan && id == "individual" { continue }
+        }
+        if driver == "claudeAgent" && ((plan && id == "monthly_spend") || (id.starts_with("seven_day_") && !t3.usage_limits.scoped_id(model)[10..].contains(id[t3.cut.at(id, 10)..id.len]))) { continue }
+        if driver == "opencode" && id.starts_with("go_") && !model.starts_with("opencode-go/") { continue }
+        if driver == "cursor" {
+            if api && auto {
+                if use_auto && id == "autoPercentUsed" && used > cap { cap = used }
+                if id != "apiPercentUsed" { continue }
+            } else if id != "totalPercentUsed" { continue }
+        }
+        if driver == "antigravity" {
+            if id.starts_with("gemini-") && (model.starts_with("claude-") || model.starts_with("gpt-")) { continue }
+            if id.starts_with("3p-") && model.starts_with("gemini-") { continue }
+        }
+        if used > peak { peak = used }
+    }
+    if use_auto && cap >= 0.0 && (peak < 0.0 || cap < peak) { peak = cap }
+    let blocked = t3.usage_limits.exhausted(p.raw, now, model)
+    let reset = if blocked is .Some(w) { t3.dom.text(w, "resetsAt") } else { "" }
+    Rank { used: if peak < 0.0 { 1000000.0 } else { peak }, extra: if credits && cap > 0.0 { cap } else { 0.0 }, exhausted: blocked is .Some(_) && (!credits || cap >= 100.0), reset }
+}
+
+/// Reasons can become durable routing history. Never include provider process diagnostics here.
+priv fn issue(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
+    let id = selection.str("instanceId")
+    let model = selection.str("model")
+    if spent(e.settings, id) { return "was turned off at its usage limit" }
+    if p.is_null() { return "is not configured" }
+    if !enabled(e, id) { return "is disabled for this project" }
+    if !p.bool("enabled") || p.str("status") == "disabled" { return "is disabled" }
+    if !p.bool("installed") { return "is not installed" }
+    if p.str("auth.status") == "unauthenticated" { return "is signed out" }
+    if p.str("availability") == "unavailable" { return "is unavailable" }
+    if p.str("status") == "error" { return "is failing: status error" }
+    if alias && p.str("status") != "ready" { return "is not ready" }
+    if e.mode.len > 0 && p.get("supportedRuntimeModes").len() > 0 && !p.get("supportedRuntimeModes").holds(e.mode) { return "does not offer this runtime mode" }
+    if !offers(p, model, alias) { return "does not offer this model" }
+    let r = quota(p, model, e.now)
+    if r.exhausted { return if r.reset.len > 0 { "is out of quota for $model until ${r.reset}" } else { "is out of quota for $model" } }
+    ""
+}
+
+priv fn shorter(s: str, n: u64) -> str {
+    let line = t3.wire.single_line(t3.wire.head_units(s, n))
+    if t3.wire.units(s) > n { "${t3.wire.head_units(line, n - 1)}…" } else { line }
+}
+
+priv fn alias_error(name: str, why: str) -> t3.orch.Refused {
+    t3.orch.Refused { name: "ThreadManagementModelAliasUnavailableError", message: "Model alias \"$name\": $why" }
+}
+
+priv fn select_alias(e: Inputs, name: str, seat: t3.V, first: bool, mut c: t3.V) -> Option<t3.orch.Refused> {
+    if !e.settings.bool("modelAliasesEnabled") { return .Some(alias_error(name, "Model aliases are off in Labs.")) }
+    let defined = e.settings.get("modelAliases")
+    let list = t3.js_null()
+    for i in 0..defined.len() { if defined.item(i).str("name") == name { list = defined.item(i).get("candidates"); break } }
+    if list.is_null() { return .Some(alias_error(name, "No alias with that name is configured.")) }
+    let choice = t3.js_null()
+    let why = ""
+    if !first && !seat.is_null() {
+        // A later exact match takes precedence over an earlier pool peer with other options.
+        let id = seat.str("instanceId")
+        let candidate = t3.js_null()
+        for i in 0..list.len() {
+            let m = list.item(i)
+            if m.str("model") != seat.str("model") { continue }
+            if m.str("instanceId") == id { candidate = m; break }
+            if candidate.is_null() && peers(e.settings, m.str("instanceId"), id) { candidate = m }
+        }
+        if !candidate.is_null() {
+            candidate.sets("instanceId", id)
+            if issue(e, t3.tool_models.provider_of(e.providers, id), candidate, true).len == 0 { choice = candidate; why = "Kept on current seat." }
+        }
+    }
+    if choice.is_null() {
+        let skipped: Vec<str> = []
+        for i in 0..list.len() {
+            let m = list.item(i)
+            let id = m.str("instanceId")
+            let problem = issue(e, t3.tool_models.provider_of(e.providers, id), m, true)
+            if problem.len == 0 {
+                choice = m
+                why = if skipped.len() == 0 { "First choice." } else { "Skipped ${skipped[0]}." }
+                break
+            }
+            skipped.push("${shorter(id, 40)} · ${shorter(m.str("model"), 48)}: ${shorter(problem, 120)}")
+        }
+        if choice.is_null() { return .Some(alias_error(name, "No candidate can run now: ${std.text.join(skipped, "; ")}.")) }
+    }
+    let routing = t3.js("{}")
+    routing.sets("alias", name)
+    routing.sets("rationale", why)
+    routing.sets("at", t3.core.iso(e.now))
+    c.set("modelSelection", choice)
+    c.setb("modelSelectionExplicit", true)
+    c.set("modelRouting", routing)
+    c.del("deliveryIntent")
+    .None
+}
+
+/// Rank only exact model slugs in the selected driver's opted-in pool.
+/// A turn advances once per new thread. Replacements always use the first best seat.
+priv fn pick(e: Inputs, requested: t3.V, include_requested: bool, rotation: u64) -> str {
+    let source = requested.str("instanceId")
+    let driver = pool(e.settings, source)
+    if driver.len == 0 { return "" }
+    let tied: Vec<str> = []
+    let used: f64 = 0.0
+    let extra: f64 = 0.0
+    for p in e.providers {
+        let id = p.str("instanceId")
+        if (!include_requested && id == source) || p.str("driver") != driver || pool(e.settings, id) != driver { continue }
+        let selection = requested.clone()
+        selection.sets("instanceId", id)
+        if issue(e, p, selection, false).len > 0 { continue }
+        let r = quota(p, requested.str("model"), e.now)
+        if tied.len() > 0 && (r.used > used || (r.used == used && r.extra > extra)) { continue }
+        if r.used != used || r.extra != extra { tied.clear() }
+        used = r.used
+        extra = r.extra
+        let at = tied.len()
+        while at > 0 && tied[at - 1] > id { at -= 1 }
+        let _ = try tied.insert(at, id.clone())
+    }
+    if tied.len() == 0 { "" } else { tied[rotation % tied.len()].clone() }
+}
+
+priv fn unavailable(id: str, why: str) -> t3.orch.Refused {
+    t3.orch.Refused { name: "ThreadManagementProviderInstanceUnavailableError", message: "Requested provider instance \"$id\" $why." }
+}
+
+/// Only explicit MCP instance targets are named. A composer's explicit pick overrides
+/// thread affinity but still participates in first-start and spent-account routing.
+priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> Option<t3.orch.Refused> needs { t3.memory.Memory } {
+    if alias.len > 0 && select_alias(e, alias, seat, first, mut c) is .Some(error) { return .Some(error) }
+    let selection = if c.has("modelSelection") { c.get("modelSelection") } else { seat.clone() }
+    let id = selection.str("instanceId")
+    let current = seat.str("instanceId")
+    let driver = pool(e.settings, id)
+    let moved = spent(e.settings, id)
+    let to = ""
+    if c.has("namedInstance") {
+        let why = issue(e, t3.tool_models.provider_of(e.providers, id), selection, false)
+        if why.len == 0 { return .None }
+        if c.bool("namedInstance.allowPoolFailover") { to = pick(e, selection, false, 0) }
+        if to.len == 0 { return .Some(unavailable(id, why)) }
+    } else if !first && !c.bool("modelSelectionExplicit") && !c.has("movedOffSpentInstanceId") && peers(e.settings, id, current) && (enabled(e, id) || moved) && enabled(e, current) {
+        to = current
+    } else if moved {
+        to = pick(e, selection, false, 0)
+        if to.len == 0 { return .Some(unavailable(id, "was turned off at its usage limit and has no eligible replacement")) }
+    } else if first && driver.len > 0 && enabled(e, id) {
+        let rotation = t3.memory.Memory.add("providers:rotate:$driver", 1) - 1
+        to = pick(e, selection, true, rotation.to_u64())
+        if to.len == 0 && alias.len == 0 { return .Some(unavailable(id, "has no eligible pool member for this model")) }
+    }
+    if to.len > 0 && to != id {
+        selection.sets("instanceId", to)
+        c.set("modelSelection", selection)
+        if moved && c.str("type") != "delegated_task.request" { c.sets("movedOffSpentInstanceId", id) }
+    }
+    .None
+}
+
+/// Called only for new commands, after checking durable command receipts.
+pub fn prepare(mut c: t3.V, t: t3.V, launch: bool = false) -> Option<t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
+    if c.bool("launchResolved") || c.str("dispatchMode.type") is "steer_active" | "restart_active" { return .None }
+    let alias = if launch { c.str("initialMessage.modelAlias") } else if c.str("deliveryIntent") is "steer" | "restart" { "" } else { c.str("modelAlias") }
+    let seat = t.get("modelSelection")
+    let id = if c.has("modelSelection") { c.str("modelSelection.instanceId") } else { seat.str("instanceId") }
+    let s = t3.V { raw: t3.settings.now() }
+    if alias.len == 0 && !c.has("namedInstance") && pool(s, id).len == 0 && !spent(s, id) { return .None }
+    let first = launch || c.str("type") == "delegated_task.request" || t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ?", [.Text(t.str("id"))])? == 0
+    let e = inputs(s, if launch { c.str("projectId") } else { t.str("projectId") }, if c.has("runtimeMode") { c.str("runtimeMode") } else { t.str("runtimeMode") })
+    resolve(e, seat, first, alias, mut c)
+}
+
+/// A queue may outlive the selected account. Revalidate the move when the run starts.
+/// Replies to a provider's secret card must never go to a different provider.
+priv fn move_spent(e: Inputs, mut record: t3.V, mut selection: t3.V, pinned: bool) -> Option<t3.orch.Refused> {
+    let id = selection.str("instanceId")
+    if !spent(e.settings, id) { return .None }
+    if pinned { return .Some(unavailable(id, "cannot receive this bound reply while disabled")) }
+    let to = pick(e, selection, false, 0)
+    if to.len == 0 { return .Some(unavailable(id, "was turned off at its usage limit and has no eligible replacement")) }
+    selection.sets("instanceId", to)
+    record.sets("movedOffSpentInstanceId", id)
+    .None
+}
+
+pub fn recheck(t: t3.V, mut record: t3.V, mut selection: t3.V, pinned: bool) -> Option<t3.orch.Refused> needs { t3.World } {
+    let s = t3.V { raw: t3.settings.now() }
+    let id = selection.str("instanceId")
+    let was = record.str("movedOffSpentInstanceId")
+    if was.len > 0 && (was == id || !spent(s, was)) { record.del("movedOffSpentInstanceId") }
+    if !spent(s, id) { return .None }
+    move_spent(inputs(s, t.str("projectId"), t.str("runtimeMode")), mut record, mut selection, pinned)
+}
+
+priv fn note(failure: t3.V, now: str) -> t3.V {
+    if failure.str("class") != "usage_limit" || failure.get("retryable").raw.as_bool() != .Some(false) { return t3.js_null() }
+    let out = t3.js("{}")
+    let message = t3.wire.redact(failure.str("message"))
+    out.sets("at", now)
+    out.sets("message", if message.trim().len > 0 { message } else { "Usage limit reached." })
+    if t3.core.parse_iso(failure.str("resetAt")) > 0 { out.set("resetAt", failure.get("resetAt")) }
+    out
+}
+
+/// A committed non-retryable failure can disable only the instance charged for that run.
+pub fn failed(id: str, failure: t3.V, now: str) needs { t3.World } {
+    let n = note(failure, now)
+    if n.is_null() || pool(t3.V { raw: t3.settings.now() }, id).len == 0 { return }
+    match (try t3.settings.disable_spent(id, n.raw)) {
+        .Ok(changed) => if changed { t3.config.settings_changed() },
+        .Err(_) => std.sys.Stdio.eprintln("Could not save the usage limit for the failed provider instance."),
+    }
+}

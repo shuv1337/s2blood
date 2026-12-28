@@ -182,7 +182,7 @@ pub fn Turn.run_entity(u: Turn, status: str, now: str) -> t3.V {
     let r = t3.js("""
         {"id":${t3.q(u.run)},"threadId":${t3.q(u.thread.str("id"))},"ordinal":${u.ordinal},"providerInstanceId":${t3.q(u.model.str("instanceId"))},"modelSelection":${u.model.json()},"providerThreadId":${t3.q(u.home)},"userMessageId":${t3.q(u.c.str("messageId"))},"rootNodeId":${t3.q(u.node)},"activeAttemptId":${t3.q(u.attempt)},"status":${t3.q(status)},"queuePosition":null,"requestedAt":${t3.q(now)},"startedAt":null,"completedAt":null,"checkpointId":null,"contextHandoffId":null}
         """)
-    for k in ["sourcePlanRef", "restartContinuationOfRunId", "manualContinuationOfRunId", "usageLimitContinuationOfRunId", "outputSchema"] { if u.c.has(k) { r.set(k, u.c.get(k)) } }
+    for k in ["sourcePlanRef", "restartContinuationOfRunId", "manualContinuationOfRunId", "usageLimitContinuationOfRunId", "outputSchema", "modelRouting", "movedOffSpentInstanceId"] { if u.c.has(k) { r.set(k, u.c.get(k)) } }
     if u.c.bool("freshContext") { r.setb("freshContext", true) }
     r
 }
@@ -430,9 +430,12 @@ pub fn message(mut p: t3.orch.Plan, answer: bool = false) needs { t3.World } fai
     let wake = c.str("createdBy") == "agent" && c.str("creationSource") == "provider" && c.has("notification")
     let follow = !c.has("modelSelection") && (c.has("scheduledTaskId") || (!behind.is_null() && !follows(c) && !wake))
     if !behind.is_null() && !c.has("steerFollowUpOfRunId") && park.len == 0 && !c.has("modelSelection") && !mode.has("stop") && !follows(c) && !wake { model = t3.queue.tail_model(t, runs)? }
+    let secret = p.kind == "secret_request.record"
+    let pinned = secret || c.has("namedInstance")
+    if t3.provider_route.recheck(t, mut c, mut model, pinned) is .Some(e) { fail e }
     goal_allowed(p, c, model.str("instanceId"))?
     if c.has("outputSchema") { askable(p, c, c.get("outputSchema"))? }
-    let person = client_send(c) && !answer
+    let person = client_send(c) && !answer && !secret
     let held = false
     let released = false
     for i in 0..runs.len() {
@@ -447,7 +450,7 @@ pub fn message(mut p: t3.orch.Plan, answer: bool = false) needs { t3.World } fai
     }
     if !behind.is_null() {
         // Answering a question leaves earlier messages paused. Stop still pauses the answer.
-        let skips = held && !busy.is_null() && ((answer && client_send(c)) || wake) && !stopping(busy.str("id"))?
+        let skips = held && !busy.is_null() && ((answer && client_send(c)) || secret || wake) && !stopping(busy.str("id"))?
         queue(mut p, t, runs, homes, active, behind, c, model, follow, park, missing || (held && !released && !skips && !mode.bool("skips")), plan, mode)?
         return
     }
@@ -722,7 +725,9 @@ priv fn start(mut p: t3.orch.Plan, t0: t3.V, runs: Vec<t3.V>, homes: Vec<t3.V>, 
     let t = t0.clone()
     let inst = model.str("instanceId")
     let active = active0.clone()
-    if !same_model(t.get("modelSelection"), model) || t.str("providerInstanceId") != inst {
+    let routing = !t.get("modelRouting").same(c.get("modelRouting"))
+    if !same_model(t.get("modelSelection"), model) || t.str("providerInstanceId") != inst || routing {
+        if routing { t.set("modelRouting", c.get("modelRouting")) }
         let same = t.str("providerInstanceId") == inst
         t.sets("providerInstanceId", inst)
         t.set("modelSelection", model)
@@ -842,6 +847,7 @@ pub fn steer(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, target: t3.V, wanted
             let n = t.clone()
             n.sets("providerInstanceId", model.str("instanceId"))
             n.set("modelSelection", model)
+            if n.has("modelRouting") { n.setn("modelRouting") }
             n.sets("updatedAt", p.now)
             let switched = t.str("providerInstanceId") != model.str("instanceId")
             p.thread_event(if switched { "thread.provider-switched" } else { "thread.model-selection-updated" }, n)
@@ -890,11 +896,13 @@ pub fn steer(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, target: t3.V, wanted
         let nt = t.clone()
         nt.sets("providerInstanceId", model.str("instanceId"))
         nt.set("modelSelection", model)
+        if nt.has("modelRouting") { nt.setn("modelRouting") }
         nt.sets("updatedAt", p.now)
         p.thread_event(if other { "thread.provider-switched" } else { "thread.model-selection-updated" }, nt)
         if other { t3.cards.close_secrets(mut p, true)? }
     }
     let r = target.clone()
+    if r.has("modelRouting") && !same_model(r.get("modelSelection"), model) { r.setn("modelRouting") }
     r.sets("providerInstanceId", model.str("instanceId"))
     r.set("modelSelection", model)
     r.set("providerThreadId", to.get("id"))

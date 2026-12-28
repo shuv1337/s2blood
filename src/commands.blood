@@ -110,7 +110,8 @@ pub struct Done {
 }
 
 /// Carries out one command. A repeat of an accepted one answers as the first time did.
-pub fn dispatch(v: t3.V) -> Result<Done, t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
+pub fn dispatch(sent: t3.V) -> Result<Done, t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = sent.clone()
     if t3.legacy.waiting() { t3.legacy.before(v.json())? }
     let id = thread_of(v)
     let kind = v.str("type")
@@ -119,7 +120,7 @@ pub fn dispatch(v: t3.V) -> Result<Done, t3.orch.Refused> needs { t3.World } fai
         let m = v.str("dispatchMode.type")
         if (m == "start_immediately" || m == "queue_after_active" || m == "defer_start") && receipt(v.str("commandId"))?.is_null() { t3.runs.drain(id)? }
     }
-    if refused(v, id)? is .Some(e) { return .Err(e) }
+    if refused(mut v, id)? is .Some(e) { return .Err(e) }
     let ids: Vec<str> = [id.clone()]
     match kind {
         "thread.delete" | "thread.archive" | "thread.unarchive" => { for x in move family(id, kind == "thread.delete")? { ids.push(x) } }
@@ -140,11 +141,14 @@ pub fn disabled(project: str, instance: str) -> Option<t3.orch.Refused> needs { 
     if t3.instances.allowed(project, instance) { .None } else { .Some(t3.orch.Refused { name: "ThreadManagementProviderInstanceDisabledError", message: "Provider instance \"$instance\" is disabled for project $project." }) }
 }
 /// New work for an instance that is switched off is refused, and leaves no receipt.
-priv fn refused(v: t3.V, id: str) -> Option<t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
+priv fn refused(mut v: t3.V, id: str) -> Option<t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
     let kind = v.str("type")
     if kind != "message.dispatch" && kind != "delegated_task.request" && kind != "prepared-run.release" && kind != "prepared-run.retry" && !(kind == "thread.metadata.update" && v.has("continuation")) { return .None }
     let t = t3.orch.thread(id)?
     if t.is_null() || !receipt(v.str("commandId"))?.is_null() { return .None }
+    if kind is "message.dispatch" | "delegated_task.request" {
+        if t3.provider_route.prepare(mut v, t)? is .Some(e) { return .Some(e) }
+    }
     let to = if kind.starts_with("prepared-run") { t3.orch.one("runs", "run_id", v.str("runId"))?.str("providerInstanceId") } else if kind != "thread.metadata.update" && v.has("modelSelection") { v.str("modelSelection.instanceId") } else { t.str("modelSelection.instanceId") }
     if to.len == 0 { .None } else { disabled(t.str("projectId"), to) }
 }
@@ -386,6 +390,7 @@ priv fn create(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
     if c.bool("titleRenamed") { t.setb("titleRenamed", true) }
     t.sets("providerInstanceId", inst)
     for k in ["modelSelection", "runtimeMode", "interactionMode", "branch", "worktreePath"] { t.set(k, c.get(k)) }
+    if c.has("modelRouting") { t.set("modelRouting", c.get("modelRouting")) }
     if c.defined("toolOverrides") { t.set("toolOverrides", c.get("toolOverrides")) }
     if c.defined("group") && t3.orch.settings().bool("threadGroupsEnabled") { t.set("group", c.get("group")) }
     t.setn("activeProviderThreadId")
