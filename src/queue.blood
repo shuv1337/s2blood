@@ -44,6 +44,30 @@ pub fn latest_executed(runs: Vec<t3.V>) -> t3.V {
     last
 }
 
+/// A completed turn still owns its thread until its final checkpoint is kept.
+/// Only command decisions see "waiting". The durable completion is unchanged.
+pub fn command_runs(thread: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let runs = t3.orch.all("runs", thread)?
+    // Runs are stored in ordinal order. Skip queued turns and cancellations before start.
+    let i = runs.len()
+    while i > 0 {
+        i -= 1
+        let r = runs[i].clone()
+        let state = r.str("status")
+        if state == "queued" || (state == "cancelled" && !r.has("startedAt")) { continue }
+        if state == "completed" && !r.has("checkpointId") {
+            let effect = "effect:checkpoint.capture:${r.str("id")}"
+            if t3.orch.count("select count(*) from orchestration_v2_effect_outbox where effect_id = ? and status in ('pending','running')", [.Text(effect)])? > 0 {
+                r.sets("status", "waiting")
+                r.setn("completedAt")
+                runs[i] = r
+            }
+        }
+        break
+    }
+    runs
+}
+
 priv fn message_of(r: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.one("messages", "message_id", r.str("userMessageId"))? }
 
 /// The queued runs in the order they will be delivered: each kind keeps its own order, and kinds mix by age.
@@ -247,7 +271,7 @@ priv fn resume(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
     let t = t3.orch.known(p.thread)?
     t3.send.moved(t)?
     if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread ${p.thread} is not active.") }
-    let runs = t3.orch.all("runs", p.thread)?
+    let runs = command_runs(p.thread)?
     let start = p.kind == "queued-run.start"
     let list = order(runs)?
     let first = if start { t3.orch.find(list, p.cmd.str("runId")) } else if list.len() > 0 { list[0].clone() } else { t3.js_null() }
@@ -471,7 +495,7 @@ priv fn next(mut p: t3.orch.Plan, ended: str, only: str, asked: bool) -> str nee
     if t.is_null() || t.has("deletedAt") || t.has("archivedAt") || (t.has("handoff") && t.str("handoff.state") != "failed") { return "" }
     // Above the administrator's limit the queue waits until the thread's mode is lowered.
     if t3.policy.mode_denial(t.str("runtimeMode")) is .Some(_) { return "" }
-    let runs = t3.orch.all("runs", p.thread)?
+    let runs = command_runs(p.thread)?
     for r in runs { if t3.orch.active(r.str("status")) { return "" } }
     if only.len == 0 && deferred(p.thread).starts_with("!") && !deferred_run(p.thread, runs).is_null() { return "" }
     let r = t3.js_null()

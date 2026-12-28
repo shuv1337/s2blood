@@ -134,7 +134,7 @@ priv fn before(x: Entry, y: Entry) -> Ordering {
 pub fn build(root: str) needs { t3.World } {
     let began = t3.core.now_ms()
     let repo = repository(root)
-    let o = walk.Options.new([root.clone()])
+    let o = walk.Options.new([std.path.OsPath.from_str(root.clone())])
     o.gitignore = .Always
     o.hidden = repo is .Some(_)
     o.global_ignore = walk.resolve_global_ignore(t3.core.Cfg.get().home, "")
@@ -149,17 +149,20 @@ pub fn build(root: str) needs { t3.World } {
     while w.next() is .Some(e) {
         seen += 1
         if seen % 512 == 0 && t3.core.now_ms() - began > WALK_MAX_MS { incomplete = true; break }
-        if e.rel.len == 0 || e.rel == "." || e.name == ".git" || e.rel.len > 65_535 { continue }
+        let rel = e.rel.to_str_lossy()
+        let name = e.name.to_str_lossy()
+        let ep = e.path.to_str_lossy()
+        if rel.len == 0 || rel == "." || name == ".git" || rel.len > 65_535 { continue }
         match e.kind {
-            .Dir => all.push(Entry { path: e.rel.clone(), flags: 1, commits: 0, mtime: 0, size: 0 })
+            .Dir => all.push(Entry { path: rel.clone(), flags: 1, commits: 0, mtime: 0, size: 0 })
             .File => {
-                let st: Option<std.sys.Stat> = try std.sys.Fs.stat(e.path)
+                let st: Option<std.sys.Stat> = try std.sys.Fs.stat(ep)
                 let mtime: i64 = 0
                 let size: u64 = 0
                 if st is .Some(s) { mtime = s.modified.ns; size = s.len }
-                all.push(Entry { path: e.rel.clone(), flags: if dirty.contains(e.rel) { 2 } else { 0 }, commits: recent.get_cloned(e.rel) ?? 0, mtime, size, binary: binary(e.name) })
+                all.push(Entry { path: rel.clone(), flags: if dirty.contains(rel) { 2 } else { 0 }, commits: recent.get_cloned(rel) ?? 0, mtime, size, binary: binary(name) })
             }
-            .Symlink => if link_kind(real_root, e.path) is .Some(folder) { all.push(Entry { path: e.rel.clone(), flags: if folder { 5 } else { 4 }, commits: 0, mtime: 0, size: 0 }) }
+            .Symlink => if link_kind(real_root, ep) is .Some(folder) { all.push(Entry { path: rel.clone(), flags: if folder { 5 } else { 4 }, commits: 0, mtime: 0, size: 0 }) }
             _ => {}
         }
     }

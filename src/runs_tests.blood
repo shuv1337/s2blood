@@ -227,6 +227,54 @@ test "S2 cards: open, retry, answer after the run, collect, expire and redact" {
     }
 }
 
+priv fn capture_story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = "checkpoint-queue"
+    t3.store.tx { db =>
+        let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p1', 'p', ?, '[]', 't', 't')", [.Text(dir.clone())])?
+    }?
+    let make = r#"{"createdBy":"user","creationSource":"web","projectId":"p1","title":"Checkpoint","modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6"},"runtimeMode":"approval-required","interactionMode":"default","branch":null,"worktreePath":null}"#
+    assert send("thread.create", t, make)?.starts_with("cmd-")
+    say(t, "first")?
+    let first = t3.ids.run(t, 1)
+    let second = t3.ids.run(t, 2)
+    // Stop at the same boundary as a completed provider turn. No worker is launched.
+    let p = t3.orch.system(t)
+    let r = t3.orch.one("runs", "run_id", first)?
+    r.sets("status", "completed")
+    r.sets("completedAt", p.now)
+    p.run_event("run.updated", r, r)
+    t3.stop.capture(mut p, first, t3.ids.scope(t))
+    let _ = p.commit()?
+    say(t, "while keeping the checkpoint")?
+    assert state(first)? == "completed" && state(second)? == "queued"
+    let effect = "effect:checkpoint.capture:$first"
+    t3.store.tx { db =>
+        let _ = db.exec("update orchestration_v2_effect_outbox set status = 'running' where effect_id = ?", [.Text(effect.clone())])?
+    }?
+    assert !t3.queue.start_next(t)?
+    assert state(first)? == "completed" && state(second)? == "queued"
+    t3.store.tx { db =>
+        let _ = db.exec("update orchestration_v2_effect_outbox set status = 'succeeded' where effect_id = ?", [.Text(effect.clone())])?
+    }?
+    assert t3.queue.start_next(t, first)?
+    assert state(second)? == "starting"
+}
+
+test "S2 queue: a pending checkpoint holds a new turn without rewriting completion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-capture-${t3.core.uuid()}"
+        for d in ["work", "userdata/secrets", "userdata/attachments"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "laptop", started: t3.core.now_iso(), env: [] }
+        let key = t3.auth.secret("$dir/userdata", "server-signing-key")?
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(key), t3.app.App.Live } {
+            capture_story("$dir/work")?
+        }
+    }
+}
+
 priv fn story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     let t = "thread-1"
     t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p1', 'p', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
