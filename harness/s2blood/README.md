@@ -21,12 +21,14 @@ stock="$sprint/s2code-stock"
 "$astra/bin/check-contract"
 "$astra/bin/stock-node" harness/schema-check.mjs \
   "$sprint/bench/sol-stock-schema/generated/statev2.sqlite"
+"$astra/bin/stock-node" harness/s2blood/outbox-check.mjs
 "$astra/bin/demo-check-offline"
 ```
 
 The contract check compares the T3 tag with the S2Code pin and checks settings
 defaults against the stock Effect decoder. The database check replays migrations
-and compares the SQLite objects, ledger names and projection metadata. The demo
+and compares the SQLite objects, ledger names and projection metadata. The outbox
+check compares the native SQL with stock's in-memory queue service. The demo
 check runs a mock over stdio and exercises the restricted filesystem and tool list.
 
 To regenerate the request table in a disposable source checkout, use Node 26

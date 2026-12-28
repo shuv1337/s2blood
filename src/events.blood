@@ -217,6 +217,11 @@ fn write(db: t3.sqlite.Db, c: Commit, now: str) -> Vec<Stored> needs { Writing }
             let _ = db.exec("update orchestration_v2_effect_outbox set status = 'cancelled', lease_owner = null, lease_expires_at = null, completed_at = ?2, updated_at = ?2, last_error = ?3 where thread_id = ?1 and status in ('pending', 'running') and (?4 = '||' or instr(?4, '|' || effect_type || '|') > 0)", [txt(own), txt(now), txt(x.reason), .Text("|${std.text.join(x.kinds, "|")}|")])?
         }
     }
+    enqueue(db, c, now)?
+    out
+}
+
+fn enqueue(db: t3.sqlite.Db, c: Commit, now: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     for f in c.effects {
         let id = if f.id == "" { "effect:${c.command}:${f.kind}" } else { f.id.clone() }
         let _ = db.exec("insert into orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at) values (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7, ?7) on conflict (effect_id) do nothing", [
@@ -224,7 +229,17 @@ fn write(db: t3.sqlite.Db, c: Commit, now: str) -> Vec<Stored> needs { Writing }
             .Text(if f.after == 0 { now.clone() } else { t3.core.iso(f.after) }), txt(now),
         ])?
     }
-    out
+    // Migration 183 covers existing rows. Include work queued earlier for a
+    // deleted thread and every cleanup in this batch, regardless of insert order.
+    for f in c.effects {
+        if f.kind != "thread-content.purge" { continue }
+        let _ = db.exec("""
+            update orchestration_v2_effect_outbox set deleted_thread_cleanup = 1
+            where thread_id = ?1 and status in ('pending', 'running')
+            and effect_type in ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup',
+                                'attachment.cleanup', 'thread-content.purge')
+            """, [txt(if f.thread == "" { c.thread } else { f.thread })])?
+    }
 }
 
 priv fn append(db: t3.sqlite.Db, kind: str, stream: str, typ: str, id: str, at: str, command: str, actor: str, payload: str, meta: str) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {

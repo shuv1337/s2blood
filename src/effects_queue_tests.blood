@@ -1,0 +1,30 @@
+namespace t3.effects
+
+test "S2Code gives live housekeeping priority and preserves deleted thread ordering" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        let start = "2026-01-01T00:00:00.000Z"
+        let later = "2026-01-01T00:01:00.000Z"
+        let turn = t3.events.Commit { thread: "deleted", command: "a", events: [], effects: [
+            t3.events.Effect { id: "a1", kind: "scheduled-tasks.cleanup", payload: t3.json.bytes("{}") },
+            t3.events.Effect { id: "a2", kind: "terminal.cleanup", payload: t3.json.bytes("{}") },
+        ] }
+        t3.events.enqueue(db, turn, start)?
+        let purge = t3.events.Commit { thread: "archived", command: "b", events: [], effects: [
+            t3.events.Effect { id: "a3", kind: "thread-content.purge", thread: "deleted", payload: t3.json.bytes("{}") },
+            t3.events.Effect { id: "b", kind: "terminal.cleanup", payload: t3.json.bytes("{}") },
+            t3.events.Effect { id: "c", kind: "checkpoint.capture", thread: "live", payload: t3.json.bytes("{}") },
+        ] }
+        t3.events.enqueue(db, purge, later)?
+        t3.events.enqueue(db, purge, later)?
+        assert t3.store.int(db, "select sum(deleted_thread_cleanup) from orchestration_v2_effect_outbox", [])? == 3
+        assert next_due(db, housekeeping(), "", start)? == "a1"
+        for id in ["b", "c", "a1", "a2", "a3"] {
+            assert next_due(db, housekeeping(), "", later)? == id
+            let _ = db.exec("update orchestration_v2_effect_outbox set status='succeeded' where effect_id=?1", [.Text(id.clone())])?
+        }
+        assert next_due(db, housekeeping(), "", later)? == ""
+    }
+}

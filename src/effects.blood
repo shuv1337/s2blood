@@ -16,7 +16,7 @@ pub struct Failed {
     lost: bool = false,
 }
 
-const CONTROL: str = "'provider-turn.interrupt','runtime-request.respond','provider-session.detach','provider-session.apply-model-selection','provider-session.apply-thread-title','delegated-tasks.stop'"
+const CONTROL: str = "'provider-turn.interrupt','runtime-request.respond','provider-session.detach','provider-session.apply-model-selection','provider-session.apply-thread-title','delegated-tasks.stop','provider-thread.rollback'"
 const TURNS: str = "'provider-turn.start','provider-turn.restart','provider-turn.steer','provider-runtime.continue'"
 const TITLES: str = "'thread-title.generate'"
 /// Effects that make sense only in the process that queued them.
@@ -46,24 +46,35 @@ pub fn room() -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
     (t3.jobs.share(t3.jobs.AGENTS).to_i64() - 2 * t3.jobs.Jobs.names("session:").len().to_i64() - t3.memory.Memory.add("agents:third", 0) - t3.orch.count(starts, [])? - 3 * coming) / 4
 }
 
+fn housekeeping() -> str { "effect_type not in ($CONTROL,$TURNS,$TITLES)" }
+
+/// Keep each thread in order. A second lookup lets deletion cleanup proceed
+/// when no other eligible work is waiting in the housekeeping lane.
+fn next_due(db: t3.sqlite.Db, own: str, live: str, now: str) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let eligible = """
+        select c.effect_id from orchestration_v2_effect_outbox c where c.status = 'pending' and c.available_at <= ?1 and c.$own $live and not exists (
+          select 1 from orchestration_v2_effect_outbox a where a.thread_id = c.thread_id and (a.status = 'running' or (a.status = 'pending' and a.rowid < c.rowid))
+          and (c.effect_type = 'thread-title.generate') = (a.effect_type = 'thread-title.generate')
+          and not (c.effect_type = 'provider-thread.rollback' and coalesce(json_extract(c.payload_json,'$.restoreFiles'),1) = 0 and a.effect_type = 'checkpoint.capture')
+          and not (c.effect_type = 'provider-turn.interrupt' and a.effect_type = 'provider-turn.steer'))
+        """
+    let first = "order by c.available_at, c.created_at, c.effect_id limit 1"
+    let work = t3.store.text(db, "$eligible and c.deleted_thread_cleanup = 0 $first", [.Text(now.clone())])?
+    if work is .Some(id) { return id.clone() }
+    if own != housekeeping() { return "" }
+    t3.store.text(db, "$eligible $first", [.Text(now.clone())])? ?? ""
+}
+
 /// Starts the next due effect of any lane that has room.
 priv fn claim() -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
-    let lanes: Vec<(str, i64)> = [("effect_type in ($CONTROL)", 16), ("effect_type in ($TURNS)", 64), ("effect_type in ($TITLES)", 3), ("effect_type not in ($CONTROL,$TURNS,$TITLES)", 8)]
+    let lanes: Vec<(str, i64)> = [("effect_type in ($CONTROL)", 16), ("effect_type in ($TURNS)", 64), ("effect_type in ($TITLES)", 3), (housekeeping(), 8)]
     for (own, most) in lanes {
         let busy = t3.orch.count("select count(*) from orchestration_v2_effect_outbox where status = 'running' and $own", [])?
         if busy >= most { continue }
         let live = if own == "effect_type in ($TURNS)" && room()? <= 0 { "and ${living()}" } else { "" }
         let now = t3.core.now_iso()
         let id = t3.store.tx { db =>
-            let found: Option<str> = t3.store.text(db, """
-                select coalesce((select c.effect_id from orchestration_v2_effect_outbox c where c.status = 'pending' and c.available_at <= ?1 and c.$own $live and not exists (
-                  select 1 from orchestration_v2_effect_outbox a where a.thread_id = c.thread_id and (a.status = 'running' or (a.status = 'pending' and a.rowid < c.rowid))
-                  and (c.effect_type = 'thread-title.generate') = (a.effect_type = 'thread-title.generate')
-                  and not (c.effect_type = 'provider-thread.rollback' and coalesce(json_extract(c.payload_json,'$.restoreFiles'),1) = 0 and a.effect_type = 'checkpoint.capture')
-                  and not (c.effect_type = 'provider-turn.interrupt' and a.effect_type = 'provider-turn.steer'))
-                order by c.available_at, c.created_at, c.effect_id limit 1), '')
-                """, [.Text(now.clone())])?
-            let got = found ?? ""
+            let got = next_due(db, own, live, now)?
             if got.len > 0 { db.exec("update orchestration_v2_effect_outbox set status='running', attempt_count=attempt_count+1, lease_owner='t3b', updated_at=?, last_error=null where effect_id=?", [.Text(now.clone()), .Text(got.clone())])? }
             got
         }?
