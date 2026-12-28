@@ -61,6 +61,19 @@ def harness(directory):
     return module
 
 
+def browser_entry(sprint):
+    return sprint / "s2code-stock/apps/server/node_modules/playwright-core/index.mjs"
+
+
+def runtime(sprint, helpers):
+    executable = helpers.chromium_binary(BROWSER)
+    entry = browser_entry(sprint)
+    return {"nodeSha256": digest(NODE), "chromiumSha256": digest(BROWSER),
+            "chromiumExecutable": {"path": str(executable), "sha256": digest(executable)},
+            "playwright": {"entrySha256": digest(entry),
+                           "manifestSha256": digest(entry.with_name("package.json"))}}
+
+
 def validate(root, smoke, binary):
     sprint = root.parent
     bench = sprint / "bench-src/harness/s2code"
@@ -71,11 +84,11 @@ def validate(root, smoke, binary):
     check(manifest["stockCommit"] == STOCK, "Stock revision mismatch")
     check(re.fullmatch("[a-f0-9]{40}", manifest["candidateCommit"]), "Missing candidate revision")
     check(manifest["candidateSha256"] == digest(binary), "Different candidate executable")
-    check(manifest["nodeSha256"] == digest(NODE) and manifest["chromiumSha256"] == digest(BROWSER),
-          "Client runtime changed since smoke")
     for name in FIXTURE:
         check(digest(bench / name) == manifest["harness"][name], "Smoke fixture changed")
     helpers = harness(bench)
+    for key, value in runtime(sprint, helpers).items():
+        check(manifest.get(key) == value, f"Client runtime changed since smoke ({key})")
     check(helpers.tree_manifest(assets) == manifest["assets"], "Stock client changed since smoke")
     receipts = helpers.require_receipts(smoke, manifest)
     return assets, bench, manifest, receipts
@@ -153,6 +166,7 @@ def stage(root, smoke, binary):
         "created": stamp(), "candidateCommit": manifest["candidateCommit"],
         "candidateSha256": manifest["candidateSha256"], "stockCommit": STOCK,
         "nodeSha256": manifest["nodeSha256"], "chromiumSha256": manifest["chromiumSha256"],
+        "chromiumExecutable": manifest["chromiumExecutable"], "playwright": manifest["playwright"],
         "assets": manifest["assets"], "fixture": {k:manifest["harness"][k] for k in FIXTURE},
         "receipts": receipts, "smoke": str(smoke),
     })
@@ -169,8 +183,8 @@ def checked(root, *, launch=False):
         check(data["fixture"][name] == digest(root / "fixture" / name), "Test fixture changed")
     helpers = harness(root / "fixture")
     if launch:
-        check(data["nodeSha256"] == digest(NODE) and data["chromiumSha256"] == digest(BROWSER),
-              "Runtime mismatch")
+        for key, value in runtime(root.parent, helpers).items():
+            check(data.get(key) == value, f"Runtime mismatch ({key})")
         check(helpers.tree_manifest(root / "client") == data["assets"], "Stock bundle mismatch")
         settings_ok(root)
     return helpers
@@ -325,7 +339,7 @@ def stop(root):
 def verify(root):
     helpers = checked(root, launch=True)
     record = owned(root, helpers)
-    playwright = root.parent / "s2code-stock/apps/server/node_modules/playwright-core/index.mjs"
+    playwright = browser_entry(root.parent)
     check(playwright.is_file(), "Missing pinned Playwright")
     with tempfile.TemporaryDirectory(dir=root, prefix="browser-") as directory:
         profile = Path(directory)

@@ -25,6 +25,13 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
     for name in demo.FIXTURE:
         shutil.copyfile(source / name, root / "fixture" / name)
     helpers = demo.harness(root / "fixture")
+    sprint = source.parents[2]
+    if demo.browser_entry(sprint).is_file():
+        runtime = demo.runtime(sprint, helpers)
+        assert runtime["chromiumExecutable"]["path"] == str(helpers.chromium_binary(demo.BROWSER))
+        assert runtime["chromiumExecutable"]["sha256"] != runtime["chromiumSha256"]
+        assert runtime["playwright"]["entrySha256"] == helpers.sha256(demo.browser_entry(sprint))
+        print("PASS checksum Chromium wrapper, Chromium executable and stock Playwright")
     env = demo.configure(root, helpers)
     demo.settings_ok(root)
     for name in demo.WORK:
