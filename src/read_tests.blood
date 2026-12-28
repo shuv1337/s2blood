@@ -33,6 +33,26 @@ test "S2Blood snapshots reuse readers but never carry forward a completed transa
             writer.script("UPDATE read_probe SET v=3")?
             let later = view { db => t3.store.int(db, sql, [])? }?
             assert later == 3
+            let selector = "SELECT v + coalesce(?1,0) FROM read_probe"
+            let first = snapshot { mut r =>
+                r.query(selector, [.Int(8)]) { st => assert st.step()?; st.i64(0) }?
+            }?
+            assert first == 11
+            writer.script("UPDATE read_probe SET v=4")?
+            let reused = snapshot { mut r =>
+                assert r.sql == selector && r.plans.len_linear() == 1
+                r.query(selector, []) { st => assert st.step()?; st.i64(0) }?
+            }?
+            assert reused == 4
+            let bad = try { snapshot { mut r =>
+                r.query(selector, [.Int(1), .Int(2)]) { st => st.step()? }?
+            }? }
+            assert bad is .Err(_)
+            let clean = snapshot { mut r =>
+                assert r.plans.len_linear() == 0
+                t3.store.int(r.db, sql, [])?
+            }?
+            assert clean == 4
         }
     }
 }
