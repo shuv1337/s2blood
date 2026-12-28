@@ -5,7 +5,7 @@
 namespace t3.settings
 
 const SAFE: str = """
-    {"continueThreadsAfterServerUpdate":false,"usageHistoryRetentionDays":"unlimited","requireConnectDeviceApproval":true,"enablePreviewTunnel":false,"enableAgentBrowserAccess":false,"defaultRuntimeMode":"approval-required","sidebarAutoSettleAfterDays":null,"sidebarAutoSettleOnMerge":false,"promptSuggestionsEnabled":false}
+    {"telemetryTier":"off","continueThreadsAfterServerUpdate":false,"usageHistoryRetentionDays":"unlimited","requireConnectDeviceApproval":true,"enablePreviewTunnel":false,"enableAgentBrowserAccess":false,"defaultRuntimeMode":"approval-required","sidebarAutoSettleAfterDays":null,"sidebarAutoSettleOnMerge":false,"promptSuggestionsEnabled":false}
     """
 
 pub fn path() -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().state}/settings.json" }
@@ -58,7 +58,7 @@ pub fn changed(who: str) -> bool needs { t3.memory.Memory } {
 pub fn provider_enabled(s: std.json.Value, project: str, id: str) -> bool {
     let instances = at(s, "providerInstances")
     let one = at(instances, id)
-    if t3.shape.str_at(one, "driver") == "grok" { return false }
+    if t3.shape.has(one, "usageLimitDisabled") || t3.shape.str_at(one, "driver") == "grok" { return false }
     if project.len > 0 {
         if at(at(at(at(at(s, "projectSettingsOverrides"), project), "providerInstances"), id), "enabled") is .Bool(b) { return b }
     }
@@ -70,8 +70,8 @@ pub fn instance_enabled(one: std.json.Value) -> bool {
     let driver = t3.shape.str_at(one, "driver")
     let own = at(one, "enabled").as_bool()
     let inner = at(at(one, "config"), "enabled").as_bool()
-    if driver == "grok" || !(own ?? true) || !(inner ?? true) { return false }
-    own ?? (inner ?? !listed(" cursor fx kiro muse pi opencode antigravity ", driver))
+    if t3.shape.has(one, "usageLimitDisabled") || driver == "grok" || !(own ?? true) || !(inner ?? true) { return false }
+    own ?? (inner ?? !listed(" cursor githubCopilot fx kiro muse pi opencode antigravity ", driver))
 }
 
 /// The model a driver writes texts with.
@@ -170,6 +170,8 @@ priv fn mcp_snippets(v: std.json.Value) -> std.json.Value {
 /// The file's older spellings, in today's.
 pub fn modern(file: std.json.Value) -> std.json.Value {
     let out = file.clone()
+    // A newer, unreadable choice must never cause reporting to become enabled.
+    if t3.shape.has(out, "telemetryTier") && !t3.shape.fits("telemetry", at(out, "telemetryTier")) { out = put(out, "telemetryTier", .Str("off")) }
     if t3.shape.has(out, "mcpServers") { out = put(out, "mcpServers", mcp_snippets(at(out, "mcpServers"))) }
     if t3.shape.str_at(out, "responseStreamingMode") == "token" { out = put(out, "responseStreamingMode", .Str("paragraph")) }
     let projects = at(out, "projectSettingsOverrides")
@@ -265,19 +267,9 @@ priv fn with_providers(s: std.json.Value, old: std.json.Value) -> std.json.Value
     put(s, "providerInstances", out)
 }
 
-/// Two display names the app itself once wrote, renamed once.
+/// S2Code retains the Cursor name and records the migration on the next save.
 priv fn with_display_names(s: std.json.Value) -> std.json.Value {
-    if t3.shape.bool_at(s, "providerDisplayNamesMigrated") { return s.clone() }
-    let all = at(s, "providerInstances")
-    for id in t3.shape.keys(all) {
-        let one = at(all, id)
-        match "${t3.shape.str_at(one, "driver")}/${t3.shape.str_at(one, "displayName")}" {
-            "cursor/Cursor" => all = put(all, id, put(one, "displayName", .Str("Grok Build")))
-            "grok/Grok" => all = put(all, id, put(one, "displayName", .Str("Grok Build (legacy ACP)")))
-            _ => {}
-        }
-    }
-    put(put(s, "providerInstances", all), "providerDisplayNamesMigrated", .Bool(true))
+    if t3.shape.bool_at(s, "providerDisplayNamesMigrated") { s.clone() } else { put(s, "providerDisplayNamesMigrated", .Bool(true)) }
 }
 
 /// Settings once kept with each project move into `projectSettingsOverrides`, once.
@@ -440,6 +432,19 @@ pub fn update(patch: std.json.Value, mutation: std.json.Value) needs { t3.World 
     defer unlock()
     afresh()
     change(patch, mutation, patch)?
+}
+
+/// Preserve local provider config and secret references when a pooled seat runs out of quota.
+pub fn disable_spent(id: str, note: std.json.Value) -> bool needs { t3.World } fails { Refused } {
+    lock()
+    defer unlock()
+    afresh()
+    let one = at(at(cached("settings:stored"), "providerInstances"), id)
+    if !t3.shape.bool_at(one, "disableOnUsageLimit") || !instance_enabled(one) { return false }
+    let updated = put(put(one, "enabled", .Bool(false)), "usageLimitDisabled", note)
+    let op = put(put(put(t3.shape.empty(), "instanceId", .Str(id.clone())), "operation", .Str("upsert")), "instance", updated)
+    change(t3.shape.empty(), op, t3.shape.empty())?
+    true
 }
 
 /// Sets `set` among one project's overrides and takes `drop` out; what else is there stays (`updateProjectSettingsOverrides`).

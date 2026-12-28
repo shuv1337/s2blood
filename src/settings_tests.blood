@@ -60,3 +60,35 @@ test "files with comments load; secrets leave the file and never reach clients" 
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+test "S2 settings: spent accounts stay off for every project until re-enabled" {
+    let initial = patched(defaults(), r#"{"providerInstances":{"a":{"driver":"acpRegistry","enabled":false,"disableOnUsageLimit":true,"usageLimitDisabled":{"at":"2026-12-28T08:00:00.000Z","message":"Synthetic quota","account":"test","reportedBy":"local","resetAt":"2026-12-28T09:00:00.000Z"}}},"projectSettingsOverrides":{"p":{"providerInstances":{"a":{"enabled":true}}}}}"#)?
+    let spent = at(at(initial, "providerInstances"), "a")
+    assert !provider_enabled(initial, "p", "a") && !instance_enabled(spent)
+    assert !t3.instances.enabled("acpRegistry", spent, t3.shape.empty())
+    assert t3.shape.str_at(at(spent, "usageLimitDisabled"), "account") == "test"
+    let one = put(spent, "enabled", .Bool(true))
+    let s = normal(put(initial, "providerInstances", put(t3.shape.empty(), "a", one)))?
+    assert provider_enabled(s, "", "a") && !t3.shape.has(at(at(s, "providerInstances"), "a"), "usageLimitDisabled")
+    assert !instance_enabled(t3.shape.parse(r#"{"driver":"githubCopilot"}"#))
+    assert !t3.shape.fits("instance", t3.shape.parse(r#"{"driver":"codex","usageLimitDisabled":{"at":"broken","message":"note"}}"#))
+}
+
+test "S2 settings: stock defaults, telemetry opt-out, alias constraints and MCP eager list" {
+    let s = defaults()
+    assert t3.shape.str_at(at(s, "agentFeedback"), "mode") == "off"
+    assert t3.shape.str_at(s, "telemetryTier") == "minimal"
+    assert t3.shape.str_at(read_file(r#"{"telemetryTier":"future"}"#), "telemetryTier") == "off"
+    assert t3.shape.str_at(read_file(r#"{"telemetryTier":"off"}"#), "telemetryTier") == "off"
+    let patch = decode_patch(t3.shape.parse(r#"{"telemetryTier":"full","telemetryTierUpdatedAt":"test"}"#))?
+    assert patch.encode() == "{}"
+    let a = patched(s, r#"{"modelAliasesEnabled":true,"modelAliases":[{"name":"a-0","candidates":[{"instanceId":"demo","model":"m"}]}],"history":{"offload":{"eviction":{"maxThreads":null}}},"setMcpServerEager":{"name":"test","eager":true},"toolOutputStorageCapBytes":8192}"#)?
+    assert at(a, "eagerMcpServers").encode() == r#"["test"]"#
+    assert at(a, "modelAliases").encode().contains("a-0")
+    assert at(at(at(at(a, "history"), "offload"), "eviction"), "maxThreads") is .Null
+    let b = patched(a, r#"{"setMcpServerEager":{"name":"test","eager":false}}"#)?
+    assert at(b, "eagerMcpServers").encode() == "[]"
+    for bad in [r#"{"modelAliases":[{"name":"a","candidates":[]}]}"#, r#"{"modelAliases":[{"name":"A","candidates":[{"instanceId":"demo","model":"m"}]}]}"#, r#"{"modelAliases":[{"name":"a","candidates":[{"instanceId":"demo","model":"m"}]},{"name":"a","candidates":[{"instanceId":"demo","model":"m"}]}]}"#, r#"{"toolOutputStorageCapBytes":100}"#] {
+        assert (try decode_patch(t3.shape.parse(bad))) is .Err(_)
+    }
+}

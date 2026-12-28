@@ -6,9 +6,9 @@ const ATOMIC: str = " backgroundActivity automaticGitFetchInterval providerHealt
 /// Groups whose defaults are left out field by field on the wire.
 const NESTED: str = " storageCleanup agentFeedback cloudSpeechCredentials observability sourceControlWritingStyle "
 /// Settings a client's patch may not carry.
-const NOT_CLIENTS: str = " rememberCodexMcpToolApproval defaultTheme defaultThemeSetAt defaultAppearance defaultAppearanceSetAt defaultSidebarRowLayout defaultSidebarRowLayoutSetAt projectSettingsFolded providerDisplayNamesMigrated previousWorktreesDirectories codexMcpToolApprovals usageModelFilter "
+const NOT_CLIENTS: str = " telemetryTier telemetryTierUpdatedAt rememberCodexMcpToolApproval defaultTheme defaultThemeSetAt defaultAppearance defaultAppearanceSetAt defaultSidebarRowLayout defaultSidebarRowLayoutSetAt projectSettingsFolded providerDisplayNamesMigrated previousWorktreesDirectories codexMcpToolApprovals usageModelFilter "
 /// Patch fields that `apply` handles by name instead of merging.
-const HANDLED: str = " migrateModelPreferences setModelFavorites setModelsHidden setProviderModelOrder providerModelPreferences favorites automaticGitFetchInterval providerHealthRefreshInterval backgroundActivityProfile backgroundActivity worktreeCleanup sourceControlHosts removeProjectMcpServer rememberCodexMcpToolApproval revokeCodexMcpToolApprovals setAgentMcpServerOff projectSettingsOverrides projectAgentBrowserAccessOverrides projectAutoPullOverrides projectScriptOverrides textGenerators textGenerationModelSelection idleCompaction compactIdleThreads "
+const HANDLED: str = " setMcpServerEager migrateModelPreferences setModelFavorites setModelsHidden setProviderModelOrder providerModelPreferences favorites automaticGitFetchInterval providerHealthRefreshInterval backgroundActivityProfile backgroundActivity worktreeCleanup sourceControlHosts removeProjectMcpServer rememberCodexMcpToolApproval revokeCodexMcpToolApprovals setAgentMcpServerOff projectSettingsOverrides projectAgentBrowserAccessOverrides projectAutoPullOverrides projectScriptOverrides textGenerators textGenerationModelSelection idleCompaction compactIdleThreads "
 /// Patch fields that replace what is there.
 const REPLACED: str = " providerInstances defaultSidebarRowLayout defaultModelSelection fallbackModelSelection speechPostProcessingModelSelection defaultProjectScripts disabledSkills sourceControlWriterModelSelection reviewGuideModelSelection "
 /// Patch fields that add, replace and (with null) remove entries.
@@ -320,6 +320,19 @@ pub fn apply(current: std.json.Value, raw: std.json.Value) -> std.json.Value {
         let have = items(at(next, "codexMcpToolApprovals"))
         if !have.any({ a => approval_key(a) == approval_key(remembered) }) { next = put(next, "codexMcpToolApprovals", t3.shape.append(at(next, "codexMcpToolApprovals"), remembered)) }
     }
+    let eager = at(patch, "setMcpServerEager")
+    if eager is .Object { .. } {
+        let name = at(eager, "name")
+        let list = items(at(next, "eagerMcpServers"))
+        let have = list.contains(name)
+        let want = t3.shape.bool_at(eager, "eager")
+        if have != want {
+            let updated: Vec<std.json.Value> = []
+            for x in list { if x != name { updated.push(x.clone()) } }
+            if want { updated.push(name) }
+            next = put(next, "eagerMcpServers", t3.shape.list_of(updated))
+        }
+    }
     let toggle = at(patch, "setAgentMcpServerOff")
     if toggle is .Object { .. } {
         let name = at(toggle, "name")
@@ -399,10 +412,16 @@ priv fn with_enabled(settings: std.json.Value) -> std.json.Value {
     for id in t3.shape.keys(all) {
         let instance = at(all, id)
         let config = at(instance, "config")
-        let .Bool(inner) = at(config, "enabled") else { continue }
-        let own = at(instance, "enabled").as_bool()
-        let on = (own ?? inner) && inner
-        out = put(out, id, put(put(instance, "enabled", .Bool(on)), "config", t3.shape.without(config, "enabled")))
+        if at(config, "enabled") is .Bool(inner) {
+            let own = at(instance, "enabled").as_bool()
+            let on = (own ?? inner) && inner
+            instance = put(put(instance, "enabled", .Bool(on)), "config", t3.shape.without(config, "enabled"))
+            out = put(out, id, instance)
+        }
+        // Stock clears its automatic-disable notice whenever a user enables the seat again.
+        if t3.shape.has(instance, "usageLimitDisabled") && (at(instance, "enabled").as_bool() ?? true) {
+            out = put(out, id, t3.shape.without(instance, "usageLimitDisabled"))
+        }
     }
     put(settings, "providerInstances", out)
 }
