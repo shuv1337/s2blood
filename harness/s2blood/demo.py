@@ -126,8 +126,9 @@ def settings_ok(root):
         "source": "local", "commandPath": str(NODE), "commandArgs": [
             str(root / "fixture/mock-acp.mjs"), str(root / "tmp/release-queued-turn"), "benchMock"]},
           "The local agent is not the approved mock")
-    check(settings["telemetryTier"] == "off" and not settings.get("mcpServers") and
-          not settings.get("textGenerators") and not settings.get("enableProviderUpdateChecks")
+    # Missing enableProviderUpdateChecks defaults to true in both server implementations.
+    check(settings.get("telemetryTier") == "off" and not settings.get("mcpServers") and
+          not settings.get("textGenerators") and settings.get("enableProviderUpdateChecks") is False
           and not settings.get("autoUpdateProviders"), "Unexpected external integration")
     for project in settings.get("projectSettingsOverrides", {}).values():
         check(not project.get("providerInstances") and not project.get("mcpServers"), "Provider override")

@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
     result = run(config["commandPath"], *config["commandArgs"], stdin=json.dumps(init)+"\n")
     assert json.loads(result)["result"]["protocolVersion"] == 1
     print("PASS mock ACP initialization over local stdio")
-    for change in ("config", "active", "project", "telemetry"):
+    for change in ("config", "active", "project", "telemetry", "missing-opt-out", "update-checks"):
         copy = json.loads(json.dumps(settings))
         if change == "config":
             copy["providerInstances"]["benchMock"]["config"]["commandPath"] = "unapproved"
@@ -80,6 +80,10 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
             copy["projectSettingsOverrides"] = {"p":{"providerInstances":{"other":{"enabled":True}}}}
         if change == "telemetry":
             copy["telemetryTier"] = "full"
+        if change == "missing-opt-out":
+            del copy["enableProviderUpdateChecks"]
+        if change == "update-checks":
+            copy["enableProviderUpdateChecks"] = True
         demo.save(path, copy)
         try:
             demo.settings_ok(root)
@@ -87,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
             continue
         raise AssertionError("Unexpected settings allowed: " + change)
     demo.save(path, settings)
-    print("PASS reject command changes, additional providers, project overrides and reporting")
+    print("PASS reject command changes, additional providers, project overrides, reporting and update checks")
     assert demo.SCOPES == ("orchestration:read", "orchestration:operate")
     assert all("#token=" not in str(arg) for arg in demo.tmux(root, "new-session"))
     print("PASS scoped pairing policy, no pairing material in tmux command")
