@@ -5,7 +5,7 @@ namespace t3.commands
 pub const POLICY: str = "CommandPolicyCapabilityUnsupportedError"
 
 /// Names as `PROVIDER_DISPLAY_NAMES` of the original; an account with an id of its own is called by that.
-const NAMES: str = "antigravity=Antigravity,codex=Codex,claudeAgent=Claude,cursor=Grok Build,grok=Grok Build (legacy ACP),fx=fx,kiro=Kiro,muse=Muse Code,acpRegistry=ACP Registry,pi=Pi,opencode=OpenCode"
+const NAMES: str = "antigravity=Antigravity,codex=Codex,claudeAgent=Claude,cursor=Cursor,githubCopilot=GitHub Copilot,grok=Grok Build (legacy ACP),fx=fx,kiro=Kiro,muse=Muse Code,acpRegistry=ACP Registry,pi=Pi,opencode=OpenCode"
 
 /// Refuses what the agent `inst` cannot do: `says` follows its name.
 pub fn t3.orch.Plan.unable(p: t3.orch.Plan, inst: str, says: str, capability: str, detail: str) -> t3.orch.Refused {
@@ -48,6 +48,15 @@ pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World 
 }
 
 
+/// Stable stock messages. Stored rejections keep their text but no error code.
+pub const BUSY_CHANGE: str = "The current session is still running background agents or commands, and this change would end them. Wait for them to finish, or press Stop, then try again."
+pub const BUSY_FRESH: str = "The current session is still running background agents or commands, and a fresh session would end them. Wait for them to finish, or press Stop, then send the message again."
+pub const BUSY_SWITCH: str = "The previous provider is still running background agents or commands, and switching would end them. Wait for them to finish, or press Stop, then send the message again."
+
+priv fn background_refusal(detail: str) -> bool {
+    detail == BUSY_CHANGE || detail == BUSY_FRESH || detail == BUSY_SWITCH
+}
+
 /// The error a client reads: `OrchestrationV2DispatchCommandError`.
 priv fn error(v: t3.V, e: t3.orch.Refused) -> t3.V {
     let o = t3.js(r#"{"_tag":"OrchestrationV2DispatchCommandError"}"#)
@@ -56,6 +65,7 @@ priv fn error(v: t3.V, e: t3.orch.Refused) -> t3.V {
     let said = said(e)
     o.sets("message", if said.len > 0 { said } else { "Failed to dispatch orchestration V2 command" })
     if said.len > 0 { o.sets("detail", said) }
+    if background_refusal(said) || (e.name == "OrchestratorCommandPreviouslyRejectedError" && background_refusal(e.via)) { o.sets("code", "background_work_running") }
     o.set("cause", e.cause_json())
     o
 }
@@ -159,7 +169,7 @@ priv fn guarded(v: t3.V, id: str, ids: Vec<str>) -> Result<Done, t3.orch.Refused
 
 /// The stored receipt of a command, or `null`.
 priv fn receipt(command: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
-    t3.orch.row("select json_object('thread', aggregate_id, 'kind', aggregate_kind, 'sequence', result_sequence, 'status', status, 'error', error) from orchestration_command_receipts where command_id = ?", [.Text(command.clone())])?
+    t3.orch.row("select json_object('thread', aggregate_id, 'kind', aggregate_kind, 'sequence', result_sequence, 'status', status, 'error', error, 'bound', (principal is not null or admission_action is not null) and payload_fingerprint is not null) from orchestration_command_receipts where command_id = ?", [.Text(command.clone())])?
 }
 
 priv fn once(v: t3.V, id: str, ids: Vec<str>) -> Result<Done, t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
@@ -167,7 +177,13 @@ priv fn once(v: t3.V, id: str, ids: Vec<str>) -> Result<Done, t3.orch.Refused> n
     let cid = v.str("commandId")
     let was = receipt(cid)?
     if !was.is_null() {
-        if was.str("status") == "rejected" { return .Err(t3.orch.Refused { name: "OrchestratorCommandPreviouslyRejectedError", message: "Command $cid was previously rejected: ${if was.has("error") { was.str("error") } else { "Previously rejected." }}" }) }
+        // Only internal authenticated admission can consume a principal-bound receipt.
+        // Ordinary and pre-admission receipts still replay by command id, even with a legacy hash.
+        if was.int("bound") != 0 { return .Err(t3.orch.Refused { name: "DispatchAdmissionRejectedError", message: "admission:command_conflict" }) }
+        if was.str("status") == "rejected" {
+            let prior = if was.has("error") { was.str("error") } else { "Previously rejected." }
+            return .Err(t3.orch.Refused { name: "OrchestratorCommandPreviouslyRejectedError", message: "Command $cid was previously rejected: $prior", via: prior })
+        }
         if was.str("kind") != "thread" { return .Err(t3.orch.Refused { name: "OrchestratorDispatchError", message: "Failed to dispatch orchestration command $kind ($cid).", cause: "Command $cid was already used by a project command.", what: "EventSinkWriteError", via: "Failed to write 1 orchestration V2 event(s)." }) }
         if was.str("thread") != id { return .Err(t3.orch.Refused { name: "OrchestratorCommandIdConflictError", message: "Command $cid was already handled for thread ${was.str("thread")} and cannot be replayed for $id." }) }
         return .Ok(Done { sequence: was.int("sequence"), replayed: true })

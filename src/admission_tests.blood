@@ -1,0 +1,43 @@
+namespace t3.commands
+
+test "S2 receipts: authenticated results stay bound while ordinary legacy hashes replay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-admission-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "laptop", started: t3.core.now_iso(), env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            t3.store.tx { db =>
+                let _ = db.exec("""
+                    insert into orchestration_command_receipts
+                    (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, payload_fingerprint, principal, admission_action)
+                    values ('legacy','thread','t','now',21,'accepted',null,'legacy-hash',null,null),
+                           ('principal','thread','t','now',22,'accepted',null,'bound-hash','synthetic',null),
+                           ('action','thread','t','now',23,'rejected','prior','bound-hash',null,'send'),
+                           ('busy','thread','t','now',24,'rejected',?1,null,null,null)
+                    """, [.Text(BUSY_FRESH)])?
+            }?
+            let cmd = t3.js(r#"{"commandId":"legacy","threadId":"t","type":"message.dispatch"}"#)
+            assert once(cmd, "t", ["t"])? is .Ok(d) && d.replayed && d.sequence == 21
+            assert once(cmd, "other", ["other"])? is .Err(e) && e.name == "OrchestratorCommandIdConflictError"
+            for k in ["principal", "action"] {
+                cmd.sets("commandId", k)
+                assert once(cmd, "t", ["t"])? is .Err(e) && e.name == "DispatchAdmissionRejectedError" && e.message == "admission:command_conflict"
+            }
+            cmd.sets("commandId", "busy")
+            assert once(cmd, "t", ["t"])? is .Err(e) && error(cmd, e).str("code") == "background_work_running"
+            assert t3.orch.count("select count(*) from orchestration_events", [])? == 0
+        }
+    }
+}
+
+test "S2 refusal codes are emitted only for the three specific background-work refusals" {
+    let c = t3.js(r#"{"commandId":"c","threadId":"t","type":"message.dispatch"}"#)
+    for detail in [BUSY_CHANGE, BUSY_FRESH, BUSY_SWITCH] {
+        let e = t3.orch.Refused { name: "OrchestratorDispatchError", message: "Failed to dispatch", cause: detail.clone() }
+        assert error(c, e).str("code") == "background_work_running"
+    }
+    assert !error(c, t3.orch.Refused { name: "Other", message: "The session is busy." }).has("code")
+}
