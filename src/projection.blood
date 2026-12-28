@@ -169,7 +169,9 @@ pub fn apply(db: t3.sqlite.Db, e: t3.events.Event, p: str) needs { t3.sqlite.Lib
         _ => if e.kind.starts_with("thread.") { return thread_row(db, e, both)? }
     }
     if e.cleanup || e.kind.starts_with("provider-session.") { return }
-    let _ = db.exec("update orchestration_v2_projection_threads set updated_at = ?1, payload_json = json_set(payload_json, '$.updatedAt', ?1) where thread_id = ?2", [t3.sqlite.Val.Text(e.at.clone()), thread.clone()])?
+    // ProjectionStore.threadTouch. The column is authoritative. Updating the
+    // payload here would also run the thread visibility triggers on each item.
+    let _ = db.exec("update orchestration_v2_projection_threads set updated_at = ?1 where thread_id = ?2", [t3.sqlite.Val.Text(e.at.clone()), thread.clone()])?
 }
 
 priv fn thread_row(db: t3.sqlite.Db, e: t3.events.Event, both: [t3.sqlite.Val]) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
@@ -200,7 +202,7 @@ priv fn provider_thread(db: t3.sqlite.Db, e: t3.events.Event, p: str) needs { t3
     // the time it was marked as needing the user.
     let stamped = t3.store.text(db, "select json_set(?1, '$.pendingBackgroundTasks', (select json_group_array(json(case when o is null then a else json_set(a, '$.runId', o) end)) from (select case when json_extract(n.value, '$.needsUserAction') is 1 then json_set(n.value, '$.needsUserActionAt', coalesce(json_extract(n.value, '$.needsUserActionAt'), case when json_extract(b.value, '$.needsUserAction') is 1 then json_extract(b.value, '$.needsUserActionAt') end, ?3)) else n.value end as a, case when json_type(n.value, '$.runId') is not null then json_extract(n.value, '$.runId') when b.value is null then ?2 else json_extract(b.value, '$.runId') end as o from json_each(?1, '$.pendingBackgroundTasks') n left join (select t.value from orchestration_v2_projection_provider_threads s, json_each(s.payload_json, '$.pendingBackgroundTasks') t where s.provider_thread_id = json_extract(?1, '$.id')) b on json_extract(b.value, '$.taskId') = json_extract(n.value, '$.taskId') order by n.key))) where json_array_length(?1, '$.pendingBackgroundTasks') > 0", [t3.sqlite.Val.Text(p.clone()), run, .Text(e.at.clone())])? ?? p
     put(db, PROVIDER_THREAD, [t3.sqlite.Val.Text(stamped.clone()), .Text(e.thread.clone())], false)?
-    let _ = db.exec("update orchestration_v2_projection_threads set active_provider_thread_id = json_extract(?1, '$.id'), updated_at = case when ?2 then updated_at else json_extract(?1, '$.updatedAt') end, payload_json = json_set(payload_json, '$.activeProviderThreadId', json_extract(?1, '$.id'), '$.updatedAt', case when ?2 then json_extract(payload_json, '$.updatedAt') else json_extract(?1, '$.updatedAt') end) where thread_id = json_extract(?1, '$.appThreadId') and not (json_extract(?1, '$.status') = 'not_loaded' and json_extract(?1, '$.firstRunOrdinal') is null and json_type(?1, '$.nativeThreadRef') is 'null' and json_extract(?1, '$.providerSessionId') is null)", [t3.sqlite.Val.Text(p.clone()), .Int(if e.cleanup { 1 } else { 0 })])?
+    let _ = db.exec("update orchestration_v2_projection_threads set active_provider_thread_id = json_extract(?1, '$.id'), updated_at = case when ?2 then updated_at else json_extract(?1, '$.updatedAt') end, payload_json = json_set(payload_json, '$.activeProviderThreadId', json_extract(?1, '$.id'), '$.updatedAt', case when ?2 then ${t3.orch.thread_time_sql("")} else json_extract(?1, '$.updatedAt') end) where thread_id = json_extract(?1, '$.appThreadId') and not (json_extract(?1, '$.status') = 'not_loaded' and json_extract(?1, '$.firstRunOrdinal') is null and json_type(?1, '$.nativeThreadRef') is 'null' and json_extract(?1, '$.providerSessionId') is null)", [t3.sqlite.Val.Text(p.clone()), .Int(if e.cleanup { 1 } else { 0 })])?
 }
 
 priv fn message(db: t3.sqlite.Db, p: str, thread: t3.sqlite.Val) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {

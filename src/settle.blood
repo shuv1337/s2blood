@@ -19,17 +19,37 @@ priv fn silent(r: str) -> str {
     "($r.status <> 'failed' and exists (select 1 from orchestration_v2_projection_messages p where p.message_id = json_extract($r.payload_json,'$.userMessageId') and ${idle("p")}) and not exists (select 1 from orchestration_v2_projection_turn_items c where c.thread_id = $r.thread_id and c.run_id = $r.run_id and c.type = 'compaction' and c.status = 'failed'))"
 }
 
-/// The threads that could settle now, oldest first, each with the times that decide it.
-priv fn query() -> str {
+/// A link or provider secret card holds settlement until the user responds or
+/// a later visible run completes. The explicit status list matches the partial index.
+priv fn waiting_card(secret: bool) -> str {
+    let index = if secret { "orchestration_v2_projection_turn_items_active_run_idx" } else { "orchestration_v2_projection_turn_items_waiting_link_idx" }
+    let card = if secret { "i.status in ('pending','running','waiting') and i.type = 'secret_request' and json_extract(i.payload_json,'$.providerInstanceId') is not null" } else { "i.type = 'link_request'" }
     """
-    select json_object('thread', json(t.payload_json), 'run', json(r.payload_json),
+    exists (select 1 from orchestration_v2_projection_turn_items i indexed by $index
+        where i.thread_id = t.thread_id and i.status = 'waiting' and $card
+            and not exists (select 1 from orchestration_v2_projection_runs l where l.thread_id = t.thread_id and l.status = 'completed' and l.requested_at > coalesce(json_extract(i.payload_json,'$.startedAt'), i.updated_at) and not ${silent("l")})
+            and not exists (select 1 from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' and json_extract(m.payload_json,'$.createdBy') = 'user' and json_extract(m.payload_json,'$.scheduledTaskId') is null and not ${idle("m")} and m.updated_at > coalesce(json_extract(i.payload_json,'$.startedAt'), i.updated_at)))
+    """
+}
+
+/// A completed denial belongs in the sidebar until the owner has seen it.
+/// A delegated thread's result goes to its parent instead.
+priv fn unseen(run: str) -> str {
+    "($run.status is 'completed' and json_extract($run.payload_json,'$.permissionDenied') is 1 and coalesce(julianday(json_extract(t.payload_json,'$.lastVisitedAt')) < julianday($run.completed_at), 1))"
+}
+
+/// The threads that could settle now, oldest first, each with the times that decide it.
+fn query() -> str {
+    let shown = t3.shell_sql.SHOWN_RUN.replace("?1", "t.thread_id")
+    """
+    select json_object('thread', ${t3.orch.thread_body_sql("t.")}, 'run', json(r.payload_json),
         'said', (select max(m.updated_at) from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' and not ${idle("m")}),
         'resumed', (select max(m.updated_at) from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' and not ${idle("m")}
             and (json_extract(m.payload_json,'$.createdBy') = 'user' or (json_extract(m.payload_json,'$.createdBy') = 'agent' and json_extract(m.payload_json,'$.creationSource') = 'mcp'))))
     from orchestration_v2_projection_threads t
     left join orchestration_v2_projection_runs r on r.run_id = (select l.run_id from orchestration_v2_projection_runs l where l.thread_id = t.thread_id
         and not ${silent("l")}
-        order by l.ordinal desc limit 1)
+        order by l.ordinal desc, l.run_id desc limit 1)
     where t.deleted_at is null and t.archived_at is null and (?1 = '' or t.thread_id = ?1)
         and (json_extract(t.payload_json,'$.settledOverride') is null or (json_extract(t.payload_json,'$.settledOverride') = 'active' and json_extract(t.payload_json,'$.snoozedUntil') is not null))
         and json_extract(t.payload_json,'$.pinnedAt') is null and json_extract(t.payload_json,'$.autoSettleDisabledAt') is null
@@ -41,9 +61,12 @@ priv fn query() -> str {
                         or coalesce(json_extract(a.payload_json,'$.completionDelivery.state'),'') in ('pending','claimed')))))
         and not exists (select 1 from orchestration_v2_projection_runs a where a.thread_id = t.thread_id and a.status in ('preparing','starting','running','waiting'))
         and not exists (select 1 from orchestration_v2_projection_runtime_requests q where q.thread_id = t.thread_id and q.status = 'pending')
-        and not exists (select 1 from orchestration_v2_projection_turn_items i where i.thread_id = t.thread_id and i.status = 'waiting' and json_extract(i.payload_json,'$.type') = 'link_request'
-            and not exists (select 1 from orchestration_v2_projection_runs l where l.thread_id = t.thread_id and l.status = 'completed' and l.requested_at > coalesce(json_extract(i.payload_json,'$.startedAt'), i.updated_at) and not ${silent("l")})
-            and not exists (select 1 from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' and json_extract(m.payload_json,'$.createdBy') = 'user' and json_extract(m.payload_json,'$.scheduledTaskId') is null and not ${idle("m")} and m.updated_at > coalesce(json_extract(i.payload_json,'$.startedAt'), i.updated_at)))
+        and not ${waiting_card(false)}
+        and not ${waiting_card(true)}
+        and not (
+            json_extract(t.payload_json,'$.lineage.relationshipToParent') is not 'subagent' and json_extract(t.payload_json,'$.delegatedFrom') is null
+            and (${unseen("r")} or (coalesce(r.status in ('queued','cancelled'), 0)
+                and exists (select 1 from orchestration_v2_projection_runs shown where shown.run_id = $shown and ${unseen("shown")}))))
     order by t.updated_at, t.thread_id
     """
 }

@@ -161,6 +161,17 @@ pub fn overlay_updated_at(mut fields: Vec<t3.doc.Field>, column: str) {
     }
 }
 
+/// The same overlay for SQL that constructs a thread inside a larger result.
+/// The qualifier is fixed by the caller, e.g. `t.`. Do not interpret a numeric
+/// legacy value or SQLite's "now" as the time of this thread's last action.
+pub fn thread_time_sql(prefix: str) -> str {
+    "coalesce(case when ${prefix}updated_at glob '????-??-??*' then strftime('%Y-%m-%dT%H:%M:%fZ', ${prefix}updated_at) end, json_extract(${prefix}payload_json, '$.updatedAt'))"
+}
+
+pub fn thread_body_sql(prefix: str) -> str {
+    "json_set(${prefix}payload_json, '$.updatedAt', ${thread_time_sql(prefix)})"
+}
+
 /// Read a single thread through the caller's existing snapshot.
 pub fn thread_json(db: t3.sqlite.Db, id: str) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let st = db.prepare("select payload_json, updated_at from orchestration_v2_projection_threads where thread_id = ?1")?
