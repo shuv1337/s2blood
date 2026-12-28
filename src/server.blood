@@ -421,13 +421,8 @@ pub fn run(listener: std.os.Fd, lan: bool) needs { std.sys.Net, std.sys.Fs, std.
             for _ in 0..short { slowly.push_linear(fork { work(lines, true) }) }
             let at: u64 = 0
             loop {
-                while at < queued.len_linear() && !room(queued.view_linear()[at].lasts, now - queued.view_linear()[at].since >= PATIENCE_S, lines.held.load(.Acquire), open.len_linear(), most) { at += 1 }
-                let it = queued.remove(at) catch { std.NotFound { .. } => break }
-                let Idle { token, since: _, fd, rx, scan: _, lasts } = move it
-                if lasts { let _ = lines.held.fetch_add(1, .AcqRel) }
-                pass(lines.ready, Parked { fd: move fd, slot: .None, rest: rx, lasts })
-                let task = fork { connection(token, lines) }
-                open.push_linear(Open { id: token, task: move task })
+                let id = queue_next(mut queued, mut at, lines, now, open.len_linear(), most) ?? break
+                open.push_linear(Open { id, task: fork { connection(id, lines) } })
             }
         }
         lines.jobs.close()
@@ -743,6 +738,17 @@ priv fn coming(rx: [u8], mut scan: u64) -> Coming {
 priv fn room(lasts: bool, late: bool, held: u64, open: u64, most: u64) -> bool {
     if open >= most { return false }
     if lasts { held < most * 3 / 4 } else { late || open - held < TASKS }
+}
+
+/// Finish transferring the socket and buffer before forking. The task keeps
+/// only its completion id and the shared channels.
+priv fn queue_next(mut queued: Vec<Idle>, mut at: u64, lines: Lines, now: i64, open: u64, most: u64) -> Option<u64> needs { std.sys.Net } {
+    while at < queued.len_linear() && !room(queued.view_linear()[at].lasts, now - queued.view_linear()[at].since >= PATIENCE_S, lines.held.load(.Acquire), open, most) { at += 1 }
+    let it = queued.remove(at) catch { std.NotFound { .. } => return .None }
+    let Idle { token, since: _, fd, rx, scan: _, lasts } = move it
+    if lasts { let _ = lines.held.fetch_add(1, .AcqRel) }
+    pass(lines.ready, Parked { fd: move fd, slot: .None, rest: rx, lasts })
+    .Some(token)
 }
 
 priv fn look(t: str) -> str { let scan: u64 = 0; match coming(std.bytes.of_str(t), mut scan) { .Head => "head", .Body => "body", .Whole(true) => "lasts", .Whole(false) => "quick" } }
