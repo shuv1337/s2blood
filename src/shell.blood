@@ -260,6 +260,7 @@ fn probe(all: Vec<t3.shell_rows.Project>) needs { t3.World } {
 fn snapshot_page(query: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
     let after: i64 = std.text.parse_i64(t3.core.query(query, "resumeFrom") ?? "") ?? -1
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     if after >= 0 && resumable(db, after, application_sequence(db)?, t3.core.query(query, "eventLogId"))? { return t3.json.bytes("{\"resumable\":true}") }
     let l = t3.read.snapshot { mut reader => load(mut reader, flag(query, "omitIdleSubagents"), flag(query, "omitOlderSettled"))? }?
     probe(l.projects)
@@ -361,7 +362,7 @@ pub fn text_or_null(v: Option<str>) -> t3.sqlite.Val { if v is .Some(s) { t3.sql
 fn named(p: std.json.Cursor, value: str) -> std.bytes.Bytes needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
     let ids = std.text.from_utf8_lossy(p.field("threadIds")?.raw()?)
     let made = if value == "title" { "title" } else { "json($value)" }
-    t3.json.bytes(t3.store.text(t3.store.Store.reader(), "select json_group_object(thread_id, $made) from orchestration_v2_projection_threads where deleted_at is null and thread_id in (select value from json_each(?1))", [t3.sqlite.Val.Text(ids)])? ?? "{}")
+    t3.json.bytes(t3.store.read_text("select json_group_object(thread_id, $made) from orchestration_v2_projection_threads where deleted_at is null and thread_id in (select value from json_each(?1))", [t3.sqlite.Val.Text(ids)])? ?? "{}")
 }
 
 // ponytail: compares paths as written, where the original also resolves symbolic links; needs a realpath in t3.child.
@@ -370,7 +371,7 @@ fn in_worktree(path: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlit
     let want = if path.starts_with("/") && root != "/" { "/$root" } else { root }
     let b = std.bytes.Bytes.new()
     b.push_str("{\"threadIds\":[")
-    let _ = t3.store.json_rows(t3.store.Store.reader(), "select json_quote(thread_id) from (select thread_id, rtrim(trim(json_extract(payload_json, '$.worktreePath')), '/') as at from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json, '$.worktreePath') is not null) where at = ?1 or substr(at, 1, length(?1) + 1) = ?1 || '/'", [t3.sqlite.Val.Text(want)], mut b)?
+    let _ = t3.store.read_json_rows("select json_quote(thread_id) from (select thread_id, rtrim(trim(json_extract(payload_json, '$.worktreePath')), '/') as at from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json, '$.worktreePath') is not null) where at = ?1 or substr(at, 1, length(?1) + 1) = ?1 || '/'", [t3.sqlite.Val.Text(want)], mut b)?
     b.push_str("]}")
     b
 }
@@ -380,7 +381,7 @@ pub fn project_list() -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.Sq
     t3.json.obj(mut b)
     t3.json.key(mut b, "projects")
     t3.json.arr(mut b)
-    let all = t3.shell_rows.projects(t3.store.Store.reader(), "", [])?
+    let all = t3.shell_rows.read_projects("", [])?
     probe(all)
     for p in all {
         let f = p.fields.clone()
@@ -529,6 +530,7 @@ fn live() needs { t3.World } {
 /// Sends every watcher what changed after `at`; returns the new end.
 fn follow(mut all: Vec<Watcher>, at: i64) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let end = application_sequence(db)?
     if end <= at { return at }
     let c = changes(db, at, end)?
@@ -557,7 +559,7 @@ fn deliver(mut w: Watcher, all: Vec<Change>, rows: Vec<t3.shell_rows.Row>, after
         if c.project {
             if c.seq <= covered { continue }
             w.roots.clear()
-            let found = t3.shell_rows.projects(t3.store.Store.reader(), " and project_id = ?1", [t3.sqlite.Val.Text(c.id.clone())])?
+            let found = t3.shell_rows.read_projects(" and project_id = ?1", [t3.sqlite.Val.Text(c.id.clone())])?
             item(mut b, if found.len() == 0 { "project.removed" } else { "project.updated" }, c.seq)
             if found.len() == 0 { t3.json.kstr(mut b, "projectId", c.id) } else {
                 t3.json.key(mut b, "project")
@@ -724,6 +726,7 @@ fn marked(mut w: Watcher, all: Vec<t3.shell_rows.Project>, roots: Vec<str>, base
 
 fn repositories(mut all: Vec<Watcher>, roots: Vec<str>) needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let seq = application_sequence(db)?
     let found = t3.shell_rows.projects(db, " and workspace_root in (select value from json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(roots))])?
     let once: Vec<str> = []
@@ -749,6 +752,7 @@ fn welcome(message: str) -> Watcher needs { t3.World } fails { t3.sqlite.SqlErro
     let b = std.bytes.Bytes.new()
     let after: i64 = std.text.parse_i64(t3.doc.get(p, "afterSequence")) ?? -1
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let end = application_sequence(db)?
     let run: Option<str> = if t3.doc.has(p, "eventLogId") { .Some(t3.doc.unquote(t3.doc.get(p, "eventLogId"))) } else { .None }
     let through: Option<i64> = .None

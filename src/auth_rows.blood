@@ -185,6 +185,7 @@ priv const LISTED_LINK: str = "revoked_at is null and consumed_at is null and ex
 
 priv fn links(mut b: std.bytes.Bytes, filter: str, args: [t3.sqlite.Val]) needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let st = db.prepare("select id, scopes, subject, label, created_at, expires_at, requires_connect_approval, proof_key_thumbprint, requested_client_json from auth_pairing_links where $filter order by created_at desc, id desc")?
     defer st.finish()
     st.bind_all(args)?
@@ -428,7 +429,7 @@ pub fn revoke_session(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlE
 }
 
 priv fn key_of(id: str) -> Option<str> needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
-    t3.store.text(t3.store.Store.reader(), "select proof_key_thumbprint from auth_sessions where session_id = ?1", [t(id)])?
+    t3.store.read_text("select proof_key_thumbprint from auth_sessions where session_id = ?1", [t(id)])?
 }
 
 /// Ends a session. One bound to a device's key takes the device's trust and its other sessions with
@@ -463,6 +464,7 @@ priv const SESSION: str = "select session_id, subject, scopes, method, client_la
 priv fn sessions(mut b: std.bytes.Bytes, only: str, current: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     let on = connected()
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let st = db.prepare("$SESSION and (?3 = '' or session_id = ?3) order by instr(scopes, '\"access:write\"') = 0, connected desc, issued_at desc, session_id desc")?
     defer st.finish()
     st.bind_all([t(t3.core.now_iso()), t(on), t(only)])?
@@ -514,6 +516,7 @@ priv fn sessions_ended(gone: Vec<str>) needs { t3.World } {
 /// approved yet gets a code it can only spend after someone does; asking again returns the same one.
 pub fn connect_code(jkt: str, ask: bool) -> (str, str) needs { t3.World } fails { t3.sqlite.SqlError, std.os.Errno, Denied } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let wait = ask && t3.store.int(db, "select count(*) from auth_connect_devices where proof_key_thumbprint = ?1", [t(jkt)])? == 0
     if wait {
         let st = db.prepare("select credential, expires_at from auth_pairing_links where proof_key_thumbprint = ?1 and requires_connect_approval = 1 and (revoked_at is null or connect_denied = 1) and consumed_at is null and expires_at > ?2 order by created_at desc, id desc limit 1")?
@@ -560,6 +563,7 @@ pub fn revoke_device(jkt: str) -> bool needs { t3.World } fails { t3.sqlite.SqlE
 
 pub fn devices(mut b: std.bytes.Bytes) needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let st = db.prepare("select proof_key_thumbprint, client_json, approved_at from auth_connect_devices order by approved_at desc, proof_key_thumbprint")?
     defer st.finish()
     while st.step()? {
@@ -667,6 +671,7 @@ pub fn closed(slot: u64, id: str) needs { t3.World } {
 /// socket, as long as the new one may do everything the old one could.
 priv fn follow(move s: Socket, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let last = s.ids[s.ids.len() - 1].clone()
     let until = t3.core.parse_iso(t3.store.text(db, "select expires_at from auth_sessions where session_id = ?1 and revoked_at is null", [t(last)])? ?? "")
     if until <= now && until > 0 {

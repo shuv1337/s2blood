@@ -18,7 +18,11 @@ priv fn tn(s: str) -> t3.sqlite.Val { if s.len == 0 { .Null } else { .Text(s.clo
 /// A text field, NULL when it is absent or null: an empty one stays "".
 priv fn at(v: t3.V, key: str) -> t3.sqlite.Val { if v.has(key) { .Text(v.str(key)) } else { .Null } }
 
-priv fn all(sql: str, args: [t3.sqlite.Val]) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { rows_of(t3.store.Store.reader(), sql, args)? }
+priv fn all(sql: str, args: [t3.sqlite.Val]) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    rows_of(db, sql, args)?
+}
 priv fn rows_of(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
     let st = db.prepare(sql)?
     defer st.finish()
@@ -31,7 +35,7 @@ priv fn one(sql: str, args: [t3.sqlite.Val]) -> t3.V needs { t3.World } fails { 
     let r = all(sql, args)?
     if r.len() > 0 { r[0].clone() } else { t3.js_null() }
 }
-priv fn there(sql: str, args: [t3.sqlite.Val]) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), sql, args)? > 0 }
+priv fn there(sql: str, args: [t3.sqlite.Val]) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.read_int(sql, args)? > 0 }
 
 /// Tells the watchers that something of this run changed.
 pub fn changed(run: str) needs { t3.World } { let _ = t3.jobs.Jobs.post("flows.watch", std.bytes.of_str(run)) }
@@ -656,7 +660,7 @@ pub fn references(id: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.Sql
 
 // Triggers, hooks and pruning.
 
-pub fn trigger_next(id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.text(t3.store.Store.reader(), "select next_at from workflow_triggers where trigger_id = ?", [t(id)])? ?? "" }
+pub fn trigger_next(id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.read_text("select next_at from workflow_triggers where trigger_id = ?", [t(id)])? ?? "" }
 pub fn trigger_set(id: str, next: str) needs { t3.World } fails { t3.sqlite.SqlError } { let _ = quiet("insert into workflow_triggers (trigger_id, next_at) values (?, ?) on conflict (trigger_id) do update set next_at = excluded.next_at", [t(id), t(next)])? }
 pub fn trigger_ids() -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
     let out: Vec<str> = []
@@ -697,7 +701,11 @@ pub fn prune_skipped(kept: i64) needs { t3.World } fails { t3.sqlite.SqlError } 
 // The shared store of the workflows.
 
 pub fn kv_get(key: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { one("select json_quote(value_json) from workflow_store where key = ?", [t(key)])? }
-pub fn kv_list(prefix: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { kv_rows(t3.store.Store.reader(), prefix)? }
+pub fn kv_list(prefix: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    kv_rows(db, prefix)?
+}
 priv fn kv_rows(db: t3.sqlite.Db, prefix: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { rows_of(db, "select json_object('key',key,'valueJson',value_json) from workflow_store where key >= ?1 and (?2 is null or key < ?2) order by key", [t(prefix), tn(above(prefix))])? }
 /// Sets (or, with a null value, deletes) keys as one, if what was read of the store is still so. False when it is not.
 pub fn kv_commit(reads: t3.V, lists: t3.V, writes: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {

@@ -7,7 +7,9 @@ priv const SETUP: str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
 pub shareable service Store {
     /// The writer. Outside `tx`, use it only for a single statement.
     fn writer() -> t3.sqlite.Db;
+    /// An exclusively held reader. Hand it back with `release` when done.
     fn reader() -> t3.sqlite.Db;
+    fn release(db: t3.sqlite.Db);
     fn lock();
     fn unlock();
     fn readonly() -> bool;
@@ -16,6 +18,7 @@ pub shareable service Store {
 pub struct Connections {
     priv writer: t3.sqlite.Db,
     priv readers: Vec<t3.sqlite.Db>,
+    priv path: str,
     priv readonly: bool = false,
 }
 
@@ -28,9 +31,9 @@ pub fn Connections.open(path: str, force_readonly: bool = false) -> Connections 
         errdefer db.close()
         let why = t3.cli_helper.check_history(db)?
         if why.len > 0 { fail t3.sqlite.SqlError { code: 1, message: why } }
-        return Connections { writer: db, readers: open_readers(path, true)?, readonly: true }
+        return Connections { writer: db, readers: open_readers(path, true)?, path: path.clone(), readonly: true }
     }
-    try { Connections { writer: open_writer(path, Atomic.new<u64>(0), only)?, readers: open_readers(path)?, readonly: only } } catch {
+    try { Connections { writer: open_writer(path, Atomic.new<u64>(0), only)?, readers: open_readers(path)?, path: path.clone(), readonly: only } } catch {
         t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: if code & 0xff == 11 || code & 0xff == 26 { "The T3 Code database at $path is damaged or is not a SQLite database, so T3 Code cannot start. To recover, quit T3 Code, then move that file and any -wal and -shm files next to it out of the folder, or replace them with a backup. T3 Code creates a new database on the next start." } else { message } }
     }
 }
@@ -43,7 +46,7 @@ pub fn Connections.as_is(path: str) -> Connections needs { t3.sqlite.Lib, std.sy
     } else {
         db.script("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; $SETUP")?
     }
-    Connections { writer: db, readers: open_readers(path)?, readonly: t3.fixture.readonly() }
+    Connections { writer: db, readers: open_readers(path)?, path: path.clone(), readonly: t3.fixture.readonly() }
 }
 
 pub fn Connections.close(c: Connections) needs { t3.sqlite.Lib } {
@@ -51,24 +54,29 @@ pub fn Connections.close(c: Connections) needs { t3.sqlite.Lib } {
     c.writer.close()
 }
 
-pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib, std.sys.Clock } {
-    let turn: Atomic<u64> = Atomic.new<u64>(0)
+pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib, t3.jobs.Jobs } {
     // Holds one token while nobody writes.
     let gate: std.sync.Channel<u8> = new_gate()
     defer drop_gate(move gate)
+    // Each reader is owned by one caller at a time; the channel is the bounded pool.
+    let readers: std.sync.Channel<t3.sqlite.Db> = new_readers(c)
+    defer drop_readers(move readers)
 
     fn writer() -> t3.sqlite.Db { c.writer }
     // A connection somebody is reading from shows what was true when they began, so an idle one is
-    // given out: it shows every change made before this call. With every reader busy, wait for a
-    // finished statement rather than share a connection still inside its read transaction.
+    // given out: it shows every change made before this call.
     fn readonly() -> bool { c.readonly }
     fn reader() -> t3.sqlite.Db {
-        let at = turn.fetch_add(1, .Relaxed)
         loop {
-            for i in 0..READERS { let db = c.readers[(at + i) % READERS]; if !db.busy() { return db } }
-            std.sys.Clock.sleep(std.time.millis(1))
+            // A waiter leaves promptly when the server stops rather than holding a task forever.
+            if t3.jobs.Jobs.stopped() { return t3.sqlite.Db.fresh_readonly(c.path.clone()) }
+            match move readers.recv_timeout(50_000_000) {
+                .Ok(db) => return db
+                .Err(_) => {}
+            }
         }
     }
+    fn release(db: t3.sqlite.Db) { let _ = readers.send(db) }
     fn lock() { let _ = try gate.recv() }
     fn unlock() { let _ = gate.send(1) }
 }
@@ -78,6 +86,14 @@ priv fn drop_gate(move c: std.sync.Channel<u8>) { std.sync.Channel.release(move 
 priv fn new_gate() -> std.sync.Channel<u8> {
     let c = std.sync.Channel.unbounded<u8>()
     let _ = c.send(1)
+    c
+}
+
+priv fn drop_readers(move c: std.sync.Channel<t3.sqlite.Db>) { std.sync.Channel.release(move c) }
+
+priv fn new_readers(conns: Connections) -> std.sync.Channel<t3.sqlite.Db> {
+    let c = std.sync.Channel.unbounded<t3.sqlite.Db>()
+    for db in conns.readers { let _ = c.send(db) }
     c
 }
 
@@ -146,12 +162,26 @@ pub fn int(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> i64 needs { t3.
     if st.step()? { st.i64(0) } else { 0 }
 }
 
+/// `int` on an exclusively held reader that is returned after the query.
+pub fn read_int(sql: str, args: [t3.sqlite.Val]) -> i64 needs { Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = Store.reader()
+    defer Store.release(db)
+    int(db, sql, args)?
+}
+
 /// The first column of the first row as text, `None` when there is no row or it is NULL.
 pub fn text(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let st = db.prepare(sql)?
     defer st.finish()
     st.bind_all(args)?
     if st.step()? { if st.is_null(0) { .None } else { .Some(st.text(0)) } } else { .None }
+}
+
+/// `text` on an exclusively held reader that is returned after the query.
+pub fn read_text(sql: str, args: [t3.sqlite.Val]) -> Option<str> needs { Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = Store.reader()
+    defer Store.release(db)
+    text(db, sql, args)?
 }
 
 /// Appends the first column of every row to `out`, separated by commas: with a query that selects
@@ -167,4 +197,11 @@ pub fn json_rows(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val], mut out: std
         n += 1
     }
     n
+}
+
+/// `json_rows` on an exclusively held reader that is returned after the query.
+pub fn read_json_rows(sql: str, args: [t3.sqlite.Val], mut out: std.bytes.Bytes) -> u64 needs { Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = Store.reader()
+    defer Store.release(db)
+    json_rows(db, sql, args, mut out)?
 }

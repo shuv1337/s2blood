@@ -37,10 +37,17 @@ priv fn not_started(status: std.json.Value) -> Refused { Refused { kind: "endpoi
 priv fn environment_id() -> str needs { t3.core.Cfg } { t3.core.Cfg.get().environment_id.clone() }
 priv fn now_s() -> i64 needs { std.sys.Clock } { t3.core.now_ms() / 1000 }
 
+/// A stored relay URL is only usable while it is still a fork-owned origin, never upstream.
+pub fn validated_connection(url: str, credential: str) -> Option<(str, str)> {
+    if url.len == 0 || credential.len == 0 { return .None }
+    let origin = fork_origin(url.clone()) ?? return .None
+    .Some((origin, credential.clone()))
+}
+
 /// The relay and the credential for it, `None` when this environment is not linked.
 pub fn connection() -> Option<(str, str)> needs { t3.World } {
     let (url, credential) = (secret(RELAY_AT) ?? "", secret(CREDENTIAL) ?? "")
-    if url.len > 0 && credential.len > 0 { .Some((url, credential)) } else { .None }
+    validated_connection(url, credential)
 }
 
 /// Where the relay is, what it calls itself and what this environment shows it.
@@ -246,7 +253,10 @@ pub enum Registered {
 }
 
 /// The stored link: relay, user, credential and the tunnel's text.
-priv fn whole_link() -> Option<(str, str, str, str)> needs { t3.World } { .Some((secret(RELAY_AT) ?? return .None, secret(USER) ?? return .None, secret(CREDENTIAL) ?? return .None, secret(TUNNEL) ?? return .None)) }
+priv fn whole_link() -> Option<(str, str, str, str)> needs { t3.World } {
+    let (url, credential) = validated_connection(secret(RELAY_AT) ?? "", secret(CREDENTIAL) ?? "") ?? return .None
+    .Some((url, secret(USER) ?? return .None, credential, secret(TUNNEL) ?? return .None))
+}
 
 priv fn recovery_proof(action: str, relay: str, user: str, tunnel: Option<str>) -> str needs { t3.World } fails { Refused } {
     note(signer("Could not sign the managed tunnel recovery request.")?, "t3-env-managed-tunnel-recovery+jwt", 60, t3.dom.of([

@@ -217,7 +217,7 @@ test "threads follow the branch checked out in their worktree" { provide { std.s
 // What clients see of a setup: phase, error, every stage as `id:status:detail`, then the script's last lines.
 fn seen(thread: str) -> str needs { t3.World } {
     let b = t3.memory.Memory.get("vcs:setup:$thread") ?? return "none"
-    let r: Option<Option<str>> = try t3.store.text(t3.store.Store.reader(), "select json_extract(?1,'$$.phase') || '|' || coalesce(json_extract(?1,'$$.error'),'') || '|' || (select group_concat(json_extract(value,'$$.id') || ':' || json_extract(value,'$$.status') || ':' || coalesce(json_extract(value,'$$.detail'),''), ' ') from json_each(?1,'$$.stages')) || '|' || coalesce((select group_concat(value,',') from json_each(?1,'$$.stages[3].tail')),'')", [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))])
+    let r: Option<Option<str>> = try t3.store.read_text("select json_extract(?1,'$$.phase') || '|' || coalesce(json_extract(?1,'$$.error'),'') || '|' || (select group_concat(json_extract(value,'$$.id') || ':' || json_extract(value,'$$.status') || ':' || coalesce(json_extract(value,'$$.detail'),''), ' ') from json_each(?1,'$$.stages')) || '|' || coalesce((select group_concat(value,',') from json_each(?1,'$$.stages[3].tail')),'')", [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))])
     if r is .Some(.Some(t)) { t.clone() } else { "unreadable" }
 }
 
@@ -295,7 +295,7 @@ fn rules_are(json: str) needs { t3.World } fails { Wrong } {
 /// One line for each entry: outcome, folder name, reason.
 fn swept() -> str needs { t3.World } {
     let b = t3.storage.sweep(true)
-    let r: Option<Option<str>> = try t3.store.text(t3.store.Store.reader(), "select group_concat(line, char(10)) from (select json_extract(value,'$$.outcome') || ' ' || coalesce(replace(json_extract(value,'$$.path'), rtrim(json_extract(value,'$$.path'), replace(json_extract(value,'$$.path'),'/','')), ''), json_extract(value,'$$.kind')) || ': ' || json_extract(value,'$$.reason') line from json_each(?1,'$$.entries') order by line)", [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))])
+    let r: Option<Option<str>> = try t3.store.read_text("select group_concat(line, char(10)) from (select json_extract(value,'$$.outcome') || ' ' || coalesce(replace(json_extract(value,'$$.path'), rtrim(json_extract(value,'$$.path'), replace(json_extract(value,'$$.path'),'/','')), ''), json_extract(value,'$$.kind')) || ': ' || json_extract(value,'$$.reason') line from json_each(?1,'$$.entries') order by line)", [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))])
     if r is .Some(.Some(t)) { t.clone() } else { "" }
 }
 
@@ -365,7 +365,7 @@ fn storage() needs { t3.World } fails { Wrong } {
     let _ = sh("${base()}/work", "git update-ref ${t3.checkpoints.ref(scope_id, 0)} HEAD; git update-ref $other HEAD")?
     holds_all(swept(), ["removed w-settled: Settled for", "kept w-open: Not settled", "removed w-deleted: Thread was deleted"])?
     same("only the deleted thread's checkpoints go", sh("${base()}/work", "git for-each-ref --format='%(refname)' refs/t3")?, other)?
-    let left: Option<i64> = try t3.store.int(t3.store.Store.reader(), "select count(*) from orchestration_v2_projection_checkpoint_scopes", [])
+    let left: Option<i64> = try t3.store.read_int("select count(*) from orchestration_v2_projection_checkpoint_scopes", [])
     same("and its rows", "${left ?? -1}", "0")?
 
     // Nothing beyond the remote's main.

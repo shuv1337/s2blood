@@ -341,7 +341,7 @@ pub fn decide(mut p: t3.orch.Plan, ids: Vec<str>) needs { t3.World } fails { t3.
             let t = p.known()?
             for k in ["deleted", "archived"] { if t.has("${k}At") { fail p.no("Thread ${p.thread} is $k.") } }
             let id = v.str("runId")
-            let r = t3.orch.find(t3.queue.command_runs(p.thread)?, id)
+            let r = t3.orch.find(t3.orch.all("runs", p.thread)?, id)
             if !r.has("outputSchema") { fail p.no("Run $id was not asked for a result.") }
             // A turn that completed without its result still owes it, and a later turn may give it.
             if !t3.orch.active(r.str("status")) && (r.str("status") != "completed" || r.defined("output")) { fail p.no("Run $id is ${r.str("status")} and takes no result.") }
@@ -495,7 +495,7 @@ priv fn rest(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3
     let awake = !c.has("settledAt") || !t.has("snoozedUntil") || t.str("snoozedUntil") <= p.now
     if s == "settled" || (s == "active" && awake) || t3.core.parse_iso(t.str("updatedAt")) > t3.core.parse_iso(c.str("snapshotAt")) { fail p.no("Thread ${p.thread} changed before automatic settlement.") }
     if t3.orch.count("select count(*) from orchestration_v2_projection_runtime_requests where thread_id = ? and status = 'pending'", [.Text(p.thread.clone())])? > 0 { fail p.no("The thread is waiting for a runtime request.") }
-    let runs = t3.queue.command_runs(p.thread)?
+    let runs = t3.orch.all("runs", p.thread)?
     let last = t3.queue.latest_executed(runs)
     if t3.recover.pending(last.str("id"))? { fail p.no("The thread is waiting for a restart continuation.") }
     if t.str("lineage.relationshipToParent") == "subagent" && t3.limits.waits(p.thread)? { fail p.no("The delegated thread is waiting for usage-limit recovery.") }
@@ -519,7 +519,7 @@ priv fn continuation(p: t3.orch.Plan) -> t3.V needs { t3.World } fails { t3.orch
     m.sets("createdBy", "agent")
     if !k.has("resumeRunId") { m.sets("creationSource", "mcp"); m.set("text", k.get("text")); return m }
     let run = t3.js_null()
-    for r in move t3.queue.command_runs(p.thread)? { if run.is_null() && t3.orch.active(r.str("status")) { run = r } }
+    for r in move t3.orch.all("runs", p.thread)? { if run.is_null() && t3.orch.active(r.str("status")) { run = r } }
     if !run.is_null() && run.str("id") != k.str("resumeRunId") { fail p.no("Another run took over the thread during the worktree handoff.") }
     if run.str("status") != "running" || !run.has("providerThreadId") || t3.send.stopping(run.str("id"))? { return t3.js_null() }
     m.sets("creationSource", "server")
@@ -535,7 +535,7 @@ priv fn adopt(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t
     let id = p.thread.clone()
     if t.has("deletedAt") { fail p.no("Thread $id is deleted.") }
     if t.bool("lineage.sideChat") { fail p.no("Thread $id is a side chat and cannot change projects.") }
-    if t3.mutate.unfinished_work(id, t3.queue.command_runs(id)?)? { fail p.no("Thread $id still has work in progress. Finish or stop it first.") }
+    if t3.mutate.unfinished_work(id, t3.orch.all("runs", id)?)? { fail p.no("Thread $id still has work in progress. Finish or stop it first.") }
     let project = p.cmd.str("projectId")
     let root = t3.projects.root(project)?
     if root.len == 0 { fail p.no("Thread $id cannot move to missing project $project.") }
@@ -556,7 +556,7 @@ priv fn remove(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
     t.sets("updatedAt", now)
     p.thread_event("thread.deleted", t)
     t3.cards.close_secrets(mut p)?
-    let runs = t3.queue.command_runs(p.thread)?
+    let runs = t3.orch.all("runs", p.thread)?
     let open: Vec<t3.V> = []
     for i in 0..runs.len() {
         let s = runs[i].str("status")

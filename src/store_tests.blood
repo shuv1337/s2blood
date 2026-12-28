@@ -7,8 +7,28 @@ priv fn put(db: t3.sqlite.Db, id: str) needs { t3.sqlite.Lib } fails { t3.sqlite
 }
 
 priv fn read_counted() -> bool needs { t3.store.Store, t3.sqlite.Lib } {
-    let n = t3.store.int(t3.store.Store.reader(), "select count(*) from auth_pairing_links", []) catch { t3.sqlite.SqlError { .. } => return false }
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    let n = t3.store.int(db, "select count(*) from auth_pairing_links", []) catch { t3.sqlite.SqlError { .. } => return false }
     n == 2
+}
+
+priv fn hold_until(got: std.sync.Channel<u64>, go: std.sync.Channel<bool>) -> bool needs { t3.store.Store, t3.sqlite.Lib } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    let st = match (try db.prepare("select id from auth_pairing_links union all select 'x'")) {
+        .Ok(st) => st
+        .Err(_) => return false
+    }
+    defer st.finish()
+    let ok = match (try st.step()) {
+        .Ok(ok) => ok
+        .Err(_) => return false
+    }
+    if !ok { return false }
+    if got.send(t3.sqlite.Db.handle(db)) is .Err(_) { return false }
+    let _ = go.recv() catch { std.sync.ChannelClosed { .. } => return false }
+    true
 }
 
 test "a new database gets the whole schema; a failed transaction leaves nothing" {
@@ -16,21 +36,25 @@ test "a new database gets the whole schema; a failed transaction leaves nothing"
         let dir = t3.core.scratch("store-test")?
         let conns = Connections.open("$dir/a.sqlite")?
         defer conns.close()
-        provide { Store.Live(conns) } {
-            assert int(Store.reader(), "select count(*) from sqlite_schema where sql like '%json_extract%'", [])? > 20
+        provide { t3.jobs.Jobs.Live, Store.Live(conns) } {
+            assert t3.store.read_int("select count(*) from sqlite_schema where sql like '%json_extract%'", [])? > 20
             tx { db => put(db, "kept")? }?
             let failed: Option<()> = try tx { db => put(db, "dropped")?; fail Stop {} }
             assert failed is .None
-            assert int(Store.reader(), "select count(*) from auth_pairing_links", [])? == 1
-            // A slow read on one connection hides no change from the others.
-            let slow = Store.reader().prepare("select id from auth_pairing_links union all select 'x'")?
-            defer slow.finish()
-            assert slow.step()?
+            assert t3.store.read_int("select count(*) from auth_pairing_links", [])? == 1
+            // A slow read holds one reader; the others still see every committed change.
+            let slow = Store.reader()
+            defer Store.release(slow)
+            let slow_st = slow.prepare("select id from auth_pairing_links union all select 'x'")?
+            defer slow_st.finish()
+            assert slow_st.step()?
             tx { db => put(db, "later")? }?
-            for _ in 0..40 { assert int(Store.reader(), "select count(*) from auth_pairing_links", [])? == 2 }
+            for _ in 0..40 { assert t3.store.read_int("select count(*) from auth_pairing_links", [])? == 2 }
             let _ = tx { db => db.exec("delete from auth_pairing_links where id = 'later'", [])? }?
             let out = std.bytes.Bytes.new()
-            assert json_rows(Store.reader(), "select json_object('id', id, 'q', 'a\"b') from auth_pairing_links", [], mut out)? == 1
+            let db = Store.reader()
+            defer Store.release(db)
+            assert json_rows(db, "select json_object('id', id, 'q', 'a\"b') from auth_pairing_links", [], mut out)? == 1
             assert out.to_str()? == "{\"id\":\"kept\",\"q\":\"a\\\"b\"}"
         }
         std.sys.Fs.remove_tree(dir)?
@@ -42,17 +66,22 @@ test "a reader waits when all 16 are busy instead of sharing an open read transa
         let dir = t3.core.scratch("store-busy")?
         let conns = Connections.open("$dir/a.sqlite")?
         defer conns.close()
-        provide { Store.Live(conns) } {
+        provide { t3.jobs.Jobs.Live, Store.Live(conns) } {
             tx { db => put(db, "kept")? }?
             tx { db => put(db, "later")? }?
             let held = Vec.new_linear<t3.sqlite.Stmt>()
+            let held_dbs: Vec<t3.sqlite.Db> = []
+            let left: u64 = 0
+            defer { for i in 0..left { Store.release(held_dbs[i]) } }
             defer std.Vec.drain_with(move held) { move st => st.finish() }
             for _ in 0..16 {
                 let db = Store.reader()
                 let st = db.prepare("select id from auth_pairing_links union all select 'x'")?
-                let ok = st.step() catch { t3.sqlite.SqlError { code, message } => { st.finish(); fail t3.sqlite.SqlError { code, message } } }
+                let ok = st.step() catch { t3.sqlite.SqlError { code, message } => { st.finish(); Store.release(db); fail t3.sqlite.SqlError { code, message } } }
                 assert ok
                 held.push_linear(st)
+                held_dbs.push(db)
+                left += 1
             }
             let done = std.sync.Channel.unbounded<bool>()
             defer std.sync.Channel.release(move done)
@@ -60,12 +89,123 @@ test "a reader waits when all 16 are busy instead of sharing an open read transa
                 let task = fork { let ok = read_counted(); let _ = done.send(ok); ok }
                 std.sys.Clock.sleep(std.time.millis(50))
                 assert done.try_recv() is .Err(_)
-                match (try held.swap_remove(0)) {
+                // Return the last reader only; its statement closes first.
+                match (try held.swap_remove(left - 1)) {
                     .Ok(st) => st.finish()
                     .Err(_) => {}
                 }
+                Store.release(held_dbs[left - 1])
+                left -= 1
                 assert std.tasks.Task.join_ok(move task)
             }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "two waiters racing for one freed reader get different exclusive handles" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib } {
+        let dir = t3.core.scratch("store-race")?
+        let conns = Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.jobs.Jobs.Live, Store.Live(conns) } {
+            tx { db => put(db, "kept")? }?
+            tx { db => put(db, "later")? }?
+            let held = Vec.new_linear<t3.sqlite.Stmt>()
+            let held_dbs: Vec<t3.sqlite.Db> = []
+            let left: u64 = 0
+            defer { for i in 0..left { Store.release(held_dbs[i]) } }
+            defer std.Vec.drain_with(move held) { move st => st.finish() }
+            for _ in 0..16 {
+                let db = Store.reader()
+                let st = db.prepare("select id from auth_pairing_links union all select 'x'")?
+                let ok = st.step() catch { t3.sqlite.SqlError { code, message } => { st.finish(); Store.release(db); fail t3.sqlite.SqlError { code, message } } }
+                assert ok
+                held.push_linear(st)
+                held_dbs.push(db)
+                left += 1
+            }
+            let got1 = std.sync.Channel.unbounded<u64>()
+            let got2 = std.sync.Channel.unbounded<u64>()
+            let go1 = std.sync.Channel.unbounded<bool>()
+            let go2 = std.sync.Channel.unbounded<bool>()
+            defer std.sync.Channel.release(move got1)
+            defer std.sync.Channel.release(move got2)
+            defer std.sync.Channel.release(move go1)
+            defer std.sync.Channel.release(move go2)
+            scope {
+                let t1 = fork { hold_until(got1, go1) }
+                let t2 = fork { hold_until(got2, go2) }
+                std.sys.Clock.sleep(std.time.millis(50))
+                assert got1.try_recv() is .Err(_) && got2.try_recv() is .Err(_)
+                // Free exactly one reader: only one waiter may proceed.
+                match (try held.swap_remove(left - 1)) {
+                    .Ok(st) => st.finish()
+                    .Err(_) => {}
+                }
+                Store.release(held_dbs[left - 1])
+                left -= 1
+                std.sys.Clock.sleep(std.time.millis(80))
+                let h1: u64 = 0
+                let which: u8 = 0
+                if got1.try_recv() is .Ok(h) { h1 = h; which = 1 }
+                if got2.try_recv() is .Ok(h) { assert which == 0; h1 = h; which = 2 }
+                assert which != 0 && h1 != 0
+                // Free a second reader: the other waiter gets a distinct handle.
+                match (try held.swap_remove(left - 1)) {
+                    .Ok(st) => st.finish()
+                    .Err(_) => {}
+                }
+                Store.release(held_dbs[left - 1])
+                left -= 1
+                std.sys.Clock.sleep(std.time.millis(80))
+                let h2: u64 = 0
+                if which == 1 {
+                    if got2.try_recv() is .Ok(h) { h2 = h }
+                } else {
+                    if got1.try_recv() is .Ok(h) { h2 = h }
+                }
+                assert h2 != 0 && h2 != h1
+                for i in 0..left {
+                    let held_handle = t3.sqlite.Db.handle(held_dbs[i])
+                    assert h1 != held_handle && h2 != held_handle
+                }
+                let _ = go1.send(true)
+                let _ = go2.send(true)
+                let ok1 = std.tasks.Task.join_ok(move t1)
+                let ok2 = std.tasks.Task.join_ok(move t2)
+                assert ok1 && ok2
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a waiting reader returns promptly when jobs stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib } {
+        let dir = t3.core.scratch("store-stop")?
+        let conns = Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.jobs.Jobs.Live, Store.Live(conns) } {
+            tx { db => put(db, "kept")? }?
+            tx { db => put(db, "later")? }?
+            let held_dbs: Vec<t3.sqlite.Db> = []
+            for _ in 0..16 { held_dbs.push(Store.reader()) }
+            let done = std.sync.Channel.unbounded<bool>()
+            defer std.sync.Channel.release(move done)
+            scope {
+                let task = fork { let ok = read_counted(); let _ = done.send(ok); ok }
+                std.sys.Clock.sleep(std.time.millis(50))
+                assert done.try_recv() is .Err(_)
+                t3.jobs.Jobs.stop()
+                let timed: Option<bool> = match done.recv_timeout(1_000_000_000) {
+                    .Ok(ok) => .Some(ok)
+                    .Err(_) => .None
+                }
+                assert timed == .Some(true)
+                assert std.tasks.Task.join_ok(move task)
+            }
+            for i in 0..held_dbs.len() { Store.release(held_dbs[i]) }
         }
         std.sys.Fs.remove_tree(dir)?
     }

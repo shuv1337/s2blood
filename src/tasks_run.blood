@@ -50,7 +50,7 @@ priv fn go(task: t3.V, trigger: str, delivery: str, prompt: str, slot: i64, star
     let hook = trigger == "webhook"
     let timed = trigger == "scheduled"
     // The task as it is now: deleted, paused or postponed ones do not run.
-    let row = t3.tasks_store.row(t3.store.Store.reader(), id)?
+    let row = t3.tasks_store.read_row(id)?
     if row.is_null() {
         if hook { r.skipped = true; r.why = "The task was deleted before this delivery ran." } else if !timed { fail t3.tasks_store.Failed { message: "Schedule task not found.", task: id } }
         return
@@ -143,7 +143,7 @@ priv fn go(task: t3.V, trigger: str, delivery: str, prompt: str, slot: i64, star
             where task_id = ?9 and last_run_status = 'running' and last_run_at = ?10
             """, [.Text(t3.core.iso(done)), .Int(if off { 1 } else { 0 }), opt(next), .Text(if ok { "succeeded" } else { "failed" }), if ok { .Null } else { .Text(error.clone()) }, .Int(if queued { 1 } else { 0 }), if ok { .Text(to.clone()) } else { .Null }, if ok { .Text(message.clone()) } else { .Null }, .Text(id.clone()), .Text(at.clone())])? > 0
     }?
-    let stored = t3.tasks_store.find(t3.store.Store.reader(), id, relay)?
+    let stored = t3.tasks_store.read_find(id, relay)?
     if !stored.is_null() { r.task = stored }
     if written {
         // What this run did, whatever became of it since.
@@ -157,7 +157,7 @@ priv fn go(task: t3.V, trigger: str, delivery: str, prompt: str, slot: i64, star
 }
 
 /// Whether the task was saved or switched since `t` was read.
-priv fn changed_since(t: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.tasks_store.row(t3.store.Store.reader(), t.str("id"))?.str("updatedAt") != t.str("updatedAt") }
+priv fn changed_since(t: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.tasks_store.read_row(t.str("id"))?.str("updatedAt") != t.str("updatedAt") }
 
 /// Whether the agent has not read a message that was steered into its turn.
 priv fn unread(thread: str, message: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
@@ -291,7 +291,7 @@ priv fn missed(t: t3.V, now: i64, why: str = "") needs { t3.World } fails { t3.s
 /// Ends a run that broke off between its start and its record: rows left running are never due again.
 priv fn unstick(task: t3.V, started: i64, why: str, keep: bool, delivery: str) needs { t3.World } fails { t3.tasks_store.Failed, t3.sqlite.SqlError } {
     let now = t3.core.now_ms()
-    let t = t3.tasks_store.find(t3.store.Store.reader(), task.str("id"), "")?
+    let t = t3.tasks_store.read_find(task.str("id"), "")?
     if t.is_null() { return }
     let next = t3.tasks_schedule.after_run(t, t3.core.iso(started), now, if keep { t.str("nextRunAt") } else { "" })
     let n = t3.store.tx { db => db.exec("update scheduled_tasks set last_run_status = 'failed', last_run_error = ?1, thread_id = $RECOVERED, next_run_at = ?2, updated_at = ?3, run_count = run_count + iif(exists (select 1 from scheduled_task_webhook_pending where delivery_id = ?4 and state = 'running'), 0, 1) where task_id = ?5 and last_run_status = 'running'", [.Text(why.clone()), opt(next), .Text(t3.core.iso(now)), opt(delivery), .Text(task.str("id"))])? }?
@@ -347,7 +347,7 @@ priv fn outcomes(thread: str, now: i64) needs { t3.World } fails { t3.sqlite.Sql
 pub fn due(id: str) needs { t3.World } {
     if t3.fixture.on() { return }
     let _: Option<i64> = try {
-        let t = t3.tasks_store.find(t3.store.Store.reader(), id, "")?
+        let t = t3.tasks_store.read_find(id, "")?
         let now = t3.core.now_ms()
         if t3.tasks_schedule.parse(t.str("nextRunAt")) is .Some(at) {
             // Being late for one time does not skip a later one that can still be met.

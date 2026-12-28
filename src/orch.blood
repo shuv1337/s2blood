@@ -134,7 +134,9 @@ pub fn release(held: Vec<str>) needs { t3.World } { for k in held { let _ = t3.m
 
 pub fn rows(sql: str, args: [t3.sqlite.Val]) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
     let out: Vec<t3.V> = []
-    let st = t3.store.Store.reader().prepare(sql)?
+    let read_st = t3.store.Store.reader()
+    defer t3.store.Store.release(read_st)
+    let st = read_st.prepare(sql)?
     defer st.finish()
     st.bind_all(args)?
     let b = std.bytes.Bytes.new()
@@ -149,7 +151,7 @@ pub fn row(sql: str, args: [t3.sqlite.Val]) -> t3.V needs { t3.World } fails { t
     let v = rows(sql, args)?
     if v.len() > 0 { v[0].clone() } else { t3.js_null() }
 }
-pub fn count(sql: str, args: [t3.sqlite.Val]) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), sql, args)? }
+pub fn count(sql: str, args: [t3.sqlite.Val]) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.read_int(sql, args)? }
 
 /// S2Code's threadTouch writes only the timestamp column. Preserve the payload
 /// timestamp if a legacy column is invalid, as ProjectionStore.decodeThreadRow does.
@@ -188,7 +190,9 @@ pub fn thread_json(db: t3.sqlite.Db, id: str) -> Option<str> needs { t3.sqlite.L
 
 /// The stored thread, deleted ones included; `null` when the id was never used.
 pub fn thread(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
-    t3.js(thread_json(t3.store.Store.reader(), id)? ?? return t3.js_null())
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    t3.js(thread_json(db, id)? ?? return t3.js_null())
 }
 /// One stored entity by its id.
 pub fn one(table: str, key: str, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
