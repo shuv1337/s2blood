@@ -75,6 +75,23 @@ nice -n 19 taskset -c 0,1 python -I -B harness/s2blood/release_test.py "$sprint"
   --candidate "019-$ref" --candidate-sha256 "${release_sha:?}"
 ```
 
+Repeat with `--history` for the migration checks. Each case starts twice. A
+refusal must give the expected reason, leave the logical SQLite dump unchanged
+and pass both integrity and foreign key checks. A permitted upgrade must retain
+the seeded message and match the stock schema and migration ledgers. Omitting
+both candidate arguments tests only the pristine upstream executable.
+
+Run the first command again with `--stock-readback` to take SQLite backups
+after project creation, rename and removal. The pinned S2Code persistence layer
+opens each backup. Its project store and event store must decode the sidebar
+state and all project events in order. These checks also verify that event
+and project identifiers survive each step. The stock migrations run only on
+the disposable backups.
+
+Some histories before migration 188 need the stock Markdown reindexer. The
+native server refuses to modify affected databases. Use stock on a separate
+copy first. Never point these commands at live user data.
+
 The 0.0.25 side port uses `build25`, `test25` and `025-$ref`, with its own
 revision and checksum. The live source directory and Git checkout are never
 used as the server's data directory.
@@ -102,6 +119,13 @@ receipt hashes, binds a reserved high port on `127.0.0.1`, runs in a separate
 tmux session, and checks the listener's owner. The verification command
 pairs an isolated browser, creates a project and thread, sends through the
 stock composer, checks the mock reply and reloads the page.
+
+Use an empty directory for each synthetic base. The fixture helper creates
+the S2Code ownership marker before writing settings. An occupied custom
+`--base-dir` without proof of ownership is refused. Never mark an existing
+profile as a test fixture. Browser verification uses a separate private
+temporary profile with a short path for Chromium's Unix socket. The helper
+removes the profile when the check ends.
 
 ```bash
 demo=harness/s2blood/demo.py

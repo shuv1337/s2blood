@@ -36,5 +36,30 @@ test "S2Code checks total upload bytes and file counts independently of each ima
     let method = "assets.persistChatAttachments"
     let item = r#"{"type":"image","name":"a","mimeType":"image/png","sizeBytes":10485760,"dataUrl":"sample"}"#
     let start = "{\"threadId\":\"t\",\"messageId\":\"m\",\"attachments\":["
-    assert told(method, "$start...") == ""
+    let eight = "$item,".repeat(7)
+    assert told(method, "$start$eight$item]}") == ""
+    assert told(method, "$start$eight$item,$item]}") == "Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once.\n  at [\"attachments\"]"
+    let small = item.replace("10485760", "1")
+    let many = "$small,".repeat(99)
+    assert told(method, "$start$many$small]}") == ""
+    assert told(method, "$start$many$small,$small]}") == "You can attach up to 100 files per message or question response.\n  at [\"attachments\"]"
+}
+
+test "S2Code reports the first nonnumeric coordinate even when zero would fit" {
+    let json = r#"{"deviceId":"dev","type":"setLocation","latitude":"NaN","longitude":"Infinity"}"#
+    assert told("device.action", json) == "Expected a value between -90 and 90\n  at [\"latitude\"]"
+    let zero = json.replace("\"NaN\"", "0")
+    assert told("device.action", zero) == "Expected a value between -180 and 180\n  at [\"longitude\"]"
+    assert told("device.action", zero.replace("\"Infinity\"", "0")) == ""
+}
+
+test "S2Code UTC inputs accept numeric dates and reject invalid components" {
+    let method = "orchestration.dispatchCommand"
+    let request = r#"{"type":"thread.settle","commandId":"c","threadId":"t","settledAt":"date-here"}"#
+    for text in ["2026", "2026-01", "2026-01-02T03:04:05Z", "2026-01-02T03:04:05+01:00", "2026-01-02T24:00Z", "tag-7", "yesterday-47"] {
+        assert told(method, request.replace("date-here", text)) == ""
+    }
+    for text in ["t5", "yesterday-25", "2026-00", "2026-02-32", "2026-01-02T12:60:00Z", "2026-01-02T12:00:00+02:88", ""] {
+        assert told(method, request.replace("date-here", text)) == "Expected a valid UTC DateTime string\n  at [\"settledAt\"]"
+    }
 }

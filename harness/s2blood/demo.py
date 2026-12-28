@@ -336,14 +336,22 @@ def stop(root):
     raise RuntimeError("The recorded process has not exited")
 
 
+@contextlib.contextmanager
+def browser_profile(helpers):
+    # Chromium creates its SingletonSocket below TMPDIR. The full sprint path
+    # leaves too little of Linux's 108-byte Unix socket address for that name.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="s2bv-") as directory:
+        profile = Path(directory)
+        env = helpers.private_env(profile, str(NODE))
+        yield profile, env
+
+
 def verify(root):
     helpers = checked(root, launch=True)
     record = owned(root, helpers)
     playwright = browser_entry(root.parent)
     check(playwright.is_file(), "Missing pinned Playwright")
-    with tempfile.TemporaryDirectory(dir=root, prefix="browser-") as directory:
-        profile = Path(directory)
-        env = helpers.private_env(profile, str(NODE))
+    with browser_profile(helpers) as (profile, env):
         argv = [NODE, HERE / "demo-check.mjs", root, playwright, BROWSER]
         probe = subprocess.Popen(argv, env=env, cwd=profile, start_new_session=True,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

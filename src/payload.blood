@@ -248,6 +248,15 @@ priv fn steps(first: u64, start: Option<std.json.Value>, strict: bool) -> Got {
             }
         }
         let arg = DATA[t3.cut.from(DATA, p + 8, e)..t3.cut.at(DATA, e)]
+        // The JSON codec admits "NaN" as a number. It fails every ordered
+        // comparison, even a range that includes zero. Keep its wire spelling
+        // for unconstrained numbers and let the first bound supply the error.
+        if have && DATA.byte(p + 7) == 'n' && (v.as_str() ?? "") == "NaN" {
+            if DATA.byte(local) == 'C' {
+                if checked(stop(local + 2), v) is .Some(why) { return .Bad([Issue { why }]) }
+            }
+            return .Same
+        }
         match DATA.byte(p + 7) {
             'd' => if !have { v = t3.shape.parse(arg); have = true; undefined = false; changed = true }
             'v' => { v = t3.shape.parse(arg); changed = true }
@@ -305,10 +314,27 @@ priv fn change(c: u8, v: std.json.Value) -> Option<std.json.Value> {
             .Some(t3.shape.put(t3.shape.without(v, "fullSizeBytes"), "sizeBytes", t3.shape.at(v, "fullSizeBytes")))
         }
         // JSON has no word for these.
-        'n' => match v.as_str() ?? "" { "Infinity" => .Some(.from_f64(ENDLESS)), "-Infinity" => .Some(.from_f64(0.0 - ENDLESS)), "NaN" => .Some(.from_f64(0.0)), _ => .None }
-        'D' => if fits("^[+-]?\\d{4,6}-\\d\\d(?:-\\d\\d(?:T\\d\\d:\\d\\d(?::\\d\\d(?:\\.\\d+)?)?(?:Z|[+-]\\d\\d:?\\d\\d)?)?)?$", v.as_str() ?? "") { .Some(v.clone()) } else { .None }
+        'n' => match v.as_str() ?? "" { "Infinity" => .Some(.from_f64(ENDLESS)), "-Infinity" => .Some(.from_f64(0.0 - ENDLESS)), _ => .None }
+        'D' => if utc_date(v.as_str() ?? "") { .Some(v.clone()) } else { .None }
         _ => .None
     }
+}
+
+/// Effect's DateTime.make also admits legacy dates parsed by JavaScript.
+/// This is the wire validation check. The separate instant filter is stricter.
+priv fn utc_date(s: str) -> bool {
+    if fits("(?i)^(?:[+-]\\d{6}|\\d{4})(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\\d|3[01])(?:[t ](?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?|24:00(?::00(?:\\.0+)?)?)(?:z|[+-](?:[01]\\d|2[0-3]):?[0-5]\\d)?)?)?)?$", s) { return true }
+    // A lone numeric component can be a month (1..12) or a year
+    // (0, 32 and above). A leading word must end before the number.
+    let text = s.trim()
+    let i: u64 = 0
+    while i < text.len && !std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    if i == text.len { return false }
+    if i > 0 && !(text.byte(i - 1) is '-' | '/' | ' ' | ',' | '+') { return false }
+    let token = text[t3.cut.at(text, i)..text.len]
+    if !std.bytes.of_str(token).all(|c| c >= '0' && c <= '9') { return false }
+    let n = std.text.parse_u64(token) ?? return false
+    n <= 12 || (n >= 32 && n <= 275760)
 }
 
 priv fn ascii_trimmed(s: str) -> str {

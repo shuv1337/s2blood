@@ -1,0 +1,85 @@
+/// Ownership of explicitly selected data directories (S2Code shared/productHome.ts).
+/// Keep T3lood's private default location independent of installed S2Code profiles.
+namespace t3.product_home
+
+priv const MARKER: str = ".product-identity"
+priv const PRODUCT: str = "s2code"
+priv const LEGACY: str = "shuv2code"
+priv const DIRS: [str; 4] = ["userdata", "dev", "runtime", "caches"]
+
+pub fn check(p: t3.cli.Place, claim: bool) needs { std.sys.Fs, t3.procs.Kernel } fails { std.sys.IoError, t3.cli.Mistake } {
+    if (p.given ?? "").trim().len == 0 { return }
+    ensure(p.base, p.home, claim)?
+}
+
+priv fn refused(message: str) -> t3.cli.Mistake { t3.cli.Mistake { message: message.clone() } }
+
+/// A checkout can keep its own development state. Its owner's .t3 is upstream.
+priv fn checkout(parent: str, user: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    parent != user && std.sys.Fs.exists("$parent/.git")?
+}
+
+priv fn upstream(root: str, user: str, dev: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = std.text.split(root, "/")
+    for i in 0..parts.len() {
+        if std.text.ascii_lower_str(parts[i]) != ".t3" { continue }
+        if i + 1 == parts.len() { if dev { continue }; return true }
+        if parts[i] != ".t3" { return true }
+        if parts[i + 1] == "worktrees" && i + 3 < parts.len() { continue }
+        if parts[i + 1] == "tmp" && i + 2 < parts.len() {
+            let parent = "/"
+            for k in 1..i { parent = std.path.join(parent, parts[k]) }
+            if checkout(parent, user)? { continue }
+        }
+        return true
+    }
+    let base = std.path.join(user, ".t3")
+    let real = std.sys.Fs.resolve(base)?
+    if real != base && t3.paths.inside(real, root).is_some() { return true }
+    for child in DIRS {
+        if t3.paths.inside(std.sys.Fs.resolve("$base/$child")?, root).is_some() { return true }
+    }
+    false
+}
+
+priv fn state_path(root: str, dir: str, child: str) needs { std.sys.Fs, t3.procs.Kernel } fails { std.sys.IoError, t3.cli.Mistake } {
+    let target = std.sys.Fs.resolve("$root/$child")?
+    if !target.starts_with("$root/") { fail refused("Refusing foreign $child path in $dir.") }
+    if std.sys.Fs.exists(target)? && std.sys.Fs.stat(target)?.kind is .File && t3.procs.links(target) > 1 {
+        fail refused("Refusing shared $child file in $dir.")
+    }
+}
+
+priv fn ensure(dir: str, home: str, claim: bool) needs { std.sys.Fs, t3.procs.Kernel } fails { std.sys.IoError, t3.cli.Mistake } {
+    let root = std.sys.Fs.resolve(dir)?
+    if root == "/" { fail refused("Cannot establish product ownership of a filesystem root.") }
+    let user = std.sys.Fs.resolve(home)?
+    let dev = t3.paths.base(root) == ".t3" && checkout(t3.paths.dir(root), user)?
+    if upstream(root, user, dev)? { fail refused("Refusing an upstream .t3 home. Choose a separate S2CODE_HOME; upstream import is not supported.") }
+    let legacy = root == std.path.join(user, ".shuv2code-v2")
+    let marker = "$root/$MARKER"
+    if std.sys.Fs.exists(root)? {
+        for child in DIRS { state_path(root, dir, child)? }
+        for state in ["userdata", "dev"] {
+            for name in ["secrets", "statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "state.sqlite", "state.sqlite-wal", "state.sqlite-shm", "environment-id", "anonymous-id", "server-runtime.json", "settings.json", "desktop-settings.json"] {
+                state_path(root, dir, "$state/$name")?
+            }
+        }
+        let occupied = false
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name != MARKER { occupied = true; continue }
+            if !(std.sys.Fs.lstat(marker)?.kind is .File) || t3.procs.links(marker) != 1 { fail refused("Refusing linked product metadata.") }
+            let bytes = std.sys.Fs.read(marker)?
+            let value = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
+            if value == PRODUCT || value == LEGACY { return }
+            if !PRODUCT.starts_with(value) && !LEGACY.starts_with(value) { fail refused("Home $dir belongs to another product.") }
+        }
+        if occupied && !legacy && !dev {
+            fail refused("Cannot establish product ownership of $dir. Choose an empty S2CODE_HOME. For an existing fork installation, verify it offline before adding $MARKER containing $PRODUCT; this is not an upstream import.")
+        }
+    }
+    if claim {
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write_atomic(marker, if legacy { "shuv2code\n" } else { "s2code\n" })?
+    }
+}

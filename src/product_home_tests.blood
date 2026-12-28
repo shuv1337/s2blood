@@ -1,0 +1,62 @@
+namespace t3.product_home
+
+priv fn reason(path: str, user: str) -> str needs { std.sys.Fs, t3.procs.Kernel } fails { std.sys.IoError } {
+    try { ensure(path, user, true)?; "" } catch { t3.cli.Mistake { message, .. } => message, _ => ? }
+}
+
+test "S2Code custom homes need ownership before existing data is opened" {
+    provide { std.sys.Host, t3.procs.Kernel } {
+        let time = std.sys.Clock.wall().ns
+        let dir = "/tmp/t3b-product-$time"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let work = "$dir/custom"
+        let marker = "$work/.product-identity"
+        ensure(work, dir, false)?
+        assert !std.sys.Fs.exists(work)?
+        ensure(work, dir, true)?
+        assert std.sys.Fs.read_text(marker)? == "s2code\n"
+        std.sys.Fs.write_atomic(marker, "s2c")?
+        ensure(work, dir, true)?
+        assert std.sys.Fs.read_text(marker)? == "s2code\n"
+        std.sys.Fs.make_dir_all("$work/userdata")?
+        std.sys.Fs.write_atomic("$work/userdata/settings.json", "{}")?
+        ensure(work, dir, true)?
+        std.sys.Fs.write_atomic(marker, "shuv2code\n")?
+        ensure(work, dir, true)?
+        assert std.sys.Fs.read_text(marker)? == "shuv2code\n"
+        for value in ["t3code", "s2co", ""] {
+            std.sys.Fs.write_atomic(marker, value)?
+            assert reason(work, dir)?.contains(if value == "t3code" { "another product" } else { "Cannot establish product ownership" })
+            assert std.sys.Fs.read_text(marker)? == value
+        }
+        assert std.sys.Fs.read_text("$work/userdata/settings.json")? == "{}"
+        let fresh = "$dir/seeded"
+        std.sys.Fs.make_dir_all("$fresh/userdata")?
+        assert reason(fresh, dir)?.contains("Cannot establish product ownership")
+        assert !std.sys.Fs.exists("$fresh/.product-identity")?
+    }
+}
+
+test "S2Code custom homes reject upstream paths and linked product or state files" {
+    provide { std.sys.Host, t3.procs.Kernel } {
+        let time = std.sys.Clock.wall().ns
+        let dir = "/tmp/t3b-home-$time"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert reason("/", dir)?.contains("filesystem root")
+        assert reason("$dir/.t3", dir)?.contains("upstream .t3")
+        assert !std.sys.Fs.exists("$dir/.t3")?
+        std.sys.Fs.make_dir_all("$dir/.t3/userdata")?
+        std.sys.Fs.symlink("$dir/.t3", "$dir/alias")?
+        assert reason("$dir/alias/userdata", dir)?.contains("upstream .t3")
+        let safe = "$dir/safe"
+        ensure(safe, dir, true)?
+        std.sys.Fs.symlink("$dir/.t3/userdata", "$safe/userdata")?
+        assert reason(safe, dir)?.contains("foreign userdata")
+        std.sys.Fs.create_dir("$dir/linked")?
+        std.sys.Fs.symlink("$safe/.product-identity", "$dir/linked/.product-identity")?
+        assert reason("$dir/linked", dir)?.contains("linked product metadata")
+        assert std.sys.Fs.read_text("$safe/.product-identity")? == "s2code\n"
+    }
+}

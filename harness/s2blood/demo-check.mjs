@@ -88,8 +88,18 @@ try {
     const {projection}=await detail(app,origin,threadId);
     return projection.runs.some(run=>run.status==="completed" && run.providerInstanceId==="benchMock");
   });
+  // An initially empty profile can be on the first-run page. Reopen the
+  // workspace after the synthetic project and thread actually exist.
+  stage="workspace";
+  if (/^\/welcome\/?$/.test(new URL(page.url()).pathname)) {
+    await page.goto(origin+"/", {waitUntil:"domcontentloaded"});
+  }
+  stage="sidebar-row";
+  const row=page.locator('[data-sidebar-row="'+descriptor.environmentId+':'+threadId+'"]').first();
+  await row.waitFor({timeout:20000});
+  stage="open-thread";
+  await row.click({timeout:20000});
   stage="composer";
-  await page.locator('[data-sidebar-row="'+descriptor.environmentId+':'+threadId+'"]').first().click({timeout:20000});
   const composer=page.locator('[data-chat-composer-form="true"] [contenteditable="true"]');
   await composer.waitFor({timeout:20000});
   await composer.fill("S2Blood synthetic browser turn");
