@@ -1,3 +1,21 @@
+# S2Blood
+
+This branch adapts the native [T3lood](#t3lood) server at `b7abeb94d7a330656937eb180d4d5166b08e6d9d`
+for the S2Code web client at `819d33588f557bae09925fd91edb656095f67904`.
+The executable is still named `t3b`. Identify a build by the commit and
+executable SHA-256 in its release record.
+
+Use the [local integration guide](harness/s2blood/README.md) for the stock
+contract comparison, native suite, SQLite readback, matched benchmarks and
+loopback demo. Use an isolated test profile and the supplied mock agent.
+Keep real accounts, workspaces and production databases out of these tests.
+
+The original T3lood README follows. Its numbers describe upstream's T3 Code
+benchmark. Use the matched S2Code runs and their raw receipts to evaluate
+S2Blood.
+
+---
+
 <div align="center">
 
 <img src="docs/media/film.webp" width="760" alt="The word BLOOD drops in letter by letter over its own reflection. Then blood runs down over the numbers of the Node server and leaves those of the Blood server: 638 to 136 ms to start, 267 to 36 MB of memory, 8,246 to 68,698 requests a second.">

@@ -77,10 +77,11 @@ try {
   check(project.id===projectId, "Project mismatch");
   stage = "synthetic-thread";
   const threadId="demo-"+randomUUID();
+  const seed="Hello from a synthetic workspace.";
   const rpc=await openRpc(app,origin);
   try {
     await createFixtureThread(rpc,{projectId,threadId,title:"Try the local mock agent"});
-    await dispatch(rpc,message(threadId,threadId+"-seed","Hello from a synthetic workspace."));
+    await dispatch(rpc,message(threadId,threadId+"-seed",seed));
   } finally {
     rpc.close();
   }
@@ -88,17 +89,17 @@ try {
     const {projection}=await detail(app,origin,threadId);
     return projection.runs.some(run=>run.status==="completed" && run.providerInstanceId==="benchMock");
   });
-  // An initially empty profile can be on the first-run page. Reopen the
-  // workspace after the synthetic project and thread actually exist.
-  stage="workspace";
-  if (/^\/welcome\/?$/.test(new URL(page.url()).pathname)) {
-    await page.goto(origin+"/", {waitUntil:"domcontentloaded"});
-  }
-  stage="sidebar-row";
-  const row=page.locator('[data-sidebar-row="'+descriptor.environmentId+':'+threadId+'"]').first();
-  await row.waitFor({timeout:20000});
-  stage="open-thread";
-  await row.click({timeout:20000});
+  // A fresh profile may still show a draft or welcome page. Open the stock
+  // thread permalink and verify this transcript before typing in its composer.
+  stage="open-permalink";
+  const threadPath="/"+encodeURIComponent(descriptor.environmentId)+"/"+encodeURIComponent(threadId);
+  await page.goto(origin+threadPath, {waitUntil:"domcontentloaded"});
+  stage="selected-thread";
+  await until(()=>new URL(page.url()).pathname===threadPath);
+  stage="seed-message";
+  await page.locator("[data-timeline-row-id]").getByText(seed,{exact:true}).first()
+    .waitFor({timeout:20000});
+  check(new URL(page.url()).pathname===threadPath, "Unexpected thread");
   stage="composer";
   const composer=page.locator('[data-chat-composer-form="true"] [contenteditable="true"]');
   await composer.waitFor({timeout:20000});
@@ -107,6 +108,7 @@ try {
   stage="mock-reply";
   const reply=page.locator("[data-timeline-row-id]").getByText("S2Blood synthetic browser reply",{exact:true}).first();
   await reply.waitFor({timeout:20000});
+  stage="reply-in-selected-thread";
   await until(async()=>{
     const {projection}=await detail(app,origin,threadId);
     return projection.runs.length===2 &&
@@ -115,6 +117,7 @@ try {
   stage="reload";
   await page.reload({waitUntil:"domcontentloaded"});
   await reply.waitFor({timeout:20000});
+  check(new URL(page.url()).pathname===threadPath, "Reload changed thread");
   await browser.close();
   browser=undefined;
   process.stdout.write(JSON.stringify({ok:true,pinnedIndex:true,paired:true,protocol2:shell,
