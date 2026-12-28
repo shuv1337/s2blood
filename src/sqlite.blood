@@ -14,6 +14,11 @@ priv const TRANSIENT: u64 = 0xffff_ffff_ffff_ffff
 
 pub shareable extern service Lib {
     priv fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    priv fn views_new() -> u64 = "t3_views_new";
+    priv fn views_take(p: u64, mut plan: u64) -> u64 = "t3_views_take";
+    priv fn views_give(p: u64, db: u64, plan: u64) -> i32 = "t3_views_give";
+    priv fn views_free(p: u64) = "t3_views_free";
+    priv fn sql(stmt: u64) -> std.ffi.Ptr<u8> = "sqlite3_sql";
     priv fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
     priv fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
     priv fn prepare_v2(db: u64, @ptr sql: [u8], n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
@@ -48,6 +53,7 @@ pub struct SqlError {
 @derive(Copy)
 pub struct Db {
     priv raw: u64,
+    priv views: u64 = 0,
 }
 
 /// One prepared statement. `finish` it exactly once.
@@ -76,7 +82,7 @@ priv fn failure(db: u64, code: i32) -> SqlError needs { Lib } {
 
 pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib } fails { SqlError } {
     let db = Db.with(path, if readonly { OPEN_READONLY } else { OPEN_READWRITE | OPEN_CREATE })?
-    if !readonly { return db }
+    if !readonly { return Db { raw: db.raw, views: Lib.views_new() } }
     // The system's library cannot start reading a database in WAL mode whose writer has gone and took the `-shm` file along.
     let asleep = try db.script("pragma schema_version")
     if asleep is .Err(e) { if e.code == CANTOPEN { db.close(); db = Db.with(path, OPEN_READWRITE)?; db.script("pragma query_only = 1")? } }
@@ -103,7 +109,51 @@ priv fn Db.with(path: str, how: i32) -> Db needs { Lib } fails { SqlError } {
 }
 
 pub fn Db.close(db: Db) needs { Lib } {
+    if db.views != 0 {
+        loop {
+            let plan: u64 = 0
+            let raw = Lib.views_take(db.views, mut plan)
+            if raw == 0 { break }
+            close_view(raw, plan)
+        }
+        Lib.views_free(db.views)
+    }
     let _ = Lib.close_v2(db.raw)
+}
+
+priv fn close_view(db: u64, plan: u64) needs { Lib } {
+    if plan != 0 { let _ = Lib.finalize(plan) }
+    let _ = Lib.close_v2(db)
+}
+
+/// Check out one reader and its reset selector. SQLite retains the exact
+/// statement text until finalization, including this query's filter.
+pub fn Db.take_view(owner: Db) -> Option<(Db, str, Vec<Stmt>)> needs { Lib } {
+    let plan: u64 = 0
+    let raw = Lib.views_take(owner.views, mut plan)
+    if raw == 0 { return .None }
+    let plans = Vec.new_linear<Stmt>()
+    let sql = std.bytes.Bytes.new()
+    if plan != 0 {
+        let p = Lib.sql(plan)
+        if !p.is_null() {
+            let n = Lib.strlen(p)
+            sql.resize(n, 0)
+            if n > 0 { let _ = Lib.memcpy(mut sql.slice_mut(0, n), p, n) }
+        }
+        plans.push_linear(Stmt { db: raw, raw: plan })
+    }
+    .Some((Db { raw }, std.bytes.Bytes.into_str_lossy(move sql), move plans))
+}
+
+pub fn Db.give_view(owner: Db, db: Db, move plans: Vec<Stmt>) needs { Lib } {
+    let plan: u64 = 0
+    if (try plans.swap_remove(0)) is .Ok(st) {
+        let Stmt { raw, db: _ } = move st
+        plan = raw
+    }
+    std.Vec.drain_with(move plans) { move st => st.finish() }
+    if Lib.views_give(owner.views, db.raw, plan) == 0 { close_view(db.raw, plan) }
 }
 
 /// Whether a statement is still reading or writing: until it ends, everything on this connection sees the
