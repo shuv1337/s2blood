@@ -23,6 +23,7 @@ pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.Wor
 
 /// Runs this module's background job; `false` when `kind` is not its own.
 pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    if t3.fixture.on() { return true }
     match kind {
         "runs.effects" => t3.effects.work()
         "runs.effect" => t3.effects.job(arg)
@@ -57,6 +58,7 @@ priv fn logged(what: str, why: str) needs { std.sys.Stdio } { if why.len > 0 { s
 
 /// Runs once before the server accepts connections.
 pub fn start() needs { t3.World } {
+    if t3.fixture.on() { return }
     logged("recovery", try { t3.recover.start()?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
     t3.jobs.Jobs.start("runs.effects", "")
     t3.jobs.Jobs.start("runs.branch-pulls", "")
@@ -64,10 +66,11 @@ pub fn start() needs { t3.World } {
 }
 
 /// Runs once after every job has ended.
-pub fn stop() needs { t3.World } { logged("shutdown", try { t3.recover.stop()?; "" } catch { t3.sqlite.SqlError { message, .. } => message }) }
+pub fn stop() needs { t3.World } { if t3.fixture.on() { return }; logged("shutdown", try { t3.recover.stop()?; "" } catch { t3.sqlite.SqlError { message, .. } => message }) }
 
 /// Runs once a second, on one shared task: start a job for anything slow.
 pub fn tick(now: i64) needs { t3.World } {
+    if t3.fixture.on() { return }
     let _ = t3.jobs.Jobs.post("runs:effects", [])
     logged("delegated results", try { t3.delegate.due(now)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
     if t3.memory.Memory.claim("settle:${now / 60000}", []) {

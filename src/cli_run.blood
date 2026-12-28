@@ -7,7 +7,7 @@ pub fn start(argv: Vec<str>) -> u8 needs { t3.cli_serve.Needs } fails { std.sys.
     let client = built_client(mut words)
     let all = t3.cli_parse.commands()
     if t3.cli_parse.parse(all, words) is .Run(a) && serves(a.command) { if t3.cli_again.keep(a, argv) is .Some(code) { return code } }
-    if !t3.cli_install.offer(argv) { return 130 }
+    if !t3.fixture.env_readonly() && !t3.cli_install.offer(argv) { return 130 }
     match t3.cli_parse.parse(all, words) {
         .Version => { t3.cli.say("${if argv.len() > 0 && argv[0] == "__service-preflight" { argv[0] } else { "t3" }} v${t3.core.VERSION}"); 0 }
         .Completions(shell) => { t3.cli.put(t3.cli_help.completions(shell)); 0 }
@@ -51,6 +51,36 @@ priv fn stored(command: str) -> bool {
 /// Whether the command asks the running server, as someone signed in through the database.
 priv fn asks(command: str) -> bool { command.starts_with("thread ") || command.starts_with("workflow ") || command.starts_with("usage ") || command == "feedback" }
 
+/// Whether a command changes the data directory or starts side effects there. Read-only fixture
+/// mode refuses these, and explicit homes must pass product ownership before they run.
+pub fn mutates(a: t3.cli_parse.Args) -> bool {
+    let c = a.command
+    match c {
+        "auth pairing list" | "auth session list" | "auth connect-device list" => false
+        "environment list" => false
+        "environment name" => a.get("<name>") is .Some(_) || a.on("reset")
+        "mcp url" | "status" | "theme show" => false
+        "thread list" | "thread show" => false
+        "thread configure" => a.get("provider") is .Some(_) || a.get("model") is .Some(_) || a.all("option").len() > 0
+        "workflow list" | "workflow show" | "workflow questions" | "workflow hooks" | "workflow store list" => false
+        "usage limits" | "usage tokens" | "usage cost" => false
+        "feedback list" => false
+        "service status" => false
+        "policy show" | "policy check" | "policy settings" => false
+        "connect status" | "connect request status" => false
+        "doctor" => !a.on("dry-run")
+        "help" | "start" | "serve" | "" => false
+        "trace summary" => false
+        _ => !c.starts_with("__")
+    }
+}
+
+/// Whether a command must validate product ownership of an explicit home.
+pub fn checks_home(a: t3.cli_parse.Args) -> bool { stored(a.command) || asks(a.command) || mutates(a) }
+
+/// Whether that check may claim an empty explicit home for this command.
+pub fn claims_home(a: t3.cli_parse.Args) -> bool { (stored(a.command) && a.command != "pair") || (mutates(a) && a.command != "pair" && !asks(a.command)) }
+
 /// Whether the command reads the server's setup before anything else. The other commands that need it have something of their own to check first.
 priv fn sets_up(command: str) -> bool {
     let first = std.text.split(command, " ")[0]
@@ -63,39 +93,51 @@ priv fn thread() -> str needs { std.sys.Env } { (std.sys.Env.var("T3CODE_THREAD_
 priv fn run(a: t3.cli_parse.Args, client: str) -> u8 needs { t3.cli_serve.Needs } fails { std.sys.IoError, t3.sqlite.SqlError, std.os.Errno, t3.cli.Mistake, t3.auth.Denied, std.json.Bad } {
     // The hidden commands name every path they need.
     let helper = a.command.starts_with("__")
-    let p = if helper { t3.cli.Place { base: "", given: .None, state: "", here: ".", home: "" } } else { t3.cli.place(a) }
+    let p = if helper { t3.cli.Place { base: "", given: .None, explicit: false, state: "", here: ".", home: "" } } else { t3.cli.place(a) }
     if sets_up(a.command) { t3.cli_env.check("")? }
-    if stored(a.command) || asks(a.command) {
-        t3.product_home.check(p, stored(a.command) && a.command != "pair")?
+    let changes = mutates(a)
+    let readonly = t3.fixture.env_readonly()
+    if checks_home(a) {
+        let claim = !readonly && claims_home(a)
+        t3.product_home.check(p, claim)?
     }
+    if readonly && changes { fail t3.fixture.refuse("t3 ${a.command}") }
     let cfg = t3.core.Config {
         host: "127.0.0.1", port: 3773, base: p.base.clone(), state: p.state.clone(), client: client.clone(), cwd: p.here.clone(), home: p.home.clone(),
-        environment_id: "", label: "", machine: "", started: t3.core.now_iso(), env: t3.cli.variables(), log_level: t3.cli.log_level(a),
+        environment_id: "", label: "", machine: "", started: t3.core.now_iso(), env: t3.cli.variables(), log_level: t3.cli.log_level(a), readonly,
     }
-    let conns = t3.store.Connections.open(":memory:")?
-    defer conns.close()
-    provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg.clone()), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.trust.Roots } {
-        if helper { return t3.cli_helper.run(a) ?? fail t3.cli.Mistake { message: "t3 ${a.command} is not part of this build." } }
-        if !stored(a.command) && !((asks(a.command) || (a.command == "browser open" && thread().len > 0)) && t3.cli.running_record(p.state).is_some()) { return without_store(a, p)? }
-        let found: Option<t3.cli_pair.Found> = if a.command == "pair" { .Some(t3.cli_pair.find(p)?) } else { .None }
-        let state = if found is .Some(f) { f.state.clone() } else { p.state.clone() }
-        t3.cli.folders(p.base, p.state)?
-        cfg.environment_id = t3.environment.identity(state)?
-        cfg.state = state
-        let real = opened(cfg.state)?
-        defer real.close()
-        provide { t3.core.Cfg.Live(cfg), t3.store.Store.Live(real), t3.auth.Keys.Live(t3.auth.secret(cfg.state, "server-signing-key")?), t3.trust.Roots } {
-            if found is .Some(f) { t3.cli.say(t3.cli_pair.run(a, p, f)?); return 0 }
-            if asks(a.command) { guarded(a, p)? } else { with_store(a, p)? }
+    provide { t3.core.Cfg.Live(cfg.clone()) } {
+        let conns = t3.store.Connections.open(":memory:", readonly)?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg.clone()), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.trust.Roots } {
+            if helper { return t3.cli_helper.run(a) ?? fail t3.cli.Mistake { message: "t3 ${a.command} is not part of this build." } }
+            if !stored(a.command) && !((asks(a.command) || (a.command == "browser open" && thread().len > 0)) && t3.cli.running_record(p.state).is_some()) { return without_store(a, p)? }
+            let found: Option<t3.cli_pair.Found> = if a.command == "pair" { .Some(t3.cli_pair.find(p)?) } else { .None }
+            let state = if found is .Some(f) { f.state.clone() } else { p.state.clone() }
+            if !readonly { t3.cli.folders(p.base, p.state)? }
+            cfg.environment_id = t3.environment.identity(state, readonly)?
+            cfg.state = state
+            cfg.readonly = readonly
+            let real: t3.store.Connections = provide { t3.core.Cfg.Live(cfg.clone()) } { opened(cfg.state, readonly)? }
+            defer real.close()
+            let key = if cfg.readonly { t3.auth.existing_secret(cfg.state, "server-signing-key") ?? (std.sys.Random.bytes(32) catch { std.os.Errno { .. } => [] }) } else { t3.auth.secret(cfg.state, "server-signing-key")? }
+            provide { t3.core.Cfg.Live(cfg), t3.store.Store.Live(real), t3.auth.Keys.Live(key), t3.trust.Roots } {
+                if found is .Some(f) { t3.cli.say(t3.cli_pair.run(a, p, f)?); return 0 }
+                if asks(a.command) { guarded(a, p)? } else { with_store(a, p)? }
+            }
         }
     }
 }
 
 /// The database of a data directory, brought up to date first unless a server has it.
-priv fn opened(state: str) -> t3.store.Connections needs { t3.cli_serve.Needs } fails { std.sys.IoError, t3.sqlite.SqlError, t3.cli.Mistake } {
+priv fn opened(state: str, readonly: bool) -> t3.store.Connections needs { t3.cli_serve.Needs } fails { std.sys.IoError, t3.sqlite.SqlError, t3.cli.Mistake } {
     let file = "$state/statev2.sqlite"
     let why = t3.cli_helper.unusable(file)
     if why.len > 0 { fail t3.cli.no("MigrationError", why) }
+    if readonly {
+        if t3.store_upgrade.due(file) { fail t3.cli.no("ReadOnlyFixtureError", "T3B_FIXTURE_READONLY=1: database $file needs migrations, which are disabled in read-only fixture mode.") }
+        return t3.store.Connections.open(file, true)?
+    }
     t3.store_upgrade.take_over(file)?
     if !t3.store_upgrade.due(file) { return t3.store.Connections.open(file)? }
     let lock = t3.cli.own(state)? ?? fail t3.cli.no("ServerOwnsDatabaseError", "Another T3 Code process, usually a running server, owns $state, and this CLI would change its database schema. Use the `t3` that matches the running server, or stop that server, then retry. The database was not changed.")

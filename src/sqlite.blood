@@ -8,6 +8,7 @@ priv const CANTOPEN: i32 = 14
 priv const OPEN_READONLY: i32 = 0x1
 priv const OPEN_READWRITE: i32 = 0x2
 priv const OPEN_CREATE: i32 = 0x4
+priv const OPEN_URI: i32 = 0x40
 priv const OPEN_FULLMUTEX: i32 = 0x10000
 /// `SQLITE_TRANSIENT`: SQLite copies the bytes before the bind returns.
 priv const TRANSIENT: u64 = 0xffff_ffff_ffff_ffff
@@ -18,6 +19,7 @@ pub shareable extern service Lib {
     priv fn views_take(p: u64, mut plan: u64) -> u64 = "t3_views_take";
     priv fn views_give(p: u64, db: u64, plan: u64) -> i32 = "t3_views_give";
     priv fn views_free(p: u64) = "t3_views_free";
+    fn fixture_readonly() -> i32 = "t3_fixture_readonly";
     priv fn sql(stmt: u64) -> std.ffi.Ptr<u8> = "sqlite3_sql";
     priv fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
     priv fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
@@ -80,16 +82,47 @@ priv fn failure(db: u64, code: i32) -> SqlError needs { Lib } {
     SqlError { code, message: std.bytes.Bytes.into_str_lossy(move b) }
 }
 
-pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib } fails { SqlError } {
-    let db = Db.with(path, if readonly { OPEN_READONLY } else { OPEN_READWRITE | OPEN_CREATE })?
-    if !readonly { return Db { raw: db.raw, views: Lib.views_new() } }
+/// A read-only URI that never creates or touches a sidecar file, not even `-shm`/`-wal`.
+/// Used under `T3B_FIXTURE_READONLY=1` so opening any copy has no filesystem side effects.
+priv fn immutable_uri(path: str) -> str {
+    let out = "file:"
+    let hex = "0123456789ABCDEF"
+    for i in 0..path.len {
+        let c = path.byte(i)
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 47 || c == 46 || c == 95 || c == 45 || c == 126
+        if plain { out.push_byte(c) } else {
+            out.push_byte(37)
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    "$out?mode=ro&immutable=1"
+}
+
+pub fn Db.immutable(path: str) -> Db needs { Lib } fails { SqlError } {
+    let db = Db.with(immutable_uri(path), OPEN_READONLY | OPEN_URI)?
+    let _ = try db.script("PRAGMA query_only = 1")
+    db
+}
+
+/// The process-wide fixture flag, parsed once at startup in native code.
+pub fn fixture_readonly() -> bool needs { Lib } { Lib.fixture_readonly() != 0 }
+
+pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib, std.sys.Fs } fails { SqlError } {
+    if t3.fixture.readonly() && path != ":memory:" {
+        return Db.immutable(path) catch { SqlError { code, message } => fail SqlError { code, message: "${t3.fixture.text("opening database $path")} ($message)" } }
+    }
+    let only = readonly || (t3.fixture.readonly() && path != ":memory:")
+    let db = Db.with(path, if only { OPEN_READONLY } else { OPEN_READWRITE | OPEN_CREATE })?
+    if !only { return Db { raw: db.raw, views: Lib.views_new() } }
     // The system's library cannot start reading a database in WAL mode whose writer has gone and took the `-shm` file along.
     let asleep = try db.script("pragma schema_version")
     if asleep is .Err(e) { if e.code == CANTOPEN { db.close(); db = Db.with(path, OPEN_READWRITE)?; db.script("pragma query_only = 1")? } }
     db
 }
 /// Only to read, and never waiting for whoever has it locked.
-pub fn Db.peek(path: str) -> Db needs { Lib } fails { SqlError } {
+pub fn Db.peek(path: str) -> Db needs { Lib, std.sys.Fs } fails { SqlError } {
+    if t3.fixture.readonly() && path != ":memory:" { let db = Db.immutable(path)?; let _ = Lib.busy_timeout(db.raw, 0); return db }
     let db = Db.with(path, OPEN_READONLY)?
     let _ = Lib.busy_timeout(db.raw, 0)
     db

@@ -33,21 +33,23 @@ pub fn Reader.query<R>(mut r: Reader, sql: str, args: [t3.sqlite.Val], f: (t3.sq
     result
 }
 
-priv fn acquire() -> Reader needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError } {
+priv fn acquire() -> Reader needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError } {
     if t3.store.Store.writer().take_view() is .Some((db, sql, plans)) {
         return Reader { db, sql, plans: move plans }
     }
-    let db = t3.sqlite.Db.open("${t3.core.Cfg.get().state}/statev2.sqlite", true)?
+    let path = "${t3.core.Cfg.get().state}/statev2.sqlite"
+    let strict = t3.store.Store.readonly() || t3.fixture.on()
+    let db = if strict { t3.sqlite.Db.immutable(path)? } else { t3.sqlite.Db.open(path, true)? }
     errdefer db.close()
-    db.script("PRAGMA temp_store = MEMORY")?
+    if !strict { db.script("PRAGMA temp_store = MEMORY")? }
     Reader.own(db)
 }
 
-pub fn view<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, E } {
+pub fn view<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError, E } {
     snapshot { mut reader => f(reader.db)? }?
 }
 
-pub fn snapshot<R>(f: (mut Reader) -> R from { f } fails E) -> R needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, E } {
+pub fn snapshot<R>(f: (mut Reader) -> R from { f } fails E) -> R needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError, E } {
     let reader = acquire()?
     errdefer reader.close()
     reader.db.script("BEGIN")?

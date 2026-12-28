@@ -17,6 +17,7 @@ pub layer App.Live: t3.server.App needs { t3.World } {
     fn streams(req: t3.server.Request) -> bool { t3.attachments.streams(req) }
     fn takes(req: t3.server.Request) -> bool { t3.preview.takes(req) || t3.devices.takes(req) }
     fn carry(req: t3.server.Request, fd: std.os.Fd, rest: [u8]) -> Option<t3.server.Response> {
+        if t3.fixture.on() { return .Some(t3.fixture.denied("HTTP ${http.method_name(req.method)} ${req.path}")) }
         let began = t3.core.now_ms()
         let span = t3.spans.request(req)
         let res = if t3.attachments.streams(req) { Option.Some(t3.attachments.receive(req, fd, rest)) } else if t3.preview.takes(req) { t3.preview.serve(req, fd, rest) } else { t3.devices.serve(req, fd, rest) }
@@ -169,6 +170,7 @@ priv fn misfit(c: t3.rpc.Call) -> t3.rpc.Reply { .Die("The request's payload doe
 /// `payload` is what `m` holds, parsed.
 priv fn guarded(c: t3.rpc.Call, m: std.json.Cursor, payload: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
     if t3.scopes.required(c.tag) is .None { return .Die("Unknown request tag: ${c.tag}") }
+    if t3.fixture.on() && t3.fixture.blocks_rpc(c.tag) { return t3.fixture.rpc("RPC ${c.tag}") }
     let why = t3.payload.wrong(c.tag, payload)
     if why.len > 0 { return .Die(why) }
     // What a settings patch needs depends on what it changes; its handler checks.
@@ -216,6 +218,9 @@ priv fn plainly(req: t3.server.Request) -> Option<t3.server.Request> {
 
 priv fn http_route(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
     if plainly(req) is .Some(r) { return http_route(r) }
+    if t3.fixture.on() && t3.fixture.blocks_http(http.method_name(req.method), req.path) {
+        return t3.fixture.denied("HTTP ${http.method_name(req.method)} ${req.path}")
+    }
     if http.method_name(req.method) == "TRACE" { return t3.auth.empty(404) }
     // The MCP server and the gateway to others answer their own.
     if req.method is .Options && !t3.mcp.exact(req) && !req.path.starts_with(t3.gateway.PREFIX) {
@@ -303,12 +308,14 @@ priv fn http_modules(req: t3.server.Request) -> Option<t3.server.Response> needs
 
 /// Runs a job started with `t3.jobs.Jobs.start`, on its own task.
 pub fn background(kind: str, arg: str) needs { t3.World } {
+    if t3.fixture.on() { std.sys.Stdio.eprintln("${t3.fixture.text("background job $kind")}"); return }
     let ran = t3.config.background(kind, arg) || t3.providers.background(kind, arg) || t3.projects.background(kind, arg) || t3.shell.background(kind, arg) || t3.threads.background(kind, arg) || t3.commands.background(kind, arg) || t3.runs.background(kind, arg) || t3.legacy.background(kind, arg) || t3.claude.background(kind, arg) || t3.codex.background(kind, arg) || t3.acp.background(kind, arg) || t3.files.background(kind, arg) || t3.vcs.background(kind, arg) || t3.terminal.background(kind, arg) || t3.github.background(kind, arg) || t3.tasks.background(kind, arg) || t3.search.background(kind, arg) || t3.mcp.background(kind, arg) || t3.preview.background(kind, arg) || t3.peers.background(kind, arg) || t3.voice.background(kind, arg) || t3.flows.background(kind, arg) || t3.reviews.background(kind, arg) || t3.issues.background(kind, arg) || t3.apps.background(kind, arg) || t3.devices.background(kind, arg) || t3.cloud.background(kind, arg) || t3.agents.background(kind, arg) || t3.keep_awake.background(kind, arg) || t3.agent_scopes.background(kind, arg) || t3.fast_checkout.background(kind, arg)
     if !ran { std.sys.Stdio.eprintln("no module runs $kind") }
 }
 
 /// Before the first connection.
 pub fn begin() needs { t3.World } {
+    if t3.fixture.on() { t3.config.start(); return }
     // What the managed policy no longer allows ends here; without that nobody may connect.
     t3.auth.revoke_disallowed() catch { t3.sqlite.SqlError { message, .. } => { std.sys.Stdio.eprintln("t3: $message"); std.sys.Process.exit(1) } }
     t3.trust.start()
@@ -343,6 +350,7 @@ pub fn begin() needs { t3.World } {
 
 /// Once a second.
 pub fn tick(now: i64) needs { t3.World } {
+    if t3.fixture.on() { return }
     t3.auth.tick(now)
     t3.config.tick(now)
     t3.providers.tick(now)

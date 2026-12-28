@@ -1,0 +1,76 @@
+/// The fixture safety switch: `T3B_FIXTURE_READONLY=1` turns every process into a strict
+/// reader of its data directory. No SQLite write, migration, checkpoint, background job or
+/// external probe is allowed while it is set.
+namespace t3.fixture
+
+pub const ENV: str = "T3B_FIXTURE_READONLY"
+
+/// The switch is off unless its exact value is `1` (surrounding whitespace ignored).
+pub fn enabled_value(v: Option<str>) -> bool { ((v ?? "").trim().clone()) == "1" }
+
+/// The environment parsed once at startup into `t3.core.Config.readonly`.
+pub fn env_readonly() -> bool needs { std.sys.Env } { enabled_value(std.sys.Env.var(ENV)) }
+
+/// The switch as seen by code that has the config service: `Config.readonly` is parsed once
+/// from the environment at startup, so RPC and HTTP dispatch never consult it again.
+pub fn on() -> bool needs { t3.core.Cfg } { t3.core.Cfg.get().readonly }
+
+/// Low-level fallback where `Config` is not available. Native startup parses the process
+/// environment once, so this never spawns a helper or re-reads the environment.
+pub fn readonly() -> bool needs { t3.sqlite.Lib } { t3.sqlite.fixture_readonly() }
+
+pub fn text(action: str) -> str {
+    "T3B_FIXTURE_READONLY=1: $action is disabled in read-only fixture mode."
+}
+
+/// A CLI refusal in the user's terms.
+pub fn refuse(action: str) -> t3.cli.Mistake {
+    t3.cli.Mistake { message: text(action), tag: "ReadOnlyFixtureError" }
+}
+
+/// A database refusal with SQLite's readonly result code.
+pub fn sql(action: str) -> t3.sqlite.SqlError {
+    t3.sqlite.SqlError { code: 8, message: text(action) }
+}
+
+/// A typed RPC failure with one message.
+pub fn rpc(action: str) -> t3.rpc.Reply {
+    t3.rpc.failed("ReadOnlyFixtureError", text(action))
+}
+
+/// A 403 response for a streaming request that would persist or fetch.
+pub fn denied(action: str) -> t3.server.Response {
+    t3.server.Response { status: 403, content_type: "application/json", body: t3.json.bytes("{\"_tag\":\"ReadOnlyFixtureError\",\"code\":\"read_only_fixture\",\"message\":${std.json.encode(text(action))}}") }
+}
+
+/// Read-scoped RPCs that touch only this process's local state. Every other read method is
+/// refused: the default is deny, so new external or disk-writing methods do not open a hole.
+priv fn local_read(tag: str) -> bool {
+    " server.getConfig server.getSettings server.probe server.reportClientError server.getHostResources server.getDatabaseStorage server.getStorageCleanupReport server.getTraceDiagnostics server.getWrappedHistory orchestration.getArchivedShellSnapshot orchestration.getNativeChildWork orchestration.getOlderSettledThreads orchestration.getThreadFamily orchestration.getThreadLinkMetadata orchestration.getThreadProjection orchestration.getThreadTitles orchestration.getTurnItem orchestration.getWorkflowScript orchestration.getWorktreeThreadIds orchestration.searchThread orchestration.searchThreadStream orchestration.searchThreads orchestration.subscribeCommandOutput orchestration.subscribePromptSuggestion orchestration.subscribeShell orchestration.subscribeThread workflows.about workflows.counts workflows.get workflows.subscribe workflows.getDefinition scheduledTasks.subscribe scheduledTasks.listWebhookDeliveries scheduledTasks.getWebhookDelivery homeWidgets.subscribe guestShare.list preview.list filesystem.browse filesystem.getMetadata projects.listEntries projects.listIgnoredFiles projects.readFile workspace.listFolders workspace.taskFolder workspace.layoutCommands subscribeServerConfig subscribeServerLifecycle subscribeHtmlPreviewTheme subscribePreviewEvents subscribeProjectClones subscribeWorktreeSetup subscribeAuthAccess subscribeTerminalMetadata terminal.observe ".contains(" $tag ")
+}
+
+/// Write RPCs are refused, as are probes and side-effecting maintenance. Read RPCs are served
+/// only when explicitly on the local-only allowlist.
+pub fn blocks_rpc(tag: str) -> bool {
+    match t3.scopes.required(tag) {
+        .Some(scope) => {
+            if !scope.ends_with(":read") {
+                // These two carry write scopes in the original but only query the local delivery log.
+                return !(tag == "scheduledTasks.listWebhookDeliveries" || tag == "scheduledTasks.getWebhookDelivery")
+            }
+            !local_read(tag)
+        }
+        .None => false
+    }
+}
+
+/// HTTP methods other than reads are refused; webhook, relay, upload-forwarding and external
+/// media paths are refused outright.
+pub fn blocks_http(method: str, path: str) -> bool {
+    if path.starts_with("/api/hooks") || path.starts_with("/api/connect/") || path.starts_with("/api/t3-connect/") { return true }
+    if path == "/mcp/up" || path.starts_with("/mcp/up/") { return true }
+    if path == "/api/voice" || path.starts_with("/api/voice/") { return true }
+    if path == "/ws/voice" || path.starts_with("/ws/voice/") { return true }
+    let m = std.text.ascii_upper_str(method)
+    !(m == "GET" || m == "HEAD" || m == "OPTIONS")
+}

@@ -1,0 +1,161 @@
+namespace t3.fixture
+
+priv fn sha(path: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    std.enc.hex_str(std.crypto.sha256(b.view_of()))
+}
+
+priv fn logical(path: str) -> str needs { std.sys.Host, t3.sqlite.Lib } fails { std.sys.IoError, t3.sqlite.SqlError } {
+    let db = t3.sqlite.Db.immutable(path)?
+    defer db.close()
+    let out = ""
+    for r in t3.shell_rows.table(db, "select type, name, tbl_name, coalesce(sql, '') from sqlite_schema order by type, name", [], 4)? {
+        for c in r { out.push(c); out.push("|") }
+        out.push("\n")
+    }
+    for r in t3.shell_rows.table(db, "select id, credential, subject, scopes from auth_pairing_links order by id", [], 4)? {
+        for c in r { out.push(c); out.push("|") }
+        out.push("\n")
+    }
+    out
+}
+
+priv struct Snap { hash: str, mtime: str, len: str, inode: str, dump: str }
+
+priv fn snap(path: str) -> Snap needs { std.sys.Host, t3.sqlite.Lib } fails { std.sys.IoError, t3.sqlite.SqlError } {
+    let s = std.sys.Fs.stat(path)?
+    Snap { hash: sha(path)?, mtime: "${s.modified.ns}", len: "${s.len}", inode: "${s.inode}", dump: logical(path)? }
+}
+
+test "the fixture switch is parsed only from the exact value 1" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+    assert enabled_value(.Some("1")) && enabled_value(.Some(" 1 ")) && !enabled_value(.Some("0")) && !enabled_value(.Some("true")) && !enabled_value(.Some("")) && !enabled_value(.None)
+    assert readonly() == env_readonly()
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("T3B_FIXTURE_READONLY", "1")
+        assert env_readonly()
+        std.sys.Env.Test.set("T3B_FIXTURE_READONLY", "0")
+        assert !env_readonly()
+        std.sys.Env.Test.set("T3B_FIXTURE_READONLY", "true")
+        assert !env_readonly()
+    }
+    let cfg = t3.core.Config { base: "", state: "", client: "", cwd: "/", home: "/", environment_id: "", label: "", machine: "", started: "", env: [] }
+    provide { std.sys.Host, t3.core.Cfg.Live(cfg) } { assert !on() }
+    let ro = t3.core.Config { base: "", state: "", client: "", cwd: "/", home: "/", environment_id: "", label: "", machine: "", started: "", env: [], readonly: true }
+    provide { std.sys.Host, t3.core.Cfg.Live(ro) } { assert on() }
+    assert blocks_rpc("orchestration.dispatchCommand") && blocks_rpc("server.updateSettings") && blocks_rpc("scheduledTasks.upsert") && blocks_rpc("server.refreshProviders")
+    assert !blocks_rpc("server.getSettings") && !blocks_rpc("orchestration.subscribeThread") && !blocks_rpc("scheduledTasks.subscribe")
+    for tag in ["server.getUsageSummary", "mcpGateway.servers", "mcpGateway.serverIcons", "sourceControl.appAccess", "sourceControl.lookupRepository", "pullRequests.list", "pullRequests.detail", "git.resolvePullRequest", "issues.list", "issues.detail", "server.listAcpRegistryProviders", "server.listAcpRegistrySessions", "server.getProviderRuntimeModeLimits", "tools.list", "mcpApps.toolInfo", "mcpApps.readResource", "peerLinks.list", "peerLinks.names", "threadHandoff.options", "device.list", "device.detail", "vcs.refreshStatus", "orchestration.getTurnDiff", "orchestration.getFullThreadDiff", "server.retryResourceTelemetry", "server.getProcessDiagnostics", "server.getProcessResourceHistory", "server.getResourceTelemetryHistory", "subscribeResourceTelemetry"] {
+        assert blocks_rpc(tag)
+    }
+    assert !blocks_rpc("projects.readFile") && !blocks_rpc("server.getHostResources") && !blocks_rpc("scheduledTasks.listWebhookDeliveries") && !blocks_rpc("scheduledTasks.getWebhookDelivery")
+    assert blocks_http("POST", "/api/projects/mutate") && blocks_http("GET", "/api/hooks/abc/token") && !blocks_http("GET", "/.well-known/t3/environment")
+    for path in ["/mcp/up/docs", "/api/voice/transcribe", "/api/voice/status", "/ws/voice"] { assert blocks_http("GET", path) }
+    assert blocks_http("GET", "/mcp/up") && !blocks_http("GET", "/api/assets/local")
+    }
+}
+
+test "T3B_FIXTURE_READONLY=1 env set permits :memory: CLI reads and keeps fixture guards" {
+    provide { std.sys.Host, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("T3B_FIXTURE_READONLY", "1")
+            let ro = t3.fixture.env_readonly()
+            assert ro
+            let conns = t3.store.Connections.open(":memory:", ro)?
+            defer conns.close()
+            provide { t3.store.Store.Live(conns) } {
+                assert t3.store.Store.readonly()
+                let refused = try { let _ = t3.store.tx { db => db.exec("create table fixture_memory(x integer)", [])? }?; false } catch { t3.sqlite.SqlError { message, .. } => message.contains("read-only") }
+                assert refused
+            }
+            let via_flag = t3.store.Connections.open(":memory:")?
+            defer via_flag.close()
+            if t3.fixture.readonly() { provide { t3.store.Store.Live(via_flag) } { assert t3.store.Store.readonly() } }
+        }
+    }
+}
+
+test "T3B_FIXTURE_READONLY=1 boot, queries, commands and background jobs never write the SQLite copy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        // A process started read-only cannot seed a writable fixture copy.
+        if t3.fixture.readonly() { return }
+        let dir = "/tmp/t3b-fixture-readonly-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/userdata/statev2.sqlite"
+        // Seed a checked-in fixture copy while writable, then leave no WAL or SHM side files.
+        let seed = t3.store.Connections.open(path)?
+        provide { t3.store.Store.Live(seed) } {
+            t3.store.tx { db => db.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values ('keep-me', 'keep-me', 'm', '[]', 'fixture', 't', 't')", [])? }?
+        }
+        seed.close()
+        let clean = t3.sqlite.Db.open(path, false)?
+        clean.script("PRAGMA wal_checkpoint(TRUNCATE)")?
+        clean.close()
+        let _ = try std.sys.Fs.remove("$path-wal")
+        let _ = try std.sys.Fs.remove("$path-shm")
+        let before = snap(path)?
+
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "fixture", label: "Fixture", machine: "linux", started: t3.core.now_iso(), env: [], readonly: true }
+        provide { t3.core.Cfg.Live(cfg.clone()) } {
+            // Force the same strict immutable connections on top of Config.readonly.
+            let conns = t3.store.Connections.open(path, true)?
+            defer conns.close()
+            provide {
+                t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live, t3.trust.Roots,
+            } {
+                assert on()
+                // Read-only queries still see the fixture rows.
+                assert t3.store.int(t3.store.Store.reader(), "select count(*) from auth_pairing_links where id = 'keep-me'", [])? == 1
+                assert t3.read.view { db => t3.store.int(db, "select count(*) from auth_pairing_links where id = 'keep-me'", [])? }? == 1
+                t3.event_log.begin()?
+                assert t3.store.int(t3.store.Store.reader(), "select count(*) from auth_pairing_links where id = 'keep-me'", [])? == 1
+
+                // Mutating commands fail cleanly before any write.
+                let tx_why = try { let _ = t3.store.tx { db => db.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values ('x', 'x', 'm', '[]', 'fixture', 't', 't')", [])? }?; "" } catch { t3.sqlite.SqlError { message, .. } => message }
+                assert tx_why.contains("read-only")
+                let direct_why = try { t3.store.Store.writer().script("delete from auth_pairing_links")?; "" } catch { t3.sqlite.SqlError { message, .. } => message }
+                assert direct_why.len > 0
+                let settings_why = ""
+                t3.settings.update(t3.shape.parse("{\"environmentName\":\"changed\"}"), .Null) catch { t3.settings.Refused { cause, .. } => { settings_why = cause.clone() } }
+                assert settings_why.contains("read-only")
+                let write_why = try { let _ = t3.settings.replace_file("$dir/userdata/blocked-file.txt", "no", 0o600)?; "" } catch { std.sys.IoError { path, .. } => path }
+                assert write_why.contains("read-only") && !std.sys.Fs.exists("$dir/userdata/blocked-file.txt")?
+                std.sys.Fs.write_atomic("$dir/userdata/usage-cache.sqlite", "keep")?
+                t3.usage_scan.forget()
+                assert std.sys.Fs.exists("$dir/userdata/usage-cache.sqlite")?
+                let usage_why = try { let _ = t3.usage_scan.open()?; "" } catch { t3.sqlite.SqlError { message, .. } => message }
+                assert usage_why.contains("read-only")
+
+                // Booting and every listed background entry point are inert.
+                t3.app.begin()
+                t3.app.tick(t3.core.now_ms())
+                t3.app.background("runs.effects", "")
+                t3.runs.start()
+                t3.runs.tick(t3.core.now_ms())
+                t3.tasks.start()
+                t3.tasks.tick(t3.core.now_ms())
+                t3.tasks_hooks.tick(t3.core.now_ms())?
+                t3.tasks_hooks.work("task")
+                t3.cloud.start()
+                t3.cloud.tick(t3.core.now_ms())
+                t3.peers.tick(t3.core.now_ms())
+                t3.agents.start()
+                t3.providers.start()
+                t3.providers.tick(t3.core.now_ms())
+                t3.config.start()
+                t3.storage_db.start()
+                t3.storage_db.tick(t3.core.now_ms())
+                t3.jobs.Jobs.start("opencode.leftovers", "")
+                assert !t3.jobs.Jobs.offer("runs.effects", "")
+                let run = t3.tasks_run.run(t3.js("{\"id\":\"fixture\"}"), "manual")
+                assert run.why.contains("read-only")
+                let repair = try { let _ = t3.storage_db.repair { _ => }?; "" } catch { t3.sqlite.SqlError { message, .. } => message }
+                assert repair.contains("read-only")
+            }
+        }
+        let after = snap(path)?
+        assert before.hash == after.hash && before.mtime == after.mtime && before.len == after.len && before.inode == after.inode && before.dump == after.dump
+        assert !((try std.sys.Fs.exists("$path-wal")) is .Ok(true)) && !((try std.sys.Fs.exists("$path-shm")) is .Ok(true))
+    }
+}

@@ -10,24 +10,40 @@ pub shareable service Store {
     fn reader() -> t3.sqlite.Db;
     fn lock();
     fn unlock();
+    fn readonly() -> bool;
 }
 
 pub struct Connections {
     priv writer: t3.sqlite.Db,
     priv readers: Vec<t3.sqlite.Db>,
+    priv readonly: bool = false,
 }
 
-pub fn Connections.open(path: str) -> Connections needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
-    try { Connections { writer: open_writer(path, Atomic.new<u64>(0))?, readers: open_readers(path)? } } catch {
+pub fn Connections.open(path: str, force_readonly: bool = false) -> Connections needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError } {
+    let only = force_readonly || t3.fixture.readonly()
+    if only && path != ":memory:" {
+        let db = t3.sqlite.Db.immutable(path) catch {
+            t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: "${t3.fixture.text("opening database $path")} ($message)" }
+        }
+        errdefer db.close()
+        let why = t3.cli_helper.check_history(db)?
+        if why.len > 0 { fail t3.sqlite.SqlError { code: 1, message: why } }
+        return Connections { writer: db, readers: open_readers(path, true)?, readonly: true }
+    }
+    try { Connections { writer: open_writer(path, Atomic.new<u64>(0), only)?, readers: open_readers(path)?, readonly: only } } catch {
         t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: if code & 0xff == 11 || code & 0xff == 26 { "The T3 Code database at $path is damaged or is not a SQLite database, so T3 Code cannot start. To recover, quit T3 Code, then move that file and any -wal and -shm files next to it out of the folder, or replace them with a backup. T3 Code creates a new database on the next start." } else { message } }
     }
 }
 
 /// The database as it stands, whatever its version: a repair changes no tables.
-pub fn Connections.as_is(path: str) -> Connections needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+pub fn Connections.as_is(path: str) -> Connections needs { t3.sqlite.Lib, std.sys.Fs } fails { t3.sqlite.SqlError } {
     let db = t3.sqlite.Db.open(path, false)?
-    db.script("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; $SETUP")?
-    Connections { writer: db, readers: open_readers(path)? }
+    if t3.fixture.readonly() {
+        db.script("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY")?
+    } else {
+        db.script("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; $SETUP")?
+    }
+    Connections { writer: db, readers: open_readers(path)?, readonly: t3.fixture.readonly() }
 }
 
 pub fn Connections.close(c: Connections) needs { t3.sqlite.Lib } {
@@ -45,6 +61,7 @@ pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib } {
     // A connection somebody is reading from shows what was true when they began, so an idle one is
     // given out: it shows every change made before this call.
     // ponytail: with all of them reading, one of them it is.
+    fn readonly() -> bool { c.readonly }
     fn reader() -> t3.sqlite.Db {
         let at = turn.fetch_add(1, .Relaxed)
         for i in 0..READERS { let db = c.readers[(at + i) % READERS]; if !db.busy() { return db } }
@@ -63,7 +80,10 @@ priv fn new_gate() -> std.sync.Channel<u8> {
 }
 
 /// Brings the database up to date and says in `step` how far it is; see `t3.store_upgrade.Step`.
-pub fn bring_up(path: str, step: Atomic<u64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { open_writer(path, step)?.close() }
+pub fn bring_up(path: str, step: Atomic<u64>) needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError } {
+    if t3.fixture.readonly() { return }
+    open_writer(path, step, false)?.close()
+}
 
 /// Whether it holds T3 Code's tables. A start that was cut off can leave the list of migrations empty.
 priv fn made(db: t3.sqlite.Db) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
@@ -71,9 +91,11 @@ priv fn made(db: t3.sqlite.Db) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite
 }
 
 /// Opens the database, creating the schema in a new file and bringing an older one up to date.
-priv fn open_writer(path: str, told: Atomic<u64>) -> t3.sqlite.Db needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+priv fn open_writer(path: str, told: Atomic<u64>, ro: bool) -> t3.sqlite.Db needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process } fails { t3.sqlite.SqlError } {
+    let ephemeral = path == ":memory:"
     let db = t3.sqlite.Db.open(path, false)?
     errdefer db.close()
+    if ro && !ephemeral { fail t3.fixture.sql("opening database $path for writing") }
     let why = t3.cli_helper.check_history(db)?
     if why.len > 0 { fail t3.sqlite.SqlError { code: 1, message: why } }
     db.script("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY")?
@@ -83,6 +105,7 @@ priv fn open_writer(path: str, told: Atomic<u64>) -> t3.sqlite.Db needs { t3.sql
         if !made(db)? { db.script("DROP TABLE IF EXISTS effect_sql_migrations; ${t3.schema.SQL}")? }
         db.script("COMMIT")?
     }
+    if ro { return db }
     db.script(SETUP)?
     t3.store_upgrade.run(db, told)?
     // Statistics somebody collected once mislead the planner as the tables grow.
@@ -90,18 +113,19 @@ priv fn open_writer(path: str, told: Atomic<u64>) -> t3.sqlite.Db needs { t3.sql
     db
 }
 
-priv fn open_readers(path: str) -> Vec<t3.sqlite.Db> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+priv fn open_readers(path: str, strict: bool = false) -> Vec<t3.sqlite.Db> needs { t3.sqlite.Lib, std.sys.Fs } fails { t3.sqlite.SqlError } {
     let v: Vec<t3.sqlite.Db> = []
     for _ in 0..READERS {
-        let db = t3.sqlite.Db.open(path, true)?
-        db.script("PRAGMA temp_store = MEMORY")?
+        let db = if strict { t3.sqlite.Db.immutable(path)? } else { t3.sqlite.Db.open(path, true)? }
+        if !strict && !t3.fixture.readonly() { db.script("PRAGMA temp_store = MEMORY")? }
         v.push(db)
     }
     v
 }
 
 /// Runs `f` in one write transaction, rolled back when it fails.
-pub fn tx<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError, E } {
+pub fn tx<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { Store, t3.sqlite.Lib, std.sys.Fs } fails { t3.sqlite.SqlError, E } {
+    if Store.readonly() || t3.fixture.readonly() { fail t3.fixture.sql("database write in a transaction") }
     Store.lock()
     defer Store.unlock()
     let db = Store.writer()

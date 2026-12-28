@@ -6,15 +6,20 @@ const PREFIX: str = "event-log-run:"
 const KEEP: u64 = 1000
 
 /// Called once before jobs or clients can append events.
-pub fn begin() needs { t3.store.Store, t3.sqlite.Lib, t3.memory.Memory, std.sys.Clock } fails { t3.sqlite.SqlError } {
-    let runs = t3.store.tx { db =>
-        let _ = db.exec("insert into orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) select '$PREFIX' || lower(hex(randomblob(8))), 1, coalesce(max(sequence), 0), ?1 from orchestration_events", [.Text(t3.core.now_iso())])?
-        let rows = t3.shell_rows.table(db, "select substr(projection_name, ${PREFIX.len + 1}), last_sequence from orchestration_v2_projection_metadata where projection_name like '$PREFIX%' order by rowid", [], 2)?
-        if rows.len() > KEEP {
-            let _ = db.exec("delete from orchestration_v2_projection_metadata where projection_name = ?1", [.Text("$PREFIX${rows[0][0]}")])?
-        }
-        rows
-    }?
+pub fn begin() needs { t3.store.Store, t3.sqlite.Lib, t3.memory.Memory, std.sys.Clock, std.sys.Fs } fails { t3.sqlite.SqlError } {
+    let runs = if t3.store.Store.readonly() || t3.fixture.readonly() {
+        t3.shell_rows.table(t3.store.Store.reader(), "select substr(projection_name, ${PREFIX.len + 1}), last_sequence from orchestration_v2_projection_metadata where projection_name like '$PREFIX%' order by rowid", [], 2)?
+    } else {
+        t3.store.tx { db =>
+            let _ = db.exec("insert into orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) select '$PREFIX' || lower(hex(randomblob(8))), 1, coalesce(max(sequence), 0), ?1 from orchestration_events", [.Text(t3.core.now_iso())])?
+            let rows = t3.shell_rows.table(db, "select substr(projection_name, ${PREFIX.len + 1}), last_sequence from orchestration_v2_projection_metadata where projection_name like '$PREFIX%' order by rowid", [], 2)?
+            if rows.len() > KEEP {
+                let _ = db.exec("delete from orchestration_v2_projection_metadata where projection_name = ?1", [.Text("$PREFIX${rows[0][0]}")])?
+            }
+            rows
+        }?
+    }
+    if runs.len() == 0 { t3.memory.Memory.put("event-log:current", []); return }
     let last = runs.len() - 1
     for i in 0..last {
         t3.memory.Memory.put("event-log:end:${runs[i][0]}", std.bytes.of_str(runs[i + 1][1]))

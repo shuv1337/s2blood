@@ -32,6 +32,7 @@ pub fn Reply.response(r: Reply) -> t3.server.Response { t3.server.Response { sta
 /// Answers `/api/hooks/*`.
 pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
     let c = match incoming(req)? { .Ok(c) => c, .Err(r) => return .Some(r.response()) }
+    if t3.fixture.on() { return .Some(refuse(403, "read_only_fixture", "read_only_fixture").response()) }
     if c.hook.starts_with("wf-") { return .Some(t3.flows_tools.hook(c)) }
     let began = t3.spans.now()
     let r = deliver(c) catch { _ => refuse(500, "internal_error", "error") }
@@ -419,6 +420,7 @@ priv fn dequeue(task: str) -> t3.V needs { t3.World } {
 
 /// The job `scheduled-tasks.hooks`: a task's deliveries, one after another.
 pub fn work(task: str) needs { t3.World } {
+    if t3.fixture.on() { return }
     let busy = "tasks:worker:$task"
     while t3.memory.Memory.claim(busy, []) {
         let more = true
@@ -454,6 +456,7 @@ priv fn run(task: t3.V, id: str, prompt: str) -> bool needs { t3.World } {
 
 /// Every second: closes windows whose time is up and starts their runs.
 pub fn tick(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.fixture.on() { return }
     let due = t3.orch.rows("select distinct json_quote(task_id) from scheduled_task_webhook_pending where state != 'pending' or due_at <= ?", [.Int(now)])?
     if due.len() == 0 { return }
     let _ = t3.store.tx { db => db.exec("update scheduled_task_webhook_pending set state = 'dispatching' where state = 'pending' and due_at <= ?", [.Int(now)])? }?

@@ -94,6 +94,38 @@ def validate(root, smoke, binary):
     return assets, bench, manifest, receipts
 
 
+def harden(root, settings):
+    """Reassert every hardened fixture setting; the server may rewrite or normalize the file."""
+    settings.update({
+        "environmentName": "S2Blood local test",
+        "defaultRuntimeMode": "approval-required",
+        "defaultModelSelection": {"instanceId": "benchMock", "model": "bench-fixed"},
+        "agentFeedback": {"mode": "off"},
+        "enablePreviewTunnel": False,
+        "enableAgentBrowserAccess": False,
+        "keepAwakeWhileAgentsWork": False,
+        "telemetryTier": "off",
+        "enableProviderUpdateChecks": False,
+        "autoUpdateProviders": False,
+    })
+    settings["mcpServers"] = {}
+    settings["textGenerators"] = {}
+    settings["projectSettingsOverrides"] = {}
+    instances = settings.setdefault("providerInstances", {})
+    for name in ("codex", "claudeAgent"):
+        if not isinstance(instances.get(name), dict):
+            instances[name] = {"driver": name}
+        if "driver" not in instances[name]:
+            instances[name]["driver"] = name
+    for name, provider in instances.items():
+        if not isinstance(provider, dict):
+            continue
+        if name != "benchMock":
+            provider["enabled"] = False
+        provider["usageAccess"] = "denied"
+    return settings
+
+
 def configure(root, helpers):
     env = helpers.private_env(root, str(NODE))
     env.update({"T3CODE_ENVIRONMENT_MACHINE_KIND": "server", "GIT_TERMINAL_PROMPT": "0",
@@ -106,14 +138,7 @@ def configure(root, helpers):
     state.mkdir(mode=0o700)
     helpers.write_fixture_settings(state, str(NODE))
     path = state / "userdata/settings.json"
-    settings = read(path)
-    settings.update({"environmentName": "S2Blood local test", "defaultRuntimeMode": "approval-required",
-                     "defaultModelSelection": {"instanceId": "benchMock", "model": "bench-fixed"},
-                     "agentFeedback": {"mode": "off"}, "enablePreviewTunnel": False,
-                     "enableAgentBrowserAccess": False, "keepAwakeWhileAgentsWork": False})
-    for p in settings["providerInstances"].values():
-        p["usageAccess"] = "denied"
-    save(path, settings)
+    save(path, harden(root, read(path)))
     workspace = root / "workspace"
     workspace.mkdir(mode=0o700)
     (workspace / "README.md").write_text(
@@ -131,20 +156,41 @@ def configure(root, helpers):
 
 
 def settings_ok(root):
-    settings = read(root / "state/userdata/settings.json")
-    instances = settings["providerInstances"]
-    check({k for k,v in instances.items() if v["enabled"]} == {"benchMock"}, "Unexpected enabled provider")
-    active = instances["benchMock"]
-    check(active["driver"] == "acpRegistry" and not active.get("environment") and active["config"] == {
+    """Fail closed: never repair tampering here; configure() writes the hardened file once."""
+    path = root / "state/userdata/settings.json"
+    settings = read(path)
+    check(settings.get("environmentName") == "S2Blood local test", "Unexpected environment name")
+    check(settings.get("defaultRuntimeMode") == "approval-required", "Unexpected runtime mode")
+    check(settings.get("defaultModelSelection") == {"instanceId": "benchMock", "model": "bench-fixed"},
+          "Unexpected default model")
+    check(settings.get("agentFeedback") == {"mode": "off"}, "Agent feedback is not off")
+    check(settings.get("enablePreviewTunnel") is False, "Preview tunnel is enabled")
+    check(settings.get("enableAgentBrowserAccess") is False, "Agent browser access is enabled")
+    check(settings.get("keepAwakeWhileAgentsWork") is False, "Keep awake is enabled")
+    check(settings.get("telemetryTier") == "off", "Telemetry is enabled")
+    # Missing enableProviderUpdateChecks defaults to true in both server implementations.
+    check(settings.get("enableProviderUpdateChecks") is False, "Provider update checks are enabled or missing")
+    check(settings.get("autoUpdateProviders") is False, "Automatic provider updates are enabled or missing")
+    check(settings.get("mcpServers") in (None, {}), "Unexpected MCP server")
+    check(settings.get("textGenerators") in (None, {}), "Unexpected text generator")
+    check(settings.get("projectSettingsOverrides") in (None, {}), "Unexpected project settings override")
+    instances = settings.get("providerInstances")
+    check(isinstance(instances, dict), "Missing provider instances")
+    for name in ("codex", "claudeAgent"):
+        entry = instances.get(name)
+        check(isinstance(entry, dict) and entry.get("driver") == name and entry.get("enabled") is False and entry.get("usageAccess") == "denied",
+              f"Built-in provider {name} is not explicitly disabled and denied")
+    for name, provider in instances.items():
+        check(isinstance(provider, dict), f"Malformed provider {name}")
+        check(provider.get("usageAccess") == "denied", f"Provider {name} usage access is not denied")
+        if name != "benchMock":
+            check(provider.get("enabled") is False, f"Unexpected enabled provider {name}")
+    check({k for k, v in instances.items() if v.get("enabled") is True} == {"benchMock"}, "Unexpected enabled provider")
+    active = instances.get("benchMock")
+    check(isinstance(active, dict) and active.get("enabled") is True and active.get("driver") == "acpRegistry" and not active.get("environment") and active.get("config") == {
         "source": "local", "commandPath": str(NODE), "commandArgs": [
             str(root / "fixture/mock-acp.mjs"), str(root / "tmp/release-queued-turn"), "benchMock"]},
           "The local agent is not the approved mock")
-    # Missing enableProviderUpdateChecks defaults to true in both server implementations.
-    check(settings.get("telemetryTier") == "off" and not settings.get("mcpServers") and
-          not settings.get("textGenerators") and settings.get("enableProviderUpdateChecks") is False
-          and not settings.get("autoUpdateProviders"), "Unexpected external integration")
-    for project in settings.get("projectSettingsOverrides", {}).values():
-        check(not project.get("providerInstances") and not project.get("mcpServers"), "Provider override")
 
 
 def stage(root, smoke, binary):
