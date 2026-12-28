@@ -1,0 +1,55 @@
+namespace s2blood.desktop;
+
+priv fn remote_exercise_archive(grant:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut scene:ui.Scene<RemoteMsg>,mut s:RemoteUi,shot:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    try {
+        remote_click(mut w,mut scene,mut s,90,44)
+        if s.action!="select" {return 3}
+        let hit_y=0i32
+        {
+        let c=remote_bind(grant,mut s)?
+        defer s2blood.preview_remote_close(move c)
+        remote_render(mut w,mut scene,s,true)
+        for y in [274i32,260i32,288i32,250i32,300i32] {
+            remote_click(mut w,mut scene,mut s,100,y)
+            if s.action=="archive" {hit_y=y;break}
+        }
+        if hit_y==0 {return 4}
+        remote_apply(mut c,mut s)?
+        if !s.archived || s.archive_sequence==0 {return 5}
+        remote_render(mut w,mut scene,s,true)
+        if !w.screenshot("${shot}.archived.png") {return 6}
+        remote_click(mut w,mut scene,mut s,70,147)
+        remote_event(mut w,mut scene,mut s,ui.engine.EV_TEXT,0,65)
+        remote_click(mut w,mut scene,mut s,475,147)
+        if s.action!="" || s.draft!="" {return 7}
+        }
+        let again=remote_bind(grant,mut s)?
+        defer s2blood.preview_remote_close(move again)
+        if !s.archived || s.reconnect_snapshot || s.reconnect_items!=1 {return 8}
+        remote_render(mut w,mut scene,s,true)
+        let reopen=false
+        for y in [hit_y+22,hit_y+34,hit_y,hit_y+10] {
+            remote_click(mut w,mut scene,mut s,100,y)
+            if s.action=="reopen" {reopen=true;break}
+        }
+        if !reopen {return 9}
+        remote_apply(mut again,mut s)?
+        if s.archived || s.archive_sequence!=s.cursor+1 {return 10}
+        let target=s.archive_sequence
+        for _ in 0u64..8u64 {
+            let p=s2blood.preview_remote_progress(mut again,true)? ?? {fail s2blood.ComposerError.Invalid}
+            s.cursor=p.sequence
+            if s.cursor>=target {break}
+        }
+        if s.cursor!=target {return 11}
+        remote_render(mut w,mut scene,s,true)
+        if !w.screenshot(shot) {return 12}
+        let proof=std.json.object()
+        proof.push("ack",std.json.Value.from_u64(s.cursor))
+        proof.push("missing",std.json.Value.from_u64(s.reconnect_items))
+        proof.push("data",s.data.clone())
+        std.sys.Stdio.write_out("${std.json.encode(proof.finish())}\n")?
+        0
+    } catch {_=>2}
+}

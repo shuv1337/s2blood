@@ -1,0 +1,75 @@
+namespace s2blood.desktop;
+
+priv fn idle_ledger_digest(root:str)->str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow("${root}/s2blood-preview.sqlite",2097152)?
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+test "idle local Start and Cancel require a second action after an external reorder" {
+    provide {std.os.Libc,std.sys.FsSys,s2blood.Sqlite,std.sys.SystemFs,std.sys.SystemEnv,
+             std.sys.Process.Test,std.sys.Clock.Fixed,std.sys.Stdio.Null} {
+        let td=std.r#test.TempDir.with_prefix("s2-idle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root=std.sys.Fs.resolve(td.path())?
+        let owner="fixture-owner"
+        for raw in [
+            "{\"op\":\"init\"}",
+            "{\"op\":\"create\",\"id\":\"create\",\"thread\":\"alpha\",\"title\":\"One\",\"provider\":\"acp\"}",
+            "{\"op\":\"queue\",\"id\":\"older\",\"thread\":\"alpha\",\"job\":\"plain\",\"prompt\":\"Keep held.\"}",
+            "{\"op\":\"select\",\"id\":\"select\",\"thread\":\"alpha\",\"provider\":\"codex-approval\"}",
+            "{\"op\":\"queue\",\"id\":\"newer\",\"thread\":\"alpha\",\"job\":\"gated\",\"prompt\":\"Keep gated.\"}"
+        ] {let _=s2blood.preview_apply(root,owner,std.json.Value.parse(raw)?)?}
+
+        // Independent copies of the same idle state, one per action.
+        let start=preview_initial(root,owner)?
+        let cancel=preview_initial(root,owner)?
+        let (prior,gated)=next_local_job(start)
+        assert start.notice!="Use the scoped approval preview or cancel this job"
+        assert start.active=="alpha" && prior=="plain" && !gated
+        assert ufield(start.data,"revision").as_u64()==.Some(4u64)
+        assert std.json.encode(cancel.data)==std.json.encode(start.data)
+        let reorder=std.json.Value.parse("{\"op\":\"reorder\",\"id\":\"front\",\"thread\":\"alpha\",\"job\":\"gated\",\"before\":\"plain\"}")?
+        let _=s2blood.preview_apply(root,owner,reorder)?
+        let before=idle_ledger_digest(root)?
+        let fresh=preview_initial(root,owner)?
+        let (head,approval)=next_local_job(fresh)
+        assert head=="gated" && approval && ufield(fresh.data,"revision").as_u64()==.Some(5u64)
+        let refreshed=std.json.encode(fresh.data)
+
+        // Process.Test alone could refuse a spawn. Require the changed-target
+        // path to clear the action, explain the refusal and reload revision 5.
+        start.action="start";start.notice=""
+        let stale:Option<std.sys.IoChild>=try preview_launch_ui(root,owner,mut start)
+        if move stale is .Some(child) {std.sys.IoChild.abort(move child);assert false;return}
+        assert start.action=="" && start.owned_job=="" && start.owned_thread==""
+        assert start.notice!="Use the scoped approval preview or cancel this job"
+        assert start.active=="alpha" && start.notice!="" && std.json.encode(start.data)==refreshed
+        assert idle_ledger_digest(root)?==before
+
+        cancel.action="cancel";cancel.notice=""
+        apply_preview_ui(root,owner,mut cancel)
+        assert cancel.action=="" && cancel.owned_job=="" && cancel.owned_thread==""
+        assert cancel.active=="alpha" && cancel.notice!="" && std.json.encode(cancel.data)==refreshed
+        assert idle_ledger_digest(root)?==before
+
+        start.action="start";start.notice=""
+        let blocked:Option<std.sys.IoChild>=try preview_launch_ui(root,owner,mut start)
+        if move blocked is .Some(child) {std.sys.IoChild.abort(move child);assert false;return}
+        assert start.notice=="Use the scoped approval preview or cancel this job"
+        assert start.action=="" && start.owned_job=="" && start.owned_thread==""
+        assert idle_ledger_digest(root)?==before
+
+        cancel.action="cancel"
+        apply_preview_ui(root,owner,mut cancel)
+        assert cancel.action=="" && cancel.notice=="Saved · cancel"
+        let after=preview_initial(root,owner)?
+        assert std.json.encode(cancel.data)==std.json.encode(after.data)
+        assert ufield(after.data,"revision").as_u64()==.Some(6u64)
+        let (left,still_gated)=next_local_job(after)
+        assert left=="plain" && !still_gated
+        let .List{items}=ufield(after.data,"jobs") else {assert false;return}
+        assert items.len()==2
+        assert ustr(items[0],"id")=="plain" && ustr(items[0],"status")=="held" && ustr(items[0],"provider")=="acp"
+        assert ustr(items[1],"id")=="gated" && ustr(items[1],"status")=="cancelled" && ustr(items[1],"provider")=="codex-approval"
+    }
+}

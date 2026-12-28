@@ -1,9 +1,25 @@
 # S2Blood
 
-This branch adapts the native [T3lood](#t3lood) server at `b7abeb94d7a330656937eb180d4d5166b08e6d9d`
-for the S2Code web client at `819d33588f557bae09925fd91edb656095f67904`.
-The executable is still named `t3b`. Identify a build by the commit and
-executable SHA-256 in its release record.
+S2Blood is a native [Blood](https://github.com/anomalyco/blood) port of **both**
+the S2Code server and the Blood UI (soon to be renamed **Blood Rune**) desktop
+client in a single repository:
+
+- **Server ([`src/`](src)):** Adapts the native [T3lood](#t3lood) server at
+  `b7abeb94d7a330656937eb180d4d5166b08e6d9d` for the S2Code protocol contract at
+  `819d33588f557bae09925fd91edb656095f67904`. Active development targets
+  **Blood `0.0.26`** (with `.19` and `.25` comparison branches preserved). The
+  server executable is currently named `t3b`; identify a build by its Git commit
+  and executable SHA-256 in its release record.
+- **Desktop ([`desktop/`](desktop/README.md)):** Early WIP native Blood UI
+  (Blood Rune) desktop client imported from `s2blood-native` (`0c6249e607`),
+  being bridged onto `t3b`'s Effect RPC wire protocol and Blood `0.0.26`.
+
+### Read-Only Reference Links
+
+- Upstream T3 Code: [pingdotgg/t3code](https://github.com/pingdotgg/t3code)
+- Upstream T3lood: [nihar5hah/t3lood](https://github.com/nihar5hah/t3lood)
+- S2Code (primary TypeScript/Electron contract reference): [shuv1337/s2code](https://github.com/shuv1337/s2code)
+- Blood language & UI packages: [anomalyco/blood](https://github.com/anomalyco/blood)
 
 Use the [local integration guide](harness/s2blood/README.md) for the stock
 contract comparison, native suite, SQLite readback, matched benchmarks and

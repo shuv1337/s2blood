@@ -1,0 +1,72 @@
+namespace s2blood.desktop;
+
+// Root locations are selected explicitly at launch. The chooser reads neither store.
+priv enum PreviewLaunch { Workspace, History }
+priv struct PreviewLauncher { choice:Option<PreviewLaunch>=.None }
+priv fn preview_launch_choose(mut s:PreviewLauncher,move m:PreviewLaunch,move c:ui.Cmds<PreviewLaunch>)->ui.Cmds<PreviewLaunch> {
+    if s.choice is .None {s.choice=.Some(move m)}
+    move c
+}
+priv fn preview_launch_card(mut v:ui.View<PreviewLaunch>,id:str,title:str,body:str,move action:PreviewLaunch) {
+    let card=v.style(ui.Style{bg:.Some(ink(0x22404a)),radius:9.0,pad:ui.Insets.all(16.0)})
+    let head=v.style(ui.Style{color:.Some(ink(0xeaf5f8)),font:ui.Font.sized(21.0,ui.FACE_SEMIBOLD)})
+    let text=v.style(ui.Style{color:.Some(ink(0xa6cfce)),font:ui.Font.sized(14.0,ui.FACE_REGULAR)})
+    v.col(id,ui.Box{w:.Fixed(320.0),h:.Fixed(96.0),gap:10.0,style:card}) {mut v=>
+        v.on_click(action.clone())
+        v.text("label",title,head)
+        v.text("details",body,text)
+    }
+}
+priv fn preview_launch_draw(s:PreviewLauncher,mut v:ui.View<PreviewLaunch>) {
+    let base=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(28.0)})
+    let head=v.style(ui.Style{color:.Some(ink(0xeaf5f8)),font:ui.Font.sized(29.0,ui.FACE_SEMIBOLD)})
+    let text=v.style(ui.Style{color:.Some(ink(0xa6cfce)),font:ui.Font.sized(14.0,ui.FACE_REGULAR)})
+    v.col("choose",ui.Box{w:.Fill,h:.Fill,gap:15.0,style:base}) {mut v=>
+        v.text("title","S2Blood Preview",head)
+        v.text("status","Choose a workspace. Neither database opens until you select it.",text)
+        v.row("modes",ui.Box{w:.Fill,h:.Fixed(96.0),gap:12.0}) {mut v=>
+            preview_launch_card(mut v,"workspace","Local workspace","Compose and run inert fixtures.",.Workspace)
+            preview_launch_card(mut v,"archive","Synthetic frozen history","Browse an imported archive read-only.",.History)
+        }
+    }
+}
+priv fn choose_preview_mode(click:str)->Option<PreviewLaunch> needs {ui.WindowHost,std.sys.Clock} {
+    let off=click!=""
+    let surface:ui.SurfaceMode=if off {.Headless{scale:.Scale1x}} else {.Standard{start_hidden:false,min_w_pt:720.0,min_h_pt:290.0}}
+    let w=ui.Window.open(740.0,300.0,"S2Blood · Preview launcher",.Dark,surface)
+    if !w.is_open() {return .None}
+    defer w.close()
+    let scene=ui.Scene.open<PreviewLaunch>(120u64,740.0,300.0)
+    defer scene.close()
+    let state=PreviewLauncher{}
+    scene.prefer(.Instant)
+    let step=scene.step_host_with(state,mut w,preview_launch_draw)
+    if off {
+        let _=w.present_offscreen(mut scene,step,false)
+        let x=if click=="history" {500i32} else {180i32}
+        let t=std.sys.Clock.now()
+        let d=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:x*16,b:155*16,t_ns:t}
+        let u=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:x*16,b:155*16,t_ns:t+1}
+        let _=w.route_event_with(d,mut scene,mut state,preview_launch_draw,preview_launch_choose)
+        let _=w.route_event_with(u,mut scene,mut state,preview_launch_draw,preview_launch_choose)
+    } else {
+        let _=w.present(mut scene,step,false)
+        let events=std.buf.filled<ui.engine.HostEvent>(20u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+        while state.choice is .None {
+            let ev=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0,20)
+            if !w.poll_inputs_with(16u64,mut ev,mut scene,mut state,ui.OutlineText{},preview_launch_draw,preview_launch_choose) {break}
+        }
+    }
+    state.choice
+}
+pub fn preview_launcher(root:str,owner:str,archive:str,click:str,shot:str)->u8
+    needs {ui.WindowHost,s2blood.Sqlite,std.os.Libc,std.sys.FsSys,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} {
+    let choice=choose_preview_mode(click)
+    if click=="history" && !(choice is .Some(PreviewLaunch.History)) {return 2}
+    if click=="workspace" && !(choice is .Some(PreviewLaunch.Workspace)) {return 2}
+    match choice {
+        .None=>if click=="" {0} else {2}
+        .Some(.Workspace)=>preview_window(root,owner,shot,0)
+        .Some(.History)=>history_window(archive,shot)
+    }
+}

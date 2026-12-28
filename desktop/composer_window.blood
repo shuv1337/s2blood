@@ -1,0 +1,187 @@
+namespace s2blood.desktop;
+
+@derive(Copy,Eq)
+priv enum ComposeMsg { Send, Run, Stop }
+priv struct Compose {
+    stage:u8 = 0
+    intent:u8 = 0
+    user:str = ""
+    assistant:str = ""
+    turns:u64 = 0
+    retried:bool = false
+    prompt:str = s2blood.COMPOSER_PROMPT
+    active_mode:bool = false
+    stopped_active:bool = false
+}
+priv fn compose_on(mut s:Compose,move m:ComposeMsg,move cmds:ui.Cmds<ComposeMsg>)->ui.Cmds<ComposeMsg> {
+    match move m {
+        .Send=>{if s.stage==0 {s.intent=1}},
+        .Run=>{if s.stage==1 {s.intent=2}},
+        .Stop=>{if s.stage==1 || (s.stage==2 && s.active_mode && !s.assistant.is_empty()) {s.intent=3}},
+    }
+    move cmds
+}
+priv fn compose_button(mut v:ui.View<ComposeMsg>,key:str,label:str,click:ComposeMsg,tone:u32) {
+    let style=v.style(ui.Style{bg:.Some(ink(tone)),hover_bg:.Some(ink(0x325a50)),radius:8.0})
+    let text=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(14.0,ui.FACE_SEMIBOLD)})
+    v.row(key,ui.Box{w:.Fixed(170.0),h:.Fixed(40.0),style:style,align:.Center,justify:.Center}) {mut v=>
+        v.on_click(click)
+        v.text("name",label,text)
+    }
+}
+priv fn compose_draw(s:Compose,mut v:ui.View<ComposeMsg>) {
+    let root=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(24.0)})
+    let panel=v.style(ui.Style{bg:.Some(ink(0x1e2d37)),pad:ui.Insets.all(15.0),radius:10.0})
+    let text=v.style(ui.Style{color:.Some(ink(0xdfe9ed)),font:ui.Font.sized(16.0,ui.FACE_REGULAR)})
+    let ink_big=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(26.0,ui.FACE_SEMIBOLD)})
+    let tone=v.style(ui.Style{color:.Some(ink(0x95e3c0)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    let hint=v.style(ui.Style{color:.Some(ink(0xa1bbc6)),font:ui.Font.sized(13.0,ui.FACE_REGULAR)})
+    v.col("compose",ui.Box{w:.Fill,h:.Fill,gap:12.0,style:root}) {mut v=>
+        v.row("head",ui.Box{w:.Fill,h:.Fixed(50.0),align:.Center}) {mut v=>
+            v.text("title","Synthetic session",ink_big)
+            v.space()
+            v.text("type","S2BLOOD / NATIVE COMPOSER",tone)
+        }
+        v.col("draft",ui.Box{w:.Fill,h:.Fixed(100.0),gap:8.0,style:panel}) {mut v=>
+            v.text("label","FIXTURE PROMPT",tone)
+            v.text("fixed",s.prompt,text)
+            v.text("scope","One fixed prompt · isolated native provider · no real account",hint)
+        }
+        v.row("actions",ui.Box{w:.Fill,h:.Fixed(40.0),gap:10.0,align:.Center}) {mut v=>
+            if s.stage==0 {compose_button(mut v,"send","Send fixture prompt",.Send,0x245e54)}
+            else if s.stage==1 {
+                compose_button(mut v,"run","Run queued prompt",.Run,0x245e54)
+                compose_button(mut v,"stop","Stop queued prompt",.Stop,0x453034)
+            } else if s.stage==2 && s.active_mode && !s.assistant.is_empty() {
+                compose_button(mut v,"active-stop","Stop active turn",.Stop,0x453034)
+                v.text("phase","PROVIDER STREAMING",tone)
+            } else {
+                v.text("phase",if s.stage==2 {"PROVIDER STREAMING"} else if s.stage==3 {"DURABLY COMPLETED"} else if s.stopped_active {"ACTIVE TURN STOPPED"} else {"STOPPED BEFORE LAUNCH"},tone)
+            }
+        }
+        v.col("transcript",ui.Box{w:.Fill,gap:15.0,style:panel}) {mut v=>
+            v.text("head","Transcript",ink_big)
+            if s.user!="" {
+                v.text("user-role","YOU",tone)
+                v.text("user-text",s.user,text)
+            }
+            if s.turns>0 {
+                v.text("assistant-role","NATIVE MOCK ASSISTANT",tone)
+                v.text("assistant-text",if s.assistant=="" {"Waiting for committed delta"} else {s.assistant.clone()},text)
+            } else {v.text("waiting",if s.stage==4 {"No provider was started."} else {"No assistant output yet."},hint)}
+        }
+        v.space()
+        v.text("footer","Private loopback fixture · command, provider and transcript receipts stay local",hint)
+    }
+}
+priv fn compose_paint(mut sh:ui.Window,mut scene:ui.Scene<ComposeMsg>,s:Compose,off:bool)->bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let kind=scene.step_host_with(s,mut sh,compose_draw)
+    if kind is ui.engine.FrameKind.Idle {return false}
+    if off {let _=sh.present_offscreen(mut scene,kind,false)}
+    else {let _=sh.present(mut scene,kind,false)}
+    true
+}
+priv fn compose_click(mut sh:ui.Window,mut scene:ui.Scene<ComposeMsg>,mut s:Compose,x:i32,y:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    let t=std.sys.Clock.now()
+    let d=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:x*16,b:y*16,t_ns:t}
+    let u=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:x*16,b:y*16,t_ns:t+1}
+    let _=sh.route_event_with(d,mut scene,mut s,compose_draw,compose_on)
+    let _=sh.route_event_with(u,mut scene,mut s,compose_draw,compose_on)
+}
+priv fn compose_window(mut c:s2blood.ComposerClient,mode:str,shot:str)->Option<Compose>
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} {
+    try {
+        let s=Compose{active_mode:mode=="active-window" || mode=="active-stop"}
+        let off=shot!=""
+        let hidden=mode!="window" && mode!="active-window"
+        let surface:ui.SurfaceMode=if off {.Headless{scale:.Scale1x}} else {.Standard{start_hidden:hidden,min_w_pt:840.0,min_h_pt:600.0}}
+        let sh=ui.Window.open(960.0,640.0,"S2Blood · Composer",.Dark,surface)
+        if !sh.is_open() {return .None}
+        defer sh.close()
+        let w=ui.Scene.open<ComposeMsg>(256u64,960.0,640.0)
+        defer w.close()
+        w.prefer(.Instant)
+        let events=std.buf.filled<ui.engine.HostEvent>(20u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+        if !compose_paint(mut sh,mut w,s,off) {return .None}
+        if hidden {compose_click(mut sh,mut w,mut s,107,218)}
+        let end=std.sys.Clock.now()+6000000000u64
+        while std.sys.Clock.now()<end {
+            let e=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0,20)
+            let more=sh.poll_inputs_with(16u64,mut e,mut w,mut s,ui.OutlineText{},compose_draw,compose_on)
+            if !more {
+                if s.stage==1 {s2blood.composer_stop_client(mut c)?;s.stage=4}
+                else if s.stage==2 && s.active_mode && !s.assistant.is_empty() {
+                    s2blood.stop_running_composer(mut c)?;s.stage=4;s.stopped_active=true
+                }
+                return if s.stage==3 || s.stage==4 {.Some(move s)} else {.None}
+            }
+            let choice=s.intent
+            s.intent=0
+            if choice==1 && s.stage==0 {
+                s.user=s2blood.composer_submit(mut c,s.prompt)?
+                s.stage=1
+                if !compose_paint(mut sh,mut w,s,off) {return .None}
+                if hidden {compose_click(mut sh,mut w,mut s,if mode=="stop" {278} else {106},218)}
+            } else if choice==2 && s.stage==1 {
+                s2blood.composer_release(mut c)?
+                s.stage=2
+                let _=compose_paint(mut sh,mut w,s,off)
+            } else if choice==3 && s.stage==1 {
+                s2blood.composer_stop_client(mut c)?
+                s.stage=4
+                let _=compose_paint(mut sh,mut w,s,off)
+            } else if choice==3 && s.stage==2 && s.active_mode && !s.assistant.is_empty() {
+                s2blood.stop_running_composer(mut c)?
+                s.stage=4
+                s.stopped_active=true
+                if mode=="active-stop" {s2blood.duplicate_running_stop(mut c)?;s.retried=true}
+                let _=compose_paint(mut sh,mut w,s,off)
+            }
+            if s.stage==2 {
+                if s2blood.composer_poll(mut c)? is .Some(change) {
+                    match move change {
+                        .Opened=>{s.turns+=1},
+                        .Text{chunk,done}=>{s.assistant="${s.assistant}${chunk}";if done {s.stage=3}},
+                    }
+                    if !compose_paint(mut sh,mut w,s,off) {return .None}
+                    s2blood.composer_ack(mut c)?
+                    if mode=="active-stop" && s.stage==2 && !s.assistant.is_empty() && !s.stopped_active {
+                        compose_click(mut sh,mut w,mut s,106,218)
+                    }
+                }
+            }
+            if s.stage==3 || s.stage==4 {
+                if s.stage==3 && mode=="complete" && !s.retried {
+                    s2blood.composer_duplicate(mut c)?
+                    s.retried=true
+                }
+                if off && !sh.screenshot(shot) {return .None}
+                if hidden {return .Some(move s)}
+            }
+            if off {std.sys.Clock.sleep(std.time.millis(5))}
+        }
+        if s.stage==1 {s2blood.composer_stop_client(mut c)?;s.stage=4}
+        if s.stage==3 || s.stage==4 {.Some(move s)} else {.None}
+    } catch {_=>.None}
+}
+pub fn run_composer(mode:str,shot:str)->u8
+    needs {ui.WindowHost,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    let c=try {s2blood.composer_open()?} catch {_=>return 2}
+    let outcome=compose_window(mut c,mode,shot)
+    let closed=s2blood.composer_close(move c)
+    let .Some(s)=move outcome else {return 2}
+    if !closed {return 2}
+    try {
+        let o=std.json.object()
+        o.push("user",.Str{value:s.user.clone()})
+        o.push("assistant",.Str{value:s.assistant.clone()})
+        o.push("turns",std.json.Value.from_u64(s.turns))
+        o.push("stopped",.Bool{value:s.stage==4})
+        o.push("duplicateReceipt",.Bool{value:s.retried})
+        o.push("closed",.Bool{value:closed})
+        std.sys.Stdio.write_out("${std.json.encode(o.finish())}\n")?
+        0
+    } catch {_=>2}
+}

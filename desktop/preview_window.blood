@@ -1,0 +1,303 @@
+namespace s2blood.desktop;
+
+priv enum PreviewMsg {
+    Action {op:str},
+    Select {thread:str},
+    EditThread {value:str},
+    EditTitle {value:str},
+    EditPrompt {value:str},
+    EditFile {value:str},
+    EditDigest {value:str},
+}
+priv struct PreviewUi {
+    data:std.json.Value,
+    active:str="",
+    next_thread:str="",
+    title:str="",
+    draft:str="",
+    file:str="",
+    digest:str="",
+    action:str="",
+    notice:str="Local preview only · no accounts or network",
+    serial:u64=0,
+    owned_job:str="",
+    owned_thread:str="",
+}
+priv fn ufield(v:std.json.Value,key:str)->std.json.Value {
+    let .Object{keys,values}=v else {return .Null}
+    for i in 0..keys.len() {if keys[i]==key {return values[i].clone()}}
+    .Null
+}
+priv fn ustr(v:std.json.Value,key:str)->str {ufield(v,key).as_str() ?? ""}
+priv fn uj(s:str)->std.json.Value {.Str{value:s.clone()}}
+priv fn window_snapshot(root:str,owner:str)->std.json.Value
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys}
+    fails {s2blood.ComposerError} {
+    let o=std.json.object();o.push("op",uj("snapshot"))
+    s2blood.preview_apply(root,owner,o.finish(),true)?
+}
+priv fn preview_action(mut s:PreviewUi,move m:PreviewMsg,move cmds:ui.Cmds<PreviewMsg>)->ui.Cmds<PreviewMsg> {
+    match move m {
+        .Action{op}=>{s.action=move op},
+        .Select{thread}=>{s.active=move thread},
+        .EditThread{value}=>{s.next_thread=move value},
+        .EditTitle{value}=>{s.title=move value},
+        .EditPrompt{value}=>{s.draft=move value},
+        .EditFile{value}=>{s.file=move value},
+        .EditDigest{value}=>{s.digest=move value},
+    }
+    move cmds
+}
+priv fn pbutton(mut v:ui.View<PreviewMsg>,key:str,label:str,op:str,w:f32,style:ui.StyleId,text:ui.StyleId) {
+    v.row(key,ui.Box{w:.Fixed(w),h:.Fixed(38.0),align:.Center,justify:.Center,style}) {mut v=>
+        v.on_click(PreviewMsg.Action{op:op.clone()});v.text("label",label,text)
+    }
+}
+priv fn preview_draw(s:PreviewUi,mut v:ui.View<PreviewMsg>) {
+    let bg=v.style(ui.Style{bg:.Some(ink(0x101922)),pad:ui.Insets.all(22.0)})
+    let card=v.style(ui.Style{bg:.Some(ink(0x202f39)),pad:ui.Insets.all(14.0),radius:10.0})
+    let green=v.style(ui.Style{bg:.Some(ink(0x265c50)),radius:7.0})
+    let head=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(29.0,ui.FACE_SEMIBOLD)})
+    let text=v.style(ui.Style{color:.Some(ink(0xe4eef0)),font:ui.Font.sized(15.0,ui.FACE_REGULAR)})
+    let small=v.style(ui.Style{color:.Some(ink(0xa0e9c6)),font:ui.Font.sized(12.0,ui.FACE_SEMIBOLD)})
+    v.col("preview",ui.Box{w:.Fill,h:.Fill,gap:11.0,style:bg}) {mut v=>
+        v.text("headline","S2Blood · Native workspace preview",head)
+        let rev=ufield(s.data,"revision").as_u64() ?? 0u64
+        v.text("public-status","${ustr(s.data,"owner")}  /  Revision ${rev}  /  ${s.notice}",small)
+        v.row("manager",ui.Box{w:.Fill,h:.Fixed(37.0),gap:8.0}) {mut v=>
+            v.field("thread-id","New thread ID",s.next_thread,ui.FieldSpec{w:.Fixed(170.0),h:.Fixed(37.0)},|move value| .EditThread{value:move value})
+            v.field("thread-title","Title or rename",s.title,ui.FieldSpec{w:.Fixed(240.0),h:.Fixed(37.0)},|move value| .EditTitle{value:move value})
+            pbutton(mut v,"create","Create thread","create",110.0,green,text)
+            pbutton(mut v,"rename","Rename","rename",85.0,green,text)
+            pbutton(mut v,"archive","Archive","archive",85.0,green,text)
+            pbutton(mut v,"reopen","Reopen","reopen",85.0,green,text)
+        }
+        v.row("body",ui.Box{w:.Fill,h:.Fixed(260.0),gap:12.0}) {mut v=>
+            v.col("rail",ui.Box{w:.Fixed(238.0),h:.Fill,gap:8.0,style:card}) {mut v=>
+                v.text("label","THREADS",small)
+                if ufield(s.data,"threads") is .List{items} {
+                    for i in 0..std.num.min(items.len(),6u64) {
+                        let t=items[i];let id=ustr(t,"id")
+                        let suffix=if ufield(t,"archived").as_bool()==.Some(true) {" · archived"} else {""}
+                        v.row(id,ui.Box{w:.Fill,h:.Fixed(29.0),style:if s.active==id {green} else {card}}) {mut v=>
+                            v.on_click(PreviewMsg.Select{thread:id.clone()})
+                            v.text("title","${ustr(t,"title")}${suffix}",text)
+                        }
+                    }
+                }
+            }
+            v.col("timeline",ui.Box{w:.Fill,h:.Fill,gap:9.0,style:card}) {mut v=>
+                v.text("thread","THREAD  ${s.active}",small)
+                if ufield(s.data,"threads") is .List{items} {
+                    for i in 0..items.len() {let t=items[i];if ustr(t,"id")==s.active {v.text("provider","Provider: ${ustr(t,"provider")}",small)}}
+                }
+                if ufield(s.data,"jobs") is .List{items} {
+                    let shown=0u64
+                    for i in 0..items.len() {
+                        let t=items[i]
+                        if ustr(t,"thread")!=s.active || shown>=4 {continue}
+                        shown+=1
+                        v.text(ustr(t,"id"),"${ustr(t,"status")} · ${ustr(t,"provider")} · ${ustr(t,"prompt")}",text)
+                        if ustr(t,"reply")!="" {v.text("${ustr(t,"id")}-reply",ustr(t,"reply"),small)}
+                    }
+                }
+                if ufield(s.data,"attachments") is .List{items} {
+                    for i in 0..items.len() {let a=items[i];if ustr(a,"thread")==s.active {v.text(ustr(a,"id"),"VERIFIED FILE · ${ustr(a,"name")}",small)}}
+                }
+            }
+        }
+        v.row("options",ui.Box{w:.Fill,h:.Fixed(38.0),gap:9.0}) {mut v=>
+            pbutton(mut v,"codex","Codex · Low","codex",130.0,green,text)
+            pbutton(mut v,"acp","ACP v1 · Ask","acp",130.0,green,text)
+            pbutton(mut v,"start","Start next","start",112.0,green,text)
+            pbutton(mut v,"cancel","Cancel next","cancel",112.0,green,text)
+            pbutton(mut v,"refresh","Reload","snapshot",105.0,green,text)
+            if s.owned_job!="" && s.active==s.owned_thread && current_preview_job(s)=="running" {pbutton(mut v,"stop","Stop running","stop",124.0,green,text)}
+            pbutton(mut v,"opencode","OpenCode · Inert","opencode",154.0,green,text)
+        }
+        v.row("compose",ui.Box{w:.Fill,h:.Fixed(38.0),gap:9.0}) {mut v=>
+            v.field("prompt","Enter a synthetic prompt",s.draft,ui.FieldSpec{w:.Fixed(550.0),h:.Fixed(38.0)},|move value| .EditPrompt{value:move value})
+            pbutton(mut v,"queue","Queue prompt","queue",130.0,green,text)
+        }
+        v.row("attachments",ui.Box{w:.Fill,h:.Fixed(38.0),gap:9.0}) {mut v=>
+            v.field("file","Private-root fixture.bin",s.file,ui.FieldSpec{w:.Fixed(208.0),h:.Fixed(38.0)},|move value| .EditFile{value:move value})
+            v.field("digest","Expected SHA-256",s.digest,ui.FieldSpec{w:.Fixed(460.0),h:.Fixed(38.0)},|move value| .EditDigest{value:move value})
+            pbutton(mut v,"attach","Attach verified","attach",130.0,green,text)
+        }
+    }
+}
+priv fn next_local_job(s:PreviewUi)->(str,bool) {
+    // Legacy roots without queue ranks keep the first held job in timeline order.
+    let head=""
+    if ufield(s.data,"threads") is .List{items} {
+        for t in items.view_of() {
+            if ustr(t,"id")==s.active {head=ustr(t,"nextHeld");break}
+        }
+    }
+    if ufield(s.data,"jobs") is .List{items} {
+        for t in items.view_of() {
+            if ustr(t,"thread")==s.active && ustr(t,"status")=="held" && (head=="" || ustr(t,"id")==head) {
+                // A later thread selection cannot change the queued job's approval policy.
+                return (ustr(t,"id"),s2blood.preview_gated_provider(ustr(t,"provider")))
+            }
+        }
+    }
+    ("",false)
+}
+priv fn apply_preview_ui(root:str,owner:str,mut s:PreviewUi)
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    let action=s.action.clone()
+    if action=="" || action=="start" {return}
+    s.action=""
+    if action=="cancel" && !preview_target_current(root,owner,mut s) {return}
+    let req=std.json.object()
+    req.push("op",uj(if action=="codex" || action=="acp" || action=="opencode" {"select"} else {action}))
+    s.serial+=1
+    let unique="ui-${std.sys.Clock.now()}-${s.serial}"
+    if action!="snapshot" {
+        req.push("id",uj(unique));req.push("thread",uj(if action=="create" {s.next_thread} else {s.active}))
+    }
+    if action=="create" || action=="rename" {req.push("title",uj(s.title))}
+    if action=="create" || action=="acp" || action=="codex" || action=="opencode" {
+        req.push("provider",uj(if action=="create" {"codex"} else {action}))
+    }
+    if action=="queue" {req.push("job",uj(unique));req.push("prompt",uj(s.draft))}
+    if action=="cancel" {let (job,_)=next_local_job(s);req.push("job",uj(job))}
+    if action=="stop" {
+        if s.owned_job=="" || s.owned_thread!=s.active || current_preview_job(s)!="running" {s.notice="No owned running turn to stop";return}
+        req.push("job",uj(s.owned_job))
+    }
+    if action=="attach" {req.push("name",uj(s.file));req.push("sha256",uj(s.digest))}
+    let request=req.finish()
+    let res:Option<std.json.Value>=try s2blood.preview_apply(root,owner,request)
+    // Only repeat the identical idempotent local DB command, never a provider start.
+    for _ in 0u64..5u64 {
+        if res is .Some {break}
+        std.sys.Clock.sleep(std.time.millis(10))
+        res=try s2blood.preview_apply(root,owner,request)
+    }
+    if res is .None {s.notice="Refused · check owner, scope, value, or outstanding claim";return}
+    if action=="create" {s.active=s.next_thread.clone();s.next_thread="";s.title=""}
+    if action=="queue" {s.draft=""}
+    let next:Option<std.json.Value>=try window_snapshot(root,owner)
+    for _ in 0u64..5u64 {
+        if next is .Some {break}
+        std.sys.Clock.sleep(std.time.millis(10))
+        next=try window_snapshot(root,owner)
+    }
+    if next is .Some(d) {s.data=move d;s.notice="Saved · ${action}"} else {s.notice="Reload failed"}
+}
+priv fn preview_initial(root:str,owner:str)->PreviewUi
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys}
+    fails {s2blood.ComposerError} {
+    let data=window_snapshot(root,owner)?
+    let selected=""
+    if ufield(data,"threads") is .List{items} {if items.len()!=0 {selected=ustr(items[0],"id")}}
+    PreviewUi{data:move data,active:move selected}
+}
+priv fn preview_inspect(root:str,owner:str)->u8
+    needs {s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    try {
+        let s=preview_initial(root,owner)?
+        let (job,approval)=next_local_job(s)
+        let o=std.json.object()
+        o.push("revision",ufield(s.data,"revision"));o.push("selected",uj(s.active))
+        o.push("nextHeld",uj(job));o.push("approvalRequired",.Bool{value:approval})
+        std.sys.Stdio.write_out("${std.json.encode(o.finish())}\n")?
+        0
+    } catch {_=>2}
+}
+priv fn preview_click(mut sh:ui.Window,mut scene:ui.Scene<PreviewMsg>,mut state:PreviewUi,x:i32,y:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    let now=std.sys.Clock.now()
+    let down=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:x*16,b:y*16,t_ns:now}
+    let up=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:x*16,b:y*16,t_ns:now+1}
+    let _=sh.route_event_with(down,mut scene,mut state,preview_draw,preview_action)
+    let _=sh.route_event_with(up,mut scene,mut state,preview_draw,preview_action)
+}
+priv fn preview_render(mut sh:ui.Window,mut scene:ui.Scene<PreviewMsg>,s:PreviewUi,headless:bool)
+    needs {ui.WindowHost} {
+    scene.invalidate()
+    let k=scene.step_host_with(s,mut sh,preview_draw)
+    if headless {let _=sh.present_offscreen(mut scene,k,false)}
+    else {let _=sh.present(mut scene,k,false)}
+}
+priv fn preview_window(root:str,owner:str,shot:str,exercise:u8)->u8
+    needs {ui.WindowHost,s2blood.Sqlite,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    try {
+        let s=preview_initial(root,owner)?
+        let mode:ui.SurfaceMode=if shot=="" {.Standard{start_hidden:false,min_w_pt:960.0,min_h_pt:640.0}} else {.Headless{scale:.Scale1x}}
+        let w=ui.Window.open(1060.0,620.0,"S2Blood · Native preview",.Dark,mode)
+        if !w.is_open() {return 2}
+        defer w.close()
+        let scene=ui.Scene.open<PreviewMsg>(512u64,1060.0,620.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        preview_render(mut w,mut scene,s,shot!="")
+        if shot!="" {
+            if exercise!=0 {
+                preview_click(mut w,mut scene,mut s,if exercise>=3 {700} else {194},421)
+                if s.action!=(if exercise>=3 {"opencode"} else {"acp"}) {return 4}
+                apply_preview_ui(root,owner,mut s)
+                preview_render(mut w,mut scene,s,true)
+                preview_click(mut w,mut scene,mut s,105,471)
+                let t=std.sys.Clock.now()
+                let e=ui.engine.HostEvent{kind:ui.engine.EV_TEXT,mods:0,a:0,b:65,t_ns:t}
+                let _=w.route_event_with(e,mut scene,mut s,preview_draw,preview_action)
+                if s.draft!="A" {return 5}
+                preview_click(mut w,mut scene,mut s,645,471)
+                if s.action!="queue" {return 6}
+                apply_preview_ui(root,owner,mut s)
+                preview_render(mut w,mut scene,s,true)
+                preview_click(mut w,mut scene,mut s,320,421)
+                if s.action!="start" {return 7}
+                let job=preview_launch_ui(root,owner,mut s)?
+                let job=finish_preview_smoke(root,owner,mut s,mut w,mut scene,move job,(exercise==2 || exercise==3),shot)?
+                if job!=(if exercise==2 || exercise==3 {"stopped"} else {"completed"}) {return 8}
+                preview_render(mut w,mut scene,s,true)
+            }
+            return if w.screenshot(shot) {0} else {2}
+        }
+        let events=std.buf.filled<ui.engine.HostEvent>(24u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+        let child:Option<std.sys.IoChild>=.None
+        let last=0u64
+        loop {
+            let pending=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0u64,24u64)
+            if !w.poll_inputs_with(16u64,mut pending,mut scene,mut s,ui.OutlineText{},preview_draw,preview_action) {break}
+            if s.action=="start" {
+                match move child {
+                    .None=>{
+                        s.notice="No eligible queued job"
+                        let launch:Option<std.sys.IoChild>=try preview_launch_ui(root,owner,mut s)
+                        child=move launch
+                    },
+                    .Some(existing)=>{
+                        child=.Some(move existing)
+                        s.action="";s.notice="An owned turn still running"
+                    },
+                }
+            } else if s.action!="" {apply_preview_ui(root,owner,mut s)}
+            if child is .Some {
+                let .Some(watcher)=move child else {return 2}
+                let done:Option<bool>=try preview_child_done(mut watcher)
+                if done==.Some(true) {
+                    let _=preview_child_final(root,owner,mut s,move watcher)
+                    child=.None
+                } else {
+                    if std.sys.Clock.now()-last>60000000u64 {
+                        reload_preview_ui(root,owner,mut s)
+                        last=std.sys.Clock.now()
+                    }
+                    child=.Some(move watcher)
+                }
+            }
+            let k=scene.step_host_with(s,mut w,preview_draw)
+            if !(k is ui.engine.FrameKind.Idle) {let _=w.present(mut scene,k,false)}
+        }
+        match move child {
+            .None=>{},
+            .Some(watcher)=>{close_preview_ui(root,owner,mut s,move watcher)},
+        }
+        0
+    } catch {_=>2}
+}

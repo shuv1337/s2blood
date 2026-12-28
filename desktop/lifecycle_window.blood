@@ -1,0 +1,116 @@
+namespace s2blood.desktop;
+
+priv enum LifeMsg { Project, NewThread, Rename { value:str }, ApplyRename, Archive, Resume }
+priv struct LifePanel {
+    phase:u8=0
+    action:u8=0
+    title:str=""
+    input:str=""
+    cursor:u64=0
+}
+priv fn life_on(mut s:LifePanel,move m:LifeMsg,move cmds:ui.Cmds<LifeMsg>)->ui.Cmds<LifeMsg> {
+    match move m {
+        .Project=>{if s.phase==0 {s.action=1}},
+        .NewThread=>{if s.phase==1 {s.action=2}},
+        .Rename{value}=>{if s.phase==2 && s2blood.scoped_draft_allowed(value) {s.input=move value}},
+        .ApplyRename=>{if s.phase==2 && s2blood.valid_scoped_prompt(s.input) {s.action=3}},
+        .Archive=>{if s.phase==3 {s.action=4}},
+        .Resume=>{if s.phase==4 {s.action=5}},
+    }
+    move cmds
+}
+priv fn life_button(mut v:ui.View<LifeMsg>,label:str,move m:LifeMsg) {
+    let skin=v.style(ui.Style{bg:.Some(ink(0x295f50)),radius:8.0})
+    let tx=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(15.0,ui.FACE_SEMIBOLD)})
+    v.row("action",ui.Box{w:.Fixed(220.0),h:.Fixed(44.0),style:skin,align:.Center,justify:.Center}) {mut v=>
+        v.on_click(m.clone())
+        v.text("label",label,tx)
+    }
+}
+priv fn life_draw(s:LifePanel,mut v:ui.View<LifeMsg>) {
+    let bg=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(26.0)})
+    let panel=v.style(ui.Style{bg:.Some(ink(0x202f39)),pad:ui.Insets.all(20.0),radius:12.0})
+    let head=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(26.0,ui.FACE_SEMIBOLD)})
+    let status=v.style(ui.Style{color:.Some(ink(0xa0e9c6)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    v.col("life",ui.Box{w:.Fill,h:.Fill,gap:16.0,style:bg}) {mut v=>
+        v.text("head","Projects & threads",head)
+        v.text("desc",if s.phase==0 {"NO PROJECT YET"} else {"OWNER-PRIVATE SYNTHETIC WORKSPACE"},status)
+        v.col("project",ui.Box{w:.Fill,h:.Fixed(266.0),gap:15.0,style:panel}) {mut v=>
+            v.text("title",if s.phase==0 {"Create a project"} else if s.phase==1 {"Native fixture project"} else {s.title.clone()},head)
+            v.text("status",if s.phase==4 {"ARCHIVED"} else if s.phase==5 {"RESUMED & ACTIVE"} else {"ACTIVE WORKSPACE"},status)
+            if s.phase==0 {life_button(mut v,"Create project",.Project)}
+            else if s.phase==1 {life_button(mut v,"Create thread",.NewThread)}
+            else if s.phase==2 {
+                life_button(mut v,"Rename",.ApplyRename)
+                v.field("renamed","New thread title",s.input,ui.FieldSpec{w:.Fixed(420.0),h:.Fixed(42.0)},|move value| .Rename{value:move value})
+            } else if s.phase==3 {life_button(mut v,"Archive thread",.Archive)}
+            else if s.phase==4 {life_button(mut v,"Resume archived thread",.Resume)}
+            v.text("cursor","DURABLE CURSOR ${s.cursor}",status)
+        }
+    }
+}
+priv fn life_paint(mut w:ui.Window,mut scene:ui.Scene<LifeMsg>,s:LifePanel)->bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let k=scene.step_host_with(s,mut w,life_draw)
+    if k is ui.engine.FrameKind.Idle {return false}
+    let _=w.present_offscreen(mut scene,k,false)
+    true
+}
+priv fn life_host(mut w:ui.Window,mut scene:ui.Scene<LifeMsg>,mut s:LifePanel,kind:u32,x:i32,y:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    let e=ui.engine.HostEvent{kind,mods:0,a:x,b:y,t_ns:std.sys.Clock.now()}
+    let _=w.route_event_with(e,mut scene,mut s,life_draw,life_on)
+}
+priv fn life_click(mut w:ui.Window,mut scene:ui.Scene<LifeMsg>,mut s:LifePanel,x:i32,y:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    life_host(mut w,mut scene,mut s,ui.engine.EV_DOWN,x*16,y*16)
+    life_host(mut w,mut scene,mut s,ui.engine.EV_UP,x*16,y*16)
+}
+pub fn life_native_fixture(stem:str)->u8
+    needs {ui.WindowHost,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    try {
+        let (a,b,_)=s2blood.scoped_handoffs(false)?
+        let c=s2blood.lifecycle_client_open(a)?
+        let result=try {
+            let w=ui.Window.open(900.0,560.0,"S2Blood · Project lifecycle",.Dark,.Headless{scale:.Scale1x})
+            defer w.close()
+            let scene=ui.Scene.open<LifeMsg>(256u64,900.0,560.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            if !w.is_open() {fail s2blood.ComposerError.Invalid}
+            let s=LifePanel{}
+            for step in 1u8..6u8 {
+                if !life_paint(mut w,mut scene,s) {fail s2blood.ComposerError.Invalid}
+                if step==3u8 {
+                    life_click(mut w,mut scene,mut s,145,278)
+                    for k in [78i32,233i32,119i32] {life_host(mut w,mut scene,mut s,ui.engine.EV_TEXT,0,k)}
+                    if s.input!="Néw" {fail s2blood.ComposerError.Invalid}
+                }
+                life_click(mut w,mut scene,mut s,150,218)
+                if s.action!=step {fail s2blood.ComposerError.Invalid}
+                if step==1u8 {s2blood.lifecycle_client_project(mut c,"Native fixture project")?}
+                else {
+                    let kind=if step==2u8 {"create"} else if step==3u8 {"rename"} else if step==4u8 {"archive"} else {"resume"}
+                    let title=if step==2u8 {"Initial fixture thread"} else {s.input.clone()}
+                    let (caption,archived,n)=s2blood.lifecycle_client_change(mut c,kind,title)?
+                    if archived!=(step==4u8) {fail s2blood.ComposerError.Invalid}
+                    s.cursor=n
+                    s.title=move caption
+                }
+                s.phase=step
+                s.action=0
+                if step>=4u8 {
+                    if !life_paint(mut w,mut scene,s) ||
+                       !w.screenshot("${stem}.${if step==4u8 {"archived"} else {"resumed"}}.png") {fail s2blood.ComposerError.Invalid}
+                }
+            }
+            s.title=="Néw" && s.cursor==5u64
+        } catch {_=>false}
+        if !s2blood.lifecycle_client_close(move c) || !result {return 2}
+        let scratch=s2blood.lifecycle_client_open(b)?
+        // Close the unused distinct authority lane without creating a second project.
+        s2blood.lifecycle_empty_close(move scratch)?
+        std.sys.Stdio.write_out("{\"projectCreated\":true,\"threadTitle\":\"Néw\",\"archived\":true,\"resumed\":true,\"cursor\":5}\n")?
+        0
+    } catch {_=>2}
+}

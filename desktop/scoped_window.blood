@@ -1,0 +1,315 @@
+namespace s2blood.desktop;
+
+priv enum ScopedMsg { First, Second, Send, Stop, GateAccept, GateDecline, EditFirst { value:str }, EditSecond { value:str } }
+priv struct SessionPanel {
+    name:str
+    draft:str
+    partial:str=""
+    phase:u8=0
+    gate:u8=0
+}
+priv struct SessionSelector {
+    first:SessionPanel
+    second:SessionPanel
+    selected:u8=0
+    action:u8=0
+    shared:bool=false
+    test_reconnect:bool=false
+}
+priv fn scoped_on(mut s:SessionSelector,move m:ScopedMsg,move cmds:ui.Cmds<ScopedMsg>)->ui.Cmds<ScopedMsg> {
+    match move m {
+        .First=>{s.selected=0;s.action=3},
+        .Second=>{s.selected=1;s.action=3},
+        .Send=>{if (s.selected==0 && s.first.phase==0 && s2blood.valid_scoped_prompt(s.first.draft)) || (s.selected==1 && s.second.phase==0 && s2blood.valid_scoped_prompt(s.second.draft)) {s.action=1}},
+        .Stop=>{if (s.selected==0 && s.first.phase==1) || (s.selected==1 && s.second.phase==1) {s.action=2}},
+        .GateAccept=>{if s.selected==0 && s.first.phase==5 {s.action=4}},
+        .GateDecline=>{if s.selected==0 && s.first.phase==5 {s.action=5}},
+        .EditFirst{value}=>{if s.selected==0 && s.first.phase==0 && s2blood.scoped_draft_allowed(value) {s.first.draft=move value}},
+        .EditSecond{value}=>{if s.selected==1 && s.second.phase==0 && s2blood.scoped_draft_allowed(value) {s.second.draft=move value}},
+    }
+    move cmds
+}
+priv fn scoped_button(mut v:ui.View<ScopedMsg>,id:str,label:str,click:ScopedMsg,active:bool,w:f32) {
+    let style=v.style(ui.Style{bg:.Some(ink(if active {0x2a6a58} else {0x293743})),hover_bg:.Some(ink(0x325a50)),radius:8.0})
+    let text=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(14.0,ui.FACE_SEMIBOLD)})
+    v.row(id,ui.Box{w:.Fixed(w),h:.Fixed(42.0),style,align:.Center,justify:.Center}) {mut v=>
+        v.on_click(click.clone())
+        v.text("name",label,text)
+    }
+}
+priv fn scope_phase(v:u8)->str {if v==0 {"READY"} else if v==1 {"STREAMING"} else if v==3 {"AWAITING BOTH SENDS"} else if v==4 {"RECONNECTING"} else if v==5 {"AWAITING APPROVAL"} else {"STOPPED"}}
+priv fn scoped_draw(s:SessionSelector,mut v:ui.View<ScopedMsg>) {
+    let bg=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(24.0)})
+    let rail=v.style(ui.Style{bg:.Some(ink(0x17262e)),pad:ui.Insets.all(12.0),radius:12.0})
+    let panel=v.style(ui.Style{bg:.Some(ink(0x1e2d37)),pad:ui.Insets.all(18.0),radius:12.0})
+    let title=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(25.0,ui.FACE_SEMIBOLD)})
+    let small=v.style(ui.Style{color:.Some(ink(0x95e3c0)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    let text=v.style(ui.Style{color:.Some(ink(0xdfe9ed)),font:ui.Font.sized(15.0,ui.FACE_REGULAR)})
+    let target=if s.selected==0 {s.first.clone()} else {s.second.clone()}
+    v.row("shell",ui.Box{w:.Fill,h:.Fill,gap:16.0,style:bg}) {mut v=>
+        v.col("rail",ui.Box{w:.Fixed(210.0),h:.Fill,gap:10.0,style:rail}) {mut v=>
+            v.text("title","S2Blood",title)
+            scoped_button(mut v,"first",s.first.name,.First,s.selected==0,185.0)
+            v.text("first-state",scope_phase(s.first.phase),small)
+            scoped_button(mut v,"second",s.second.name,.Second,s.selected==1,185.0)
+            v.text("second-state",scope_phase(s.second.phase),small)
+            v.space()
+            v.text("footer",if s.shared {"SHARED LOCAL SCHEDULER"} else {"PRIVATE SYNTHETIC FIXTURE"},small)
+        }
+        v.col("session",ui.Box{w:.Fill,h:.Fill,gap:15.0,style:panel}) {mut v=>
+            v.text("name",target.name,title)
+            v.row("ops",ui.Box{h:.Fixed(42.0),gap:12.0,align:.Center}) {mut v=>
+                if target.phase==0 {scoped_button(mut v,"send","Send fixture draft",.Send,true,190.0)}
+                else if target.phase==1 {scoped_button(mut v,"stop","Stop selected run",.Stop,false,190.0)}
+                if target.phase==5 {
+                    scoped_button(mut v,"gate-approve","Approve no-op once",.GateAccept,true,190.0)
+                    scoped_button(mut v,"gate-deny","Deny no-op",.GateDecline,false,162.0)
+                }
+                v.text("state",scope_phase(target.phase),small)
+            }
+            if target.gate==1 {v.text("gate","APPROVED · VERIFIED NO-OP RECEIPT",small)}
+            if target.gate==2 {v.text("gate","DENIED · NO-OP NOT EXECUTED",small)}
+            v.text("fixture",if target.phase==0 {"DRAFT"} else if target.phase==3 {"SUBMITTED LOCALLY"} else {"YOU"},small)
+            if target.phase==0 {
+                let spec=ui.FieldSpec{w:.Fill,h:.Fixed(40.0)}
+                if s.selected==0 {
+                    v.field("alpha-draft","Enter a synthetic prompt",target.draft,spec,|move value| .EditFirst{value:move value})
+                } else {
+                    v.field("beta-draft","Enter a synthetic prompt",target.draft,spec,|move value| .EditSecond{value:move value})
+                }
+            } else {v.text("draft",target.draft,text)}
+            if target.phase==1 || target.phase==2 {
+                v.text("agent","NATIVE SYNTHETIC PROVIDER",small)
+                v.text("partial",target.partial,text)
+            }
+        }
+    }
+}
+priv fn scoped_paint(mut w:ui.Window,mut scene:ui.Scene<ScopedMsg>,s:SessionSelector,off:bool)->bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let kind=scene.step_host_with(s,mut w,scoped_draw)
+    if kind is ui.engine.FrameKind.Idle {return false}
+    if off {let _=w.present_offscreen(mut scene,kind,false)}
+    else {let _=w.present(mut scene,kind,false)}
+    true
+}
+priv fn scoped_click(mut w:ui.Window,mut scene:ui.Scene<ScopedMsg>,mut s:SessionSelector,x:i32,y:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    let t=std.sys.Clock.now()
+    let down=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:x*16,b:y*16,t_ns:t}
+    let up=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:x*16,b:y*16,t_ns:t+1}
+    let _=w.route_event_with(down,mut scene,mut s,scoped_draw,scoped_on)
+    let _=w.route_event_with(up,mut scene,mut s,scoped_draw,scoped_on)
+}
+priv fn scoped_key(mut w:ui.Window,mut scene:ui.Scene<ScopedMsg>,mut s:SessionSelector,kind:u32,code:i32)
+    needs {ui.WindowHost,std.sys.Clock} {
+    let t=std.sys.Clock.now()
+    let event=ui.engine.HostEvent{kind,mods:0,a:if kind==ui.engine.EV_KEY {code} else {0},
+        b:if kind==ui.engine.EV_TEXT {code} else {0},t_ns:t}
+    let _=w.route_event_with(event,mut scene,mut s,scoped_draw,scoped_on)
+}
+priv fn scoped_apply(mut c:s2blood.ScopedClient,mut target:SessionPanel,action:u8,shared:bool,stopped_first:bool)->()
+    needs {std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    if action==1 && target.phase==0 {
+        if shared {
+            s2blood.shared_composer_send(mut c,target.draft)?
+            target.phase=3
+        } else {
+            target.partial=s2blood.scoped_submit(mut c,target.draft)?
+            target.phase=1
+        }
+    } else if action==2 && target.phase==1 {
+        s2blood.scoped_stop(mut c,stopped_first)?
+        target.phase=2
+    } else {fail s2blood.ComposerError.Invalid}
+}
+priv fn scoped_dispatch(mut w:ui.Window,mut scene:ui.Scene<ScopedMsg>,mut s:SessionSelector,
+                        mut a:s2blood.ScopedClient,mut b:s2blood.ScopedClient,off:bool,shared:bool)->()
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    let action=s.action
+    s.action=0
+    if action==0 {return}
+    if action!=3 {
+        let first=s.first.phase!=2 && s.second.phase!=2
+        if s.selected==0 {scoped_apply(mut a,mut s.first,action,shared,first)?}
+        else {scoped_apply(mut b,mut s.second,action,shared,first)?}
+    }
+    if !scoped_paint(mut w,mut scene,s,off) {fail s2blood.ComposerError.Invalid}
+    if action==1 && !shared {
+        if s.selected==0 {s2blood.scoped_frame_ack(mut a)?}
+        else {s2blood.scoped_frame_ack(mut b)?}
+    } else if action==1 && s.first.phase==3 && s.second.phase==3 && !s.test_reconnect {
+        s2blood.shared_composer_admitted(mut a,s.first.draft)?
+        s2blood.shared_composer_admitted(mut b,s.second.draft)?
+        s.first.partial=s2blood.shared_composer_partial(mut a,s.first.draft)?
+        s.second.partial=s2blood.shared_composer_partial(mut b,s.second.draft)?
+        s.first.phase=1
+        s.second.phase=1
+        if !scoped_paint(mut w,mut scene,s,off) {fail s2blood.ComposerError.Invalid}
+        s2blood.scoped_frame_ack(mut a)?
+        s2blood.scoped_frame_ack(mut b)?
+    }
+}
+priv fn selector_finish_smoke(mut w:ui.Window,mut scene:ui.Scene<ScopedMsg>,mut s:SessionSelector,
+                              mut a:s2blood.ScopedClient,mut b:s2blood.ScopedClient,off:bool,shared:bool,shot:str)->bool
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    if s.first.phase!=1 || s.second.phase!=1 || s.first.partial==s.second.partial {return false}
+    scoped_click(mut w,mut scene,mut s,350,90)
+    if s.action!=2 {return false}
+    scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+    if s.first.phase!=1 || s.second.phase!=2 {return false}
+    if off && !w.screenshot(shot) {return false}
+    scoped_click(mut w,mut scene,mut s,107,94)
+    if s.selected!=0 {return false}
+    scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+    scoped_click(mut w,mut scene,mut s,350,90)
+    if s.action!=2 {return false}
+    scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+    s.first.phase==2 && s.second.phase==2
+}
+priv fn selector_gate_smoke(mut w:ui.Window,mut scene:ui.Scene<ScopedMsg>,mut s:SessionSelector,
+                            mut a:s2blood.ScopedClient,mut b:s2blood.ScopedClient,shot:str,gated:u8)->bool
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random} fails {s2blood.ComposerError} {
+    let off=shot!=""
+    if s.first.phase!=1 || s.second.phase!=1 {return false}
+    s2blood.shared_gate_load(mut a)?
+    s.first.phase=5
+    scoped_click(mut w,mut scene,mut s,107,94)
+    scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,true)?
+    if s.selected!=0 || (off && !w.screenshot("${shot}.pending.png")) {return false}
+    scoped_click(mut w,mut scene,mut s,if gated==1 {350} else {550},90)
+    if s.action!=(gated+3) {return false}
+    s.action=0
+    let accept=gated==1
+    s2blood.shared_gate_decide(mut a,accept)?
+    s.first.gate=gated
+    s.first.phase=if accept {1u8} else {2u8}
+    if !scoped_paint(mut w,mut scene,s,off) || (off && !w.screenshot("${shot}.resolved.png")) {return false}
+    s2blood.shared_gate_ack(mut a)?
+    if accept {
+        scoped_click(mut w,mut scene,mut s,350,90)
+        if s.action!=2 {return false}
+        s.action=0
+        s2blood.shared_gate_stop(mut a,9)?
+        s.first.phase=2
+        if !scoped_paint(mut w,mut scene,s,off) {return false}
+    }
+    if s.second.phase!=1 {return false}
+    scoped_click(mut w,mut scene,mut s,107,178)
+    scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,true)?
+    if s.selected!=1 {return false}
+    scoped_click(mut w,mut scene,mut s,350,90)
+    if s.action!=2 {return false}
+    s.action=0
+    s2blood.shared_gate_stop(mut b,if accept {10u64} else {9u64})?
+    s.second.phase=2
+    scoped_paint(mut w,mut scene,s,off)
+}
+priv fn run_selector(mut a:s2blood.ScopedClient,mut b:s2blood.ScopedClient,
+                   first:str,second:str,smoke:bool,shot:str,shared:bool,resume:Option<s2blood.ScopeHandoff>,gated:u8)->bool
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Stdio} {
+    try {
+        let s=SessionSelector{first:SessionPanel{name:first.clone(),draft:""},
+                              second:SessionPanel{name:second.clone(),draft:""},shared,test_reconnect:(resume is .Some && gated==0)}
+        let off=shot!=""
+        let surface:ui.SurfaceMode=if off {.Headless{scale:.Scale1x}} else {.Standard{start_hidden:smoke,min_w_pt:840.0,min_h_pt:540.0}}
+        let w=ui.Window.open(960.0,640.0,"S2Blood · Scoped Composer",.Dark,surface)
+        if !w.is_open() {return false}
+        defer w.close()
+        let scene=ui.Scene.open<ScopedMsg>(256u64,960.0,640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        if !scoped_paint(mut w,mut scene,s,off) {return false}
+        if smoke {
+            // Enter different native strings before submitting either one; selection must
+            // preserve each draft and restore the proper text field binding.
+            scoped_click(mut w,mut scene,mut s,350,195)
+            scoped_key(mut w,mut scene,mut s,ui.engine.EV_TEXT,65)
+            scoped_key(mut w,mut scene,mut s,ui.engine.EV_TEXT,233)
+            scoped_key(mut w,mut scene,mut s,ui.engine.EV_TEXT,120)
+            scoped_key(mut w,mut scene,mut s,ui.engine.EV_KEY,127)
+
+            if s.first.draft!="Aé" || s.second.draft!="" {return false}
+            scoped_click(mut w,mut scene,mut s,107,178)
+            if s.selected!=1 {return false}
+            scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+            scoped_click(mut w,mut scene,mut s,350,195)
+            scoped_key(mut w,mut scene,mut s,ui.engine.EV_TEXT,66)
+            scoped_key(mut w,mut scene,mut s,ui.engine.EV_TEXT,128161)
+            scoped_key(mut w,mut scene,mut s,ui.engine.EV_TEXT,8238)
+
+
+            if s.first.draft!="Aé" || s.second.draft!="B💡" {return false}
+            scoped_click(mut w,mut scene,mut s,107,94)
+            if s.selected!=0 {return false}
+            scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+            scoped_click(mut w,mut scene,mut s,350,90)
+            if s.action!=1 {return false}
+            scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+            scoped_click(mut w,mut scene,mut s,107,178)
+            if s.selected!=1 || (shared && (s.first.phase!=3 || s.second.phase!=0)) {return false}
+            scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+            scoped_click(mut w,mut scene,mut s,350,90)
+            if s.action!=1 {return false}
+            scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+            if gated!=0 {return selector_gate_smoke(mut w,mut scene,mut s,mut a,mut b,shot,gated)?}
+            if resume is .Some(spec) {
+                if s.first.phase!=3 || s.second.phase!=3 {return false}
+                s2blood.shared_composer_admitted(mut a,s.first.draft)?
+                s2blood.shared_composer_admitted(mut b,s.second.draft)?
+                s.second.partial=s2blood.shared_composer_partial(mut b,s.second.draft)?
+                s.second.phase=1
+                s2blood.shared_composer_abandon(mut a)?
+                s.first.phase=4
+                scoped_click(mut w,mut scene,mut s,107,94)
+                scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+                if s.selected!=0 || s.first.partial!="" {return false}
+                if off && !w.screenshot("${shot}.recovering.png") {return false}
+                s2blood.scoped_frame_ack(mut b)?
+                let rejoined=s2blood.shared_composer_restore(mut a,spec)?
+                let outcome=try {
+                    s.first.partial=s2blood.shared_composer_partial(mut rejoined,s.first.draft)?
+                    s.first.phase=1
+                    if !scoped_paint(mut w,mut scene,s,off) {fail s2blood.ComposerError.Invalid}
+                    if off && !w.screenshot("${shot}.restored.png") {fail s2blood.ComposerError.Invalid}
+                    s2blood.scoped_frame_ack(mut rejoined)?
+                    scoped_click(mut w,mut scene,mut s,107,178)
+                    scoped_dispatch(mut w,mut scene,mut s,mut rejoined,mut b,off,shared)?
+                    if s.selected!=1 {fail s2blood.ComposerError.Invalid}
+                    selector_finish_smoke(mut w,mut scene,mut s,mut rejoined,mut b,off,shared,shot)?
+                } catch {_=>false}
+                let closed=s2blood.scoped_close(move rejoined)
+                return outcome && closed
+            }
+            if !selector_finish_smoke(mut w,mut scene,mut s,mut a,mut b,off,shared,shot)? {return false}
+        } else {
+            let events=std.buf.filled<ui.engine.HostEvent>(20u64,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+            let end=std.sys.Clock.now()+6000000000u64
+            while std.sys.Clock.now()<end && (s.first.phase!=2 || s.second.phase!=2) {
+                let e=std.buf.slice_mut<ui.engine.HostEvent>(mut events,0,20)
+                if !w.poll_inputs_with(16u64,mut e,mut scene,mut s,ui.OutlineText{},scoped_draw,scoped_on) {return false}
+                scoped_dispatch(mut w,mut scene,mut s,mut a,mut b,off,shared)?
+            }
+        }
+        s.first.phase==2 && s.second.phase==2
+    } catch {_=>false}
+}
+pub fn run_scoped_desktop(smoke:bool,shot:str,shared:bool,persistent:bool,gated:u8)->u8
+    needs {ui.WindowHost,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process} {
+    let (one,two,resume)=try {s2blood.scoped_handoffs(persistent)?} catch {_=>return 2}
+    let a=try {if shared {s2blood.shared_composer_open(one,0)?} else {s2blood.scoped_open(one)?}} catch {_=>return 2}
+    let b=try {if shared {s2blood.shared_composer_open(two,1)?} else {s2blood.scoped_open(two)?}} catch {_=>{let _=s2blood.scoped_close(move a);return 2}}
+    let success=run_selector(mut a,mut b,one.thread,two.thread,smoke,shot,shared,resume,gated)
+    let closed_a=s2blood.scoped_close(move a)
+    let closed_b=s2blood.scoped_close(move b)
+    if !success || !closed_a || !closed_b {return 2}
+    if !smoke {return 0}
+    if gated!=0 {
+        return try {std.sys.Stdio.write_out("{\"gate\":${gated},\"betaStayedLive\":true,\"bothReaped\":true}\n")?;0}
+            catch {_=>2}
+    }
+    try {
+            std.sys.Stdio.write_out("{\"bothStreaming\":true,\"selectedStoppedFirst\":true,\"otherStillStreaming\":true,\"bothStopped\":true}\n")?
+        0
+    } catch {_=>2}
+}

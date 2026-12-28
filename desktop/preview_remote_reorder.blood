@@ -1,0 +1,48 @@
+namespace s2blood.desktop;
+
+priv fn remote_exercise_reorder(grant:s2blood.PreviewRemoteGrant,mut w:ui.Window,mut scene:ui.Scene<RemoteMsg>,mut s:RemoteUi,shot:str)->u8
+    needs {ui.WindowHost,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    try {
+        remote_click(mut w,mut scene,mut s,90,44)
+        if s.action!="select" {return 3}
+        {
+            let c=remote_bind(grant,mut s)?
+            defer s2blood.preview_remote_close(move c)
+            remote_render(mut w,mut scene,s,true)
+            for y in [311i32,317i32,305i32,324i32,299i32] {
+                remote_click(mut w,mut scene,mut s,455,y)
+                if s.cancel_job=="held-3" {break}
+            }
+            if s.cancel_job!="held-3" {return 4}
+            remote_render(mut w,mut scene,s,true)
+            for y in [320i32,310i32,330i32,340i32,300i32] {
+                remote_click(mut w,mut scene,mut s,100,y)
+                if s.action=="earlier" {break}
+                s.action=""
+            }
+            if s.action!="earlier" {return 5}
+            remote_apply(mut c,mut s)?
+            if s.reorder_sequence==0 {return 6}
+            remote_render(mut w,mut scene,s,true)
+            if !w.screenshot("${shot}.earlier.png") {return 7}
+            for y in [374i32,364i32,384i32,394i32,354i32] {
+                remote_click(mut w,mut scene,mut s,100,y)
+                if s.action=="end" {break}
+                s.action=""
+            }
+            if s.action!="end" {return 8}
+            remote_apply(mut c,mut s)?
+            if remote_has_next(s,"held-3") {return 9}
+        }
+        let c=remote_bind(grant,mut s)?
+        defer s2blood.preview_remote_close(move c)
+        if s.reconnect_snapshot || s.reconnect_items!=2 || s.cancel_job!="" || s.cursor!=s.reorder_sequence {return 10}
+        remote_render(mut w,mut scene,s,true)
+        if !w.screenshot(shot) {return 11}
+        let proof=std.json.object()
+        proof.push("ack",std.json.Value.from_u64(s.cursor));proof.push("missing",std.json.Value.from_u64(s.reconnect_items))
+        proof.push("data",s.data.clone())
+        std.sys.Stdio.write_out("${std.json.encode(proof.finish())}\n")?
+        0
+    } catch {_=>2}
+}

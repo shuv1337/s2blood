@@ -1,0 +1,233 @@
+namespace s2blood.desktop;
+
+priv enum WorkspaceMsg { Continue, PickCodex, PickAcp }
+priv struct WorkspaceFlow {
+    phase:u8=0
+    act:bool=false
+    alpha:str=""
+    beta:str=""
+    transcript:str=""
+    cursor:u64=0
+    queue:bool=false
+    uploaded:u64=0
+    verified_file:bool=false
+    picked:u8=0
+    provider:str=""
+}
+priv fn workspace_on(mut s:WorkspaceFlow,move m:WorkspaceMsg,move cmds:ui.Cmds<WorkspaceMsg>)->ui.Cmds<WorkspaceMsg> {
+    match move m {
+        .Continue=>{s.act=true},
+        .PickCodex=>{s.picked=1;s.act=true},
+        .PickAcp=>{s.picked=2;s.act=true},
+    }
+    move cmds
+}
+priv fn workspace_status(p:u8,q:bool)->str {
+    if p==0 {"Create Alpha project and thread"}
+    else if p==1 {"Create Beta project and thread"}
+    else if p==2 {"Send two scoped fixture messages"}
+    else if p==3 {"Approve Alpha’s no-op once"}
+    else if p==4 {if q {"Queue and reprioritize fixture turns"} else {"Stop both mock providers"}}
+    else if p==8 {"Stop both mock providers"}
+    else if p==10 {"Attach private fixture and send"}
+    else if p==9 {"Start next held turn explicitly"}
+    else if p==5 {"Archive Alpha"}
+    else if p==6 {"Reopen Alpha & recover transcript"}
+    else {"Ready"}
+}
+priv fn workspace_draw(s:WorkspaceFlow,mut v:ui.View<WorkspaceMsg>) {
+    let bg=v.style(ui.Style{bg:.Some(ink(0x101821)),pad:ui.Insets.all(24.0)})
+    let panel=v.style(ui.Style{bg:.Some(ink(0x202f39)),pad:ui.Insets.all(15.0),radius:12.0})
+    let action=v.style(ui.Style{bg:.Some(ink(0x2b6654)),radius:8.0})
+    let head=v.style(ui.Style{color:.Some(ink(0xf2f7f7)),font:ui.Font.sized(27.0,ui.FACE_SEMIBOLD)})
+    let label=v.style(ui.Style{color:.Some(ink(0xa0e9c6)),font:ui.Font.sized(13.0,ui.FACE_SEMIBOLD)})
+    let text=v.style(ui.Style{color:.Some(ink(0xe2edf0)),font:ui.Font.sized(16.0,ui.FACE_REGULAR)})
+    v.col("workspace",ui.Box{w:.Fill,h:.Fill,gap:12.0,style:bg}) {mut v=>
+        v.text("head","S2Blood workspace",head)
+        v.text("sub","PRIVATE SYNTHETIC WORKSPACE / ONE DURABLE STORE",label)
+        v.col("alpha",ui.Box{w:.Fill,h:.Fixed(125.0),gap:10.0,style:panel}) {mut v=>
+            v.text("title","Alpha",head)
+            v.text("status",if s.phase==7 {"REOPENED"} else if s.phase==6 {"ARCHIVED"} else if s.phase==5 || s.phase==9 || s.phase==10 || s.phase==11 {"STOPPED"} else
+              if s.phase==4 || s.phase==8 {"APPROVED · VERIFIED NO-OP"} else if s.phase==3 {"AWAITING APPROVAL"} else if s.phase>0 {"ACTIVE THREAD"} else {"NOT CREATED"},label)
+            if s.alpha!="" {v.text("partial",s.alpha,text)}
+        }
+        v.col("beta",ui.Box{w:.Fill,h:.Fixed(90.0),gap:8.0,style:panel}) {mut v=>
+            v.text("title","Beta",head)
+            v.text("status",if (s.phase>=5 && s.phase!=8) {"STOPPED"} else if s.phase>=3 {"INDEPENDENT PROVIDER RUNNING"} else if s.phase>=2 {"ACTIVE THREAD"} else {"NOT CREATED"},label)
+        }
+        if s.phase==11 {
+            v.row("provider-options",ui.Box{w:.Fill,h:.Fixed(44.0),gap:10.0}) {mut v=>
+                v.col("codex",ui.Box{w:.Fixed(205.0),h:.Fill,align:.Center,justify:.Center,style:action}) {mut v=>
+                    v.on_click(WorkspaceMsg.PickCodex)
+                    v.text("label","Private Codex · Low",text)
+                }
+                v.col("acp",ui.Box{w:.Fixed(205.0),h:.Fill,align:.Center,justify:.Center,style:action}) {mut v=>
+                    v.on_click(WorkspaceMsg.PickAcp)
+                    v.text("label","Private ACP v1 · Ask",text)
+                }
+            }
+        } else if s.phase!=7 {
+            v.row("action",ui.Box{w:.Fixed(345.0),h:.Fixed(44.0),align:.Center,justify:.Center,style:action}) {mut v=>
+                v.on_click(WorkspaceMsg.Continue)
+                v.text("title",workspace_status(s.phase,s.queue),text)
+            }
+        } else {
+            v.text("checkpoint","RECOVERED TRANSCRIPT / CURSOR ${s.cursor}",label)
+            v.text("recovered",s.transcript,text)
+        }
+        if s.provider!="" {v.text("provider","PROVIDER AFFINITY   ${s.provider}",label)}
+        if s.verified_file {v.text("file-chip","VERIFIED FILE   fixture.bin   19,405 bytes",label)}
+        else if s.uploaded>0 {v.text("upload-progress","UPLOADING   ${s.uploaded} / 19,405 bytes",label)}
+    }
+}
+priv fn workspace_paint(mut w:ui.Window,mut scene:ui.Scene<WorkspaceMsg>,s:WorkspaceFlow)->bool needs {ui.WindowHost} {
+    scene.invalidate()
+    let k=scene.step_host_with(s,mut w,workspace_draw)
+    if k is ui.engine.FrameKind.Idle {return false}
+    let _=w.present_offscreen(mut scene,k,false)
+    true
+}
+priv fn workspace_click_at(mut w:ui.Window,mut scene:ui.Scene<WorkspaceMsg>,mut s:WorkspaceFlow,x:i32)->bool
+    needs {ui.WindowHost,std.sys.Clock} {
+    let t=std.sys.Clock.now()
+    let d=ui.engine.HostEvent{kind:ui.engine.EV_DOWN,mods:0,a:x*16,b:352*16,t_ns:t}
+    let u=ui.engine.HostEvent{kind:ui.engine.EV_UP,mods:0,a:x*16,b:352*16,t_ns:t+1}
+    let _=w.route_event_with(d,mut scene,mut s,workspace_draw,workspace_on)
+    let _=w.route_event_with(u,mut scene,mut s,workspace_draw,workspace_on)
+    let got=s.act
+    s.act=false
+    got
+}
+priv fn workspace_click(mut w:ui.Window,mut scene:ui.Scene<WorkspaceMsg>,mut s:WorkspaceFlow)->bool
+    needs {ui.WindowHost,std.sys.Clock} {
+    workspace_click_at(mut w,mut scene,mut s,150)
+}
+pub fn workspace_native_fixture(stem:str,queue:bool,attach:bool,picker:u8)->u8
+    needs {ui.WindowHost,std.sys.Stdio,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Fs,std.os.Libc,std.sys.FsSys} {
+    try {
+        let ticket:Option<s2blood.FixtureUploadGrant>=.None
+        let (one,two)=if attach {
+            let (g,a,b)=s2blood.attachment_workspace_handoffs()?
+            ticket=.Some(move g)
+            (move a,move b)
+        } else {
+            let (a,b,_)=s2blood.scoped_handoffs(false)?
+            (move a,move b)
+        }
+        let w=ui.Window.open(980.0,600.0,"S2Blood · Integrated workspace",.Dark,.Headless{scale:.Scale1x})
+        defer w.close()
+        let scene=ui.Scene.open<WorkspaceMsg>(256u64,980.0,600.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let s=WorkspaceFlow{queue}
+        if !w.is_open() || !workspace_paint(mut w,mut scene,s) || !workspace_click(mut w,mut scene,mut s) {return 2}
+        let a=s2blood.lifecycle_client_open(one)?
+        let ready=try {
+            s2blood.lifecycle_client_project(mut a,"Alpha fixture project")?
+            let (_,_,ac)=s2blood.lifecycle_client_change(mut a,"create","Alpha workspace thread")?
+            s.phase=1
+            if !workspace_paint(mut w,mut scene,s) || !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+            s2blood.workspace_client_enter(mut a,0,ac+2)?
+            ac
+        } catch {_=>0u64}
+        if ready==0 {let _=s2blood.lifecycle_client_close(move a);return 2}
+        let b=try {s2blood.lifecycle_client_open(two)?} catch {_=>{let _=s2blood.lifecycle_client_close(move a);return 2}}
+        let crossed=try {
+            s2blood.lifecycle_client_project(mut b,"Beta fixture project")?
+            let (_,_,base)=s2blood.lifecycle_client_change(mut b,"create","Beta workspace thread")?
+            if base!=ready+2 {fail s2blood.ComposerError.Invalid}
+            s2blood.workspace_client_enter(mut b,1,base)?
+            s.phase=2
+            if !workspace_paint(mut w,mut scene,s) || !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+            let ap="Alpha durable synthetic transcript."
+            let bp="Independent Beta synthetic transcript."
+            s2blood.shared_composer_send(mut a,ap)?
+            s2blood.shared_composer_send(mut b,bp)?
+            s2blood.shared_composer_admitted(mut a,ap)?
+            s2blood.shared_composer_admitted(mut b,bp)?
+            s.alpha=s2blood.shared_composer_partial(mut a,ap)?
+            s.beta=s2blood.shared_composer_partial(mut b,bp)?
+            s.phase=3
+            if !workspace_paint(mut w,mut scene,s) {fail s2blood.ComposerError.Invalid}
+            s2blood.scoped_frame_ack(mut a)?
+            s2blood.scoped_frame_ack(mut b)?
+            s2blood.shared_gate_load(mut a)?
+            if !w.screenshot("${stem}.pending.png") || !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+            s2blood.shared_gate_decide(mut a,true)?
+            s.phase=4
+            if !workspace_paint(mut w,mut scene,s) || !w.screenshot("${stem}.approved.png") {fail s2blood.ComposerError.Invalid}
+            s2blood.shared_gate_ack(mut a)?
+            if !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+            if queue {
+                s2blood.workspace_client_queue(mut a,"queue","older","An older held turn","",base+10,2)?
+                s2blood.workspace_client_queue(mut a,"queue","priority","Priority held turn","",base+12,2)?
+                s2blood.workspace_client_queue(mut a,"reorder","priority","","older",base+14,2)?
+                s2blood.workspace_client_queue(mut a,"cancel","older","","",base+15,1)?
+                s.phase=8
+                if !workspace_paint(mut w,mut scene,s) || !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+                s2blood.workspace_client_stop(mut a,base+16)?
+                s2blood.workspace_client_stop(mut b,base+17)?
+            } else {
+                s2blood.shared_gate_stop(mut a,base+9)?
+                s2blood.shared_gate_stop(mut b,base+10)?
+            }
+            s2blood.workspace_client_return(mut a,ready)?
+            s2blood.workspace_client_return(mut b,base)?
+            if picker!=0 {
+                s2blood.workspace_client_load_choices(mut a)?
+                s.phase=11
+                if !workspace_paint(mut w,mut scene,s) || !w.screenshot("${stem}.picker.png") ||
+                   !workspace_click_at(mut w,mut scene,mut s,if picker==1 {150} else {330}) || s.picked!=picker {fail s2blood.ComposerError.Invalid}
+                s.provider=s2blood.workspace_client_choose_model(mut a,s.picked,base+18)?
+            }
+            if queue {
+                s.phase=9
+                if !workspace_paint(mut w,mut scene,s) || !w.screenshot("${stem}.held.png") ||
+                   !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+                s2blood.workspace_client_release(mut a,"priority",base+(if picker!=0 {22u64} else {21u64}))?
+            }
+            if ticket is .Some(g) {
+                s.phase=10
+                if !workspace_paint(mut w,mut scene,s) || !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+                let file=s2blood.fixed_fixture_upload_data()?
+                let offset=0u64
+                while offset<file.len() {
+                    let block=Vec<u8>.new()
+                    let next=std.num.min(file.len(),offset+8192u64)
+                    for i in offset..next {block.push(file.view_of()[i])}
+                    offset=s2blood.upload_fixture_chunk(g,offset,block.view_of())?
+                    s.uploaded=offset
+                    if offset==8192 && (!workspace_paint(mut w,mut scene,s) || !w.screenshot("${stem}.uploading.png")) {fail s2blood.ComposerError.Invalid}
+                }
+                s2blood.workspace_client_attach(mut a,base+11)?
+                s.verified_file=true
+            }
+            s.phase=5
+            if !workspace_paint(mut w,mut scene,s) || !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+            let (_,archived,_)=s2blood.lifecycle_client_change(mut a,"archive","")?
+            if !archived {fail s2blood.ComposerError.Invalid}
+            s.phase=6
+            if !workspace_paint(mut w,mut scene,s) || !w.screenshot("${stem}.archived.png") || !workspace_click(mut w,mut scene,mut s) {fail s2blood.ComposerError.Invalid}
+            let (_,archived_again,n)=s2blood.lifecycle_client_change(mut a,"resume","")?
+            let (body,last,file,provider)=s2blood.workspace_client_history_model(mut a,ready)?
+            if provider!=s.provider {fail s2blood.ComposerError.Invalid}
+            if file!=attach {fail s2blood.ComposerError.Invalid}
+            s.verified_file=file
+            if archived_again || body!=(if queue {"Priority held turn · prompt received."} else {ap}) || last!=n {fail s2blood.ComposerError.Invalid}
+            s.transcript=move body
+            s.cursor=last
+            s.phase=7
+            if !workspace_paint(mut w,mut scene,s) || !w.screenshot("${stem}.resumed.png") {fail s2blood.ComposerError.Invalid}
+            base
+        } catch {_=>0u64}
+        let a_closed=s2blood.lifecycle_client_close(move a)
+        let beta_ok=try {
+            let (beta,seq)=s2blood.workspace_client_history(mut b,crossed)?
+            beta=="Independent Beta synthetic transcript." && seq==crossed+(if queue {17u64} else {10u64})
+        } catch {_=>false}
+        let b_closed=s2blood.lifecycle_client_close(move b)
+        if crossed==0 || !a_closed || !beta_ok || !b_closed {return 2}
+        std.sys.Stdio.write_out("{\"integrated\":true,\"preseeded\":false,\"alphaCursor\":${s.cursor},\"betaSeparate\":true,\"noOpActions\":1}\n")?
+        0
+    } catch {_=>2}
+}
