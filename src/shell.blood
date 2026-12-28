@@ -135,7 +135,7 @@ fn above(all: Vec<Entry>, kept: Vec<str>) -> Vec<str> {
 }
 
 fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { std.sys.Clock, t3.sqlite.Lib, t3.memory.Memory } fails { t3.sqlite.SqlError } {
-    let seq = t3.events.sequence(db)?
+    let seq = application_sequence(db)?
     let projects = t3.shell_rows.projects(db, "", [])?
     if !idle && !settled {
         return Loaded { seq, projects, rows: t3.shell_rows.read(db, " AND t.archived_at IS NULL", [])?, counts: .None }
@@ -259,7 +259,7 @@ fn probe(all: Vec<t3.shell_rows.Project>) needs { t3.World } {
 fn snapshot_page(query: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
     let after: i64 = std.text.parse_i64(t3.core.query(query, "resumeFrom") ?? "") ?? -1
     let db = t3.store.Store.reader()
-    if after >= 0 && resumable(db, after, t3.events.sequence(db)?, t3.core.query(query, "eventLogId"))? { return t3.json.bytes("{\"resumable\":true}") }
+    if after >= 0 && resumable(db, after, application_sequence(db)?, t3.core.query(query, "eventLogId"))? { return t3.json.bytes("{\"resumable\":true}") }
     let l = t3.read.view { db => load(db, flag(query, "omitIdleSubagents"), flag(query, "omitOlderSettled"))? }?
     probe(l.projects)
     let out = active(l)
@@ -269,7 +269,7 @@ fn snapshot_page(query: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sq
 
 fn archived(compact: bool, ids: bool) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
     let l = t3.read.view { db =>
-        Loaded { seq: t3.events.sequence(db)?, projects: t3.shell_rows.projects(db, "", [])?, rows: t3.shell_rows.read(db, " AND t.archived_at IS NOT NULL", [])?, counts: .None }
+        Loaded { seq: application_sequence(db)?, projects: t3.shell_rows.projects(db, "", [])?, rows: t3.shell_rows.read(db, " AND t.archived_at IS NOT NULL", [])?, counts: .None }
     }?
     let out = list(l)
     out.archived = false
@@ -281,7 +281,7 @@ fn sequence_only(seq: i64) -> Vec<t3.doc.Field> { [t3.doc.Field { key: "snapshot
 fn family(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
     let id = p.field("threadId")?.as_str()?
     let l = t3.read.view { db =>
-        Loaded { seq: t3.events.sequence(db)?, projects: [], counts: .None, rows: t3.shell_rows.read(db, " AND t.archived_at IS NULL AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (SELECT json_extract(member.payload_json, '$.lineage.rootThreadId') FROM orchestration_v2_projection_threads member WHERE member.thread_id = ?1)", [t3.sqlite.Val.Text(id.clone())])? }
+        Loaded { seq: application_sequence(db)?, projects: [], counts: .None, rows: t3.shell_rows.read(db, " AND t.archived_at IS NULL AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (SELECT json_extract(member.payload_json, '$.lineage.rootThreadId') FROM orchestration_v2_projection_threads member WHERE member.thread_id = ?1)", [t3.sqlite.Val.Text(id.clone())])? }
     }?
     .Ok(t3.shell_wire.encode(t3.shell_wire.List { head: sequence_only(l.seq), projects: .None, threads: row_fields(l.rows), counts: .None, tail: [] }, p.bool_or("compactShell", false)?, p.bool_or("compactIds", false)?, false))
 }
@@ -325,7 +325,7 @@ fn in_order(db: t3.sqlite.Db, ids: Vec<str>) -> Vec<t3.shell_rows.Row> needs { t
 pub fn page_of(ids: Vec<str>) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
     let seq: i64 = 0
     let rows = t3.read.view { db =>
-        seq = t3.events.sequence(db)?
+        seq = application_sequence(db)?
         in_order(db, ids)?
     }?
     std.text.from_utf8_lossy(t3.shell_wire.encode(t3.shell_wire.List { head: sequence_only(seq), projects: .None, threads: row_fields(rows), counts: .None, tail: [] }, false, false, false).view_of())
@@ -342,7 +342,7 @@ fn older(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json
     let counts: Vec<t3.shell_wire.Count> = []
     let seq: i64 = 0
     let rows = t3.read.view { db =>
-        seq = t3.events.sequence(db)?
+        seq = application_sequence(db)?
         let out: Vec<t3.shell_rows.Row> = []
         if limit == 0 {
             for r in t3.shell_rows.table(db, "select t.project_id, count(*) $source group by t.project_id", args.view_of(), 2)? { counts.push(t3.shell_wire.Count { project: std.json.encode(r[0]), n: std.text.parse_i64(r[1]) ?? 0 }) }
@@ -433,9 +433,17 @@ struct Change {
     acknowledged: bool,
 }
 
-const CHANGES: str = "select aggregate_kind = 'project', stream_id, max(sequence), max(case when event_type in ('provider-turn.updated', 'message.updated') or event_type = 'turn-item.updated' and json_extract(payload_json, '$.type') not in ('secret_request', 'link_request', 'user_message') or event_type = 'node.updated' and (json_extract(payload_json, '$.kind') <> 'root_turn' or json_extract(payload_json, '$.runId') is not null) then 0 else sequence end), max(event_type in ('thread.settled', 'thread.unsettled', 'thread.snoozed', 'thread.unsnoozed', 'thread.auto-settle-set', 'thread.pinned', 'thread.unpinned', 'thread.pin-reordered', 'thread.active-reordered', 'thread.model-selection-updated', 'thread.provider-switched')) from orchestration_events where application_event_version = 2 and sequence > ?1 and sequence <= ?2 group by 1, 2 order by 3"
+/// OrchestrationEventStore.latestApplicationSequence includes older projects,
+/// but only V2 threads. Use the same stream for the snapshot, resume and updates.
+const APPLICATION_EVENTS: str = "(aggregate_kind = 'project' or (application_event_version = 2 and aggregate_kind = 'thread'))"
 
-fn changes(db: t3.sqlite.Db, after: i64, through: i64) -> Vec<Change> needs { t3.World } fails { t3.sqlite.SqlError } {
+fn application_sequence(db: t3.sqlite.Db) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.int(db, "select coalesce(max(sequence), 0) from orchestration_events indexed by idx_orchestration_events_application_high_water where $APPLICATION_EVENTS", [])?
+}
+
+const CHANGES: str = "select aggregate_kind = 'project', stream_id, max(sequence), max(case when event_type in ('provider-turn.updated', 'message.updated') or event_type = 'turn-item.updated' and json_extract(payload_json, '$.type') not in ('secret_request', 'link_request', 'user_message') or event_type = 'node.updated' and (json_extract(payload_json, '$.kind') <> 'root_turn' or json_extract(payload_json, '$.runId') is not null) then 0 else sequence end), max(event_type in ('thread.settled', 'thread.unsettled', 'thread.snoozed', 'thread.unsnoozed', 'thread.auto-settle-set', 'thread.pinned', 'thread.unpinned', 'thread.pin-reordered', 'thread.active-reordered', 'thread.model-selection-updated', 'thread.provider-switched')) from orchestration_events where $APPLICATION_EVENTS and sequence > ?1 and sequence <= ?2 group by 1, 2 order by 3"
+
+fn changes(db: t3.sqlite.Db, after: i64, through: i64) -> Vec<Change> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let out: Vec<Change> = []
     for r in t3.shell_rows.table(db, CHANGES, [t3.sqlite.Val.Int(after), t3.sqlite.Val.Int(through)], 5)? {
         out.push(Change { project: r[0] == "1", id: r[1].clone(), seq: std.text.parse_i64(r[2]) ?? 0, lifecycle: std.text.parse_i64(r[3]) ?? 0, acknowledged: r[4] == "1" })
@@ -443,13 +451,21 @@ fn changes(db: t3.sqlite.Db, after: i64, through: i64) -> Vec<Change> needs { t3
     out
 }
 
+/// Count the bytes that would be replayed, including any restored prompt.
+fn replay_bytes(db: t3.sqlite.Db, after: i64, through: i64) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.int(db, """
+        select coalesce(sum(case when e.event_type in ('subagent.updated','turn-item.updated') and json_type(e.payload_json,'$.promptSequence') = 'integer'
+            then octet_length(${t3.events.PAYLOAD}) else octet_length(e.payload_json) end), 0)
+        from orchestration_events e where $APPLICATION_EVENTS and sequence > ?1 and sequence <= ?2
+        """, [t3.sqlite.Val.Int(after), t3.sqlite.Val.Int(through)])?
+}
+
 /// Whether what changed after a cursor can still be sent instead of the whole list.
-fn resumable(db: t3.sqlite.Db, after: i64, head: i64, run: Option<str>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+fn resumable(db: t3.sqlite.Db, after: i64, head: i64, run: Option<str>) -> bool needs { t3.sqlite.Lib, t3.memory.Memory } fails { t3.sqlite.SqlError } {
     if !t3.event_log.holds(run, after) { return false }
     if after == head { return true }
     if after > head || after < t3.store.int(db, "select max(last_sequence) from orchestration_v2_projection_metadata where projection_name = 'event-log-pruned-through'", [])? { return false }
-    let range = [t3.sqlite.Val.Int(after)]
-    if head - after <= RESUME_EVENTS && t3.store.int(db, "select total(length(payload_json)) from orchestration_events where sequence > ?1", range)? <= RESUME_BYTES { return true }
+    if head - after <= RESUME_EVENTS && replay_bytes(db, after, head)? <= RESUME_BYTES { return true }
     changes(db, after, head)?.len() <= RESUME_CHANGES
 }
 
@@ -512,7 +528,7 @@ fn live() needs { t3.World } {
 /// Sends every watcher what changed after `at`; returns the new end.
 fn follow(mut all: Vec<Watcher>, at: i64) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
-    let end = t3.events.sequence(db)?
+    let end = application_sequence(db)?
     if end <= at { return at }
     let c = changes(db, at, end)?
     let rows = rows_of(db, c)?
@@ -707,7 +723,7 @@ fn marked(mut w: Watcher, all: Vec<t3.shell_rows.Project>, roots: Vec<str>, base
 
 fn repositories(mut all: Vec<Watcher>, roots: Vec<str>) needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
-    let seq = t3.events.sequence(db)?
+    let seq = application_sequence(db)?
     let found = t3.shell_rows.projects(db, " and workspace_root in (select value from json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(roots))])?
     let once: Vec<str> = []
     for r in roots { if !t3.shell_rows.holds(once, r) { once.push(r.clone()) } }
@@ -732,7 +748,7 @@ fn welcome(message: str) -> Watcher needs { t3.World } fails { t3.sqlite.SqlErro
     let b = std.bytes.Bytes.new()
     let after: i64 = std.text.parse_i64(t3.doc.get(p, "afterSequence")) ?? -1
     let db = t3.store.Store.reader()
-    let end = t3.events.sequence(db)?
+    let end = application_sequence(db)?
     let run: Option<str> = if t3.doc.has(p, "eventLogId") { .Some(t3.doc.unquote(t3.doc.get(p, "eventLogId"))) } else { .None }
     let through: Option<i64> = .None
     if after >= 0 && resumable(db, after, end, run)? {

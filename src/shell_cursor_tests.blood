@@ -1,0 +1,31 @@
+namespace t3.shell
+
+test "S2Code shell cursors include legacy projects and exclude legacy thread events" {
+    provide { std.sys.Host, t3.sqlite.Lib, t3.memory.Memory.Live } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        assert application_sequence(db)? == 0
+        db.script("""
+            insert into orchestration_events (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+            values ('a','project','p',0,'project.created','2026-01-01T00:00:00.000Z','client','{}','{}',2),
+                   ('b','thread','t',0,'thread.created','2026-01-01T00:01:00.000Z','client','{}','{}',2),
+                   ('c','project','old-p',0,'project.created','2026-01-01T00:02:00.000Z','client','{"title":"東京"}','{}',1),
+                   ('d','thread','old-t',0,'thread.created','2026-01-01T00:03:00.000Z','client','{}','{}',1);
+            """)?
+        let head = application_sequence(db)?
+        assert head == 3 && t3.events.sequence(db)? == 4
+        let rows = changes(db, 2, head)?
+        assert rows.len() == 1 && rows[0].project && rows[0].id == "old-p" && rows[0].seq == 3
+        assert resumable(db, 3, head, .None)? && !resumable(db, 4, head, .None)?
+        assert !resumable(db, 3, head, .Some("event-log-run:invalid-fixture"))?
+        let title = r#"{"title":"東京"}"#
+        assert replay_bytes(db, 2, 4)? == title.len.to_i64()
+        db.script("""
+            insert into orchestration_events (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+            values ('e','thread','t',1,'turn-item.updated','2026-01-01T00:04:00.000Z','client','{"type":"tool_call","prompt":"hello world"}','{}',2),
+                   ('f','thread','t',2,'turn-item.updated','2026-01-01T00:05:00.000Z','client','{"type":"tool_call","prompt":"","promptSequence":5}','{}',2);
+            """)?
+        assert application_sequence(db)? == 6 && replay_bytes(db, 3, 5)? == replay_bytes(db, 5, 6)?
+    }
+}
