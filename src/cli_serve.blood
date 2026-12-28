@@ -120,7 +120,7 @@ pub fn run(a: t3.cli_parse.Args, client: str) needs { Needs } fails { std.sys.Io
     }
     let listener = t3.cli.listen(cfg.host, port)?
     cfg.port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => cfg.port }
-    if !t3.policy.allows(policy.doc, "remote") {
+    if !t3.policy.allows(policy.doc, "remote") && !cfg.readonly && !t3.fixture.env_readonly() {
         let why = t3.cli_tailscale.close_routes(cfg.host, cfg.port)
         if why.len > 0 { std.sys.Net.close_quiet(move listener); fail refuse(t3.policy.refusal(policy.doc, "remote clients", why)) }
     }
@@ -199,7 +199,7 @@ priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys
         t3.policy.install(p.policy)
         t3.event_log.begin()?
         t3.auth.prepare_fixed()?
-        let owner = t3.cli.publish(cfg, p.asked, t3.policy.mark(p.policy))?
+        let owner = if cfg.readonly || t3.fixture.on() { "" } else { t3.cli.publish(cfg, p.asked, t3.policy.mark(p.policy))? }
         // Both start this server again after it ends, so a client may ask for that.
         if cfg.managed || p.launcher > 0 { t3.memory.Memory.put("supervised", []) }
         scope {
@@ -218,7 +218,7 @@ priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys
             let hello = fork { try { announce(p)? } catch { _ => std.sys.Stdio.eprintln("t3: no pairing code could be made") } }
             let mend = fork {
                 let turn: u64 = 0
-                while cfg.tailscale_port > 0 && !t3.jobs.Jobs.stopped() {
+                while !(cfg.readonly || t3.fixture.on()) && cfg.tailscale_port > 0 && !t3.jobs.Jobs.stopped() {
                     std.sys.Clock.sleep(std.time.seconds(1))
                     turn += 1
                     if turn % 30 == 0 { t3.cli_tailscale.repair() }
@@ -230,7 +230,7 @@ priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys
             std.tasks.Task.join_ok(move jobs)
             std.tasks.Task.join_ok(move mend)
             std.tasks.Task.join_ok(move clock)
-            t3.cli.unpublish(cfg.state, owner)
+            if !(cfg.readonly || t3.fixture.on()) { t3.cli.unpublish(cfg.state, owner) }
             ended?
         }
         }
@@ -240,8 +240,7 @@ priv fn serve(p: Plan, move listener: std.os.Fd) needs { Needs } fails { std.sys
 /// Writes down what the agents were doing, puts everything away and ends the program. Whoever comes second waits for the first.
 priv fn leave(how: u64, state: str, owner: str) needs { t3.World } {
     if !t3.memory.Memory.claim("server:leaving", []) { std.sys.Clock.sleep(std.time.seconds(10)) }
-    if t3.fixture.on() {
-        t3.cli.unpublish(state, owner)
+    if t3.fixture.on() || t3.core.Cfg.get().readonly {
         std.sys.Process.exit(if how == 2 { 130 } else { 0 })
     }
     // A client's request is no job: a command it runs for an answer nobody waits for (`Options.leaves`) looks up every 200 ms.
@@ -320,7 +319,7 @@ priv fn tick(ending: Atomic<u64>, state: str, launcher: i32, owner: str, keeper:
             t3.jobs.Jobs.stop()
             std.sys.Clock.sleep(std.time.seconds(5))
             std.sys.Stdio.eprintln("[${t3.cli.clock(t3.core.Cfg.get().zone)}] WARN (#1): backend shutdown timed out after launcher loss")
-            if !t3.fixture.readonly() { t3.agents.oc_end_own() }
+            if !t3.fixture.on() { t3.agents.oc_end_own() }
             std.sys.Process.exit(1)
         }
         if !t3.core.Cfg.get().readonly && turn % 5 == 0 && !told && inode(lock) != first {

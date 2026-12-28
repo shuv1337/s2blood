@@ -3,7 +3,7 @@
 // The original also tries out updates it downloaded here; ours are refused, so one it left behind is only closed.
 namespace t3.service_launcher
 
-pub bundle Machine = { std.sys.Host, t3.child.Os, t3.procs.Kernel, t3.signals.Sys, t3.sqlite.Lib }
+pub bundle Machine = { std.sys.Host, t3.child.Os, t3.procs.Kernel, t3.signals.Sys, t3.sqlite.Lib, t3.core.Cfg }
 
 priv const OWNED: i32 = 78
 priv const ROOM: u64 = 67_108_864
@@ -184,8 +184,15 @@ priv fn idle(base: str, q: i32) -> bool needs { Machine } {
 }
 
 priv fn go(env: Vec<str>) needs { Machine } fails { t3.service.Trouble, std.sys.IoError, std.os.Errno } {
+    if t3.fixture.env_readonly() { fail t3.service.Trouble { message: t3.fixture.text("__service-launcher") } }
     let base = (t3.instances.get(env, "T3CODE_HOME") ?? "").trim().clone()
     if base.len == 0 { fail t3.service.Trouble { message: "T3CODE_HOME is required by the T3 Code service launcher." } }
+    let home = (t3.instances.get(env, "HOME") ?? "/").trim().clone()
+    let place = t3.cli.Place { base: base.clone(), given: .None, explicit: true, state: "$base/userdata", here: home.clone(), home }
+    t3.product_home.check(place, true) catch {
+        t3.cli.Mistake { message, .. } => fail t3.service.Trouble { message }
+        _ => ?
+    }
     let q = t3.signals.open()
     let log = log_of(env)
     shorten(log)

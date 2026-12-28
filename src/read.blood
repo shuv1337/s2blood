@@ -37,9 +37,11 @@ priv fn acquire() -> Reader needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg, 
     if t3.store.Store.writer().take_view() is .Some((db, sql, plans)) {
         return Reader { db, sql, plans: move plans }
     }
-    let db = t3.sqlite.Db.open("${t3.core.Cfg.get().state}/statev2.sqlite", true)?
+    let path = "${t3.core.Cfg.get().state}/statev2.sqlite"
+    let strict = t3.store.Store.readonly() || t3.fixture.on()
+    let db = if strict { t3.sqlite.Db.immutable(path)? } else { t3.sqlite.Db.open(path, true)? }
     errdefer db.close()
-    db.script("PRAGMA temp_store = MEMORY")?
+    if !strict { db.script("PRAGMA temp_store = MEMORY")? }
     Reader.own(db)
 }
 

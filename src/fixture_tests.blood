@@ -28,9 +28,9 @@ priv fn snap(path: str) -> Snap needs { std.sys.Host, t3.sqlite.Lib } fails { st
 }
 
 test "the fixture switch is parsed only from the exact value 1" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, t3.sqlite.Lib } {
     assert enabled_value(.Some("1")) && enabled_value(.Some(" 1 ")) && !enabled_value(.Some("0")) && !enabled_value(.Some("true")) && !enabled_value(.Some("")) && !enabled_value(.None)
-    assert !readonly()
+    assert readonly() == env_readonly()
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("T3B_FIXTURE_READONLY", "1")
         assert env_readonly()
@@ -45,12 +45,40 @@ test "the fixture switch is parsed only from the exact value 1" {
     provide { std.sys.Host, t3.core.Cfg.Live(ro) } { assert on() }
     assert blocks_rpc("orchestration.dispatchCommand") && blocks_rpc("server.updateSettings") && blocks_rpc("scheduledTasks.upsert") && blocks_rpc("server.refreshProviders")
     assert !blocks_rpc("server.getSettings") && !blocks_rpc("orchestration.subscribeThread") && !blocks_rpc("scheduledTasks.subscribe")
+    for tag in ["server.getUsageSummary", "mcpGateway.servers", "mcpGateway.serverIcons", "sourceControl.appAccess", "sourceControl.lookupRepository", "pullRequests.list", "pullRequests.detail", "git.resolvePullRequest", "issues.list", "issues.detail", "server.listAcpRegistryProviders", "server.listAcpRegistrySessions", "server.getProviderRuntimeModeLimits", "tools.list", "mcpApps.toolInfo", "mcpApps.readResource", "peerLinks.list", "peerLinks.names", "threadHandoff.options", "device.list", "device.detail", "vcs.refreshStatus"] {
+        assert blocks_rpc(tag)
+    }
+    assert !blocks_rpc("projects.readFile") && !blocks_rpc("server.getHostResources") && !blocks_rpc("scheduledTasks.listWebhookDeliveries") && !blocks_rpc("scheduledTasks.getWebhookDelivery")
     assert blocks_http("POST", "/api/projects/mutate") && blocks_http("GET", "/api/hooks/abc/token") && !blocks_http("GET", "/.well-known/t3/environment")
+    for path in ["/mcp/up/docs", "/api/voice/transcribe", "/api/voice/status", "/ws/voice"] { assert blocks_http("GET", path) }
+    assert blocks_http("GET", "/mcp/up") && !blocks_http("GET", "/api/assets/local")
+    }
+}
+
+test "T3B_FIXTURE_READONLY=1 env set permits :memory: CLI reads and keeps fixture guards" {
+    provide { std.sys.Host, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("T3B_FIXTURE_READONLY", "1")
+            let ro = t3.fixture.env_readonly()
+            assert ro
+            let conns = t3.store.Connections.open(":memory:", ro)?
+            defer conns.close()
+            provide { t3.store.Store.Live(conns) } {
+                assert t3.store.Store.readonly()
+                let refused = try { let _ = t3.store.tx { db => db.exec("create table fixture_memory(x integer)", [])? }?; false } catch { t3.sqlite.SqlError { message, .. } => message.contains("read-only") }
+                assert refused
+            }
+            let via_flag = t3.store.Connections.open(":memory:")?
+            defer via_flag.close()
+            if t3.fixture.readonly() { provide { t3.store.Store.Live(via_flag) } { assert t3.store.Store.readonly() } }
+        }
     }
 }
 
 test "T3B_FIXTURE_READONLY=1 boot, queries, commands and background jobs never write the SQLite copy" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        // A process started read-only cannot seed a writable fixture copy.
+        if t3.fixture.readonly() { return }
         let dir = "/tmp/t3b-fixture-readonly-${std.sys.Clock.wall().ns}"
         std.sys.Fs.make_dir_all("$dir/userdata")?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -79,6 +107,7 @@ test "T3B_FIXTURE_READONLY=1 boot, queries, commands and background jobs never w
                 assert on()
                 // Read-only queries still see the fixture rows.
                 assert t3.store.int(t3.store.Store.reader(), "select count(*) from auth_pairing_links where id = 'keep-me'", [])? == 1
+                assert t3.read.view { db => t3.store.int(db, "select count(*) from auth_pairing_links where id = 'keep-me'", [])? }? == 1
                 t3.event_log.begin()?
                 assert t3.store.int(t3.store.Store.reader(), "select count(*) from auth_pairing_links where id = 'keep-me'", [])? == 1
 
@@ -90,6 +119,13 @@ test "T3B_FIXTURE_READONLY=1 boot, queries, commands and background jobs never w
                 let settings_why = ""
                 t3.settings.update(t3.shape.parse("{\"environmentName\":\"changed\"}"), .Null) catch { t3.settings.Refused { cause, .. } => { settings_why = cause.clone() } }
                 assert settings_why.contains("read-only")
+                let write_why = try { let _ = t3.settings.replace_file("$dir/userdata/blocked-file.txt", "no", 0o600)?; "" } catch { std.sys.IoError { path, .. } => path }
+                assert write_why.contains("read-only") && !std.sys.Fs.exists("$dir/userdata/blocked-file.txt")?
+                std.sys.Fs.write_atomic("$dir/userdata/usage-cache.sqlite", "keep")?
+                t3.usage_scan.forget()
+                assert std.sys.Fs.exists("$dir/userdata/usage-cache.sqlite")?
+                let usage_why = try { let _ = t3.usage_scan.open()?; "" } catch { t3.sqlite.SqlError { message, .. } => message }
+                assert usage_why.contains("read-only")
 
                 // Booting and every listed background entry point are inert.
                 t3.app.begin()

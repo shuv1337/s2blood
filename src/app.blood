@@ -17,6 +17,7 @@ pub layer App.Live: t3.server.App needs { t3.World } {
     fn streams(req: t3.server.Request) -> bool { t3.attachments.streams(req) }
     fn takes(req: t3.server.Request) -> bool { t3.preview.takes(req) || t3.devices.takes(req) }
     fn carry(req: t3.server.Request, fd: std.os.Fd, rest: [u8]) -> Option<t3.server.Response> {
+        if t3.fixture.on() { return .Some(t3.fixture.denied("HTTP ${http.method_name(req.method)} ${req.path}")) }
         let began = t3.core.now_ms()
         let span = t3.spans.request(req)
         let res = if t3.attachments.streams(req) { Option.Some(t3.attachments.receive(req, fd, rest)) } else if t3.preview.takes(req) { t3.preview.serve(req, fd, rest) } else { t3.devices.serve(req, fd, rest) }
@@ -218,7 +219,7 @@ priv fn plainly(req: t3.server.Request) -> Option<t3.server.Request> {
 priv fn http_route(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
     if plainly(req) is .Some(r) { return http_route(r) }
     if t3.fixture.on() && t3.fixture.blocks_http(http.method_name(req.method), req.path) {
-        return t3.server.Response { status: 403, body: t3.json.bytes("{\"_tag\":\"ReadOnlyFixtureError\",\"code\":\"read_only_fixture\",\"message\":${std.json.encode(t3.fixture.text("HTTP ${http.method_name(req.method)} ${req.path}"))}}") }
+        return t3.fixture.denied("HTTP ${http.method_name(req.method)} ${req.path}")
     }
     if http.method_name(req.method) == "TRACE" { return t3.auth.empty(404) }
     // The MCP server and the gateway to others answer their own.

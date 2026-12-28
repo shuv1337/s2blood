@@ -110,17 +110,19 @@ def harden(root, settings):
     })
     settings["mcpServers"] = {}
     settings["textGenerators"] = {}
+    settings["projectSettingsOverrides"] = {}
     instances = settings.setdefault("providerInstances", {})
+    for name in ("codex", "claudeAgent"):
+        if not isinstance(instances.get(name), dict):
+            instances[name] = {"driver": name}
+        if "driver" not in instances[name]:
+            instances[name]["driver"] = name
     for name, provider in instances.items():
+        if not isinstance(provider, dict):
+            continue
         if name != "benchMock":
             provider["enabled"] = False
         provider["usageAccess"] = "denied"
-    overrides = settings.get("projectSettingsOverrides")
-    if isinstance(overrides, dict):
-        for project in overrides.values():
-            if isinstance(project, dict):
-                project.pop("providerInstances", None)
-                project.pop("mcpServers", None)
     return settings
 
 
@@ -154,26 +156,41 @@ def configure(root, helpers):
 
 
 def settings_ok(root):
+    """Fail closed: never repair tampering here; configure() writes the hardened file once."""
     path = root / "state/userdata/settings.json"
     settings = read(path)
-    original = json.dumps(settings, sort_keys=True)
-    harden(root, settings)
-    if json.dumps(settings, sort_keys=True) != original:
-        save(path, settings)
-    settings = read(path)
-    instances = settings["providerInstances"]
-    check({k for k,v in instances.items() if v["enabled"]} == {"benchMock"}, "Unexpected enabled provider")
-    active = instances["benchMock"]
-    check(active["driver"] == "acpRegistry" and not active.get("environment") and active["config"] == {
+    check(settings.get("environmentName") == "S2Blood local test", "Unexpected environment name")
+    check(settings.get("defaultRuntimeMode") == "approval-required", "Unexpected runtime mode")
+    check(settings.get("defaultModelSelection") == {"instanceId": "benchMock", "model": "bench-fixed"},
+          "Unexpected default model")
+    check(settings.get("agentFeedback") == {"mode": "off"}, "Agent feedback is not off")
+    check(settings.get("enablePreviewTunnel") is False, "Preview tunnel is enabled")
+    check(settings.get("enableAgentBrowserAccess") is False, "Agent browser access is enabled")
+    check(settings.get("keepAwakeWhileAgentsWork") is False, "Keep awake is enabled")
+    check(settings.get("telemetryTier") == "off", "Telemetry is enabled")
+    # Missing enableProviderUpdateChecks defaults to true in both server implementations.
+    check(settings.get("enableProviderUpdateChecks") is False, "Provider update checks are enabled or missing")
+    check(settings.get("autoUpdateProviders") is False, "Automatic provider updates are enabled or missing")
+    check(not settings.get("mcpServers"), "Unexpected MCP server")
+    check(not settings.get("textGenerators"), "Unexpected text generator")
+    check(not settings.get("projectSettingsOverrides"), "Unexpected project settings override")
+    instances = settings.get("providerInstances")
+    check(isinstance(instances, dict), "Missing provider instances")
+    for name in ("codex", "claudeAgent"):
+        entry = instances.get(name)
+        check(isinstance(entry, dict) and entry.get("driver") == name and entry.get("enabled") is False and entry.get("usageAccess") == "denied",
+              f"Built-in provider {name} is not explicitly disabled and denied")
+    for name, provider in instances.items():
+        check(isinstance(provider, dict), f"Malformed provider {name}")
+        check(provider.get("usageAccess") == "denied", f"Provider {name} usage access is not denied")
+        if name != "benchMock":
+            check(provider.get("enabled") is False, f"Unexpected enabled provider {name}")
+    check({k for k, v in instances.items() if v.get("enabled")} == {"benchMock"}, "Unexpected enabled provider")
+    active = instances.get("benchMock")
+    check(isinstance(active, dict) and active.get("driver") == "acpRegistry" and not active.get("environment") and active.get("config") == {
         "source": "local", "commandPath": str(NODE), "commandArgs": [
             str(root / "fixture/mock-acp.mjs"), str(root / "tmp/release-queued-turn"), "benchMock"]},
           "The local agent is not the approved mock")
-    # Missing enableProviderUpdateChecks defaults to true in both server implementations.
-    check(settings.get("telemetryTier") == "off" and not settings.get("mcpServers") and
-          not settings.get("textGenerators") and settings.get("enableProviderUpdateChecks") is False
-          and not settings.get("autoUpdateProviders"), "Unexpected external integration")
-    for project in settings.get("projectSettingsOverrides", {}).values():
-        check(not project.get("providerInstances") and not project.get("mcpServers"), "Provider override")
 
 
 def stage(root, smoke, binary):

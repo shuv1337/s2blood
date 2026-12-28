@@ -19,6 +19,7 @@ pub shareable extern service Lib {
     priv fn views_take(p: u64, mut plan: u64) -> u64 = "t3_views_take";
     priv fn views_give(p: u64, db: u64, plan: u64) -> i32 = "t3_views_give";
     priv fn views_free(p: u64) = "t3_views_free";
+    fn fixture_readonly() -> i32 = "t3_fixture_readonly";
     priv fn sql(stmt: u64) -> std.ffi.Ptr<u8> = "sqlite3_sql";
     priv fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
     priv fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
@@ -104,7 +105,10 @@ pub fn Db.immutable(path: str) -> Db needs { Lib } fails { SqlError } {
     db
 }
 
-pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib, std.sys.Fs, std.sys.Process } fails { SqlError } {
+/// The process-wide fixture flag, parsed once at startup in native code.
+pub fn fixture_readonly() -> bool needs { Lib } { Lib.fixture_readonly() != 0 }
+
+pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib, std.sys.Fs } fails { SqlError } {
     if t3.fixture.readonly() && path != ":memory:" {
         return Db.immutable(path) catch { SqlError { code, message } => fail SqlError { code, message: "${t3.fixture.text("opening database $path")} ($message)" } }
     }
@@ -117,7 +121,7 @@ pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib, std.sys.Fs, std.sys
     db
 }
 /// Only to read, and never waiting for whoever has it locked.
-pub fn Db.peek(path: str) -> Db needs { Lib, std.sys.Fs, std.sys.Process } fails { SqlError } {
+pub fn Db.peek(path: str) -> Db needs { Lib, std.sys.Fs } fails { SqlError } {
     if t3.fixture.readonly() && path != ":memory:" { let db = Db.immutable(path)?; let _ = Lib.busy_timeout(db.raw, 0); return db }
     let db = Db.with(path, OPEN_READONLY)?
     let _ = Lib.busy_timeout(db.raw, 0)

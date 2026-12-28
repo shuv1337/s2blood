@@ -9,11 +9,14 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
 static long (*real_sysconf)(int);
 static int (*real_getrlimit)(int, struct rlimit *);
+// Parsed once at process startup from T3B_FIXTURE_READONLY: exact `1`, surrounding whitespace ignored.
+static int fixture_readonly = 0;
 
 __attribute__((constructor)) static void begin(void) {
     char n[24];
@@ -21,7 +24,16 @@ __attribute__((constructor)) static void begin(void) {
     real_getrlimit = (int (*)(int, struct rlimit *))dlsym(RTLD_NEXT, "getrlimit");
     snprintf(n, sizeof n, "%ld", real_sysconf(_SC_NPROCESSORS_ONLN));
     setenv("BLOOD_THREADS", n, 1);
+    const char *fixture = getenv("T3B_FIXTURE_READONLY");
+    if (fixture) {
+        while (*fixture == ' ' || *fixture == '\t' || *fixture == '\n' || *fixture == '\r') fixture++;
+        size_t len = strlen(fixture);
+        while (len > 0 && (fixture[len - 1] == ' ' || fixture[len - 1] == '\t' || fixture[len - 1] == '\n' || fixture[len - 1] == '\r')) len--;
+        fixture_readonly = len == 1 && fixture[0] == '1';
+    }
 }
+
+int t3_fixture_readonly(void) { return fixture_readonly; }
 
 long sysconf(int name) { return name == _SC_NPROCESSORS_ONLN ? 64 : real_sysconf(name); }
 
