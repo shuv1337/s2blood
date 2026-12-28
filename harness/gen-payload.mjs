@@ -1,12 +1,9 @@
 // Writes src/payload_data.blood: what every method takes, from the original's own definitions.
-//   node harness/gen-payload.mjs          the notation is described in src/payload.blood
-import { readFileSync, readdirSync, writeFileSync } from "node:fs"; import { dirname, join } from "node:path"; import { fileURLToPath } from "node:url";
-import { methods } from "./valid.mjs";
-const here = dirname(fileURLToPath(import.meta.url)), W = readFileSync(join(here, "lab.env"), "utf8").match(/^W=(.*)$/m)[1], dist = `${W}/ref/app/apps/server/dist`;
-const chunk = async (prefix, wants) => { for (const f of readdirSync(dist).filter((f) => f.startsWith(prefix) && f.endsWith(".mjs"))) if (wants(readFileSync(`${dist}/${f}`, "utf8"))) return import(`${dist}/${f}`); throw new Error(`no ${prefix}`); };
-const S = await chunk("Schema-", () => true);
-const named = (n) => Object.values(S).find((v) => typeof v === "function" && v.name === n) ?? Object.values(S).map((v) => v?.[n]).find((v) => typeof v === "function");
-const toCodecJson = named("toCodecJson"), decode = named("decodeUnknownSync");
+//   S2CODE_SOURCE=/path/to/s2code node harness/gen-payload.mjs  (with matching deps)
+//   The notation is described in src/payload.blood.
+import { writeFileSync } from "node:fs"; import { dirname, join } from "node:path"; import { fileURLToPath } from "node:url";
+import { methods, toCodecJson, decode, C } from "./valid.mjs";
+const here = dirname(fileURLToPath(import.meta.url));
 const String_ = { _tag: "String" }, J = JSON.stringify, clean = (s) => { if (/[\t\n]/.test(s)) throw new Error("tab in " + J(s)); return s; };
 const lines = [], byText = new Map(), byAst = new Map(), ref = (n) => `\u0001${n}\u0002`;
 const put = (text) => { if (!byText.has(text)) { byText.set(text, lines.length); lines.push(text); } return byText.get(text); };
@@ -16,11 +13,15 @@ const expected = (a) => failure(bare(a), Symbol()).replace(/^Expected /, "");
 // Checks the original wrote as functions, by where they are.
 const OWN = [[/speechProjectCustomWords$|speechCustomWords$/, "words"], [/mcpServers.*\{k\}$/, "reserved"], [/DeviceHosts$|deviceHosts$/, "hosts"], [/deviceHosts\[\]\.id$/, "local"], [/easDeviceHosts\[\]$/, "idle"], [/\.baseUrl$/, "base"], [/\.runAt$/, "runat"], [/replayKey|coalesceKey/, "template"],
   [/accessibility/, "tree"], [/^terminal\.write$/, "write"], [/viewport/, "area"], [/colors$/, "colors"], [/records$/, "contexts"], [/records~$/, "size"], [/\|11\.payload$/, "json"], [/\|2$/, "lines"], [/\|5$/, "indexes"], [/citation$/, "citation"], [/\.tag$/, "tag"], [/limitRecovery/, "recovery"], [/\.kind\|0$/, "kind"], [/^orchestration\.getTurnDiff$/, "turns"]];
+OWN.push([/\.modelAliases\[\]\.description~$/, "aliashint"], [/\.modelAliases$/, "aliases"],
+  [/^assets\.persistChatAttachments\.attachments$/, "uploads"]);
 const check = (c, path) => {
   if (c._tag === "FilterGroup") return c.checks.flatMap((d) => check(d, path));
   const e = c.annotations?.expected; let m;
-  if (!e) { const own = OWN.find(([p]) => p.test(path)); if (!own) throw new Error("unknown check at " + path); return [clean(own[1] === "kind" ? `@kind ${lines.filter((l) => /^L\t"/.test(l)).map((l) => JSON.parse(l.slice(2))).filter((x) => c.run(x, String_, {})).join(" ")} ` : `@${own[1]}`)]; }
+  if (!e) { const own = OWN.find(([p]) => p.test(path)); if (!own) throw new Error("unknown check at " + path); return [clean(own[1] === "kind" ? `@kind ${lines.filter((l) => /^L\t"/.test(l)).map((l) => JSON.parse(l.slice(2))).filter((x) => c.run(x, String_, {})).join(" ")}` : `@${own[1]}`)]; }
   const say = (kind) => [clean(`${kind}|${e}`)];
+  if (e === "a string with no leading or trailing whitespace") return say("q");
+  if (e === "a policy with either `remote` or its own `settings` and `limits`, not both") return say("r");
   if (e === "a non-blank string") return say(/trimAscii/.test(String(c.run)) ? "N" : "n"); if (e === "an integer") return say("i"); if (e === "a finite number") return say("f"); if (e === "an array without holes") return [];
   if ((m = /^a value with a length of at (least|most) (\d+)$/.exec(e))) return say((m[1] === "least" ? "m" : "M") + m[2]);
   if ((m = /^a value with at most (\d+) entries$/.exec(e))) return say("M" + m[1]);
@@ -37,18 +38,40 @@ const check = (c, path) => {
   }
   throw new Error("unknown check " + e);
 };
+// Source codecs have readable TypeScript names. Keep the bundled lab codecs below
+// so the original distribution can still be used as a separate reference.
+const normalized = (fn) => String(fn).replace(/\s+/g, "");
+const passthrough = (fn) => ["e=>e", "a=>a"].includes(normalized(fn));
+const defaultStep = (a) => {
+  const got = decode({ ast: bare(anObject, { propertySignatures: [{ name: "x", type: a }], indexSignatures: [] }) })({}).x;
+  return `d${J(got)}`;
+};
 const op = (l, a, path) => {
   const g = l.transformation.decode, f = String(g?.transform ?? g);
-  if (g?._tag === "Passthrough" || (l.transformation._tag === "Middleware" && f === "e=>e")) return "=";
+  if (g?._tag === "Passthrough" || (l.transformation._tag === "Middleware" && passthrough(f))) return "=";
+  if (process.env.S2CODE_SOURCE) {
+    const source = normalized(f);
+    if (source === "(value)=>Effect.succeed(trim(value))" || source === "self=>self.trim()") return "t";
+    if (source === "(value)=>Effect.succeed(trimAsciiWhitespace(value))") return "T";
+    if (source === "()=>undefined" || source === "()=>Option.some(t)") return "u";
+    if (source.includes("instanceId:raw.instanceId??raw.provider")) return "m";
+    if (source.includes("Option.isSome(decodeValue(raw.value))")) return "?";
+    if (source === "input=>Option_.isSome(input)?Effect.succeed(input):fallback") return defaultStep(a);
+    if (source === "i=>Duration_.millis(i)" || source === "(values)=>values.filter((value)=>value!==undefined)") return "=";
+    if (source.startsWith("({secret,...variable})=>")) return "s";
+    if (source.startsWith("({childThreadId})=>")) return "c";
+    if (source === "()=>to") return `v${J(a.literal)}`;
+    if (source === '()=>({kind:"background_task"})') return 'v{"kind":"background_task"}';
+  }
   if (/trimUnescapedCli/.test(f)) return "e"; if (/trimAsciiWhitespace\(e\)/.test(f)) return "T"; if (/=>_\(trim\(e\)\)/.test(f)) return "t"; if (/^function Number/.test(f)) return "n"; if (/millis\(e\)/.test(f)) return "="; if (/coerceLegacyOptions/.test(f)) return "o";
   if (/childThreadId:e/.test(f)) return "c"; if (/e\.provider/.test(f)) return "m"; if (/\(\)=>void 0/.test(f) || /^\(\)=>A\(e\)$/.test(f)) return "u"; if (/secret:e/.test(f)) return "s"; if (/e!==void 0\)$/.test(f)) return "=";
   if (/UTC DateTime/.test(f)) return "D"; if (/fullSizeBytes/.test(f)) return "y"; if (/^\(\)=>n$/.test(f)) return `v${J(a.literal)}`; if (/kind:`background_task`/.test(f)) return 'v{"kind":"background_task"}'; if (/^e=>Gn\(e\)&&Gn\(t\(e\.value\)\)/.test(f)) return "?";
-  if (/isNotUndefined/.test(f)) { const got = decode({ ast: bare(anObject, { propertySignatures: [{ name: "x", type: a }], indexSignatures: [] }) })({}).x; return `d${J(got)}`; }
+  if (/isNotUndefined/.test(f)) return defaultStep(a);
   throw new Error(`unknown step at ${path}: ${f.slice(0, 200)}`);
 };
 const anObject = toCodecJson(methods.get("terminal.open").payloadSchema).ast;
 // What tells the members of a union apart, as the original's own index does it.
-const candidate = (a) => { for (;;) { if (a._tag === "Suspend") return { _tag: "Unknown" }; if (!a.encoding) return a; if (a.encoding.some((l) => l.transformation._tag === "Middleware" && !/^e=>e$/.test(String(l.transformation.decode)))) return { _tag: "Unknown" }; a = a.encoding.at(-1).to; } };
+const candidate = (a) => { for (;;) { if (a._tag === "Suspend") return { _tag: "Unknown" }; if (!a.encoding) return a; if (a.encoding.some((l) => l.transformation._tag === "Middleware" && !passthrough(l.transformation.decode))) return { _tag: "Unknown" }; a = a.encoding.at(-1).to; } };
 const TYPES = "0nbsoa", types = (a) => ({ Null: "0", Undefined: "", String: "s", TemplateLiteral: "s", Number: "n", Boolean: "b", Arrays: "a" })[a._tag] ?? (a._tag === "Objects" ? (a.propertySignatures.length || a.indexSignatures.length ? "o" : "nbsoa") : a._tag === "Literal" ? (typeof a.literal)[0] : a._tag === "Union" ? [...new Set(a.types.flatMap((t) => [...types(candidate(t))]))].join("") : TYPES);
 const sentinels = (a) => { a = candidate(a); if (a._tag === "Suspend") return [];
   if (a._tag === "Objects") return a.propertySignatures.flatMap((p) => { const t = candidate(p.type); return t._tag === "Literal" && !t.context?.isOptional ? [[p.name, t.literal]] : []; });
@@ -76,11 +99,13 @@ function node(a, path) {
   const n = put(text); byAst.set(a, n); return n;
 }
 const tops = [...methods].map(([tag, m]) => [tag, node(toCodecJson(m.payloadSchema).ast, tag)]);
-const policy = Object.values(await chunk("src-", (t) => t.includes("orchestration.subscribeThread"))).find((v) => v?.fields?.schemaVersion && v.fields.organization && v.fields.limits);
-if (policy) tops.push(["managed-policy", node(toCodecJson(policy).ast, "managed-policy")]); else console.error("no policy document");
+const policy = Object.values(C).find((v) => v?.fields?.schemaVersion && v.fields.organization && v.fields.limits);
+if (!policy) throw new Error("no policy document");
+tops.push(["managed-policy", node(toCodecJson(policy).ast, "managed-policy")]);
 // A reference is the place of the line, always six digits.
 const head = tops.map(([t]) => `${t}\t000000\n`).join("") + "\n"; let at = Buffer.byteLength("\n" + head); const places = lines.map((l) => { const p = at; at += Buffer.byteLength(l.replace(/\u0001\d+\u0002/g, "000000")) + 1; return String(p).padStart(6, "0"); });
 const out = "\n" + tops.map(([t, n]) => `${t}\t${places[n]}\n`).join("") + "\n" + lines.map((l) => l.replace(/\u0001(\d+)\u0002/g, (_, n) => places[n]) + "\n").join("");
 if (out.includes('"##')) throw new Error('"## in the data');
+if (at > 1_000_000) throw new Error("payload offsets exceeded six digits");
 writeFileSync(join(here, "../src/payload_data.blood"), `/// Written by harness/gen-payload.mjs; read by \`t3.payload\`.\nnamespace t3.payload\n\nconst DATA: str = r##"${out}"##\n`);
 console.log(tops.length, "methods,", lines.length, "types,", out.length, "bytes");

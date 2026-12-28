@@ -351,6 +351,8 @@ priv fn holds(c: u8, arg: str, v: std.json.Value) -> bool {
     let limit = std.num.parse_f64(arg) ?? 0.0
     match c {
         'n' => (v.as_str() ?? "").trim().len > 0
+        'q' => (v.as_str() ?? "").trim().len == (v.as_str() ?? "").len
+        'r' => !t3.shape.has(v, "remote") || (!t3.shape.has(v, "settings") && !t3.shape.has(v, "limits"))
         'N' => ascii_trimmed(v.as_str() ?? "").len > 0
         'i' => if n is .Some(f) { f == f.to_i64().to_f64() && f >= -9007199254740991.0 && f <= 9007199254740991.0 } else { false }
         'f' => if n is .Some(f) { f < ENDLESS && f > 0.0 - ENDLESS } else { false }
@@ -377,6 +379,12 @@ priv fn size(v: std.json.Value) -> u64 { if v is .Str(s) { t3.shape.units(s) } e
 priv fn own(name: str, v: std.json.Value) -> Option<str> {
     let text = v.as_str() ?? ""
     let (good, why) = match name {
+        "aliases" => (t3.schemas.check("aliases", v), "Model alias names must be unique.")
+        "aliashint" => (t3.schemas.check("aliashint", v), "Expected <filter>")
+        "uploads" => {
+            t3.intake.limits(t3.V { raw: v.clone() }) catch { t3.intake.Bad { message } => return .Some(message) }
+            return .None
+        }
         "words" => {
             let seen: Set<str> = Set.new()
             let good = true
@@ -411,7 +419,7 @@ priv fn own(name: str, v: std.json.Value) -> Option<str> {
         "tag" => (!fits("\\p{Cc}", text), "A thread tag must be a single line of text.")
         "recovery" => (t3.shape.has(v, "autoResume") || t3.shape.has(v, "snooze"), "A recovery update must include autoResume or snooze.")
         "turns" => (num(v, "fromTurnCount") <= num(v, "toTurnCount"), "fromTurnCount must be less than or equal to toTurnCount")
-        _ => (!(name.starts_with("kind ") && name.contains(" $text ")), "A known kind must decode in full.")
+        _ => (!(name.starts_with("kind ") && "$name ".contains(" $text ")), "A known kind must decode in full.")
     }
     if good { .None } else { .Some(why.clone()) }
 }
