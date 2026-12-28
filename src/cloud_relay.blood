@@ -18,7 +18,19 @@ pub fn worth_retrying(e: Refused) -> bool { e.kind == "unavailable" || e.kind ==
 
 priv fn no(kind: str, message: str) -> Refused { Refused { kind: kind.clone(), message: message.clone() } }
 
-const RELAY: str = "https://relay.t3.codes"
+/// Upstream hosted domains a fork-owned build never sends users or credentials to.
+const UPSTREAM_HOSTS: [str; 6] = ["t3.codes", "t3coderelay.com", "t3tools.com", "ping.gg", "pingdotgg.github.io", "t3tools.github.io"]
+
+pub fn upstream_host(host: str) -> bool {
+    let h = std.text.lower(host.trim())
+    let end = h.len
+    while end > 0 && h.byte(end - 1) == '.' { end -= 1 }
+    let name = h[0..t3.cut.at(h, end)].clone()
+    for root in UPSTREAM_HOSTS {
+        if name == root || name.ends_with(".$root") { return true }
+    }
+    false
+}
 
 /// The origin of a relay address, `None` for one that is not a bare HTTPS origin.
 pub fn relay_origin(text: str) -> Option<str> {
@@ -32,10 +44,22 @@ pub fn relay_origin(text: str) -> Option<str> {
     .Some(t3.web.origin(u))
 }
 
+/// A fork-owned hosted origin: secure, bare, without credentials, and never an upstream domain.
+pub fn fork_origin(text: str, allow_loopback: bool = false) -> Option<str> {
+    let t = text.trim().clone()
+    if t.len == 0 { return .None }
+    let u = std.url.parse(t) catch { std.Malformed { .. } => return .None }
+    let near = allow_loopback && u.scheme == "http" && (u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]")
+    if (!near && u.scheme != "https") || u.userinfo.len > 0 || !(u.path == "" || u.path == "/") || u.query is .Some(_) || u.fragment is .Some(_) { return .None }
+    if upstream_host(u.host) { return .None }
+    let parsed = (try http.parse_url(t)).ok() ?? return .None
+    .Some(t3.web.origin(parsed))
+}
+
 /// The relay this server is set up to use.
 pub fn relay_url() -> str needs { t3.core.Cfg } fails { Refused } {
-    let own = t3.core.env("T3CODE_RELAY_URL") ?? RELAY
-    relay_origin(own) ?? fail no("internal", "T3CODE_RELAY_URL must be configured as a secure absolute HTTPS origin.")
+    let own = t3.core.public_env("RELAY_URL") ?? fail no("internal", "Hosted Connect is not configured in this build. Set S2CODE_RELAY_URL to a fork-owned HTTPS relay origin.")
+    fork_origin(own) ?? fail no("internal", "S2CODE_RELAY_URL must be configured as a fork-owned secure absolute HTTPS origin.")
 }
 
 /// An issuer as notes name it: without closing slashes.

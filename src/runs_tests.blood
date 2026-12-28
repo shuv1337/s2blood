@@ -251,7 +251,15 @@ priv fn capture_story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } 
     t3.store.tx { db =>
         let _ = db.exec("update orchestration_v2_effect_outbox set status = 'running' where effect_id = ?", [.Text(effect.clone())])?
     }?
+    let projected = t3.queue.command_runs(t)?
+    let held = t3.orch.find(projected, first)
+    assert projected.len() == 2 && held.str("status") == "waiting" && !held.has("completedAt")
+    assert state(first)? == "completed" && t3.queue.latest_executed(projected).str("id") == first
+    // Command decisions see the hold: its projected run is active, while the durable row stays completed.
+    assert t3.mutate.unfinished_work(t, projected)? && t3.orch.active(held.str("status")) && !t3.orch.active(state(first)?)
+    assert t3.delegate.owner(t)?.str("id") == first
     assert !t3.queue.start_next(t)?
+    assert send("thread.settle", t, "{}")?.starts_with("refused:")
     assert state(first)? == "completed" && state(second)? == "queued"
     t3.store.tx { db =>
         let _ = db.exec("update orchestration_v2_effect_outbox set status = 'succeeded' where effect_id = ?", [.Text(effect.clone())])?

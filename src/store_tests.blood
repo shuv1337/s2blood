@@ -6,6 +6,11 @@ priv fn put(db: t3.sqlite.Db, id: str) needs { t3.sqlite.Lib } fails { t3.sqlite
     let _ = db.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values (?1, ?1, 'm', '[]', 'x', 't', 't')", [t3.sqlite.Val.Text(id.clone())])?
 }
 
+priv fn read_counted() -> bool needs { t3.store.Store, t3.sqlite.Lib } {
+    let n = t3.store.int(t3.store.Store.reader(), "select count(*) from auth_pairing_links", []) catch { t3.sqlite.SqlError { .. } => return false }
+    n == 2
+}
+
 test "a new database gets the whole schema; a failed transaction leaves nothing" {
     provide { std.sys.Host, t3.sqlite.Lib } {
         let dir = t3.core.scratch("store-test")?
@@ -27,6 +32,40 @@ test "a new database gets the whole schema; a failed transaction leaves nothing"
             let out = std.bytes.Bytes.new()
             assert json_rows(Store.reader(), "select json_object('id', id, 'q', 'a\"b') from auth_pairing_links", [], mut out)? == 1
             assert out.to_str()? == "{\"id\":\"kept\",\"q\":\"a\\\"b\"}"
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a reader waits when all 16 are busy instead of sharing an open read transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib } {
+        let dir = t3.core.scratch("store-busy")?
+        let conns = Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { Store.Live(conns) } {
+            tx { db => put(db, "kept")? }?
+            tx { db => put(db, "later")? }?
+            let held = Vec.new_linear<t3.sqlite.Stmt>()
+            defer std.Vec.drain_with(move held) { move st => st.finish() }
+            for _ in 0..16 {
+                let db = Store.reader()
+                let st = db.prepare("select id from auth_pairing_links union all select 'x'")?
+                let ok = st.step() catch { t3.sqlite.SqlError { code, message } => { st.finish(); fail t3.sqlite.SqlError { code, message } } }
+                assert ok
+                held.push_linear(st)
+            }
+            let done = std.sync.Channel.unbounded<bool>()
+            defer std.sync.Channel.release(move done)
+            scope {
+                let task = fork { let ok = read_counted(); let _ = done.send(ok); ok }
+                std.sys.Clock.sleep(std.time.millis(50))
+                assert done.try_recv() is .Err(_)
+                match (try held.swap_remove(0)) {
+                    .Ok(st) => st.finish()
+                    .Err(_) => {}
+                }
+                assert std.tasks.Task.join_ok(move task)
+            }
         }
         std.sys.Fs.remove_tree(dir)?
     }

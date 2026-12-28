@@ -8,12 +8,16 @@ pub fn unavailable() -> t3.tools.Answer { no("orchestration_error", "The operati
 
 /// One part of a link on the hosted app: punctuation escaped too, so no sentence's end reads as part of it.
 priv fn segment(id: str) -> str { t3.ids.enc(id).replace(".", "%2E").replace("!", "%21").replace("~", "%7E").replace("*", "%2A").replace("'", "%27").replace("(", "%28").replace(")", "%29") }
-priv fn hosted(origin: str, environment: str, thread: str) -> str { "${if origin.ends_with("/") { origin[0..t3.cut.at(origin, t3.cut.less(origin.len, 1))].clone() } else { origin.clone() }}/threads/${segment(environment)}/${segment(thread)}" }
+pub fn hosted(origin: str, environment: str, thread: str) -> str { "${if origin.ends_with("/") { origin[0..t3.cut.at(origin, t3.cut.less(origin.len, 1))].clone() } else { origin.clone() }}/threads/${segment(environment)}/${segment(thread)}" }
+
+priv fn thread_href(environment: str, thread: str) -> str {
+    let both = "$environment$thread"
+    if environment.contains("/") || std.bytes.of_str(both).any(|c| c <= 32 || c == '<' || c == '>' || c == '\\' || c == 127) || both.contains("\u{a0}") { "t3-thread://v2/${segment(environment)}/${segment(thread)}" } else { "t3-thread://v2/$environment/$thread" }
+}
 
 /// A Markdown link to a thread (`formatThreadLink`); without a title, one that shows the thread's own.
 pub fn link(environment: str, thread: str, title: str) -> str {
-    let both = "$environment$thread"
-    let href = if environment.contains("/") || std.bytes.of_str(both).any(|c| c <= 32 || c == '<' || c == '>' || c == '\\' || c == 127) || both.contains("\u{a0}") { hosted("https://app.t3.codes", environment, thread) } else { "t3-thread://v2/$environment/$thread" }
+    let href = thread_href(environment, thread)
     let words: Vec<str> = []
     for w in t3.rank.words(title) { words.push(w.clone()) }
     let text = std.text.join(words, " ")
@@ -37,10 +41,19 @@ priv fn drive(s: str, at: u64) -> bool {
     }
     false
 }
+/// The address of a thread here that `who` can open: the configured app, else the server origin
+/// an outside client reached, else the `t3-thread://` link.
+pub fn href_for(who: t3.tools.Caller, thread: str) -> str needs { t3.core.Cfg } {
+    let here = t3.core.Cfg.get().environment_id
+    if who.hosted.len > 0 { return hosted(who.hosted, here, thread) }
+    if who.client.len > 0 && !who.linked && who.origin.len > 0 { return hosted(who.origin, here, thread) }
+    thread_href(here, thread)
+}
+
 /// The link to a thread here that `who` can open.
 pub fn link_for(who: t3.tools.Caller, thread: str, title: str) -> str needs { t3.core.Cfg } {
     let here = t3.core.Cfg.get().environment_id
-    if who.hosted.len > 0 { hosted(who.hosted, here, thread) } else { link(here, thread, title) }
+    if who.hosted.len > 0 || (who.client.len > 0 && !who.linked && who.origin.len > 0) { href_for(who, thread) } else { link(here, thread, title) }
 }
 
 // Repeats
@@ -145,5 +158,22 @@ pub fn change(who: t3.tools.Caller, one: str, other: str, mut seen: i64, until: 
 
 test "a thread link escapes its title" {
     assert link("env", "thread:a", "Fix [x] in C:\\a_b") == "[Fix \\[x\\] in C:&#92;a&#95;b](t3-thread://v2/env/thread:a)"
-    assert link("env", "a b", "") == "<https://app.t3.codes/threads/env/a%20b>"
+    assert link("env", "a b", "") == "<t3-thread://v2/env/a%20b>"
+}
+
+test "a thread link uses the configured or caller origin, never upstream" {
+    let cfg = t3.core.Config { base: "", state: "", client: "", cwd: "", home: "", environment_id: "env", label: "l", machine: "laptop", started: "", env: [] }
+    provide { t3.core.Cfg.Live(cfg) } {
+        let agent = t3.tools.Caller {}
+        assert link_for(agent, "t1", "My title") == "[My title](t3-thread://v2/env/t1)"
+        let outside = t3.tools.Caller { client: "c", origin: "http://127.0.0.1:3811" }
+        assert link_for(outside, "t1", "T") == "http://127.0.0.1:3811/threads/env/t1"
+        assert href_for(outside, "a b") == "http://127.0.0.1:3811/threads/env/a%20b"
+        let linked = outside.clone()
+        linked.linked = true
+        assert link_for(linked, "t1", "") == "<t3-thread://v2/env/t1>"
+        let hosted = outside.clone()
+        hosted.hosted = "https://app.fork.test"
+        assert link_for(hosted, "t1", "T") == "https://app.fork.test/threads/env/t1"
+    }
 }

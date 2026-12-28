@@ -51,7 +51,7 @@ pub fn Connections.close(c: Connections) needs { t3.sqlite.Lib } {
     c.writer.close()
 }
 
-pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib } {
+pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib, std.sys.Clock } {
     let turn: Atomic<u64> = Atomic.new<u64>(0)
     // Holds one token while nobody writes.
     let gate: std.sync.Channel<u8> = new_gate()
@@ -59,13 +59,15 @@ pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib } {
 
     fn writer() -> t3.sqlite.Db { c.writer }
     // A connection somebody is reading from shows what was true when they began, so an idle one is
-    // given out: it shows every change made before this call.
-    // ponytail: with all of them reading, one of them it is.
+    // given out: it shows every change made before this call. With every reader busy, wait for a
+    // finished statement rather than share a connection still inside its read transaction.
     fn readonly() -> bool { c.readonly }
     fn reader() -> t3.sqlite.Db {
         let at = turn.fetch_add(1, .Relaxed)
-        for i in 0..READERS { let db = c.readers[(at + i) % READERS]; if !db.busy() { return db } }
-        c.readers[at % READERS]
+        loop {
+            for i in 0..READERS { let db = c.readers[(at + i) % READERS]; if !db.busy() { return db } }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
     }
     fn lock() { let _ = try gate.recv() }
     fn unlock() { let _ = gate.send(1) }

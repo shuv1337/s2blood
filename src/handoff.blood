@@ -614,7 +614,7 @@ pub fn fork(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.
     let from = c.str("sourceThreadId")
     let side = c.bool("sideChat")
     let t = t3.orch.known(from)?
-    let runs = t3.orch.all("runs", from)?
+    let runs = t3.queue.command_runs(from)?
     let run = source_run(c, runs)?
     if t.has("deletedAt") && (side || run.is_null() || t3.orch.count("select count(*) from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json,'$.forkedFrom.threadId') = ?", [.Text(from.clone())])? == 0) { fail p.no("Thread $from was deleted.") }
     if side && (t3.send.worktree_missing(t, t3.queue.latest_executed(runs)) || t3.launch.preparing(from)?) { fail p.no("Thread $from ${if t.has("worktreePath") { "is still preparing its worktree" } else { "has no worktree yet" }}. Start the side chat once its worktree is set up.") }
@@ -691,13 +691,13 @@ pub fn merge(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3
     if s.str("lineage.relationshipToParent") != "fork" || s.str("lineage.parentThreadId") != to { fail p.no("Thread $from is not a fork of $to.") }
     if s.has("deletedAt") { fail p.no("Thread $from was deleted.") }
     if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread $to is archived or deleted.") }
-    for r in move t3.orch.all("runs", to)? { if r.str("status") == "queued" || t3.orch.active(r.str("status")) { fail p.no("Finish or stop the target thread's active work and clear its queue before merging back.") } }
+    for r in move t3.queue.command_runs(to)? { if r.str("status") == "queued" || t3.orch.active(r.str("status")) { fail p.no("Finish or stop the target thread's active work and clear its queue before merging back.") } }
     let old: Vec<t3.V> = []
     for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.targetThreadId') = ? and json_extract(payload_json,'$.type') = 'merge_back' and json_extract(payload_json,'$.status') = 'pending' order by rowid", [.Text(to.clone())])? {
         if x.str("sourceThreadId") != from { fail p.no("Thread $to already has pending context from another side chat or fork. Send a message there first.") }
         old.push(x.clone())
     }
-    let run = source_run(c, t3.orch.all("runs", from)?)?
+    let run = source_run(c, t3.queue.command_runs(from)?)?
     if run.is_null() { fail p.no("No stable source run was found for merge-back source ${c.str("sourcePoint.type")}.") }
     if run.str("status") != "completed" && run.str("status") != "waiting" { fail p.no("Merge-back source run ${run.str("id")} is ${run.str("status")}; only provider-finished runs are supported.") }
     let f = t3.orch.row("select payload_json from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.type') = 'fork' and json_extract(payload_json,'$.sourceThreadId') = ? and json_extract(payload_json,'$.targetThreadId') = ? order by rowid desc limit 1", [.Text(to.clone()), .Text(from.clone())])?

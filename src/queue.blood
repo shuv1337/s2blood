@@ -48,24 +48,20 @@ pub fn latest_executed(runs: Vec<t3.V>) -> t3.V {
 /// Only command decisions see "waiting". The durable completion is unchanged.
 pub fn command_runs(thread: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
     let runs = t3.orch.all("runs", thread)?
-    // Runs are stored in ordinal order. Skip queued turns and cancellations before start.
-    let i = runs.len()
-    while i > 0 {
-        i -= 1
-        let r = runs[i].clone()
-        let state = r.str("status")
-        if state == "queued" || (state == "cancelled" && !r.has("startedAt")) { continue }
-        if state == "completed" && !r.has("checkpointId") {
-            let effect = "effect:checkpoint.capture:${r.str("id")}"
-            if t3.orch.count("select count(*) from orchestration_v2_effect_outbox where effect_id = ? and status in ('pending','running')", [.Text(effect)])? > 0 {
-                r.sets("status", "waiting")
-                r.setn("completedAt")
-                runs[i] = r
-            }
-        }
-        break
+    let latest = latest_executed(runs)
+    if latest.is_null() || latest.str("status") != "completed" || latest.has("checkpointId") { return runs }
+    let effect = "effect:checkpoint.capture:${latest.str("id")}"
+    if t3.orch.count("select count(*) from orchestration_v2_effect_outbox where effect_id = ? and status in ('pending','running')", [.Text(effect)])? == 0 { return runs }
+    let out: Vec<t3.V> = []
+    for r in runs {
+        if r.str("id") == latest.str("id") {
+            let held = r.clone()
+            held.sets("status", "waiting")
+            held.setn("completedAt")
+            out.push(held)
+        } else { out.push(r.clone()) }
     }
-    runs
+    out
 }
 
 priv fn message_of(r: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.one("messages", "message_id", r.str("userMessageId"))? }
@@ -234,9 +230,9 @@ pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Re
     match p.kind {
         "queued-message.promote-to-steer" => promote(mut p)?
         "queued-run.reorder" => reorder(mut p)?
-        "queued-run.cancel" => { let _ = p.known()?; let r = t3.orch.find(t3.orch.all("runs", p.thread)?, p.cmd.str("runId")); if r.str("status") != "queued" { fail p.no("Run ${p.cmd.str("runId")} is not queued.") }
+        "queued-run.cancel" => { let _ = p.known()?; let stored = t3.orch.all("runs", p.thread)?; let projected = command_runs(p.thread)?; let r = t3.orch.find(projected, p.cmd.str("runId")); if r.str("status") != "queued" { fail p.no("Run ${p.cmd.str("runId")} is not queued.") }
             let m = message_of(r)?
-            if m.has("delegatedCompletion") { t3.delegate.dispose(mut p, t3.orch.all("runs", p.thread)?, m.str("delegatedCompletion.parentRunId"), "disposed", false, m.get("delegatedCompletion.taskIds"))? }
+            if m.has("delegatedCompletion") { t3.delegate.dispose(mut p, stored, m.str("delegatedCompletion.parentRunId"), "disposed", false, m.get("delegatedCompletion.taskIds"))? }
             cancel(mut p, r)?
             if m.has("context.guest") { t3.cards.unsent(mut p, m.get("context.guest"))? }
         }
@@ -297,7 +293,7 @@ priv fn resume(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, 
 priv fn reorder(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let _ = p.known()?
     let id = p.cmd.str("runId")
-    let runs = t3.orch.all("runs", p.thread)?
+    let runs = command_runs(p.thread)?
     let list = order(runs)?
     let own: Vec<t3.V> = []
     let it = t3.orch.find(list, id)
@@ -328,7 +324,7 @@ priv fn edit(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3
     let id = c.str("runId")
     if c.str("text").trim().len == 0 { fail p.no("Queued run $id cannot be edited to an empty message.") }
     let _ = p.known()?
-    let r = t3.orch.find(t3.orch.all("runs", p.thread)?, id)
+    let r = t3.orch.find(command_runs(p.thread)?, id)
     let m = message_of(r)?
     let files = if c.defined("attachments") { c.get("attachments") } else { m.get("attachments") }
     if r.str("status") != "queued" { fail p.no("Run $id is not queued.") }
@@ -387,7 +383,7 @@ priv fn promote(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused,
     let t = t3.orch.known(p.thread)?
     if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread ${p.thread} is not active.") }
     let c = p.cmd.clone()
-    let runs = t3.orch.all("runs", p.thread)?
+    let runs = command_runs(p.thread)?
     let id = c.str("queuedRunId")
     let r = queued(p, runs, id)?
     let m = message_of(r)?
