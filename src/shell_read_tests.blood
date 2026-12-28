@@ -53,7 +53,8 @@ test "S2Code shell reads column-only touches, permission denials and waiting car
 test "S2Code trims settled workflow steps separately and never counts them as listed" {
     provide { std.sys.Host, t3.sqlite.Lib } {
         let db = t3.sqlite.Db.open(":memory:", false)?
-        defer db.close()
+        let reader = t3.read.Reader.own(db)
+        defer reader.close()
         db.script(t3.schema.SQL)?
         db.script("""
             with recursive dates(i) as (select 0 union all select i+1 from dates where i < 51)
@@ -64,7 +65,7 @@ test "S2Code trims settled workflow steps separately and never counts them as li
                     'settledOverride','settled','settledAt',strftime('%Y-%m-%dT%H:%M:%fZ','2026-01-01','+'||i||' seconds')) from dates;
             """)?
         provide { t3.memory.Memory.Live } {
-            let page = load(db, true, true)?
+            let page = load(mut reader, true, true)?
             assert page.rows.len() == 50 && page.before == "2026-01-01T00:00:01.000Z"
             let counts = page.counts ?? []
             assert counts.len() == 1 && counts[0].n == 1

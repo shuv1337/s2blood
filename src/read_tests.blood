@@ -36,3 +36,27 @@ test "S2Blood snapshots reuse readers but never carry forward a completed transa
         }
     }
 }
+
+test "S2Blood reuses a shell query without carrying over values or rows" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        let r = Reader.own(db)
+        defer r.close()
+        db.script("CREATE TABLE p(x INTEGER); INSERT INTO p VALUES(7)")?
+        let sql = "SELECT x + coalesce(?1,0) FROM p"
+        let a = r.query(sql, [.Int(11)]) { st => assert st.step()?; st.i64(0) }?
+        assert a == 18 && r.plans.len_linear() == 1 && r.sql == sql
+        // A result left at SQLITE_ROW must not pin a read transaction or retain ?1.
+        assert !db.busy()
+        db.script("UPDATE p SET x=30")?
+        let b = r.query(sql, []) { st => assert st.step()?; st.i64(0) }?
+        assert b == 30
+        let bad = try { r.query(sql, [.Int(8), .Int(9)]) { st => st.step()? }? }
+        assert bad is .Err(_)
+        let c = r.query(sql, []) { st => assert st.step()?; st.i64(0) }?
+        assert c == 30
+        let other = "SELECT max(x) * ?1 FROM p"
+        let d = r.query(other, [.Int(2)]) { st => assert st.step()?; st.i64(0) }?
+        assert d == 60 && r.plans.len_linear() == 1 && r.sql == other
+    }
+}

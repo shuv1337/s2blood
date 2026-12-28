@@ -134,11 +134,12 @@ fn above(all: Vec<Entry>, kept: Vec<str>) -> Vec<str> {
     out
 }
 
-fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { std.sys.Clock, t3.sqlite.Lib, t3.memory.Memory } fails { t3.sqlite.SqlError } {
+fn load(mut reader: t3.read.Reader, idle: bool, settled: bool) -> Loaded needs { std.sys.Clock, t3.sqlite.Lib, t3.memory.Memory } fails { t3.sqlite.SqlError } {
+    let db = reader.db
     let seq = application_sequence(db)?
     let projects = t3.shell_rows.projects(db, "", [])?
     if !idle && !settled {
-        return Loaded { seq, projects, rows: t3.shell_rows.read(db, " AND t.archived_at IS NULL", [])?, counts: .None }
+        return Loaded { seq, projects, rows: t3.shell_rows.select(mut reader, " AND t.archived_at IS NULL", [])?, counts: .None }
     }
     let now = t3.core.now_iso()
     let index: Vec<Entry> = []
@@ -184,7 +185,7 @@ fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { std.sys.C
         let take = if e.subagent { t3.shell_rows.holds(helpers, e.id) } else { !settled || !old(e, cutoff) || e.kept || e.live || e.remote || t3.shell_rows.holds(ancestors, e.id) || t3.shell_rows.holds(nested, e.id) }
         if take { ids.push(e.id.clone()) }
     }
-    let rows = t3.shell_rows.read(db, " AND t.archived_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))])?
+    let rows = t3.shell_rows.select(mut reader, " AND t.archived_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))])?
     // The index only guesses what works; the rows know.
     let exact: Vec<Entry> = []
     for r in rows {
@@ -260,7 +261,7 @@ fn snapshot_page(query: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sq
     let after: i64 = std.text.parse_i64(t3.core.query(query, "resumeFrom") ?? "") ?? -1
     let db = t3.store.Store.reader()
     if after >= 0 && resumable(db, after, application_sequence(db)?, t3.core.query(query, "eventLogId"))? { return t3.json.bytes("{\"resumable\":true}") }
-    let l = t3.read.view { db => load(db, flag(query, "omitIdleSubagents"), flag(query, "omitOlderSettled"))? }?
+    let l = t3.read.snapshot { mut reader => load(mut reader, flag(query, "omitIdleSubagents"), flag(query, "omitOlderSettled"))? }?
     probe(l.projects)
     let out = active(l)
     out.tail.push(t3.doc.Field { key: "projectIdentities", raw: std.json.encode(digest(l.projects)) })
@@ -675,7 +676,7 @@ fn broken(w: Watcher, r: t3.shell_rows.Row) -> bool {
 fn snapshot(mut w: Watcher, mut b: std.bytes.Bytes) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
     let idle = w.idle
     let settled = w.settled
-    let l = t3.read.view { db => load(db, idle, settled)? }?
+    let l = t3.read.snapshot { mut reader => load(mut reader, idle, settled)? }?
     w.sent.clear()
     w.held.clear()
     w.absent.clear()
