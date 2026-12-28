@@ -25,6 +25,14 @@ with tempfile.TemporaryDirectory(prefix="s2blood-demo-test-") as directory:
     for name in demo.FIXTURE:
         shutil.copyfile(source / name, root / "fixture" / name)
     helpers = demo.harness(root / "fixture")
+    with demo.browser_profile(helpers) as (browser, private):
+        assert browser.parent == Path("/tmp") and browser.stat().st_mode & 0o777 == 0o700
+        assert Path(private["TMPDIR"]) == browser / "tmp"
+        assert Path(private["HOME"]) == browser / "home"
+        address = Path(private["TMPDIR"]) / "org.chromium.Chromium.XXXXXX" / "SingletonSocket"
+        assert len(os.fsencode(address)) + 1 <= 108
+    assert not browser.exists()
+    print("PASS private browser profile, Chromium socket length and profile cleanup")
     sprint = source.parents[2]
     if demo.browser_entry(sprint).is_file():
         runtime = demo.runtime(sprint, helpers)

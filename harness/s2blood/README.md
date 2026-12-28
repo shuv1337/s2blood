@@ -120,6 +120,13 @@ tmux session, and checks the listener's owner. The verification command
 pairs an isolated browser, creates a project and thread, sends through the
 stock composer, checks the mock reply and reloads the page.
 
+Use an empty directory for each synthetic base. The fixture helper creates
+the S2Code ownership marker before writing settings. An occupied custom
+`--base-dir` without proof of ownership is refused. Never mark an existing
+profile as a test fixture. Browser verification uses a separate private
+temporary profile with a short path for Chromium's Unix socket. The helper
+removes the profile when the check ends.
+
 ```bash
 demo=harness/s2blood/demo.py
 root="$sprint/demo-01"
