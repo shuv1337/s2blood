@@ -75,6 +75,16 @@ nice -n 19 taskset -c 0,1 python -I -B harness/s2blood/release_test.py "$sprint"
   --candidate "019-$ref" --candidate-sha256 "${release_sha:?}"
 ```
 
+Repeat with `--history` for the migration checks. Each case starts twice. A
+refusal must give the expected reason, leave the logical SQLite dump unchanged
+and pass both integrity and foreign key checks. A permitted upgrade must retain
+the seeded message and match the stock schema and migration ledgers. Omitting
+both candidate arguments tests only the pristine upstream executable.
+
+Some histories before migration 188 need the stock Markdown reindexer. The
+native server refuses to modify affected databases. Use stock on a separate
+copy first. Never point these commands at live user data.
+
 The 0.0.25 side port uses `build25`, `test25` and `025-$ref`, with its own
 revision and checksum. The live source directory and Git checkout are never
 used as the server's data directory.
