@@ -442,9 +442,25 @@ pub fn disable_spent(id: str, note: std.json.Value) -> bool needs { t3.World } f
     let one = at(at(cached("settings:stored"), "providerInstances"), id)
     if !t3.shape.bool_at(one, "disableOnUsageLimit") || !instance_enabled(one) { return false }
     let updated = put(put(one, "enabled", .Bool(false)), "usageLimitDisabled", note)
+    write_instance(id, updated)?
+    true
+}
+
+/// Recheck the opted-in member and its cached account after taking the settings lock.
+pub fn apply_quota(id: str, r: t3.V) -> bool needs { t3.World } fails { Refused } {
+    lock()
+    defer unlock()
+    afresh()
+    let one = at(at(cached("settings:stored"), "providerInstances"), id)
+    let updated = t3.account_sync.transition(one, r) ?? return false
+    if r.bool("spent") && t3.account_sync.key(t3.provider_store.one(id)) != r.str("account") { return false }
+    write_instance(id, updated)?
+    true
+}
+
+priv fn write_instance(id: str, updated: std.json.Value) needs { t3.World } fails { Refused } {
     let op = put(put(put(t3.shape.empty(), "instanceId", .Str(id.clone())), "operation", .Str("upsert")), "instance", updated)
     change(t3.shape.empty(), op, t3.shape.empty())?
-    true
 }
 
 /// Sets `set` among one project's overrides and takes `drop` out; what else is there stays (`updateProjectSettingsOverrides`).

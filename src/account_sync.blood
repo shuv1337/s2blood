@@ -2,6 +2,17 @@
 /// own states travel over the link. The local ledger never relays one peer's report to another.
 namespace t3.account_sync
 
+/// The same pooled account has the same key on both hosts, regardless of instance id.
+pub fn key(provider: std.json.Value) -> str {
+    let auth = t3.dom.get(provider, "auth")
+    if t3.dom.text(auth, "status") != "authenticated" { return "" }
+    let email = std.text.lower(t3.shape.trim(t3.dom.text(auth, "email")))
+    let driver = t3.dom.text(provider, "driver")
+    if email == "" || driver == "" { return "" }
+    let identity = "t3-provider-account/v1\n$driver\n$email\n${t3.dom.text(auth, "workspaceId")}"
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(identity)))
+}
+
 priv const ACCOUNT: str = "(account:n<128,driver:slug,spent:bool,changedAt:s,resetAt?:s,origin:(environmentId:n,label:n<256),message?:n<2000)"
 priv const ONE: str = r#"SELECT account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message
   FROM provider_account_usage_limits WHERE account = ?"#
@@ -88,26 +99,122 @@ priv fn local(db: t3.sqlite.Db, here: str) -> t3.V needs { t3.sqlite.Lib } fails
     out
 }
 
+/// Only a spent note for this account can authorize a reset. Preserve every unrelated setting.
+pub fn transition(instance: std.json.Value, r: t3.V) -> Option<std.json.Value> {
+    let next = t3.V { raw: instance.clone() }
+    if next.str("driver") != r.str("driver") { return .None }
+    let off = next.get("enabled").raw.as_bool() == .Some(false)
+    let note = next.get("usageLimitDisabled")
+    if !r.bool("spent") {
+        if !off || note.str("account") != r.str("account") || t3.core.parse_iso(note.str("at")) > t3.core.parse_iso(r.str("changedAt")) { return .None }
+        next.del("usageLimitDisabled")
+        next.setb("enabled", true)
+    } else {
+        if off || !next.bool("disableOnUsageLimit") || !note.is_null() { return .None }
+        let spent = t3.js("{}")
+        spent.sets("at", r.str("changedAt"))
+        spent.sets("account", r.str("account"))
+        spent.sets("reportedBy", r.str("origin.label"))
+        spent.sets("message", if r.has("message") { r.str("message") } else { "Usage limit reached." })
+        if r.has("resetAt") { spent.sets("resetAt", r.str("resetAt")) }
+        next.set("usageLimitDisabled", spent)
+        next.setb("enabled", false)
+    }
+    .Some(next.raw)
+}
+
+priv struct Pending { state: t3.V, checked: str, applied: bool }
+
+priv fn pending(here: str, now: str, limit: str) -> Vec<Pending> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = t3.store.Store.reader().prepare(r#"SELECT account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message,checked,applied
+        FROM provider_account_usage_limits WHERE origin_environment_id != ? AND (spent=1 OR applied=0) ORDER BY account"#)?
+    defer st.finish()
+    st.bind(1, .Text(here.clone()))?
+    let out: Vec<Pending> = []
+    while st.step()? {
+        let state = record(st)
+        if accepted(state, now, limit) { out.push(Pending { state, checked: st.text(8), applied: st.i64(9) == 1 }) }
+    }
+    out
+}
+
+/// Revisit spent records as cached sign-ins change. A member already checked or turned back
+/// on by the user stays on. An unavailable probe is never a match.
+priv fn apply_pending(here: str, now: str, limit: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let instances = t3.V { raw: t3.dom.get(t3.settings.now(), "providerInstances") }
+    let marks: Vec<Pending> = []
+    let changed = false
+    for row in pending(here, now, limit)? {
+        let r = row.state
+        let prior = t3.js(row.checked)
+        let checked = t3.js("{}")
+        let complete = true
+        for id in instances.keys() {
+            let member = instances.get_key(id)
+            if member.str("driver") != r.str("driver") { continue }
+            let before = prior.get_key(id).text()
+            if r.bool("spent") {
+                if !member.bool("disableOnUsageLimit") { continue }
+                if member.get("enabled").raw.as_bool() == .Some(false) {
+                    if member.str("usageLimitDisabled.account") == r.str("account") { checked.sets(id, "off") }
+                    else if before.len > 0 && before != "off" { checked.sets(id, before) }
+                    continue
+                }
+                let account = key(t3.provider_store.one(id))
+                if account.len > 0 { checked.sets(id, account) } else if before.len > 0 { checked.sets(id, before) }
+                if before == "off" || account == before || account != r.str("account") { continue }
+            }
+            if transition(member.raw, r) is .None { continue }
+            let wrote = try t3.settings.apply_quota(id, r)
+            if wrote is .Ok(true) {
+                changed = true
+                instances.raw = t3.dom.get(t3.settings.now(), "providerInstances")
+            } else {
+                if before == "" { checked.del(id) } else { checked.sets(id, before) }
+                complete = false
+            }
+        }
+        let after = checked.json()
+        if row.applied != complete || row.checked != after { marks.push(Pending { state: r.clone(), checked: after, applied: complete }) }
+    }
+    if changed { t3.config.settings_changed() }
+    if marks.len() == 0 { return }
+    t3.store.tx { db =>
+        let st = db.prepare("UPDATE provider_account_usage_limits SET applied=?,checked=? WHERE account=? AND changed_at=? AND origin_environment_id=?")?
+        defer st.finish()
+        for mark in marks {
+            let r = mark.state
+            st.bind_all([.Int(if mark.applied { 1 } else { 0 }), .Text(mark.checked.clone()), .Text(r.str("account")), .Text(r.str("changedAt")), .Text(r.str("origin.environmentId"))])?
+            let _ = st.step()?
+            st.reset()
+        }
+    }?
+}
+
 pub fn exchange(who: t3.tools.Caller, input: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     if !who.linked || !who.links || who.client == "" || who.thread != "" { return .Unknown }
     let full = who.access == "full-access" && (who.runtime == "" || who.runtime == "full-access") && (who.ceiling == "" || who.ceiling == "full-access")
     if !full || (who.interaction != "" && who.interaction != "default") {
         return t3.tools.failed("capability_denied", "Only a full-access linked environment can exchange account states.")
     }
+    // As in ProviderAccountSync, serialize merging with application. Never hold a SQLite
+    // transaction across a settings write.
+    while !t3.memory.Memory.claim("account-sync:lock", []) { std.sys.Clock.sleep(std.time.millis(5)) }
+    defer { let _ = t3.memory.Memory.remove("account-sync:lock") }
     let here = t3.core.Cfg.get().environment_id
     let from = input.str("from")
     let label = t3.shape.trim(t3.acp_probe.clip(who.label, 256))
     let ms = t3.core.now_ms()
     let now = t3.core.iso(ms)
     let limit = t3.core.iso(ms + 300000)
-    let records = t3.store.tx { db =>
+    t3.store.tx { db =>
         if from != here { merge(db, from, if label.len > 0 { label } else { from }, input.get("records"), now, limit)? }
         let _ = db.exec("DELETE FROM provider_account_usage_limits WHERE spent=1 AND reset_at<=?", [.Text(now.clone())])?
         db.script(PRUNE)?
-        local(db, here)?
     }?
+    let _ = try apply_pending(here, now, limit)
     let result = t3.js("{}")
     result.sets("environmentId", here)
-    result.set("records", records)
+    result.set("records", local(t3.store.Store.reader(), here)?)
     .Ok(result.bytes())
 }

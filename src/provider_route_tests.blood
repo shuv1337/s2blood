@@ -194,3 +194,93 @@ test "routing: auto-disable requires an explicit nonretryable quota error" {
     f.sets("class", "provider_error")
     assert note(f, now).is_null()
 }
+
+/// The synthetic job queue has no consumer. No launch or provider effect can run.
+priv fn timeline(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let e = seats()
+    e.providers[1].set("auth", t3.js(r#"{"status":"authenticated","email":"synthetic@example.invalid","workspaceId":"test"}"#))
+    assert (try std.sys.Fs.write(t3.settings.path(), std.bytes.of_str(e.settings.json()))) is .Ok(_)
+    assert t3.settings.reload() && t3.settings.flag("modelAliasesEnabled")
+    for p in e.providers { t3.memory.Memory.put("providers:snap:${p.str("instanceId")}", p.bytes().view_of()) }
+    t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p', 'project', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
+    let launch = t3.js(r#"{"createdBy":"user","creationSource":"web","commandId":"make","threadId":"t","projectId":"p","title":"New","modelSelection":{"instanceId":"unknown","model":"unused"},"runtimeMode":"approval-required","interactionMode":"default","workspaceStrategy":{"type":"root","branch":"main"},"initialMessage":{"messageId":"m1","text":"start","attachments":[],"modelAlias":"fast"}}"#)
+    let made: Option<t3.V> = try t3.launch.launch(launch, false)
+    assert made is .Some(out) && out.str("threadId") == "t"
+    let t = t3.orch.thread("t")?
+    let run = t3.orch.one("runs", "run_id", t3.ids.run("t", 1))?
+    assert t.str("providerInstanceId") == "b" && run.str("providerInstanceId") == "b"
+    assert run.str("modelRouting.alias") == "fast" && t.get("modelRouting").same(run.get("modelRouting"))
+    let next = t3.js(r#"{"type":"message.dispatch","createdBy":"user","creationSource":"web","commandId":"say","threadId":"t","messageId":"m2","text":"next","attachments":[],"modelAlias":"fast","dispatchMode":{"type":"queue_after_active"}}"#)
+    assert t3.commands.dispatch(next)? is .Ok(done) && !done.replayed
+    let queued = t3.orch.one("runs", "run_id", t3.ids.run("t", 2))?
+    assert queued.str("status") == "queued" && queued.str("providerInstanceId") == "b"
+    assert queued.str("modelRouting.rationale") == "Kept on current seat."
+
+    // Repeated requests must find their receipts even after the alias goes away.
+    let before = t3.V { raw: t3.settings.now() }
+    let off = before.clone()
+    off.setb("modelAliasesEnabled", false)
+    t3.memory.Memory.put("settings:now", off.bytes().view_of())
+    let repeated: Option<t3.V> = try t3.launch.launch(launch, false)
+    assert repeated is .Some(again) && again.bool("resumed")
+    assert t3.commands.dispatch(next)? is .Ok(replay) && replay.replayed
+    assert t3.orch.all("runs", "t")?.len() == 2 && t3.orch.thread("t")?.str("providerInstanceId") == "b"
+    let bad = next.clone()
+    bad.sets("commandId", "bad")
+    bad.sets("messageId", "bad-message")
+    assert t3.commands.dispatch(bad)? is .Err(no) && no.name == "ThreadManagementModelAliasUnavailableError"
+    assert t3.orch.count("select count(*) from orchestration_command_receipts where command_id = 'bad'", [])? == 0
+    t3.memory.Memory.put("settings:now", before.bytes().view_of())
+    let _ = t3.memory.Memory.remove("launch:t")
+
+    // Simulate an adapter that persisted the failure item before its final event.
+    let p = t3.orch.system("t")
+    run.sets("status", "running")
+    run.sets("startedAt", p.now)
+    p.run_event("run.updated", run, run)
+    let f = t3.js(r#"{"class":"usage_limit","retryable":false,"message":"Limit reached.","resetAt":"2031-01-01T00:00:00.000Z"}"#)
+    let item = t3.finish.failure_item("failure", "codex", run, run.str("rootNodeId"), run.str("providerThreadId"), "turn", f, t3.js_null(), t3.js_null(), p.now)
+    p.run_event("turn-item.updated", item, run, run.str("rootNodeId"))
+    p.settle()?
+    let terminal = t3.js(r#"{"status":"failed","driver":"codex"}"#)
+    assert t3.finish.terminal("t", run, terminal, true)?
+    assert !t3.finish.terminal("t", run, terminal, true)?
+    let after = t3.V { raw: t3.settings.now() }
+    assert spent(after, "b") && !spent(after, "a") && !instance(after, "b").bool("enabled")
+    assert instance(after, "b").str("usageLimitDisabled.resetAt") == f.str("resetAt")
+    let file = t3.V { raw: t3.settings.file() }
+    let saved = file.get("providerInstances.b.usageLimitDisabled")
+    let key = t3.account_sync.key(e.providers[1].raw)
+    assert key.len > 0 && saved.str("account") == key && saved.str("resetAt") == f.str("resetAt")
+    assert !saved.has("reportedBy") && !file.json().contains("synthetic@example.invalid")
+
+    // Recovery uses a saved model for a restart, or the current thread for a reset.
+    let restart = t3.js(r#"{"type":"message.dispatch","dispatchMode":{"type":"start_immediately"}}"#)
+    restart.set("modelSelection", run.get("modelSelection"))
+    restart.set("restartContinuationOfRunId", run.get("id"))
+    assert prepare(mut restart, t)? is .None && restart.str("modelSelection.instanceId") == "a"
+    let candidate = t3.js(r#"{"id":"t","runId":"r","resetAt":"2024-01-02T00:00:00.000Z","ended":"2024-01-01T00:00:00.000Z","recovery":{"runId":"r","resetAt":"2024-01-02T00:00:00.000Z","autoResume":true}}"#)
+    let resume = t3.limits.command(candidate, true, t3.core.parse_iso(candidate.str("resetAt")), false)
+    assert resume.str("type") == "message.dispatch" && !resume.has("modelSelection")
+    assert prepare(mut resume, t)? is .None && resume.str("modelSelection.instanceId") == "a"
+
+    // Queued work was admitted for b. The start must now move to a and retain the alias.
+    assert t3.queue.start_next("t", run.str("id"))?
+    let moved = t3.orch.one("runs", "run_id", queued.str("id"))?
+    assert moved.str("providerInstanceId") == "a" && moved.str("movedOffSpentInstanceId") == "b"
+    assert moved.str("modelRouting.alias") == "fast" && t3.orch.thread("t")?.str("providerInstanceId") == "a"
+}
+
+test "routing: durable receipts, timeline quota disablement and queued recovery use the assigned instance" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-route-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata/secrets")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "test", label: "test", machine: "test", started: t3.core.now_iso(), env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([1, 2]), t3.app.App.Live } {
+            timeline(dir)?
+        }
+    }
+}

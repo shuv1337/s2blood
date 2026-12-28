@@ -1,0 +1,143 @@
+namespace t3.account_sync
+
+priv const TOOL: str = "t3_provider_account_sync"
+priv const PROVIDER: str = r#"{"instanceId":"seat","driver":"codex","auth":{"status":"authenticated","email":"  Bench.Quota@Example.test ","workspaceId":"team-a"}}"#
+/// S2Code packages/shared/src/providerAccount.ts evaluated on PROVIDER.
+priv const SEAT: str = "99ef8a5d886700f24fc5dc0cbc24bc7433b842f8e3e9d760068f34738890b915"
+
+priv fn report(origin: str, at: str, spent: bool) -> t3.V {
+    let value = t3.js(r#"{"driver":"codex","origin":{"label":"Untrusted"}}"#)
+    value.sets("account", SEAT)
+    value.setb("spent", spent)
+    value.sets("changedAt", at)
+    let who = value.get("origin")
+    who.sets("environmentId", origin)
+    value.set("origin", who)
+    value
+}
+
+priv fn batch(from: str, rows: Vec<t3.V>) -> t3.V {
+    let value = t3.js(r#"{"records":[]}"#)
+    value.sets("from", from)
+    let records = value.get("records")
+    for row in rows { records.push(row) }
+    value.set("records", records)
+    value
+}
+
+priv fn ask(who: t3.tools.Caller, input: t3.V) -> t3.V needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match t3.mcp.run(who, TOOL, input)? {
+        .Done(.Ok(b)) => t3.js_bytes(b.view_of())
+        .Done(.Fail(b)) => t3.js_bytes(b.view_of())
+        _ => t3.js_null()
+    }
+}
+
+priv fn member(id: str) -> t3.V needs { t3.World } {
+    t3.V { raw: t3.dom.get(t3.dom.get(t3.settings.now(), "providerInstances"), id) }
+}
+
+priv fn access(peer: t3.tools.Caller, valid: t3.V) needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let ordinary = peer.clone()
+    ordinary.linked = false
+    let blocked = peer.clone()
+    blocked.links = false
+    for caller in [ordinary, blocked, t3.tools.Caller { thread: "agent" }] {
+        assert !t3.mcp.listed(caller, false, false).any({ x => x.contains(TOOL) })
+        assert t3.mcp.run(caller, TOOL, valid)? is .Unknown
+    }
+    for mode in ["read-only", "approval-required", "auto", "plan", "unknown", "ceiling"] {
+        let caller = peer.clone()
+        if mode == "read-only" { caller.access = mode.clone() }
+        else if mode == "plan" { caller.interaction = mode.clone() }
+        else if mode == "ceiling" { caller.ceiling = "auto" }
+        else { caller.runtime = mode.clone() }
+        assert t3.mcp.listed(caller, false, false).any({ x => x.contains(TOOL) })
+        assert ask(caller, valid)?.str("code") == "capability_denied"
+    }
+    for bad in ["2026-02-29T00:00:00.000Z", "2026-05-12T00:00:00Z", "2026-05-12T00:00:00.000+00:00", "+275760-09-13T00:00:00.000Z"] {
+        assert t3.mcp.run(peer, TOOL, batch("env-k", [report("env-k", bad, true)]))? is .Wrong(_)
+    }
+    let unexpected = valid.clone()
+    unexpected.sets("environmentId", "other")
+    assert t3.mcp.run(peer, TOOL, unexpected)? is .Wrong(_)
+    assert t3.orch.count("SELECT count(*) FROM provider_account_usage_limits", [])? == 0
+    assert member("seat").bool("enabled")
+}
+
+priv fn story() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let here = "env-local"
+    let peer = t3.tools.Caller { client: "synthetic-peer", linked: true, label: "Paired label", access: "full-access" }
+    let ms = t3.core.now_ms()
+    let at = t3.core.iso(ms - 120000)
+    let spent = report("env-k", at, true)
+    spent.sets("resetAt", t3.core.iso(ms + 3600000))
+    let other = PROVIDER.replace("team-a", "team-b")
+    assert key(t3.dom.parse(PROVIDER)) == SEAT && key(t3.dom.parse(other)) != SEAT
+    assert key(t3.dom.parse(PROVIDER.replace("authenticated", "unknown"))) == ""
+    for id in ["seat", "optout", "off"] { t3.memory.Memory.put("providers:snap:$id", std.bytes.of_str(PROVIDER)) }
+    t3.memory.Memory.put("providers:snap:other", std.bytes.of_str(other))
+    access(peer, batch("env-k", [spent.clone()]))?
+
+    let expired = report("env-k", at, true)
+    expired.sets("account", "expired")
+    expired.sets("resetAt", at)
+    let future = report("env-k", t3.core.iso(ms + 420000), true)
+    future.sets("account", "future")
+    let foreign = report("env-x", at, true)
+    foreign.sets("account", "foreign")
+    let initial = ask(peer, batch("env-k", [spent.clone(), expired, future, foreign]))?
+    assert initial.str("environmentId") == here && initial.get("records").json() == "[]"
+    assert t3.orch.count("SELECT count(*) FROM provider_account_usage_limits", [])? == 1
+    let seat = member("seat")
+    assert !seat.bool("enabled") && seat.str("usageLimitDisabled.account") == SEAT
+    assert seat.str("usageLimitDisabled.reportedBy") == "Paired label" && seat.str("displayName") == "Keep this"
+    assert seat.str("usageLimitDisabled.resetAt") == spent.str("resetAt") && seat.str("usageLimitDisabled.message") == "Usage limit reached."
+    assert member("optout").bool("enabled") && member("late").bool("enabled") && member("other").bool("enabled")
+    assert !member("off").bool("enabled") && !member("off").has("usageLimitDisabled")
+
+    // A completed sign-in is checked on the next exchange, even if the peer retries the same state.
+    t3.memory.Memory.put("providers:snap:late", std.bytes.of_str(PROVIDER))
+    let _ = ask(peer, batch("env-k", [spent.clone()]))?
+    assert !member("late").bool("enabled")
+    let _ = ask(peer, batch("env-z", [report("env-z", t3.core.iso(ms - 180000), false)]))?
+    let _ = ask(peer, batch("env-a", [report("env-a", at, false)]))?
+    let _ = ask(peer, batch(here, [report(here, t3.core.iso(ms - 60000), false)]))?
+    assert !member("seat").bool("enabled")
+    let _ = ask(peer, batch("env-z", [report("env-z", at, false)]))?
+    assert member("seat").bool("enabled") && !member("seat").has("usageLimitDisabled")
+    assert member("late").bool("enabled") && !member("off").bool("enabled")
+    assert t3.orch.count("SELECT count(*) FROM provider_account_usage_limits WHERE account=? AND spent=0 AND origin_environment_id='env-z' AND origin_label='Paired label' AND applied=1", [.Text(SEAT)])? == 1
+
+    // A local row is returned with optional columns absent. Nothing from the peer is forwarded.
+    t3.store.tx { db =>
+        let _ = db.exec("INSERT INTO provider_account_usage_limits(account,driver,spent,changed_at,origin_environment_id,origin_label,applied) VALUES('local','codex',1,?,'env-local','Local',1)", [.Text(at.clone())])?
+    }?
+    let local = ask(peer, batch("env-k", []))?.get("records")
+    assert local.len() == 1 && local.item(0).str("account") == "local"
+    assert !local.item(0).defined("message") && !local.item(0).defined("resetAt")
+    assert !local.json().contains("example.test")
+}
+
+test "S2 MCP quota sync: linked full access, origin, ordering, pooled seats and reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-quota-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/secrets")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let initial = r#"{"providerInstances":{
+            "seat":{"driver":"codex","displayName":"Keep this","enabled":true,"disableOnUsageLimit":true},
+            "late":{"driver":"codex","enabled":true,"disableOnUsageLimit":true},
+            "other":{"driver":"codex","enabled":true,"disableOnUsageLimit":true},
+            "off":{"driver":"codex","enabled":false,"disableOnUsageLimit":true},
+            "optout":{"driver":"codex","enabled":true}
+        }}"#
+        std.sys.Fs.write_atomic("$dir/settings.json", std.bytes.of_str(initial))?
+        let conns = t3.store.Connections.open("$dir/statev2.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "env-local", label: "Local", machine: "laptop", started: t3.core.now_iso(), env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            assert t3.settings.reload()
+            story()?
+        }
+    }
+}
