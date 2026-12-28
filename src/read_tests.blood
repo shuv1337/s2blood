@@ -1,0 +1,38 @@
+namespace t3.read
+
+test "S2Blood snapshots reuse readers but never carry forward a completed transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib } {
+        let dir = "/tmp/t3b-view-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.store.Store.Live(conns), t3.core.Cfg.Live(t3.acp_registry.lab(dir)) } {
+            let writer = t3.store.Store.writer()
+            writer.script("CREATE TABLE read_probe(v INTEGER); INSERT INTO read_probe VALUES (1)")?
+            let sql = "SELECT v FROM read_probe"
+            let before = view { outer =>
+                outer.script("PRAGMA cache_size=-771")?
+                assert t3.store.int(outer, sql, [])? == 1
+                writer.script("UPDATE read_probe SET v=2")?
+                // The inner snapshot sees the new value. The outer one keeps its old view.
+                let inside = view { db => t3.store.int(db, sql, [])? }?
+                assert inside == 2
+                t3.store.int(outer, sql, [])?
+            }?
+            assert before == 1
+            let after = view { db =>
+                assert !db.busy()
+                // Cache size belongs to the connection, independent of the snapshot.
+                assert t3.store.int(db, "PRAGMA cache_size", [])? == -771
+                t3.store.int(db, sql, [])?
+            }?
+            assert after == 2
+            let attempt = try { view { db => db.script("UPDATE read_probe SET v=7")? }? }
+            assert attempt is .Err(_)
+            writer.script("UPDATE read_probe SET v=3")?
+            let later = view { db => t3.store.int(db, sql, [])? }?
+            assert later == 3
+        }
+    }
+}

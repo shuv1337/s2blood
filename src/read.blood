@@ -1,9 +1,20 @@
 /// Reads that must agree with each other: one transaction on a connection of its own.
 namespace t3.read
 
-pub fn view<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, E } {
+priv fn acquire() -> t3.sqlite.Db needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError } {
+    if t3.store.Store.take_view() is .Some(db) { return db }
     let db = t3.sqlite.Db.open("${t3.core.Cfg.get().state}/statev2.sqlite", true)?
-    defer db.close()
-    db.script("PRAGMA temp_store = MEMORY; BEGIN")?
-    f(db)?
+    errdefer db.close()
+    db.script("PRAGMA temp_store = MEMORY")?
+    db
+}
+
+pub fn view<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { t3.store.Store, t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, E } {
+    let db = acquire()?
+    errdefer db.close()
+    db.script("BEGIN")?
+    let result = f(db)?
+    db.script("ROLLBACK")?
+    t3.store.Store.release_view(db)
+    result
 }
