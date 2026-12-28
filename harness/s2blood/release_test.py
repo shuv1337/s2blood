@@ -6,6 +6,7 @@ for comparison, the exact verified candidate revision and executable hash.
 """
 import argparse
 import contextlib
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -84,6 +85,26 @@ def exercise(root, fixture, upstream, candidate, initial, stock, expected):
         run("project", action, "--base-dir", state, work, *args)
         inspect(database)
 
+    def permissions(kind, action, key, private, timestamp):
+        def active():
+            return json.loads(run("auth", kind, "list", "--base-dir", state, "--json"))
+
+        check(active() == [], "Unexpected active credentials in synthetic store")
+        scopes = [item for scope in demo.SCOPES for item in ("--scope", scope)]
+        issued = json.loads(run("auth", kind, action, "--base-dir", state, "--json", "--ttl", "5m",
+                                "--label", "Synthetic check", *scopes))
+        check(issued.get(private) and issued.get(key) and issued[key] != issued[private],
+              "Missing synthetic grant or public id")
+        rows = active()
+        check(len(rows) == 1 and rows[0].get(key) == issued[key], "Unexpected authorization inventory")
+        check(private not in rows[0] and issued[private] not in json.dumps(rows), "List disclosed a grant")
+        check(rows[0]["scopes"] == issued["scopes"] == list(demo.SCOPES), "Unexpected scope expansion")
+        seconds = datetime.fromisoformat(rows[0]["expiresAt"]) - datetime.fromisoformat(rows[0][timestamp])
+        check(seconds.total_seconds() == 300, "Unexpected grant lifetime")
+        # Revocation takes a public record identifier. The synthetic grant stays in memory.
+        run("auth", kind, "revoke", "--base-dir", state, issued[key])
+        check(active() == [], "Revocation did not persist")
+
     check(run("--version"), "Missing version")
     help_text = run("serve", "--client", root / "client", "--help")
     check(all(arg in help_text for arg in (b"--host", b"--port", b"--base-dir", b"--mode", b"--no-browser")),
@@ -99,6 +120,8 @@ def exercise(root, fixture, upstream, candidate, initial, stock, expected):
     else:
         check(fresh == expected, "Stock schema, migration names or projection metadata differ")
     check(reopen() == fresh, "Schema or ledgers changed on reopen")
+    permissions("pairing", "create", "id", "credential", "createdAt")
+    permissions("session", "issue", "sessionId", "token", "issuedAt")
     project("add", "--title", "Synthetic sample")
     check(title() == [("Synthetic sample",)], "Missing project after add")
     if initial == "upstream" and candidate:
@@ -123,6 +146,8 @@ def exercise(root, fixture, upstream, candidate, initial, stock, expected):
         demo.settings_ok(root)
     print(json.dumps({"passed": True, "initial": initial, "objects": len(fresh[0]),
                       "migrations": [len(v) for v in fresh[1]], "offlinePairingRefused": True,
+                      "pairingAndSession": {"scopes": demo.SCOPES, "ttl": 300,
+                                            "redactedInLists": True, "revoked": True},
                       "projectAddRenameRemove": True, "reopened": True, "integrity": True}))
 
 
