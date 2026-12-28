@@ -10,6 +10,8 @@ priv const DIRS: [str; 4] = ["userdata", "dev", "runtime", "caches"]
 pub fn check(p: t3.cli.Place, claim: bool) needs { std.sys.Fs, t3.procs.Kernel } fails { std.sys.IoError, t3.cli.Mistake } {
     if !p.explicit && (p.given ?? "").trim().len == 0 {
         containment(p.base, p.home)?
+        let root = std.sys.Fs.resolve(p.base)?
+        if std.sys.Fs.exists(root)? { guard_paths(root, p.base)? }
         return
     }
     ensure(p.base, p.home, claim)?
@@ -63,6 +65,15 @@ priv fn containment(dir: str, home: str) needs { std.sys.Fs } fails { std.sys.Io
     if upstream(root, user, dev)? { fail refused("Refusing an upstream .t3 home. Choose a separate S2CODE_HOME; upstream import is not supported.") }
 }
 
+priv fn guard_paths(root: str, dir: str) needs { std.sys.Fs, t3.procs.Kernel } fails { std.sys.IoError, t3.cli.Mistake } {
+    for child in DIRS { state_path(root, dir, child)? }
+    for state in ["userdata", "dev"] {
+        for name in ["secrets", "statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "state.sqlite", "state.sqlite-wal", "state.sqlite-shm", "environment-id", "anonymous-id", "server-runtime.json", "settings.json", "desktop-settings.json"] {
+            state_path(root, dir, "$state/$name")?
+        }
+    }
+}
+
 priv fn ensure(dir: str, home: str, claim: bool) needs { std.sys.Fs, t3.procs.Kernel } fails { std.sys.IoError, t3.cli.Mistake } {
     containment(dir, home)?
     let root = std.sys.Fs.resolve(dir)?
@@ -71,12 +82,7 @@ priv fn ensure(dir: str, home: str, claim: bool) needs { std.sys.Fs, t3.procs.Ke
     let legacy = root == std.path.join(user, ".shuv2code-v2")
     let marker = "$root/$MARKER"
     if std.sys.Fs.exists(root)? {
-        for child in DIRS { state_path(root, dir, child)? }
-        for state in ["userdata", "dev"] {
-            for name in ["secrets", "statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "state.sqlite", "state.sqlite-wal", "state.sqlite-shm", "environment-id", "anonymous-id", "server-runtime.json", "settings.json", "desktop-settings.json"] {
-                state_path(root, dir, "$state/$name")?
-            }
-        }
+        guard_paths(root, dir)?
         let occupied = false
         for entry in std.sys.Fs.list(root)? {
             if entry.name != MARKER { occupied = true; continue }

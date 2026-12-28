@@ -76,6 +76,9 @@ def tamperings():
     return {
         "active built-in provider": setter(("providerInstances", "codex", "enabled"), True),
         "enabled Claude entry": setter(("providerInstances", "claudeAgent", "enabled"), True),
+        "malformed active flag": setter(("providerInstances", "benchMock", "enabled"), "yes"),
+        "malformed built-in flag": setter(("providerInstances", "codex", "enabled"), "no"),
+        "malformed hardened flag": setter(("enablePreviewTunnel",), "yes"),
         "deleted codex entry": delete_builtin("codex"),
         "deleted claudeAgent entry": delete_builtin("claudeAgent"),
         "allowed usageAccess": setter(("providerInstances", "benchMock", "usageAccess"), "allowed"),

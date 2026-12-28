@@ -171,9 +171,9 @@ def settings_ok(root):
     # Missing enableProviderUpdateChecks defaults to true in both server implementations.
     check(settings.get("enableProviderUpdateChecks") is False, "Provider update checks are enabled or missing")
     check(settings.get("autoUpdateProviders") is False, "Automatic provider updates are enabled or missing")
-    check(not settings.get("mcpServers"), "Unexpected MCP server")
-    check(not settings.get("textGenerators"), "Unexpected text generator")
-    check(not settings.get("projectSettingsOverrides"), "Unexpected project settings override")
+    check(settings.get("mcpServers") in (None, {}), "Unexpected MCP server")
+    check(settings.get("textGenerators") in (None, {}), "Unexpected text generator")
+    check(settings.get("projectSettingsOverrides") in (None, {}), "Unexpected project settings override")
     instances = settings.get("providerInstances")
     check(isinstance(instances, dict), "Missing provider instances")
     for name in ("codex", "claudeAgent"):
@@ -185,9 +185,9 @@ def settings_ok(root):
         check(provider.get("usageAccess") == "denied", f"Provider {name} usage access is not denied")
         if name != "benchMock":
             check(provider.get("enabled") is False, f"Unexpected enabled provider {name}")
-    check({k for k, v in instances.items() if v.get("enabled")} == {"benchMock"}, "Unexpected enabled provider")
+    check({k for k, v in instances.items() if v.get("enabled") is True} == {"benchMock"}, "Unexpected enabled provider")
     active = instances.get("benchMock")
-    check(isinstance(active, dict) and active.get("driver") == "acpRegistry" and not active.get("environment") and active.get("config") == {
+    check(isinstance(active, dict) and active.get("enabled") is True and active.get("driver") == "acpRegistry" and not active.get("environment") and active.get("config") == {
         "source": "local", "commandPath": str(NODE), "commandArgs": [
             str(root / "fixture/mock-acp.mjs"), str(root / "tmp/release-queued-turn"), "benchMock"]},
           "The local agent is not the approved mock")
