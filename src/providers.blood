@@ -201,11 +201,13 @@ priv fn refresh(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
         t3.provider_store.each("providers.limits", ids, fresh)
         return listed([])
     }
-    if t3.dom.flag(p, "reloadSecrets") { t3.provider_store.reload_secrets(id) }
+    let reload_secrets = t3.dom.flag(p, "reloadSecrets")
+    if reload_secrets { t3.provider_store.reload_secrets(id) }
     if id.len == 0 { t3.usage_limits_sources.refresh(false) }
     let again = t3.dom.flag(p, "refreshModels")
     if again { for i in t3.instances.all() { if id.len == 0 || i.id == id { t3.provider_status.forget(i.id); if i.driver == "acpRegistry" { t3.acp_agent.unlearn(i.id) }; if i.driver == "acpRegistry" && !t3.acp_registry.wish(i).local { t3.acp_registry.stale() } } } }
-    if id.len > 0 && cwd.len > 0 { t3.provider_store.refresh_directory(id, cwd, fresh || again) }
+    let workspace = id.len > 0 && cwd.len > 0
+    if workspace { t3.provider_store.refresh_directory(id, cwd, fresh || again) }
     else if id.len > 0 { let _ = t3.provider_store.sync(); t3.provider_store.refresh(id, fresh || again) }
     else {
         let have: Vec<str> = []
@@ -213,10 +215,13 @@ priv fn refresh(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
         t3.instances.look_again(have)
         t3.provider_store.refresh_all(fresh || again)
     }
-    // A program at the user's own path may have changed how one signs in.
-    let agents: Vec<str> = []
-    for i in t3.instances.all() { if (id.len == 0 || i.id == id) && i.driver == "acpRegistry" && i.enabled { agents.push(i.id.clone()) } }
-    t3.provider_store.each("providers.acp-methods", agents, false)
+    // Regular workspace scans only need the directory snapshot. An explicit
+    // refresh can pick up changes to how a local ACP program signs in.
+    if !workspace || fresh || again || reload_secrets {
+        let agents: Vec<str> = []
+        for i in t3.instances.all() { if (id.len == 0 || i.id == id) && i.driver == "acpRegistry" && i.enabled { agents.push(i.id.clone()) } }
+        t3.provider_store.each("providers.acp-methods", agents, false)
+    }
     if again {
         for i in t3.instances.all() {
             if (id.len > 0 && i.id != id) || i.driver != "antigravity" || !i.enabled || !t3.dom.flag(t3.provider_store.one(i.id), "installed") { continue }

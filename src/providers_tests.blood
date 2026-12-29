@@ -1,0 +1,49 @@
+namespace t3.providers
+
+priv fn refresh_request(cwd: str, flags: str = "") -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let call = t3.rpc.Call { slot: 0, rid: "1", tag: "server.refreshProviders", session: t3.rpc.Session {} }
+    let directory = if cwd.len > 0 { ",\"cwd\":${t3.q(cwd)},\"workspaceSnapshotsOnDemand\":true" } else { "" }
+    let payload = std.bytes.of_str("{\"instanceId\":\"demo\"$directory$flags}")
+    rpc(call, std.json.Cursor.new(payload.view_of()))?
+}
+
+priv fn advertise(path: str, method: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = "read -r request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"authMethods\":[{\"id\":\"$method\",\"name\":\"Sign in\"}]}}'\n"
+    std.sys.Fs.write(path, std.bytes.of_str(script))?
+}
+
+priv fn learned_method() -> str needs { t3.World } {
+    let methods = t3.dom.list(t3.acp_agent.known_methods("demo"))
+    if methods.len() == 1 { t3.dom.text(methods[0], "id") } else { "" }
+}
+
+test "ordinary workspace refresh skips ACP auth discovery while explicit refresh finds new methods" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${t3.here.TMP}/t3b-provider-refresh-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open(":memory:")?
+        defer conns.close()
+        let cfg = t3.acp_registry.lab(dir)
+        let script = "$dir/agent.sh"
+        let settings = "{\"enableProviderUpdateChecks\":false,\"providerInstances\":{\"demo\":{\"driver\":\"acpRegistry\",\"config\":{\"source\":\"local\",\"commandPath\":\"/bin/sh\",\"commandArgs\":[${t3.q(script)}]}}}}"
+        std.sys.Fs.write("$dir/userdata/settings.json", std.bytes.of_str(settings))?
+        advertise(script, "account-method")?
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            scope {
+                let jobs = fork {
+                    while t3.jobs.Jobs.next() is .Some(j) {
+                        if j.kind == "providers.acp-methods" { let _ = background(j.kind, j.arg) }
+                    }
+                }
+                defer { t3.jobs.Jobs.stop(); std.tasks.Task.join_ok(move jobs) }
+                let _ = t3.provider_store.sync()
+                assert refresh_request(dir)? is .Ok(_) && t3.acp_agent.known_methods("demo").is_null()
+                assert refresh_request("")? is .Ok(_) && learned_method() == "account-method"
+                advertise(script, "model-method")?
+                assert refresh_request(dir)? is .Ok(_) && learned_method() == "account-method"
+                assert refresh_request(dir, ",\"refreshModels\":true")? is .Ok(_) && learned_method() == "model-method"
+            }
+        }
+    }
+}
