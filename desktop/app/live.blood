@@ -584,3 +584,51 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
     }
     if runner.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
 }
+
+fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, width_pt: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+    let mode = ui.SurfaceMode.Headless { scale: .Retina2x }
+    let sh = ui.Window.open(width_pt, height_pt, "Blood Rune", theme, mode)
+    defer sh.close()
+    if !sh.is_open() { return 2u8 }
+    let scene = ui.Scene.open<LiveMsg>(4096u64, width_pt, height_pt)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    let expected = all.len()
+    if expected == 0 { s.desk.page = .Settings }
+    for spec in move all { s.add(move spec) }
+    flush_jobs(mut s, jobs)
+
+    // Hydrate shells from all configured live servers (up to 6s) and open the first thread.
+    let opened_first = false
+    let settle_ticks = 0u64
+    for _ in 0..300 {
+        let got = false
+        for _ in 0..64 {
+            let .Ok(n) = out.try_recv() else { break }
+            s.receive(move n)
+            got = true
+        }
+        if !opened_first && s.threads.len() > 0 {
+            s.select_thread(0)
+            opened_first = true
+        }
+        flush_jobs(mut s, jobs)
+        let ready = 0u64
+        for srv in s.servers { if srv.shell.projects.len() > 0 || srv.shell.rows.len() > 0 { ready += 1 } }
+        if ready >= expected && (!opened_first || s.timeline.entries.len() > 0) {
+            if !got { settle_ticks += 1 } else { settle_ticks = 0 }
+            if settle_ticks >= 12 { break }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+
+    for _ in 0..4 {
+        scene.invalidate()
+        let k = scene.step_host_with(s, mut sh, draw_live)
+        let _ = measure_live(mut s, scene)
+        if !(k is .Idle) { let _ = sh.present_offscreen(mut scene, k, false) }
+    }
+    if sh.screenshot(shot_path) { 0u8 } else { 1u8 }
+}
