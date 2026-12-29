@@ -1,32 +1,89 @@
-# S2Blood Desktop (Blood Rune — Early WIP)
+# Blood Rune desktop
 
-This directory contains the native Blood UI (soon to be renamed **Blood Rune**)
-desktop client port for S2Blood, folded into `shuv1337/s2blood` so the server
-([`src/`](../src)) and desktop client evolve together in one repository.
+This standalone Blood 0.0.26 workspace builds the native S2Blood client. Run
+these commands from `desktop/`:
 
-## Provenance & Current Status
+```sh
+blood check
+blood test
+blood build --release -o s2blood-desktop
+./s2blood-desktop
+```
 
-- **Imported from:** `s2blood-native` (`blood/desktop/` at commit `0c6249e607186a261cb70ce91c35b0677497a82e`), MIT-licensed; the historical preview CLI and loopback flow in [`PREVIEW.md`](PREVIEW.md) come from `blood/PREVIEW.md` at the same commit.
-- **Toolchain status:** Originally developed against Blood `0.0.25` (`pkg/ui` and `pkg/ui/tokens` from [anomalyco/blood](https://github.com/anomalyco/blood)). The repository target is now **Blood `0.0.26`**.
-- **Build status (WIP):** The root `t3b` server (`package.blood`, `src: "src"`) builds independently of `desktop/`. The `desktop/` package currently references un-imported prototype core packages (`s2blood.*` and `s2blood_wss_desk.*`) from its original prototype workspace and does **not** yet compile standalone against `t3b`'s `src/` Effect RPC server.
+On Linux, install Clang 19 or newer, a Vulkan driver, wgpu-native v29 and the
+development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and
+Fontconfig. Make the wgpu-native headers and library available in the system
+include and library paths **before building**. Headless tests can pass on a
+build without the renderer. To verify rendering, run:
 
-## Architecture & What Is Reusable
+```sh
+./s2blood-desktop --demo --headless-shot demo.png
+```
 
-The 19 `.blood` source modules (~3,183 LOC) plus the `package.blood` manifest already establish working native Blood UI patterns:
+## Connect
 
-- **MVU window & scene loop:** `ui.Window`, `ui.Scene<Msg>`, `ui.View<Msg>`, `ui.Box`, `ui.Style`, `ui.kit.button`, and `ui.FieldSpec`.
-- **Non-blocking network + UI loop:** `poll_inputs_with` interleaving native UI events with non-blocking socket polling (`main.blood`, `preview_remote_window.blood`, `composer_window.blood`, `scoped_window.blood`).
-- **Headless verification harness:** `SurfaceMode.Headless` offscreen rendering, `sh.screenshot(...)`, and synthetic click/key routing (`proof_click`, `scoped_key`, `preview_idle_tests.blood`, `preview_remote_start_tests.blood`).
-- **Session & queue state machines:** Explicit ACK-cursor replay, held-job queue ordering/reordering, cancel held, stop owned, approval accept/decline fencing, attachment upload progress, and renewed-grant rotation.
+Launching without arguments opens Settings. Add a pairing code for write
+access or a read-only bearer token for browsing. Credentials are visible
+while typing. Settings changes last for this session. Reconnect fetches a new
+ticket, reloads the shell and reopens the selected thread without replaying
+writes. Remove closes that connection.
 
-## Bridge Plan to `t3b` (Blood `0.0.26`)
+The transport uses plaintext HTTP and WebSocket. Use loopback or a protected
+tunnel. Supply the server origin without a path, credentials or query string.
 
-1. Retarget `desktop/package.blood` dependencies (`ui`, `ui.tokens`) to Blood `0.0.26`, add the missing `tls`, `tls.io`, and `http` packages, and decouple from the un-imported prototype core packages (`s2blood.*` / `s2blood_wss_desk.*`).
-2. Implement the S2Code wire client adapter targeting `t3b`:
-   - Environment discovery (`GET /.well-known/t3/environment`)
-   - Session auth (`POST /oauth/token`, Bearer / DPoP) and short-lived WebSocket tickets (`POST /api/auth/websocket-ticket/rpc`)
-   - Effect RPC (`RpcSerialization.layerJson`) over `/ws?orchestrationProtocol=2` (`Request`/`Ack`/`Interrupt`/`Ping`/`Eof` and `Chunk`/`Exit`/`Defect`/`Pong`)
-   - Shell & thread snapshot/delta replay (`orchestration.subscribeShell`, `orchestration.subscribeThread`) with strict no-auto-replay on reconnect and `(env, gen, id)` run fencing.
-3. Preserve headless offscreen smoke tests (`SurfaceMode.Headless`) against isolated synthetic fixtures and mock agents only.
+```sh
+./s2blood-desktop --env http://127.0.0.1:3773 --token-file writer.token \
+  --ro-env http://127.0.0.1:3774 --ro-token-file reader.token
+./s2blood-desktop --config environments.json
+```
 
-See [PREVIEW.md](PREVIEW.md) for the historical inert preview CLI and loopback flow documented with the original prototype.
+For `--env`, omitting `--token-file` uses `S2BLOOD_TOKEN`. For `--ro-env`,
+omitting `--ro-token-file` uses `S2BLOOD_RO_TOKEN`. A token file holds the
+raw token without the `Bearer` prefix. `--pair-code` exchanges a code for a
+session token and exposes the code in process arguments. Use a private
+configuration file to keep codes off the command line.
+
+```json
+[
+  {"label":"Development","url":"http://127.0.0.1:3773","readOnly":false,"tokenFile":"writer.token"},
+  {"label":"Review","url":"http://127.0.0.1:3774","readOnly":true,"tokenFile":"reader.token"}
+]
+```
+
+Each entry requires `label`, `url`, `readOnly` and `tokenFile` or, for a
+writable server, `pairCode` in place of `tokenFile`. Relative file paths
+resolve from the launch directory. Configuration entries never inherit
+environment tokens. Keep credential files private and out of version control.
+
+## Use the workbench
+
+- Open a thread from the sidebar or the search palette (Ctrl/Cmd+K).
+  For a new thread, choose a project with its **+** button or cycle writable
+  projects in the header. The first send creates the thread.
+- Enter sends or queues, Shift+Enter adds a line, and Ctrl/Cmd+Enter interrupts
+  an active run before sending. Choose runtime and interaction modes when
+  creating a thread. Existing threads display their server modes.
+- **Diff** shows the latest turn in unified or split view. Read-only
+  connections skip diff requests and disable the composer, runtime responses
+  and sidebar mutations.
+- `--light` and `--dark` select the initial theme. `--demo` opens the offline
+  sample. Demo and screenshot modes cannot be combined with live endpoints.
+
+The client supports text submissions, approvals, single-choice questions and
+free-text answers. Uploads, branch changes and multi-select answers are
+unavailable.
+
+## Implementation and tests
+
+`app/bridge.blood` owns the network manager on a worker task. `app/projection.blood`
+decodes protocol 2 snapshots and updates. `app/live.blood` connects them to the
+workbench, virtualized timeline and diff inspector. Thread IDs are scoped to
+their environment. Both the UI and worker enforce read-only access.
+
+`app/integration_tests.blood` runs two loopback HTTP/WebSocket servers and
+exercises the native scene, streaming and actions without external credentials.
+It also checks the sidebar and palette with 12,000 threads.
+
+The MIT-licensed prototype came from `s2blood-native` at
+`0c6249e607186a261cb70ce91c35b0677497a82e`. [PREVIEW.md](PREVIEW.md)
+documents that historical prototype.

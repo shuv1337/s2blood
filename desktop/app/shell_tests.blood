@@ -371,25 +371,19 @@ test "ui.app.Runner WindowSpec tracks live Dark/Light theme and minimum bounds, 
 }
 
 test "CLI parser rejects missing flag values without echoing secrets and supports S2BLOOD_TOKEN fallback" {
-    let args: [str; 8] = [
+    let args: [str; 6] = [
         "--env", "https://live.example.test",
-        "--token", "tok_test_fixture_opaque_value",
+        "--token-file", "test.token",
         "--ro-env", "https://ro.example.test",
-        "--headless-shot", "/tmp/blood-rune-smoke.png",
     ]
     let .Ok(opts) = parse_cli_args(args) else { assert false; return }
     assert opts.env_url == "https://live.example.test"
-    assert opts.token == "tok_test_fixture_opaque_value"
+    assert opts.token_file == "test.token"
     assert opts.ro_env_url == "https://ro.example.test"
-    assert opts.headless_shot == "/tmp/blood-rune-smoke.png"
+    assert opts.headless_shot == ""
 
-    let st = build_initial_state(opts)
-    assert st.environments.len() == 2u64
-    assert st.active_env_id == "primary"
-    assert st.active_thread is .None
-    assert st.environments[0u64].token_configured && !st.environments[0u64].read_only
-    assert st.environments[1u64].read_only && (st.environments[1u64].status is .ReadOnly)
-    assert !st.status_notice.contains("tok_test_fixture_opaque_value")
+    assert parse_cli_args(["--token", "fixture"]) is .Err(_)
+    assert parse_cli_args(["--demo", "--config", "test.json"]) is .Err(_)
 
     // Missing value before next flag (`--env --token <secret>`) is rejected and never echoes <secret>.
     let bad_missing: [str; 3] = ["--env", "--token", "super_secret_should_never_echo"]
@@ -419,14 +413,10 @@ test "CLI parser rejects missing flag values without echoing secrets and support
         .Err(msg) => assert !msg.contains("super_secret_positional")
     }
 
-    // S2BLOOD_TOKEN env fallback when --token is omitted, and --token precedence when both exist.
-    let env_only_args: [str; 2] = ["--env", "https://live.example.test"]
-    let .Ok(env_opts) = parse_cli_args(env_only_args) else { assert false; return }
-    let env_st = build_initial_state(env_opts, .Some("env_fallback_opaque_tok"))
-    assert env_st.environments[0u64].token_configured
-    assert env_st.environments[0u64].auth_token == "env_fallback_opaque_tok"
-    assert !env_st.status_notice.contains("env_fallback_opaque_tok")
-
-    assert resolve_cli_token("cli_wins_tok", .Some("env_tok")) == "cli_wins_tok"
-    assert resolve_cli_token("", .Some("env_tok")) == "env_tok"
+    provide { std.sys.Host } {
+        assert credentials("http://localhost:80", "", false, "", "", .Some("fixture"))?.bearer == "fixture"
+        assert credentials("http://localhost:80", "", false, "", "pair", .Some("fixture"))?.bearer == ""
+        let invalid: Option<Vec<Connection>> = try parse_config(r#"[{"label":"one","url":"http://localhost:80","readOnly":true,"pairCode":"fixture"}]"#)
+        assert invalid is .None
+    }
 }

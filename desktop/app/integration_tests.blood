@@ -1,0 +1,324 @@
+/// Exercise the production channels, manager, update and layout paths over
+/// real loopback HTTP and masked WebSocket frames. No external server.
+namespace s2blood.desktop
+
+test "config resolves each credential independently and rejects malformed access flags" {
+    provide { std.sys.Host } {
+        let file = "test-credential-${receipt()?}"
+        std.sys.Fs.write(file, b"example\n")?
+        defer { let _ = try std.sys.Fs.remove(file) }
+        let text = "[{\"label\":\"First\",\"url\":\"http://localhost:80\",\"readOnly\":false,\"pairCode\":\"example\"},{\"label\":\"Second\",\"url\":\"http://localhost:81\",\"readOnly\":true,\"tokenFile\":\"$file\"}]"
+        let rows = parse_config(text)?
+        assert rows.len() == 2 && rows[0].code == "example" && rows[0].bearer == ""
+        assert rows[1].read_only && rows[1].bearer == "example" && rows[1].code == ""
+        let bad: Option<Vec<Connection>> = try parse_config(r#"[{"label":"Test","url":"http://localhost","readOnly":"false","pairCode":"example"}]"#)
+        assert bad is .None
+    }
+}
+
+test "live shell and palette keep 12000 thread identities and writable selection across reordering" {
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"projects\":[{\"id\":\"p\",\"title\":\"Example\"}],\"threads\":[")
+    for j in 0..12000 {
+        if j > 0 { json.push_byte(44) }
+        json.push_str("{\"id\":\"$j\",\"projectId\":\"p\",\"title\":\"Sample $j\",\"status\":\"idle\"}")
+    }
+    json.push_str("]}")
+    let s = Live.new(.Light, 0)
+    s.add(Connection { url: "http://localhost", label: "Example", read_only: false })
+    s.receive(Notice { slot: 1, change: .Online })
+    s.receive(Notice { slot: 1, change: .Shell(shell_data(std.json.Cursor.new(json.view_of()))?) })
+    assert s.desk.sidebar.threads().len() == 12000 && s.desk.search.entries().len == 12000
+    s.select_thread(11999)
+    s.receive(Notice { slot: 1, change: .Deleted("1") })
+    assert s.desk.sidebar.selected() == .Some(11998) && s.opened.id == "11999"
+    assert !s.desk.composer.is_read_only()
+    s.desk.composer.set_text("Unsent")
+    s.select_thread(0)
+    assert s.desk.composer.text() == ""
+    s.select_thread(11998)
+    assert s.desk.composer.text() == "Unsent"
+}
+
+priv fn readable(fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poll, mut events, .Some(6_000_000_000))? == 0 { fail std.sys.io(.TimedOut, "mock") }
+}
+
+priv fn take_bytes(fd: std.os.Fd, count: u64) -> std.bytes.Bytes needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < count {
+        readable(fd)?
+        if std.sys.Net.recv_upto(fd, mut b, count - b.len())? == 0 { fail std.sys.io(.UnexpectedEof, "mock") }
+    }
+    b
+}
+
+priv fn request_head(fd: std.os.Fd) -> str needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        readable(fd)?
+        if std.sys.Net.recv_upto(fd, mut b, 8192)? == 0 { fail std.sys.io(.UnexpectedEof, "mock") }
+        let n = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        if n == b.len() { continue }
+        let head = b.to_str_range(0, n) ?? ""
+        for line in std.text.split(head, "\r\n") {
+            if line.starts_with("Content-Length: ") {
+                let end = n + 4 + (std.num.parse_u64(line[16..line.len]) ?? 0)
+                if b.len() < end { b.push_bytes(take_bytes(fd, end-b.len())?) }
+            }
+        }
+        return b.to_str() ?? ""
+    }
+}
+
+priv fn mock_http(listener: std.os.Fd, path: str, token: str, body: str) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    readable(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = request_head(fd)?
+    assert req.starts_with("$path HTTP/1.1")
+    if token != "" { assert req.contains("Authorization: Bearer $token\r\n") }
+    else { assert !req.contains("Authorization:") }
+    if path == "POST /oauth/token" { assert req.contains("subject_token=sample-code") }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len}\r\n\r\n$body")?
+}
+
+priv fn frame_in(fd: std.os.Fd, close: bool = false) -> str needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let head = take_bytes(fd, 2)?
+    assert head.view_of()[0] == (if close { 136u8 } else { 129u8 })
+    assert head.view_of()[1] >= 128
+    let n = (head.view_of()[1] & 127).to_u64()
+    if n == 126 { n = std.bytes.load_u16_be(take_bytes(fd, 2)?, 0).to_u64() }
+    assert n < 65536
+    let mask = take_bytes(fd, 4)?
+    let body = take_bytes(fd, n)?
+    for i in 0..n { body.set(i, body.view_of()[i] ^ mask.view_of()[i%4]) }
+    body.to_str() ?? ""
+}
+
+priv fn frame_out(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(129)
+    if text.len < 126 { buf.push_byte(text.len.to_u8()) }
+    else { buf.push_byte(126); buf.push_u16_be(text.len.to_u16()) }
+    buf.push_str(text)
+    std.sys.Net.send(fd, buf)?
+}
+
+priv fn mock_connect(listener: std.os.Fd, name: str) -> std.os.Fd needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "POST /api/auth/websocket-ticket/rpc", name, r#"{"ticket":"example"}"#)?
+    readable(listener)?
+    let ws = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move ws)
+    let upgrade = request_head(ws)?
+    assert upgrade.starts_with("GET /ws?orchestrationProtocol=2&wsTicket=example HTTP/1.1")
+    let key = ""
+    for line in std.text.split(upgrade, "\r\n") {
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len].clone() }
+    }
+    let accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+    std.sys.Net.send(ws, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+    assert frame_in(ws)?.contains("server.getConfig")
+    frame_out(ws, r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"providers":[{"instanceId":"local","models":[{"slug":"demo","name":"Sample","capabilities":{"optionDescriptors":[{"id":"reasoningEffort","options":[{"id":"high"}]}]}}]}]}}}"#)?
+    mock_http(listener, "GET /api/orchestration/shell", name, r#"{"projects":[{"id":"p","title":"Example"}],"threads":[{"id":"t","projectId":"p","title":"Shared ID","status":"idle","updatedAt":"2026-01-01T00:00:00Z"}]}"#)?
+    assert frame_in(ws)?.contains("orchestration.subscribeShell")
+    move ws
+}
+
+priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<bool>) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let name = if ro { "reader" } else { "writer" }
+    mock_http(listener, "GET /.well-known/t3/environment", "", "{\"environmentId\":\"$name\",\"orchestrationProtocolVersion\":2}")?
+    if !ro { mock_http(listener, "POST /oauth/token", "", r#"{"access_token":"writer","token_type":"Bearer"}"#)? }
+    let ws = mock_connect(listener, name)?
+    defer std.sys.Net.close_quiet(move ws)
+    mock_http(listener, "GET /api/orchestration/threads/t?limit=50", name, r#"{"snapshotSequence":5,"projection":{"thread":{"id":"t"},"runs":[{"id":"r","status":"completed"}],"messages":[{"id":"m","role":"user","text":"First"}],"turnItems":[{"id":"mirror","messageId":"m","type":"user_message","text":"First"}],"checkpoints":[{"appRunOrdinal":3}]}}"#)?
+    let sub = frame_in(ws)?
+    assert sub.contains("orchestration.subscribeThread") && sub.contains("acceptTextDeltas")
+    if !ro {
+        let diff = frame_in(ws)?
+        assert diff.contains("orchestration.getTurnDiff") && diff.contains("\"toTurnCount\":3")
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"snapshot","snapshotSequence":6,"projection":{"visibleTurnItems":[{"item":{"id":"mirror","type":"user_message","messageId":"m","text":"First"}}],"turnItems":[{"id":"mirror","type":"user_message","messageId":"m","text":"First"}],"messages":[{"id":"m","role":"user","text":"First"}]}}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(3)
+        frame_out(ws, r#"{"_tag":"Exit","requestId":"4","exit":{"_tag":"Success","value":{"diff":"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"}}}"#)?
+        let message = frame_in(ws)?
+        assert message.contains("message.dispatch") && message.contains("Hello") && message.contains("reasoningEffort")
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"2","values":[{"kind":"thread.updated","thread":{"id":"t","projectId":"p","title":"Shared ID","status":"running","activeRunId":"next"}}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(2)
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"message.updated","payload":{"role":"assistant","id":"a","text":"Hi","streaming":true}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"assistant_message","id":"mirror-a","messageId":"a","text":"Hi","streaming":true}}},{"kind":"text-delta","id":"a","target":"message","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" there","offset":5,"done":true}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(3)
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"running"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"completed","output":"sample"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"item","type":"approval_request","requestId":"approval","prompt":"Review command","status":"waiting"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"questions","type":"user_input_request","requestId":"ask","status":"waiting","questions":[{"id":"q","question":"Which?","options":[{"label":"First","value":"first"}]},{"id":"note","question":"Why?"}]}}}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(3)
+        let approval = frame_in(ws)?
+        assert approval.contains("runtime-request.respond") && approval.contains("\"decision\":\"accept\"")
+        let answers = frame_in(ws)?
+        assert answers.contains("\"q\":\"first\"") && answers.contains("\"note\":\"example\"")
+        assert frame_in(ws)?.contains("queue_after_active")
+        let interrupt = frame_in(ws)?
+        assert interrupt.contains("run.interrupt") && interrupt.contains("\"runId\":\"next\"")
+        let key = string_at(std.json.Cursor.new(interrupt), "id")
+        frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$key\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
+        let resumed = frame_in(ws)?
+        assert resumed.contains("message.dispatch") && resumed.contains("Instead")
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"run.created","payload":{"id":"replacement","status":"running"}}}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(3)
+        assert frame_in(ws)?.contains("thread.stop")
+        assert frame_in(ws)?.contains("thread.pin")
+        assert frame_in(ws)?.contains("thread.settle")
+        assert frame_in(ws)? == s2blood.net.interrupt(3)
+        let create = frame_in(ws)?
+        let command = std.json.Cursor.new(create)
+        let id = string_at(command, "id")
+        let thread = string_at(command.field("payload") ?? fail std.sys.io(.Invalid, "mock"), "threadId")
+        assert create.contains("thread.create") && thread != ""
+        frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
+        let sent = frame_in(ws)?
+        assert sent.contains("message.dispatch") && sent.contains(thread) && sent.contains("Fresh")
+        frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"2\",\"values\":[{\"kind\":\"thread.updated\",\"thread\":{\"id\":\"$thread\",\"projectId\":\"p\",\"title\":\"Fresh\"}}]}")?
+        assert frame_in(ws)? == s2blood.net.ack(2)
+        mock_http(listener, "GET /api/orchestration/threads/$thread?limit=50", name, r#"{"projection":{"messages":[{"id":"new","role":"user","text":"Fresh"}]}}"#)?
+        assert frame_in(ws)?.contains("orchestration.subscribeThread")
+        assert frame_in(ws)?.contains("Interrupt")
+        assert frame_in(ws)?.contains("thread.archive")
+    }
+    if ro {
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"approval_request","id":"item","requestId":"approval","status":"waiting","prompt":"Read only"}}}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(3)
+        let _ = drop_link.recv() ?? return
+        std.sys.Net.send(ws, b"\x88\x02\x03\xe8")?
+    }
+    // A diff or any write to the read-only server fails this opcode check.
+    let _ = frame_in(ws, true)?
+    if ro {
+        let again = mock_connect(listener, name)?
+        defer std.sys.Net.close_quiet(move again)
+        mock_http(listener, "GET /api/orchestration/threads/t?limit=50", name, r#"{"projection":{"messages":[{"id":"reconnected","role":"user","text":"After reconnect"}]}}"#)?
+        assert frame_in(again)?.contains("orchestration.subscribeThread")
+        let _ = frame_in(again, true)?
+    }
+}
+
+priv fn wait_for(mut s: Live, out: std.sync.Channel<Notice>, ready: |Live| -> bool) needs { std.sys.Clock } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    while !ready(s) {
+        assert std.perf.now_ns() < end
+        if out.try_recv() is .Ok(n) {
+            assert !(n.change is .Offline | .Failed | .Error)
+            s.receive(move n)
+        } else { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+test "live desktop hydrates two environments, sends and streams, then rejects read-only writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move b)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let drop_link = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move drop_link)
+        let s = Live.new(.Dark, 0)
+        let cmds = ui.Cmds.new<LiveMsg>()
+        scope {
+            let writer = fork { mock_server(a, false, drop_link)? }
+            let reader = fork { mock_server(b, true, drop_link)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move writer) is .Ok(_)
+                assert std.tasks.Task.join(move reader) is .Ok(_)
+            }
+            s.desk.settings.fill("http://127.0.0.1:${std.sys.Net.local_port(a)?}", "sample-code")
+            update_live(mut s, settings_msg(.Submit), mut cmds)
+            s.request(.AddReadOnly { address: "http://127.0.0.1:${std.sys.Net.local_port(b)?}", token: "reader" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].providers.len() > 0 && x.servers[1].providers.len() > 0 })
+            assert s.desk.sidebar.projects().len() == 2 && s.desk.search.entries().len == 2
+            assert s.desk.sidebar.threads()[0].updated_s > 0
+            update_live(mut s, sidebar_msg(.Open { thread: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.diff.files.len() > 0 })
+            assert s.timeline.entries.len() == 1 && s.desk.composer.choice_label().contains("Sample")
+            s.desk.composer.set_text("Hello")
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 2 && x.timeline.entries[1].item is .AssistantMessage { streaming: false, .. } })
+            assert s.timeline.entries[1].item is .AssistantMessage { text: "Hi 👋 there", .. }
+            assert s.desk.sidebar.threads()[0].run is .Running
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.open<LiveMsg>(4096, 1440.0, 900.0)
+            defer scene.close()
+            s.desk.inspector_open = true
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            assert measure_live(mut s, scene)
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 6 })
+            assert s.timeline.entries[2].item is .ToolCall { call } && call.status is .Succeeded
+            update_live(mut s, timeline_msg(.RespondApproval { entry_index: 3, decision: .Accepted }), mut cmds)
+            update_live(mut s, timeline_msg(.SelectAnswer { entry_index: 4, option_index: 0 }), mut cmds)
+            update_live(mut s, timeline_msg(.EditAnswer { entry_index: 5, text: "example" }), mut cmds)
+            update_live(mut s, timeline_msg(.SubmitAnswer { entry_index: 5 }), mut cmds)
+            s.desk.composer.set_text("Later")
+            update_live(mut s, composer_msg(.Queue), mut cmds)
+            s.desk.composer.set_text("Instead")
+            update_live(mut s, composer_msg(.Interrupt), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.active == "replacement" })
+            update_live(mut s, composer_msg(.Stop), mut cmds)
+            update_live(mut s, sidebar_msg(.Pin { thread: 0 }), mut cmds)
+            update_live(mut s, sidebar_msg(.Settle { thread: 0 }), mut cmds)
+            update_live(mut s, command_msg(.NewThread), mut cmds)
+            s.desk.composer.set_text("Fresh")
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.threads.len() == 3 && x.pending.len() > 0 })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 1 })
+            assert s.timeline.entries[0].id == "new"
+            s.desk.composer.set_text("Writer draft")
+            update_live(mut s, search_msg(.Toggle), mut cmds)
+            let hit: u64 = 0
+            for j in 0..s.desk.search.entries().len {
+                if s.desk.search.entries()[j].thread == 2 { hit = 6+j }
+            }
+            update_live(mut s, search_msg(.Pick { hit }), mut cmds)
+            assert s.opened.slot == 2
+            update_live(mut s, sidebar_msg(.Archive { thread: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 2 })
+            assert s.desk.composer.is_read_only() && s.diff.files.len() == 0
+            assert s.desk.composer.text() == ""
+            assert s.timeline.entries[1].item is .Approval { card } && card.read_only
+            update_live(mut s, timeline_msg(.RespondApproval { entry_index: 1, decision: .Accepted }), mut cmds)
+            s.desk.composer.set_text("Blocked")
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            update_live(mut s, sidebar_msg(.Pin { thread: 2 }), mut cmds)
+            update_live(mut s, sidebar_msg(.Settle { thread: 2 }), mut cmds)
+            update_live(mut s, sidebar_msg(.Archive { thread: 2 }), mut cmds)
+            assert s.pending.len() == 0
+            let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Stop })
+            assert out.recv()?.change is .Error
+            update_live(mut s, settings_msg(.Remove { environment: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            assert s.desk.sidebar.selected() == .Some(0) && s.desk.composer.is_read_only()
+            let _ = drop_link.send(true)
+            let lost = out.recv()?
+            assert lost.change is .Offline
+            s.receive(move lost)
+            update_live(mut s, settings_msg(.Reconnect { environment: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.pending.len() > 0 })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.timeline.entries[0].id == "reconnected" })
+            assert s.desk.composer.is_read_only()
+        }
+    }
+}

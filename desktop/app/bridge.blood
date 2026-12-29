@@ -1,0 +1,322 @@
+/// One task owns the linear manager. Neither a DNS lookup, a handshake,
+/// snapshot decoding nor a blocked send can hold up a window turn.
+namespace s2blood.desktop
+
+enum Mutation {
+    Send { submission: s2blood.views.composer.Submission, project: str, queue: bool, interrupt: str }
+    Stop
+    Pin(bool)
+    Settle(bool)
+    Archive
+    Respond { id: str, response: s2blood.net.RuntimeResponse }
+}
+
+enum Job {
+    Add { slot: u64, spec: Connection }
+    Remove(u64)
+    Reconnect(u64)
+    Open { slot: u64, thread: str }
+    Clear
+    Write { slot: u64, thread: str, mutation: Mutation }
+    Quit
+}
+
+enum Change {
+    Online
+    Failed
+    Offline
+    Error
+    Shell(LiveShell)
+    Row(LiveRow)
+    Deleted(str)
+    Models(Vec<s2blood.views.composer.Provider>)
+    Snapshot(Transcript)
+    Entry(s2blood.render.TimelineEntry)
+    Delta { id: str, offset: u64, chunk: str, done: bool }
+    Run { id: str, status: s2blood.views.sidebar.Run }
+    Diff(s2blood.render.DiffDocument)
+    Created
+}
+struct Notice { slot: u64, thread: str = "", change: Change }
+
+struct Follow {
+    key: s2blood.net.Key
+    thread: str
+    submission: s2blood.views.composer.Submission
+    created: bool
+}
+
+struct Route {
+    slot: u64
+    env: str
+    read_only: bool
+    config: Option<s2blood.net.Key> = .None
+    shell: Option<s2blood.net.Key> = .None
+    stream: Option<s2blood.net.Key> = .None
+    diff: Option<s2blood.net.Key> = .None
+    thread: str = ""
+    following: Vec<Follow> = []
+}
+
+fn endpoint(url: str) -> s2blood.net.Endpoint needs { std.sys.Dns } fails { s2blood.net.Error } {
+    if !url.starts_with("http://") { fail .Environment }
+    let address = url[7..url.len].clone()
+    if address.ends_with("/") { address = address[0..address.len-1].clone() }
+    if address.contains("@") || address.contains("/") || address.contains("?") || address.contains("#") { fail .Environment }
+    if (try std.sys.SocketAddr.parse(address)) is .Ok(at) { return s2blood.net.Endpoint { address: at } }
+    let parts = std.text.split(address, ":")
+    if parts.len() > 2 || parts[0] == "" { fail .Environment }
+    let port: u64 = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? fail s2blood.net.Error.Environment } else { 80 }
+    if port == 0 || port > 65535 { fail .Environment }
+    let host = if parts[0] == "localhost" { "127.0.0.1" } else {
+        let hosts = std.sys.Dns.resolve(parts[0]) catch { _ => fail s2blood.net.Error.Environment }
+        if hosts.len() == 0 { fail .Environment }
+        hosts[0].clone()
+    }
+    let at = std.sys.SocketAddr.parse_ip(host, port.to_u16()) ?? fail s2blood.net.Error.Environment
+    s2blood.net.Endpoint { address: at }
+}
+
+fn notify(out: std.sync.Channel<Notice>, r: Route, move change: Change, scoped: bool = false) {
+    let _ = out.send(Notice { slot: r.slot, thread: if scoped { r.thread.clone() } else { "" }, change: move change })
+}
+
+fn load_shell(c: s2blood.net.Client, r: Route, out: std.sync.Channel<Notice>) needs { s2blood.net.Transport } fails { s2blood.net.Error } {
+    let body = c.fetch_shell()?
+    let data = shell_data(std.json.Cursor.new(body)) catch { _ => fail s2blood.net.Error.Protocol }
+    notify(out, r, .Shell(move data))
+}
+
+fn connect(mut c: s2blood.net.Client, mut r: Route, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    r.following.clear()
+    r.stream = .None
+    r.diff = .None
+    c.reconnect()?
+    r.config = .Some(c.get_config()?)
+    load_shell(c, r, out)?
+    r.shell = .Some(c.subscribe_shell()?)
+    notify(out, r, .Online)
+}
+
+fn add_connection(mut manager: s2blood.net.Manager, slot: u64, spec: Connection, out: std.sync.Channel<Notice>) -> Route needs { s2blood.net.Wire, std.sys.Dns } fails { s2blood.net.Error } {
+    let i = manager.add(endpoint(spec.url)?)?
+    let env = manager.clients[i].environment()
+    errdefer manager.remove(env)
+    if spec.code != "" {
+        if spec.read_only { fail .Auth }
+        let _ = manager.clients[i].pair(spec.code)?
+    } else { manager.clients[i].set_bearer(spec.bearer)? }
+    let route = Route { slot, env: env.clone(), read_only: spec.read_only }
+    connect(mut manager.clients[i], mut route, out)?
+    route
+}
+
+fn request_diff(mut c: s2blood.net.Client, mut r: Route, turns: u64) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if r.read_only || turns == 0 { return }
+    r.diff = .Some(c.get_turn_diff(r.thread, turns - 1, turns)?)
+}
+
+fn open_thread(mut c: s2blood.net.Client, mut r: Route, thread: str, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    let body = c.fetch_thread(thread)?
+    let data = transcript(std.json.Cursor.new(body)) catch { _ => fail s2blood.net.Error.Protocol }
+    r.thread = thread.clone()
+    r.stream = .Some(c.subscribe_thread(thread)?)
+    request_diff(mut c, mut r, data.turns)?
+    notify(out, r, .Snapshot(move data), true)
+}
+
+fn receipt() -> str needs { std.sys.Random } fails { s2blood.net.Error } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail s2blood.net.Error.Random }
+    std.enc.hex_str(bytes)
+}
+
+fn send_text(mut c: s2blood.net.Client, thread: str, s: s2blood.views.composer.Submission, queue: bool) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    let _ = c.dispatch_message(receipt()?, thread, receipt()?, s.text, queue, s.provider, s.model, s.effort)?
+}
+
+/// This gate belongs to the worker. An injected UI request cannot bypass
+/// it, even if another environment has an identically named thread.
+fn write_action(mut c: s2blood.net.Client, mut r: Route, thread: str, move action: Mutation) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if r.read_only { fail .Auth }
+    let id = receipt()?
+    match move action {
+        .Send { submission, project, queue, interrupt } => {
+            if thread == "" {
+                let created = receipt()?
+                let key = c.create_thread(id, created, project, "New thread", submission.provider, submission.model, submission.runtime.id(), submission.interaction.id())?
+                r.following.push(Follow { key, thread: created, submission: move submission, created: true })
+            } else if interrupt != "" {
+                let key = c.interrupt_run(id, thread, interrupt)?
+                r.following.push(Follow { key, thread: thread.clone(), submission: move submission, created: false })
+            } else { send_text(mut c, thread, submission, queue)? }
+        }
+        .Stop => { let _ = c.stop_thread(id, thread)? }
+        .Pin(on) => { let _ = c.pin_thread(id, thread, on)? }
+        .Settle(on) => { let _ = c.settle_thread(id, thread, on)? }
+        .Archive => { let _ = c.archive_thread(id, thread)? }
+        .Respond { id: request, response } => { let _ = c.respond_runtime_request(id, thread, request, response)? }
+    }
+}
+
+fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { std.json.Bad, s2blood.net.Error } {
+    match string_at(v, "kind") {
+        "snapshot" => notify(out, r, .Snapshot(transcript(v)?), true)
+        "text-delta" => notify(out, r, .Delta { id: string_at(v, "id"), offset: v.u64_or("offset", std.u64.MAX)?,
+            chunk: string_at(v, "chunk"), done: v.bool_or("done", false)? }, true)
+        "event" => {
+            let e = v.field("event")?
+            let p = e.field("payload")?
+            match string_at(e, "type") {
+                "run.created" | "run.updated" => notify(out, r, .Run { id: string_at(p, "id"), status: run_state(string_at(p, "status")) }, true)
+                "checkpoint.captured" => request_diff(mut c, mut r, checkpoint_turn(p))?
+                // Runtime request metadata has no prompt. The accompanying
+                // turn item contains both the choices and the final status.
+                "turn-item.updated" | "message.updated" | "plan.updated" => {
+                    let fallback = match string_at(e, "type") { "message.updated" => "message", "plan.updated" => "proposed_plan", _ => "" }
+                    let entries = timeline_records(p, fallback)
+                    for entry in move entries { notify(out, r, .Entry(move entry), true) }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { std.json.Bad, s2blood.net.Error } {
+    let v = std.json.Cursor.new(e.json)
+    let key: Option<s2blood.net.Key> = .Some(e.key.clone())
+    for i in 0..r.following.len() {
+        if r.following[i].key != e.key { continue }
+        let f = r.following.swap_remove(i) ?? return
+        if !(e.kind is .Success) || r.read_only { notify(out, r, .Error); return }
+        if f.created { let _ = out.send(Notice { slot: r.slot, thread: f.thread.clone(), change: .Created }) }
+        send_text(mut c, f.thread, f.submission, false)?
+        return
+    }
+    if e.kind is .Failure | .Defect {
+        if r.shell == key || r.stream == key || e.kind is .Defect { fail s2blood.net.Error.Disconnected }
+        if r.diff != key { notify(out, r, .Error) }
+        return
+    }
+    if r.config == key {
+        notify(out, r, .Models(catalog_from(v)?))
+    } else if r.diff == key {
+        notify(out, r, .Diff(s2blood.render.parse_git_diff(string_at(v, "diff"))), true)
+    } else if e.kind is .Chunk {
+        while v.next_elem()? is .Some(value) {
+            if r.shell == key {
+                match string_at(value, "kind") {
+                    "snapshot" => notify(out, r, .Shell(shell_data(value.field("snapshot")?)?))
+                    "thread.updated" => notify(out, r, .Row(shell_row(value.field("thread")?)?))
+                    "thread.removed" => notify(out, r, .Deleted(string_at(value, "threadId")))
+                    "project.updated" | "project.removed" | "snapshot-required" => load_shell(c, r, out)?
+                    _ => {}
+                }
+            } else if r.stream == key { thread_event(mut c, mut r, value, out)? }
+        }
+    }
+}
+
+fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Dns } {
+    if job is .Add { slot, spec } {
+        match move try add_connection(mut m, slot, spec, out) {
+            .Ok(route) => routes.push(move route)
+            .Err(_) => { let _ = out.send(Notice { slot, change: .Failed }) }
+        }
+        return
+    }
+    if job is .Open { .. } | .Clear {
+        for i in 0..routes.len() {
+            let ix = m.lookup(routes[i].env) ?? continue
+            if routes[i].stream is .Some(key) && m.clients[ix].pending(key) {
+                let _ = try m.clients[ix].cancel(key)
+            }
+            routes[i].thread = ""
+            routes[i].stream = .None
+            routes[i].diff = .None
+        }
+    }
+    let target = match job {
+        .Open { slot, .. } | .Write { slot, .. } => slot
+        .Reconnect(slot) | .Remove(slot) => slot
+        _ => return
+    }
+    for i in 0..routes.len() {
+        if routes[i].slot != target { continue }
+        let ix = m.lookup(routes[i].env) ?? return
+        match move job {
+            .Remove(_) => {
+                m.remove(routes[i].env)
+                let _ = try routes.swap_remove(i)
+            }
+            .Reconnect(_) => {
+                if (try connect(mut m.clients[ix], mut routes[i], out)) is .Err(_) {
+                    m.clients[ix].disconnect()
+                    notify(out, routes[i], .Offline)
+                }
+            }
+            .Open { thread, .. } => {
+                if (try open_thread(mut m.clients[ix], mut routes[i], thread, out)) is .Err(_) {
+                    notify(out, routes[i], if m.clients[ix].state() is .Offline { .Offline } else { .Error })
+                }
+            }
+            .Write { thread, mutation, .. } => {
+                if (try write_action(mut m.clients[ix], mut routes[i], thread, move mutation)) is .Err(_) {
+                    notify(out, routes[i], if m.clients[ix].state() is .Offline { .Offline } else { .Error })
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+}
+
+fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Clock, std.sys.Dns } {
+    let m = s2blood.net.Manager.new()
+    defer m.close()
+    let routes: Vec<Route> = []
+    let last = std.sys.Clock.now()
+    loop {
+        if jobs.try_recv() is .Ok(job) {
+            if job is .Quit { return }
+            process_job(mut m, mut routes, move job, out)
+        }
+        let heartbeat = std.sys.Clock.now() - last > 20_000_000_000
+        if heartbeat { last = std.sys.Clock.now() }
+        let busy = false
+        for i in 0..routes.len() {
+            let ix = m.lookup(routes[i].env) ?? continue
+            if m.clients[ix].state() is .Offline { continue }
+            let result: Option<()> = try {
+                if heartbeat { m.clients[ix].heartbeat()? }
+                let batch = m.clients[ix].poll()?
+                for e in batch {
+                    busy = true
+                    route_event(mut m.clients[ix], mut routes[i], e, out)?
+                }
+            }
+            if result is .None {
+                m.clients[ix].disconnect()
+                routes[i].following.clear()
+                notify(out, routes[i], .Offline)
+            }
+        }
+        if !busy { std.sys.Clock.sleep(std.time.millis(8)) }
+    }
+}
+
+fn run_live(move all: Vec<Connection>, theme: ui.tokens.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move jobs)
+    let out = std.sync.Channel.unbounded<Notice>()
+    defer std.sync.Channel.release(move out)
+    scope {
+        let worker = fork { network(jobs, out) }
+        defer {
+            let _ = jobs.send(Job.Quit)
+            std.tasks.Task.join_ok(move worker)
+        }
+        live_window(move all, theme, jobs, out)
+    }
+}
