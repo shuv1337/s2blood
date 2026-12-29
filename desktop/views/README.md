@@ -41,9 +41,21 @@ Things a host has to do:
 
 - Call `Sidebar.set_height` with the window's height on open and on resize.
 - Draw the palette last in the root `v.stack`, so it covers the window while open.
-- Set `Composer.read_only` and `Composer.turn` when the open thread changes.
+- Call `Composer.set_read_only` and set `Composer.turn` when the open thread changes. A locked
+  composer takes no typing, shows no picker or mention menu, and sends nothing. `Workbench` does
+  this itself on every message; call `Workbench.sync_composer` after changing its `sidebar`
+  directly.
+- Focus the composer with `composer.line_id(<the id it is scoped under>)`.
 - Treat `Intent.Pair` and `Intent.AddReadOnly` as secrets. The form clears its copy when it hands
-  the code or token over. Answer with `Settings.added` or `Settings.failed`.
+  the code or token over, and when the page closes. Answer with `Settings.added` or
+  `Settings.failed`.
+- Keep environment indices the same in the sidebar and on the settings page. `Intent.Remove`
+  only marks the card as going, so no index shifts under a later Reconnect or Remove. Drop the
+  environment from both when the server confirms: `Workbench.set_data` replaces the data of
+  every view at once, and `Workbench.added` and `Workbench.set_link` change both lists together.
+  A host that embeds the settings page alone uses `Settings.removed`.
+- The sidebar keeps its filter as typed and matches on it without the spaces around it.
+  `Sidebar.reveal` drops an environment or text filter that would hide the thread it reveals.
 
 ## Keys
 

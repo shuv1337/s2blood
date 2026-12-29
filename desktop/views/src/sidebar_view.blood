@@ -165,6 +165,17 @@ pub fn Sidebar.set_data(mut m: Sidebar, move environments: Vec<s2blood.views.Env
     m.reindex()
 }
 
+/// Adds an environment after the others, so the ones already there keep their indices.
+pub fn Sidebar.add_environment(mut m: Sidebar, move environment: s2blood.views.Environment) {
+    m.environments.push(move environment)
+    m.reindex()
+}
+
+/// Changes one environment's connection state.
+pub fn Sidebar.set_link(mut m: Sidebar, environment: u64, link: s2blood.views.Link) {
+    if environment < m.environments.len() { m.environments[environment].link = link }
+}
+
 /// Changes one thread in place, such as when the server reports a turn finished.
 pub fn Sidebar.set_thread(mut m: Sidebar, thread: u64, move t: Thread) {
     if thread >= m.threads.len() { return }
@@ -178,9 +189,17 @@ pub fn Sidebar.set_height(mut m: Sidebar, height: f32) {
     m.clamp_scroll()
 }
 
-pub fn Sidebar.select(mut m: Sidebar, thread: Option<u64>) { m.selected = thread }
+/// Marks `thread` as the open one. A thread that is not there selects nothing.
+pub fn Sidebar.select(mut m: Sidebar, thread: Option<u64>) {
+    m.selected = match thread {
+        .Some(t) => if t < m.threads.len() { .Some(t) } else { .None }
+        .None => .None
+    }
+}
 pub fn Sidebar.selected(m: Sidebar) -> Option<u64> { m.selected }
 pub fn Sidebar.environment(m: Sidebar) -> Option<u64> { m.environment }
+/// The filter as it was typed, spaces and all: it is what the field shows. The list is
+/// filtered by it without the spaces around it.
 pub fn Sidebar.query(m: Sidebar) -> view str { m.query }
 pub fn Sidebar.rows(m: Sidebar) -> [Row] { m.rows }
 pub fn Sidebar.threads(m: Sidebar) -> [Thread] { m.threads }
@@ -257,6 +276,7 @@ pub fn Sidebar.window(m: Sidebar) -> Window {
 /// here. Everything a frame reads afterwards is a lookup.
 priv fn Sidebar.reindex(mut m: Sidebar) {
     let buckets: Vec<Vec<Key>> = [[], [], [], [], []]
+    let needle = m.query.trim()
     m.per_environment = Vec.filled(m.environments.len(), 0u64)
     m.listed = 0
     for i in 0..m.threads.len() {
@@ -265,7 +285,7 @@ priv fn Sidebar.reindex(mut m: Sidebar) {
         let p = m.projects[t.project]
         if p.environment < m.per_environment.len() { m.per_environment[p.environment] += 1 }
         if m.environment is .Some(e) && p.environment != e { continue }
-        if !m.query.is_empty() && !s2blood.views.contains_folded(t.title, m.query) && !s2blood.views.contains_folded(p.name, m.query) { continue }
+        if !needle.is_empty() && !s2blood.views.contains_folded(t.title, needle) && !s2blood.views.contains_folded(p.name, needle) { continue }
         let s = t.section()
         let group = if s.is_tree() { t.project } else { 0 }
         buckets[s.index()].push(Key { group, newest: std.u64.MAX - t.updated_s, thread: i })
@@ -286,7 +306,7 @@ priv fn Sidebar.reindex(mut m: Sidebar) {
         }
         // Keys are sorted by project, so one pass pairs each project with its run of threads.
         // Active also lists projects with nothing in it: that is where a new thread starts.
-        let every = section is Section.Active && m.query.is_empty()
+        let every = section is Section.Active && needle.is_empty()
         let cursor: u64 = 0
         for project in 0..m.projects.len() {
             let from = cursor
@@ -303,9 +323,18 @@ priv fn Sidebar.reindex(mut m: Sidebar) {
     m.clamp_scroll()
 }
 
-/// Opens whatever hides `thread` and scrolls its row into the viewport.
+/// Opens whatever hides `thread` and scrolls its row into the viewport. An environment or text
+/// filter that leaves the thread out is dropped; one that keeps it stays.
 pub fn Sidebar.reveal(mut m: Sidebar, thread: u64) {
     if thread >= m.threads.len() || m.threads[thread].archived { return }
+    let project = m.threads[thread].project
+    if project >= m.projects.len() { return }
+    if m.environment is .Some(e) && m.projects[project].environment != e { m.environment = .None }
+    let needle = m.query.trim()
+    if !needle.is_empty() && !s2blood.views.contains_folded(m.threads[thread].title, needle)
+        && !s2blood.views.contains_folded(m.projects[project].name, needle) {
+        m.query = ""
+    }
     let section = m.threads[thread].section()
     m.closed = m.closed & ~(1u64 << section.index())
     let _ = m.folded.remove(fold_key(section, m.threads[thread].project))
@@ -386,7 +415,8 @@ pub fn update(mut m: Sidebar, move msg: Msg) -> Intent {
             Intent.Environment { environment: m.environment }
         }
         Msg.Filter { text } => {
-            m.query = text.trim()
+            // Kept as typed: trimming here would eat the space in "fix websocket" as it is typed.
+            m.query = text.clone()
             m.scroll = 0.0
             m.reindex()
             Intent.None
@@ -607,7 +637,7 @@ priv fn foot(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     let pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0 } })
     v.row("foot", ui.Box { style: pad, h: .Fixed(FOOT_H), align: .Center }) { mut v =>
         let text = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
-        let shown = if m.query.is_empty() && m.environment is .None {
+        let shown = if m.query.trim().is_empty() && m.environment is .None {
             "${s2blood.views.grouped(m.projects.len())} projects · ${s2blood.views.grouped(m.listed)} threads"
         } else {
             "${s2blood.views.grouped(m.listed)} of ${s2blood.views.grouped(m.threads.len())} threads"

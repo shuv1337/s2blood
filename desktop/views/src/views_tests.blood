@@ -119,7 +119,7 @@ test "sidebar: sections fold, projects fold and the filter narrows" {
     assert m.rows().len() == open
 
     let _ = s2blood.views.sidebar.update(mut m, .Filter { text: "  #11567 " })
-    assert m.query() == "#11567"
+    assert m.query() == "  #11567 "
     let hits: u64 = 0
     for s in s2blood.views.sidebar.SECTIONS { hits += m.count(s) }
     assert hits == 1
@@ -134,6 +134,70 @@ test "sidebar: sections fold, projects fold and the filter narrows" {
     }
     let cleared = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 1 })
     assert cleared == s2blood.views.sidebar.Intent.Environment { environment: .None }
+}
+
+priv fn listed(m: s2blood.views.sidebar.Sidebar) -> u64 {
+    let n: u64 = 0
+    for s in s2blood.views.sidebar.SECTIONS { n += m.count(s) }
+    n
+}
+
+test "sidebar: a filter of several words survives the space between them" {
+    let app = Side { m: corpus(74, 11568) }
+    let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 288.0, 720.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, side_draw)
+    let field = ui.key("sidebar").child("tools").child("filter")
+    w.input_with(mut app, .Focus { id: field }, side_draw, side_on)
+
+    // Typed a piece at a time, as a person does: the space must still be there for the next word.
+    let pieces: [str; 3] = ["fix", " ", "websocket"]
+    let at: u64 = 0
+    let after_fix: u64 = 0
+    for piece in pieces {
+        let change = ui.FieldChange { operation: .Type, text: piece.clone(), selection: .{ anchor: at, caret: at } }
+        assert w.edit_field_with(mut app, field, change, side_draw, side_on)
+        let _ = w.step_with(app, mut sh, text, side_draw)
+        at += piece.len()
+        if at == 3 { after_fix = listed(app.m) }
+        // A trailing space changes what is shown in the field, not what is listed.
+        if at == 4 { assert app.m.query() == "fix " && listed(app.m) == after_fix }
+    }
+    assert app.m.query() == "fix websocket"
+    let both = listed(app.m)
+    assert both > 0 && both < after_fix
+    for r in app.m.rows() {
+        if r is s2blood.views.sidebar.Row.Thread { section: _, thread } {
+            assert s2blood.views.contains_folded(app.m.threads()[thread].title, "fix websocket")
+        }
+    }
+}
+
+test "sidebar: reveal drops a filter that hides the thread and keeps one that shows it" {
+    let m = corpus(74, 11568)
+    // Thread 0 is "Fix cursor list #0", in project 0 of the sandbox.
+    let _ = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 1 })
+    let _ = s2blood.views.sidebar.update(mut m, .Filter { text: "no such thread" })
+    assert listed(m) == 0
+    m.reveal(0)
+    assert m.environment() is .None && m.query() == ""
+    let shown = false
+    for r in m.rows() {
+        if r is s2blood.views.sidebar.Row.Thread { section: _, thread } && thread == 0 { shown = true }
+    }
+    assert shown
+
+    let _ = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 0 })
+    let _ = s2blood.views.sidebar.update(mut m, .Filter { text: "cursor " })
+    m.reveal(0)
+    assert m.environment() == .Some(0) && m.query() == "cursor "
+
+    // Selecting a thread that is not there selects nothing.
+    m.select(.Some(3))
+    assert m.selected() == .Some(3)
+    m.select(.Some(11568))
+    assert m.selected() is .None
 }
 
 test "sidebar: quick actions move a thread between sections and read-only refuses them" {
@@ -370,7 +434,7 @@ test "composer: the buttons fit the turn, the draft and the environment" {
     assert c.actions().stop is s2blood.views.composer.Ability.Enabled
 
     c.set_text("go")
-    c.read_only = true
+    c.set_read_only(true)
     let ro = c.actions()
     assert ro.send is s2blood.views.composer.Ability.Disabled
     assert ro.queue is s2blood.views.composer.Ability.Hidden && ro.interrupt is s2blood.views.composer.Ability.Hidden && ro.stop is s2blood.views.composer.Ability.Hidden
@@ -474,7 +538,7 @@ test "composer: a running turn offers Queue, Interrupt and Stop" {
 test "composer: a read-only environment shows the badge and sends nothing" {
     let app = desk()
     app.c.set_text("cannot send this")
-    app.c.read_only = true
+    app.c.set_read_only(true)
     let w = ui.Scene.open<s2blood.views.composer.Msg>(256, 760.0, 320.0)
     let sh = ui.Window.headless(.Dark)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
@@ -497,6 +561,50 @@ test "composer: a read-only environment shows the badge and sends nothing" {
     let full = ui.key("composer").child("modes").child("runtime").child("Full access")
     w.input_with(mut app, .Activate { id: full }, desk_draw, desk_on)
     assert app.c.runtime is s2blood.views.composer.Runtime.ApprovalRequired
+}
+
+test "composer: locking closes the picker and the mention menu and refuses typing" {
+    let app = desk()
+    let w = ui.Scene.open<s2blood.views.composer.Msg>(256, 760.0, 420.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, desk_draw)
+    assert line_id() == s2blood.views.composer.line_id(ui.Id.root())
+    w.input_with(mut app, .Focus { id: line_id() }, desk_draw, desk_on)
+    type_text(mut w, mut app, mut sh, "see @view")
+    w.input_with(mut app, .Activate { id: bar_id("choice") }, desk_draw, desk_on)
+    let _ = w.step_with(app, mut sh, text, desk_draw)
+    assert app.c.is_picking() && app.c.suggestions().len() == 2
+    assert w.rect_of(ui.key("composer").child("picker")) is .Some(_)
+    assert w.rect_of(ui.key("composer").child("mentions")) is .Some(_)
+
+    // The thread's environment turns out to be read-only.
+    app.c.set_read_only(true)
+    assert app.c.is_read_only() && !app.c.is_picking() && app.c.suggestions().is_empty()
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, desk_draw)
+    assert w.rect_of(ui.key("composer").child("picker")) is .None
+    assert w.rect_of(ui.key("composer").child("mentions")) is .None
+    assert w.rect_of(bar_id("ro")) is .Some(_)
+
+    // Enter takes no mention and sends nothing; typing changes nothing.
+    press(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    assert app.last == s2blood.views.composer.Intent.None
+    let change = ui.FieldChange { operation: .Type, text: "x", selection: .{ anchor: 9, caret: 9 } }
+    let _ = w.edit_field_with(mut app, line_id(), change, desk_draw, desk_on)
+    assert app.c.text() == "see @view" && app.c.attachments().is_empty()
+    assert s2blood.views.composer.update(mut app.c, .Mention { file: 0 }) == s2blood.views.composer.Intent.None
+    assert app.c.text() == "see @view"
+
+    // A host can still show a draft in a locked composer.
+    app.c.set_text("left as it was")
+    assert app.c.text() == "left as it was" && app.c.suggestions().is_empty()
+
+    app.c.set_read_only(false)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, desk_draw)
+    type_text(mut w, mut app, mut sh, ", then @side")
+    assert app.c.text() == "left as it was, then @side" && app.c.suggestions().len() == 1
 }
 
 test "composer: @ suggests files and Enter attaches the highlighted one" {
@@ -691,6 +799,22 @@ test "search: Ctrl+K opens, typing narrows, Enter opens the thread, Esc closes" 
     let _ = w.step_with(app, mut sh, text, finder_draw)
     w.input_with(mut app, .Key { key: .Escape }, finder_draw, finder_on)
     assert !app.s.is_open()
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+
+    // The shortcut that opens it closes it too, with the query field focused and the scrim up.
+    w.input_with(mut app, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, finder_draw, finder_on)
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    assert app.s.is_open() && w.focused() == query
+    let typed = ui.FieldChange { operation: .Type, text: "sq", selection: .{ anchor: 0, caret: 0 } }
+    assert w.edit_field_with(mut app, query, typed, finder_draw, finder_on)
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    w.input_with(mut app, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, finder_draw, finder_on)
+    assert !app.s.is_open() && app.s.query() == ""
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    assert w.node_count() == closed
+    // And once shut, it opens again: one press never does both.
+    w.input_with(mut app, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, finder_draw, finder_on)
+    assert app.s.is_open()
 }
 
 priv struct Prefs {
@@ -813,9 +937,48 @@ test "settings: the page renders in both themes and its controls answer" {
     assert wl.node_count() == w.node_count()
 
     w.input_with(mut app, .Activate { id: list.child("environment").index(2).child("remove") }, prefs_draw, prefs_on)
-    assert app.removed == 2 && app.s.environments().len() == 2
+    assert app.removed == 2
     w.input_with(mut app, .Activate { id: ui.key("settings").child("head").child("close").child("action") }, prefs_draw, prefs_on)
     assert app.closed
+}
+
+test "settings: a removed environment keeps its place until the host drops it" {
+    let s = s2blood.views.settings.Settings.new(cards())
+    let asked = s2blood.views.settings.update(mut s, .Remove { environment: 0 })
+    let s2blood.views.settings.Intent.Remove { environment } = asked else { assert false; return }
+    assert environment == 0
+    // Nothing shifted: index 2 is still Staging, and reconnecting it reaches Staging.
+    assert s.environments().len() == 3 && s.environments()[0].removing
+    assert s.environments()[2].environment.name == "Staging"
+    s.set_link(2, .Offline)
+    let again = s2blood.views.settings.update(mut s, .Reconnect { environment: 2 })
+    let s2blood.views.settings.Intent.Reconnect { environment: target } = again else { assert false; return }
+    assert target == 2 && s.environments()[2].environment.link is s2blood.views.Link.Reconnecting
+    // The one on its way out takes no second Remove and no Reconnect.
+    let twice = s2blood.views.settings.update(mut s, .Remove { environment: 0 })
+    assert twice is s2blood.views.settings.Intent.None
+    s.set_link(0, .Offline)
+    let late = s2blood.views.settings.update(mut s, .Reconnect { environment: 0 })
+    assert late is s2blood.views.settings.Intent.None
+    let far = s2blood.views.settings.update(mut s, .Remove { environment: 9 })
+    assert far is s2blood.views.settings.Intent.None
+
+    s.removed(0)
+    assert s.environments().len() == 2 && s.environments()[1].environment.name == "Staging"
+    assert !s.environments()[0].removing
+}
+
+test "settings: closing the page forgets a code that was typed but not sent" {
+    let s = s2blood.views.settings.Settings.new([])
+    s.fill("https://new.example.test", "ABCD-1234")
+    assert s.check() is s2blood.views.settings.Problem.None
+    let closed = s2blood.views.settings.update(mut s, .Close)
+    assert closed is s2blood.views.settings.Intent.Close
+    // The address stays; the code is gone, so the form will not send without a new one.
+    assert s.address() == "https://new.example.test"
+    assert s.check() is s2blood.views.settings.Problem.Code
+    let sent = s2blood.views.settings.update(mut s, .Submit)
+    assert sent is s2blood.views.settings.Intent.None
 }
 
 priv fn bench_draw(b: s2blood.views.workbench.Workbench, mut v: ui.View<s2blood.views.workbench.Msg>) { s2blood.views.workbench.draw(b, mut v) }
@@ -855,7 +1018,7 @@ test "workbench: one window over 74 projects and 11,568 threads" {
 
     // Ctrl+K finds a thread in the writable sandbox; the composer takes the focus and can send.
     find(mut w, mut app, mut sh, "#11000")
-    assert app.sidebar.selected() == .Some(11000) && !app.composer.read_only
+    assert app.sidebar.selected() == .Some(11000) && !app.composer.is_read_only()
     assert w.focused() == s2blood.views.workbench.composer_id()
     let change = ui.FieldChange { operation: .Type, text: "ship it", selection: .{ anchor: 0, caret: 0 } }
     assert w.edit_field_with(mut app, s2blood.views.workbench.composer_id(), change, bench_draw, bench_on)
@@ -871,7 +1034,7 @@ test "workbench: one window over 74 projects and 11,568 threads" {
 
     // A thread in the read-only database opens, with the composer locked and badged.
     find(mut w, mut app, mut sh, "#11001")
-    assert app.sidebar.selected() == .Some(11001) && app.composer.read_only
+    assert app.sidebar.selected() == .Some(11001) && app.composer.is_read_only()
     let dock = ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer")
     assert w.rect_of(dock.child("bar").child("ro")) is .Some(_)
     let head = ui.key("workbench").child("frame").child("main").child("head")
@@ -902,4 +1065,129 @@ test "workbench: one window over 74 projects and 11,568 threads" {
     let last = app.take_requests()
     assert last.len() == 2
     assert last[1] is s2blood.views.workbench.Request.NewThread { project: .None }
+}
+
+priv fn bench(move environments: Vec<s2blood.views.Environment>, projects_n: u64, threads_n: u64) -> s2blood.views.workbench.Workbench {
+    let n = environments.len()
+    let ps: Vec<s2blood.views.sidebar.Project> = []
+    for i in 0..projects_n { ps.push(s2blood.views.sidebar.Project { name: "project-$i", environment: i % n }) }
+    let app = s2blood.views.workbench.Workbench.new(move environments, move ps, threads(projects_n, threads_n), NOW_S)
+    app.set_height(800.0)
+    app
+}
+
+/// Focuses the composer, types and presses Enter; returns what the workbench then asks for.
+priv fn try_send(mut w: ui.Scene<s2blood.views.workbench.Msg>, mut app: s2blood.views.workbench.Workbench, mut sh: ui.Window) -> Vec<s2blood.views.workbench.Request> {
+    let line = s2blood.views.workbench.composer_id()
+    w.input_with(mut app, .Focus { id: line }, bench_draw, bench_on)
+    let at = app.composer.draft().column()
+    let change = ui.FieldChange { operation: .Type, text: "hello", selection: .{ anchor: at, caret: at } }
+    let _ = w.edit_field_with(mut app, line, change, bench_draw, bench_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, bench_draw)
+    chord(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    app.take_requests()
+}
+
+test "workbench: with nowhere to write, the composer is locked from the first frame" {
+    let only: Vec<s2blood.views.Environment> = [
+        s2blood.views.Environment { name: "S2Blood Real-DB 21.5G (RO)", url: "https://realdb.example.test", read_only: true },
+    ]
+    let app = bench(move only, 4, 40)
+    assert app.composer.is_read_only()
+    let w = ui.Scene.open<s2blood.views.workbench.Msg>(1024, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, bench_draw)
+    let dock = ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer")
+    assert w.rect_of(dock.child("bar").child("ro")) is .Some(_)
+    // No thread is open and none can start: Enter must not ask for a send to nowhere.
+    assert try_send(mut w, mut app, mut sh).is_empty()
+    assert app.composer.text() == ""
+    chord(mut w, mut app, mut sh, .Char { ch: 'n' }, ui.Mods { cmd: true })
+    assert app.take_requests().is_empty() && app.composer.is_read_only()
+}
+
+test "workbench: the composer's lock follows the environment filter and the open thread" {
+    let app = bench(environments(), 74, 600)
+    assert !app.composer.is_read_only()
+    let w = ui.Scene.open<s2blood.views.workbench.Msg>(1024, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, bench_draw)
+
+    // Narrowed to the read-only database with no thread open: nothing can start there.
+    ui.dispatch_with(mut w, mut app, s2blood.views.workbench.Msg.Sidebar { msg: .PickEnvironment { environment: 1 } }, bench_draw, bench_on)
+    let _ = w.step_with(app, mut sh, text, bench_draw)
+    assert app.composer.is_read_only()
+    assert try_send(mut w, mut app, mut sh).is_empty()
+
+    // Ctrl+E moves on to Staging, which takes writes.
+    chord(mut w, mut app, mut sh, .Char { ch: 'e' }, ui.Mods { cmd: true })
+    assert app.sidebar.environment() == .Some(2) && !app.composer.is_read_only()
+    let asked = try_send(mut w, mut app, mut sh)
+    assert asked.len() == 1
+    let s2blood.views.workbench.Request.Send { thread, submission } = asked[0] else { assert false; return }
+    assert thread is .None && submission.text == "hello"
+
+    // Opening a thread from the palette drops the filter that would hide it, and the lock
+    // follows the thread: 1 is in the read-only database, 0 in the sandbox.
+    find(mut w, mut app, mut sh, "#1 ")
+    assert app.sidebar.selected() == .Some(1) && app.sidebar.environment() is .None
+    assert app.composer.is_read_only()
+    let _ = app.take_requests()
+    assert try_send(mut w, mut app, mut sh).is_empty()
+    ui.dispatch_with(mut w, mut app, s2blood.views.workbench.Msg.Sidebar { msg: .Open { thread: 0 } }, bench_draw, bench_on)
+    let _ = w.step_with(app, mut sh, text, bench_draw)
+    assert !app.composer.is_read_only()
+
+    // A host that changes the sidebar itself asks for the lock to be looked at again.
+    app.sidebar.select(.Some(1))
+    app.sync_composer()
+    assert app.composer.is_read_only()
+}
+
+test "workbench: removing an environment keeps the sidebar and the settings page on the same indices" {
+    let app = bench(environments(), 74, 600)
+    let w = ui.Scene.open<s2blood.views.workbench.Msg>(1024, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, bench_draw)
+
+    ui.dispatch_with(mut w, mut app, s2blood.views.workbench.Msg.Settings { msg: .Remove { environment: 0 } }, bench_draw, bench_on)
+    let asked = app.take_requests()
+    assert asked.len() == 1
+    let s2blood.views.workbench.Request.Remove { environment } = asked[0] else { assert false; return }
+    assert environment == 0
+    assert app.settings.environments().len() == 3 && app.sidebar.environments().len() == 3
+    for i in 0..3 { assert app.settings.environments()[i].environment.name == app.sidebar.environments()[i].name }
+
+    // The next action still names the environment it was pressed on.
+    app.set_link(2, .Offline)
+    assert app.sidebar.environments()[2].link is s2blood.views.Link.Offline
+    ui.dispatch_with(mut w, mut app, s2blood.views.workbench.Msg.Settings { msg: .Reconnect { environment: 2 } }, bench_draw, bench_on)
+    let next = app.take_requests()
+    let s2blood.views.workbench.Request.Reconnect { environment: target } = next[0] else { assert false; return }
+    assert target == 2 && app.sidebar.environments()[target].name == "Staging"
+    assert app.sidebar.environments()[2].link is s2blood.views.Link.Reconnecting
+    assert app.settings.environments()[2].environment.link is s2blood.views.Link.Reconnecting
+
+    // The host answers the removal with the data as it now is, for every view at once.
+    let left: Vec<s2blood.views.Environment> = [
+        s2blood.views.Environment { name: "S2Blood Real-DB 21.5G (RO)", url: "https://realdb.example.test", read_only: true },
+        s2blood.views.Environment { name: "Staging", url: "https://staging.example.test", link: .Reconnecting },
+    ]
+    let ps: Vec<s2blood.views.sidebar.Project> = []
+    for i in 0..10 { ps.push(s2blood.views.sidebar.Project { name: "project-$i", environment: i % 2 }) }
+    app.set_data(move left, move ps, threads(10, 80))
+    assert app.settings.environments().len() == 2 && app.sidebar.environments().len() == 2
+    for i in 0..2 {
+        assert app.settings.environments()[i].environment.name == app.sidebar.environments()[i].name
+        assert !app.settings.environments()[i].removing
+    }
+    assert app.search.entries().len() == 80
+
+    // A newly paired environment goes last in both.
+    app.added(s2blood.views.Environment { name: "New", url: "https://new.example.test" })
+    assert app.settings.environments().len() == 3 && app.sidebar.environments().len() == 3
+    assert app.settings.environments()[2].environment.name == "New" && app.sidebar.environments()[2].name == "New"
+    let _ = w.step_with(app, mut sh, text, bench_draw)
 }

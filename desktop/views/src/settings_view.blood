@@ -30,6 +30,9 @@ pub fn Problem.text(p: Problem) -> str {
 pub struct Card {
     pub environment: s2blood.views.Environment
     pub detail: str = ""
+    /// Removal was asked for. The card keeps its place, so the indices of the others do not
+    /// shift, until the host drops it with `Settings.removed` or `Settings.set_environments`.
+    pub removing: bool = false
 }
 
 /// A row of the shortcut reference.
@@ -111,6 +114,17 @@ pub fn Settings.added(mut s: Settings, move card: Card) {
     s.address.set("")
     s.waiting = false
     s.failure = ""
+}
+
+/// The host removed the environment: its card goes, and the ones after it move up one. Call it
+/// only when the host's own list has dropped the same index.
+pub fn Settings.removed(mut s: Settings, environment: u64) {
+    if environment < s.environments.len() { let _ = try s.environments.remove(environment) }
+}
+
+/// Changes one environment's connection state.
+pub fn Settings.set_link(mut s: Settings, environment: u64, link: s2blood.views.Link) {
+    if environment < s.environments.len() { s.environments[environment].environment.link = link }
 }
 
 /// The host could not connect. `reason` is shown under the form; the address stays to be fixed.
@@ -213,17 +227,24 @@ pub fn update(mut s: Settings, move msg: Msg) -> Intent {
             }
         }
         Msg.Reconnect { environment } => {
-            if environment >= s.environments.len() { return Intent.None }
+            if environment >= s.environments.len() || s.environments[environment].removing { return Intent.None }
             if s.environments[environment].environment.link is s2blood.views.Link.Online { return Intent.None }
             s.environments[environment].environment.link = .Reconnecting
             Intent.Reconnect { environment }
         }
         Msg.Remove { environment } => {
-            if environment >= s.environments.len() { return Intent.None }
-            let _ = try s.environments.remove(environment)
+            if environment >= s.environments.len() || s.environments[environment].removing { return Intent.None }
+            // The card stays where it is. Dropping it here would shift every later index away
+            // from the host's list, and the next Reconnect or Remove would hit the wrong one.
+            s.environments[environment].removing = true
             Intent.Remove { environment }
         }
-        Msg.Close => Intent.Close
+        Msg.Close => {
+            // A code or token typed but not sent does not outlive the page.
+            s.secret.set("")
+            s.problem = .None
+            Intent.Close
+        }
     }
 }
 
@@ -254,17 +275,17 @@ priv fn connected(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             v.col("about", ui.Box { gap: 3.0 }) { mut v =>
                 v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.text("name", e.name, name)
-                    let tone = p.link(e.link)
-                    s2blood.views.chip(mut v, "state", e.link.label(), tone, tone.with_alpha(0.14))
+                    let tone = if c.removing { p.faint } else { p.link(e.link) }
+                    s2blood.views.chip(mut v, "state", if c.removing { "Removing" } else { e.link.label() }, tone, tone.with_alpha(0.14))
                     if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
                 }
                 if !e.url.is_empty() { v.text("url", e.url, url) }
                 if !c.detail.is_empty() { v.text("detail", c.detail, note) }
             }
             if !(e.link is s2blood.views.Link.Online) {
-                s2blood.views.button(mut v, "reconnect", "Reconnect", .Outline, e.link is s2blood.views.Link.Offline, p, Msg.Reconnect { environment: i })
+                s2blood.views.button(mut v, "reconnect", "Reconnect", .Outline, e.link is s2blood.views.Link.Offline && !c.removing, p, Msg.Reconnect { environment: i })
             }
-            s2blood.views.button(mut v, "remove", "Remove", .Quiet, true, p, Msg.Remove { environment: i })
+            s2blood.views.button(mut v, "remove", "Remove", .Quiet, !c.removing, p, Msg.Remove { environment: i })
         }
     }
 }

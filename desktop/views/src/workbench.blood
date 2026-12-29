@@ -19,7 +19,9 @@ pub enum Msg {
     Run { command: s2blood.views.search.Command }
 }
 
-/// Work for the host. `thread`, `project` and `environment` index the sidebar's data.
+/// Work for the host. `thread`, `project` and `environment` index the sidebar's data, and the
+/// settings page keeps the same environment indices. After `Remove`, the environment stays in
+/// both, marked as going, until the host answers with `Workbench.set_data`.
 pub enum Request {
     Open { thread: u64 }
     Send { thread: Option<u64>, submission: s2blood.views.composer.Submission }
@@ -56,12 +58,7 @@ pub fn Workbench.new(
     move threads: Vec<s2blood.views.sidebar.Thread>,
     now_s: u64,
 ) -> Workbench {
-    let cards: Vec<s2blood.views.settings.Card> = []
-    for e in environments {
-        cards.push(s2blood.views.settings.Card {
-            environment: s2blood.views.Environment { name: e.name.clone(), url: e.url.clone(), link: e.link, read_only: e.read_only }
-        })
-    }
+    let cards = cards_of(environments)
     let w = Workbench {
         sidebar: s2blood.views.sidebar.Sidebar.new(move environments, move projects, move threads, now_s)
         composer: s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
@@ -69,7 +66,57 @@ pub fn Workbench.new(
         settings: s2blood.views.settings.Settings.new(move cards)
     }
     w.index_search()
+    w.sync_composer()
     w
+}
+
+priv fn copy_of(e: s2blood.views.Environment) -> s2blood.views.Environment {
+    s2blood.views.Environment { name: e.name.clone(), url: e.url.clone(), link: e.link, read_only: e.read_only }
+}
+
+priv fn cards_of(environments: [s2blood.views.Environment]) -> Vec<s2blood.views.settings.Card> {
+    let cards: Vec<s2blood.views.settings.Card> = []
+    for e in environments { cards.push(s2blood.views.settings.Card { environment: copy_of(e) }) }
+    cards
+}
+
+/// Replaces the data in the sidebar, the settings page and the palette together, so an
+/// environment has the same index in all of them. This is how a removed environment leaves.
+pub fn Workbench.set_data(
+    mut w: Workbench,
+    move environments: Vec<s2blood.views.Environment>,
+    move projects: Vec<s2blood.views.sidebar.Project>,
+    move threads: Vec<s2blood.views.sidebar.Thread>,
+) {
+    w.settings.set_environments(cards_of(environments))
+    w.sidebar.set_data(move environments, move projects, move threads)
+    w.index_search()
+    w.sync_composer()
+}
+
+/// The host connected the environment the settings form asked for. It goes after the others
+/// in the sidebar and on the settings page alike.
+pub fn Workbench.added(mut w: Workbench, move environment: s2blood.views.Environment) {
+    w.settings.added(s2blood.views.settings.Card { environment: copy_of(environment) })
+    w.sidebar.add_environment(move environment)
+    w.sync_composer()
+}
+
+/// Changes one environment's connection state in the sidebar and on the settings page.
+pub fn Workbench.set_link(mut w: Workbench, environment: u64, link: s2blood.views.Link) {
+    w.sidebar.set_link(environment, link)
+    w.settings.set_link(environment, link)
+}
+
+/// Locks the composer when what it would write to is read-only: the open thread's environment,
+/// or with no thread open, every environment a new thread could start in. `update` calls it;
+/// call it too after changing `sidebar` directly.
+pub fn Workbench.sync_composer(mut w: Workbench) {
+    let locked = match w.sidebar.selected() {
+        .Some(thread) => !w.sidebar.is_writable(thread)
+        .None => !w.sidebar.can_start()
+    }
+    if locked != w.composer.is_read_only() { w.composer.set_read_only(locked) }
 }
 
 /// Gives the palette every thread that is not archived, most recent first.
@@ -107,9 +154,9 @@ pub fn Workbench.set_height(mut w: Workbench, height: f32) { w.sidebar.set_heigh
 pub fn Workbench.take_requests(mut w: Workbench) -> Vec<Request> { std.mem.take(mut w.requests) }
 
 priv fn Workbench.show(mut w: Workbench, thread: u64) {
+    if thread >= w.sidebar.threads().len() { return }
     w.page = .Thread
     w.sidebar.select(.Some(thread))
-    w.composer.read_only = !w.sidebar.is_writable(thread)
     let run = w.sidebar.threads()[thread].run
     w.composer.turn = if run is s2blood.views.sidebar.Run.Running | s2blood.views.sidebar.Run.Waiting { .Running } else { .Idle }
     w.requests.push(Request.Open { thread })
@@ -121,7 +168,6 @@ priv fn Workbench.run(mut w: Workbench, command: s2blood.views.search.Command) {
             if !w.sidebar.can_start() { return }
             w.page = .Thread
             w.sidebar.select(.None)
-            w.composer.read_only = false
             w.composer.turn = .Idle
             w.requests.push(Request.NewThread { project: .None })
         }
@@ -148,12 +194,20 @@ priv fn Workbench.run(mut w: Workbench, command: s2blood.views.search.Command) {
 
 /// Where the composer's text field is, for `cmds.focus`.
 pub fn composer_id() -> ui.Id {
-    ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer").child("text").child("line")
+    s2blood.views.composer.line_id(ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer"))
 }
 
 pub fn search_id() -> ui.Id { ui.key("workbench").child("search") }
 
 pub fn update(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // Before, so a composer message meets the lock that fits the sidebar as it now is; after,
+    // so the next frame shows the lock that fits what this message changed.
+    w.sync_composer()
+    route(mut w, move msg, mut cmds)
+    w.sync_composer()
+}
+
+priv fn route(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         Msg.Sidebar { msg } => {
             match s2blood.views.sidebar.update(mut w.sidebar, move msg) {
@@ -168,7 +222,6 @@ pub fn update(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s2blood.views.sidebar.Intent.NewThread { project } => {
                     w.page = .Thread
                     w.sidebar.select(.None)
-                    w.composer.read_only = false
                     w.composer.turn = .Idle
                     w.requests.push(Request.NewThread { project })
                     cmds.focus(composer_id())
@@ -210,7 +263,10 @@ pub fn update(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s2blood.views.settings.Intent.Theme { theme } => w.set_theme(theme)
                 s2blood.views.settings.Intent.Pair { address, code } => w.requests.push(Request.Pair { address: move address, code: move code })
                 s2blood.views.settings.Intent.AddReadOnly { address, token } => w.requests.push(Request.AddReadOnly { address: move address, token: move token })
-                s2blood.views.settings.Intent.Reconnect { environment } => w.requests.push(Request.Reconnect { environment })
+                s2blood.views.settings.Intent.Reconnect { environment } => {
+                    w.sidebar.set_link(environment, .Reconnecting)
+                    w.requests.push(Request.Reconnect { environment })
+                }
                 s2blood.views.settings.Intent.Remove { environment } => w.requests.push(Request.Remove { environment })
                 s2blood.views.settings.Intent.Close => w.page = .Thread
             }

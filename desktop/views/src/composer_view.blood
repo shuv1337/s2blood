@@ -223,10 +223,14 @@ pub fn Draft.clear(mut d: Draft) {
     d.line.set("")
 }
 
-/// Replaces the draft, leaving the caret at its end.
+/// Replaces the draft, leaving the caret at its end. It works on a locked draft too: a host
+/// may show text that cannot be edited.
 pub fn Draft.set_text(mut d: Draft, text: str) {
     d.clear()
+    let locked = d.line.read_only
+    d.line.read_only = false
     d.insert(text)
+    d.line.read_only = locked
 }
 
 priv fn Draft.place(mut d: Draft, move text: str, column: u64) {
@@ -366,8 +370,8 @@ priv const LINE_H: f32 = 20.0
 
 pub struct Composer {
     pub theme: ui.tokens.Theme = .Dark
-    /// The thread is in a read-only environment: nothing can be sent.
-    pub read_only: bool = false
+    /// The thread is in a read-only environment: nothing can be sent. Set with `set_read_only`.
+    priv read_only: bool = false
     pub turn: Turn = .Idle
     /// Messages already waiting behind the running turn.
     pub queued: u64 = 0
@@ -390,6 +394,17 @@ pub fn Composer.new(move providers: Vec<Provider>) -> Composer {
     let c = Composer { providers: move providers }
     c.settle_choice()
     c
+}
+
+pub fn Composer.is_read_only(c: Composer) -> bool { c.read_only }
+
+/// Locks or unlocks the composer, as when the open thread's environment changes. Locking also
+/// stops the text field taking edits, closes the picker and drops the mention menu.
+pub fn Composer.set_read_only(mut c: Composer, read_only: bool) {
+    c.read_only = read_only
+    c.draft.line.read_only = read_only
+    if read_only { c.picking = false }
+    c.refresh_suggestions()
 }
 
 /// The files `@` can name, such as the workspace's tracked files.
@@ -545,7 +560,7 @@ pub fn update(mut c: Composer, move msg: Msg) -> Intent {
             Intent.None
         }
         Msg.Submit => {
-            if !c.suggestions.is_empty() {
+            if !c.read_only && !c.suggestions.is_empty() {
                 c.take_mention(c.suggestions[std.num.min(c.suggestion, c.suggestions.len() - 1)])
                 Intent.None
             } else if acts.send is Ability.Enabled {
@@ -777,7 +792,7 @@ priv fn editor(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             v.on_key(.Enter, ui.Mods {}, Msg.Submit)
             v.on_key(.Enter, ui.Mods { shift: true }, Msg.BreakLine)
             v.on_key(.Enter, ui.Mods { cmd: true }, Msg.Interrupt)
-            if !c.suggestions.is_empty() {
+            if !c.read_only && !c.suggestions.is_empty() {
                 v.on_key(.Up, ui.Mods {}, Msg.Suggest { down: false })
                 v.on_key(.Down, ui.Mods {}, Msg.Suggest { down: true })
                 v.on_key(.Tab, ui.Mods {}, Msg.Submit)
@@ -881,14 +896,18 @@ priv fn modes(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     }
 }
 
+/// The text field's id, for `cmds.focus`, given the id the composer is scoped under
+/// (`ui.Id.root()` when `draw` is called at the top level).
+pub fn line_id(root: ui.Id) -> ui.Id { root.child("composer").child("text").child("line") }
+
 /// Declares the composer card: the picker and mention menu when open, attachment chips, the
 /// text, then the action bar and the mode row.
 pub fn draw(c: Composer, mut v: ui.View<Msg>) {
     let p = s2blood.views.Colors.of(c.theme)
     let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 10.0, clip_children: true })
     v.col("composer", ui.Box { style: card }) { mut v =>
-        if c.picking { picker(c, mut v, p) }
-        if !c.suggestions.is_empty() { mentions(c, mut v, p) }
+        if c.picking && !c.read_only { picker(c, mut v, p) }
+        if !c.suggestions.is_empty() && !c.read_only { mentions(c, mut v, p) }
         if !c.attachments.is_empty() { chips(c, mut v, p) }
         editor(c, mut v, p)
         bar(c, mut v, p)
