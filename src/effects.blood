@@ -99,37 +99,48 @@ pub fn job(id: str) needs { t3.World } {
     // What the end of the server cut short is taken up by the next one, as if this one had been killed.
     if why.len > 0 && !final && t3.jobs.Jobs.stopped() { return }
     // For as long as the disk is full: a row left `running` would hold back everything its thread still has to do.
+    let settled = false
     loop {
-        let ok = try { settle(id, e, why, final, last)?; true } catch { t3.sqlite.SqlError { .. } => false }
-        if ok || t3.jobs.Jobs.stopped() { break }
+        let result = try { Option<bool>.Some(settle(id, e, why, final, last)?) } catch { t3.sqlite.SqlError { .. } => Option<bool>.None }
+        match result {
+            .Some(changed) => { settled = changed; break }
+            .None => {}
+        }
+        if t3.jobs.Jobs.stopped() { break }
         std.sys.Clock.sleep(std.time.millis(100))
     }
-    if e.str("request.type") == "checkpoint.capture" {
-        // What waits behind a completed run starts once its files are kept.
-        try { if t3.orch.one("runs", "run_id", e.str("request.runId"))?.str("status") == "completed" { t3.finish.ended(e.str("thread"), e.str("request.runId"))? } } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("after run: $message") }
+    // Hooks belong to the attempt that actually changed the row; a stale settle must not fire them.
+    if settled {
+        if e.str("request.type") == "checkpoint.capture" {
+            // What waits behind a completed run starts once its files are kept.
+            try { if t3.orch.one("runs", "run_id", e.str("request.runId"))?.str("status") == "completed" { t3.finish.ended(e.str("thread"), e.str("request.runId"))? } } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("after run: $message") }
+        }
+        if e.str("request.type") == "provider-thread.rollback" && (why.len == 0 || final || last) { try { t3.queue.rewound(e.str("thread"))? } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("after rewind: $message") } }
     }
-    if e.str("request.type") == "provider-thread.rollback" && (why.len == 0 || final || last) { try { t3.queue.rewound(e.str("thread"))? } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("after rewind: $message") } }
     let _ = t3.jobs.Jobs.post("runs:effects", [])
 }
 
-priv fn settle(id: str, e: t3.V, why: str, final: bool, last: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+priv fn settle(id: str, e: t3.V, why: str, final: bool, last: bool) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
     let now = t3.core.now_ms()
     let at = t3.core.iso(now)
     let kind = e.str("request.type")
     // A run that is still starting has nothing else to start it, so its effect never gives up.
     let owes = last && !final && (kind == "provider-turn.start" || kind == "provider-turn.restart") && t3.orch.one("runs", "run_id", e.str("request.runId"))?.str("status") == "starting"
-    let _ = t3.store.tx { db =>
+    let changed = t3.store.tx { db =>
+        // Only the claiming attempt may settle: a late attempt must not overwrite a newer claim.
+        let attempt = t3.sqlite.Val.Int(e.int("attempt"))
         if why.len == 0 {
-            db.exec("update orchestration_v2_effect_outbox set status='succeeded', completed_at=?1, updated_at=?1, lease_owner=null, last_error=null where effect_id=?2 and status='running'", [.Text(at.clone()), .Text(id.clone())])?
+            db.exec("update orchestration_v2_effect_outbox set status='succeeded', completed_at=?1, updated_at=?1, lease_owner=null, last_error=null where effect_id=?2 and status='running' and attempt_count=?3", [.Text(at.clone()), .Text(id.clone()), attempt])?
         } else if final || (last && !owes) {
-            db.exec("update orchestration_v2_effect_outbox set status='failed', completed_at=?1, updated_at=?1, lease_owner=null, last_error=?3 where effect_id=?2 and status='running'", [.Text(at.clone()), .Text(id.clone()), .Text(why.clone())])?
+            db.exec("update orchestration_v2_effect_outbox set status='failed', completed_at=?1, updated_at=?1, lease_owner=null, last_error=?3 where effect_id=?2 and status='running' and attempt_count=?4", [.Text(at.clone()), .Text(id.clone()), .Text(why.clone()), attempt])?
         } else {
             let wait: i64 = 100
             for _ in 1..e.int("attempt") { if wait < 30000 { wait *= 2 } }
             if wait > 30000 { wait = 30000 }
-            db.exec("update orchestration_v2_effect_outbox set status='pending', available_at=?3, updated_at=?1, lease_owner=null, last_error=?4 where effect_id=?2 and status='running'", [.Text(at.clone()), .Text(id.clone()), .Text(t3.core.iso(now + wait)), .Text(why.clone())])?
+            db.exec("update orchestration_v2_effect_outbox set status='pending', available_at=?3, updated_at=?1, lease_owner=null, last_error=?4 where effect_id=?2 and status='running' and attempt_count=?5", [.Text(at.clone()), .Text(id.clone()), .Text(t3.core.iso(now + wait)), .Text(why.clone()), attempt])?
         }
     }?
+    changed > 0
 }
 
 /// Sends a command of the server's own and says why it was refused.
