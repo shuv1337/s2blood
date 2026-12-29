@@ -1,0 +1,423 @@
+namespace s2blood.net
+
+priv bundle Live = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks }
+
+priv fn endpoint(listener: std.os.Fd) -> Endpoint needs { std.sys.Net } fails { std.sys.IoError } {
+    Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), timeout_ms: 3000 }
+}
+
+priv fn accept(listener: std.os.Fd) -> std.os.Fd needs { Transport } fails { Error } {
+    ready(listener, false, deadline(4000))?
+    std.sys.Net.accept(listener) catch { e => fail .Io(e.kind) }
+}
+
+priv fn write(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.send(fd, data) catch { e => fail .Io(e.kind) }
+}
+
+priv fn read(fd: std.os.Fd, n: u64) -> std.bytes.Bytes needs { Transport } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let end = deadline(4000)
+    while b.len() < n {
+        ready(fd, false, end)?
+        let left = n - b.len()
+        let got = std.sys.Net.recv_upto(fd, mut b, left) catch { e => fail .Io(e.kind) }
+        if got == 0 { fail .Disconnected }
+    }
+    b
+}
+
+priv fn incoming(fd: std.os.Fd) -> str needs { Transport } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let end = deadline(4000)
+    loop {
+        ready(fd, false, end)?
+        if !receive(fd, mut b, end)? { fail .Disconnected }
+        n = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        if n < b.len() { break }
+    }
+    let head = b.to_str_range(0, n) ?? fail Error.Protocol
+    for row in std.text.split(head, "\r\n") {
+        if row.starts_with("Content-Length: ") {
+            let size = std.num.parse_u64(row[16..row.len]) ?? fail Error.Protocol
+            if b.len() < n + 4 + size { b.push_bytes(read(fd, n + 4 + size - b.len())?) }
+            assert b.len() == n + 4 + size
+        }
+    }
+    b.to_str() ?? fail Error.Protocol
+}
+
+priv fn respond(listener: std.os.Fd, path: str, token: str, reply: str, chunked: bool = false) needs { Transport } fails { Error } {
+    let fd = accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = incoming(fd)?
+    assert req.starts_with("$path HTTP/1.1\r\n")
+    assert req.contains("\r\nOrigin: http://127.0.0.1:")
+    assert req.contains("\r\nx-t3-orchestration-protocol: 2\r\n")
+    if token == "" { assert !req.contains("Authorization:") }
+    else { assert req.contains("\r\nAuthorization: Bearer $token\r\n") }
+    if path == "POST /oauth/token" {
+        assert req.contains("Content-Type: application/x-www-form-urlencoded\r\n")
+        assert req.contains("grant_type=urn:ietf:params:oauth:grant-type:token-exchange")
+        assert req.contains("subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap")
+        assert req.contains("requested_token_type=urn:ietf:params:oauth:token-type:access_token")
+        assert req.ends_with("&subject_token=a%2Bb%26%20c")
+    } else if path.starts_with("POST") {
+        assert req.contains("Content-Type: application/json\r\n") && req.ends_with("\r\n\r\n{}")
+    }
+    if chunked {
+        write(fd, "HTTP/1.1 200 OK\r\ntRaNsFeR-EnCoDiNg: chunked\r\n\r\n5;test=yes\r\n{\"a\":\r\n")?
+        write(fd, "2\r\n1}\r\n0\r\nTest: end\r\n\r\n")?
+    } else { write(fd, "HTTP/1.1 200 OK\r\nContent-Length: ${reply.len}\r\n\r\n$reply")? }
+}
+
+priv const DISCOVERY: str = "GET /.well-known/t3/environment"
+priv const ABOUT: str = r#"{"environmentId":"one","orchestrationProtocolVersion":2}"#
+priv const TICKET: str = "POST /api/auth/websocket-ticket/rpc"
+
+priv fn snapshots(listener: std.os.Fd) needs { Transport } fails { Error } {
+    respond(listener, DISCOVERY, "", ABOUT)?
+    respond(listener, "POST /oauth/token", "", r#"{"token_type":"Bearer","access_token":"test"}"#)?
+    respond(listener, "GET /api/orchestration/shell", "test", "", true)?
+    respond(listener, DISCOVERY, "", r#"{"environmentId":"two","orchestrationProtocolVersion":2}"#)?
+    respond(listener, "GET /api/orchestration/threads/a%2Fb?limit=7", "other", "{\"thread\":{}}")?
+    respond(listener, "GET /api/orchestration/shell", "test", "{}")?
+}
+
+test "discovery, form exchange and direct bearer stay scoped to each environment" {
+    provide { Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = endpoint(l)?
+        let m = Manager.new()
+        defer m.close()
+        scope {
+            let t = fork { snapshots(l)? }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+            let a = m.add(at)?
+            assert m.clients[a].pair("a+b& c")? == "test"
+            assert m.clients[a].fetch_shell()? == "{\"a\":1}"
+            let b = m.add(at)?
+            m.clients[b].set_bearer("other")?
+            assert m.clients[b].fetch_thread("a/b", 7)? == "{\"thread\":{}}"
+            assert m.clients[a].fetch_shell()? == "{}"
+            assert a != b && m.lookup("one") == .Some(a)
+        }
+    }
+}
+
+test "HTTP deadline covers waiting for the response" {
+    provide { Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = endpoint(l)?
+        at.timeout_ms = 30
+        assert (try discover(at)) is .Err(.Io(.TimedOut))
+    }
+}
+
+test "Effect exits, defects and stale responses" {
+    let r = Router { env: "one", pending: [] }
+    let old = r.register(true)
+    let event = decode(r#"{"_tag":"Chunk","requestId":"1","values":[1,2]}"#, "one", 0)?
+    assert r.route(event[0])
+    r.reset()
+    let now = r.register(true)
+    assert now.id == old.id && !r.route(event[0]) && r.find(old) is .None
+    let foreign = decode(r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":null}}"#, "two", 1)?
+    assert !r.route(foreign[0]) && r.find(now) is .Some(_)
+    let batch = decode(r#"[{"_tag":"Pong"},{"_tag":"Defect","defect":"bad"},{"_tag":"Exit","requestId":"1","exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":0}]}}]"#, "one", 1)?
+    assert batch[0].kind is .Pong && batch[1].kind is .Defect && batch[1].json == "\"bad\""
+    assert batch[2].kind is .Failure && batch[2].json.contains("Interrupt")
+    assert r.route(batch[2]) && !r.route(batch[2])
+    assert (try request(2, "method", "{}{}")) is .Err(.Protocol)
+    assert eof() == "{\"_tag\":\"Eof\"}"
+}
+
+/// Independent server-side reader: check FIN, client mask, all three
+/// length encodings, then unmask the exact payload sent on the wire.
+priv fn client_frame(fd: std.os.Fd, op: u8) -> str needs { Transport } fails { Error } {
+    let h = read(fd, 2)?
+    assert h.view_of()[0] == (128 | op) && h.view_of()[1] >= 128
+    let n = (h.view_of()[1] & 127).to_u64()
+    if n == 126 { n = std.bytes.load_u16_be(read(fd, 2)?, 0).to_u64(); assert n >= 126 }
+    else if n == 127 { n = std.bytes.load_u64_be(read(fd, 8)?, 0); assert n > 65535 }
+    assert n < 1 << 20
+    let mask = read(fd, 4)?
+    let body = read(fd, n)?
+    for i in 0..n { body.set(i, body.view_of()[i] ^ mask.view_of()[i % 4]) }
+    if op == 8 { assert body.view_of() == b"\x03\xe8"; return "" }
+    body.to_str() ?? fail Error.Protocol
+}
+
+priv fn upgrade(fd: std.os.Fd, ticket: str, extra: [u8]) needs { Transport } fails { Error } {
+    let req = incoming(fd)?
+    assert req.starts_with("GET /ws?orchestrationProtocol=2&wsTicket=$ticket HTTP/1.1\r\n")
+    assert req.contains("Connection: Upgrade\r\n") && req.contains("Upgrade: websocket\r\n")
+    assert req.contains("Sec-WebSocket-Version: 13\r\n") && !req.contains("Authorization:")
+    let key = ""
+    for row in std.text.split(req, "\r\n") {
+        if row.starts_with("Sec-WebSocket-Key: ") { key = row[19..row.len].clone() }
+    }
+    let raw = std.enc.base64_decode_vec(key, .Standard) ?? fail Error.Protocol
+    assert raw.len() == 16
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")
+    tx.push_bytes(extra)
+    write(fd, tx)?
+}
+
+priv fn server_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { Error } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_byte(129)
+    if text.len < 126 { tx.push_byte(text.len.to_u8()) }
+    else { tx.push_byte(126); tx.push_u16_be(text.len.to_u16()) }
+    tx.push_str(text)
+    write(fd, tx)?
+}
+
+priv fn asked(fd: std.os.Fd, id: u64, tag: str) -> str needs { Transport } fails { Error } {
+    let msg = client_frame(fd, 1)?
+    assert field(msg, "_tag")? == "Request"
+    assert field(msg, "id")? == "$id" && field(msg, "tag")? == tag
+    assert msg.contains("\"headers\":[]")
+    raw(std.json.Cursor.new(msg), "payload") ?? fail Error.Protocol
+}
+
+priv fn session(listener: std.os.Fd) needs { Transport } fails { Error } {
+    respond(listener, DISCOVERY, "", ABOUT)?
+    respond(listener, TICKET, "test", "{\"ticket\":\"a+b\"}")?
+    let fd = accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    // First fragment travels with the upgrade. Interleave a ping before
+    // the continuation and split a multi-byte scalar across both frames.
+    let start = std.bytes.Bytes.new()
+    let prefix = "{\"_tag\":\"Chunk\",\"requestId\":\"2\",\"values\":[\""
+    start.push_byte(1)
+    start.push_byte((prefix.len + 1).to_u8())
+    start.push_str(prefix)
+    start.push_bytes(b"\xc3\x89\x02hi")
+    upgrade(fd, "a%2Bb", start)?
+    assert asked(fd, 1, "server.getConfig")? == "{}"
+    assert asked(fd, 2, "orchestration.subscribeShell")? == "{}"
+    assert asked(fd, 3, "orchestration.subscribeThread")? == "{\"threadId\":\"abc\"}"
+    assert client_frame(fd, 10)? == "hi"
+    let tail = std.bytes.Bytes.new()
+    tail.push_byte(0xa9)
+    tail.resize(300_000, 'a')
+    tail.push_str("\"]}")
+    write(fd, b"\x80\x7f")?
+    let tx = std.bytes.Bytes.new()
+    tx.push_u64_be(tail.len())
+    tx.push_bytes(tail)
+    write(fd, tx)?
+    assert client_frame(fd, 1)? == ack(2)
+    server_text(fd, r#"[{"_tag":"Chunk","requestId":"3","values":[1,2]},{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"ok":true}}}]"#)?
+    assert client_frame(fd, 1)? == ack(3)
+    assert client_frame(fd, 1)? == interrupt(2)
+    assert client_frame(fd, 1)? == ping()
+    server_text(fd, r#"{"_tag":"Pong"}"#)?
+    let cmd = asked(fd, 4, "orchestration.dispatchCommand")?
+    assert field(cmd, "type")? == "message.dispatch" && field(cmd, "text")? == "hi \"there\"\n"
+    // Drop the connection before acknowledging the mutation.
+}
+
+priv fn second_session(listener: std.os.Fd) needs { Transport } fails { Error } {
+    session(listener)?
+    respond(listener, TICKET, "test", "{\"ticket\":\"new\"}")?
+    let fd = accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    upgrade(fd, "new", [])?
+    // First frame must be the new explicit call, never a replay.
+    assert asked(fd, 1, "orchestration.searchThreads")? == "{\"query\":\"abc\",\"limit\":12}"
+    server_text(fd, r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":[]}}"#)?
+    let _ = client_frame(fd, 8)?
+}
+
+priv fn next(mut c: Client) -> Vec<Event> needs { Wire, std.sys.Clock } fails { Error } {
+    let end = deadline(4000)
+    loop {
+        let events = c.poll()?
+        if events.len() > 0 { return events }
+        if std.perf.now_ns() >= end { fail .Io(.TimedOut) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+priv fn exercise(mut c: Client) needs { Wire, std.sys.Clock } fails { Error } {
+    c.set_bearer("test")?
+    c.reconnect()?
+    let config = c.get_config()?
+    let shell = c.subscribe_shell()?
+    let thread = c.subscribe_thread("abc")?
+    let first = next(mut c)?
+    assert first[0].key == shell && first[0].json.starts_with("[\"é") && first[0].json.len == 300_005
+    let batch = next(mut c)?
+    assert batch.len() == 2 && batch[0].key == thread && batch[0].json == "[1,2]"
+    assert batch[1].key == config && batch[1].kind is .Success && batch[1].json == "{\"ok\":true}"
+    assert c.current(config, batch[1]) && !c.current(shell, batch[1])
+    assert !c.pending(config) && c.pending(thread)
+    c.cancel(shell)?
+    c.heartbeat()?
+    assert next(mut c)?[0].kind is .Pong
+    let unsolved = c.dispatch_message("cmd", "abc", "msg", "hi \"there\"\n")?
+    assert (try next(mut c)) is .Err(.Disconnected)
+    assert c.state() is .Lost && !c.pending(unsolved)
+    assert (try c.stop_thread("stop", "abc")) is .Err(.Disconnected)
+    c.reconnect()?
+    let search = c.search_threads("abc", 12)?
+    assert search.id == config.id && search.gen != config.gen
+    assert !c.current(config, batch[1]) && !c.current(search, batch[1])
+    assert (try c.cancel(config)) is .Err(.Stale)
+    assert next(mut c)?[0].key == search
+    c.disconnect()
+}
+
+test "ticket upgrade, streaming ACKs, multiplexing, fragmentation and reconnect without replay" {
+    provide { Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = endpoint(l)?
+        let m = Manager.new()
+        defer m.close()
+        scope {
+            let t = fork { second_session(l)? }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+            let i = m.add(at)?
+            exercise(mut m.clients[i])?
+        }
+    }
+}
+
+test "RFC 6455 accept vector, bad handshakes and invalid frames" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert (try peek(b"\x81\x80", false, 0)) is .Err(.Protocol)
+    assert (try peek(b"\x09\x00", false, 0)) is .Err(.Protocol)
+    assert (try peek(b"\x80\x00", false, 0)) is .Err(.Protocol)
+    assert (try peek(b"\x81\x7e\x00\x01", false, 0)) is .Err(.Protocol)
+    assert (try peek(b"\x80\x01", true, MAX_BODY)) is .Err(.Limit)
+    provide { Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = endpoint(l)?
+        scope {
+            let t = fork {
+                let fd = accept(l)?
+                defer std.sys.Net.close_quiet(move fd)
+                let _ = incoming(fd)?
+                write(fd, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n\r\n")?
+            }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+            match move (try websocket(at, "/ws")) {
+                .Ok(s) => { s.abort(); assert false }
+                .Err(e) => assert e is .Protocol
+            }
+        }
+    }
+}
+
+priv fn commands(listener: std.os.Fd) needs { Transport } fails { Error } {
+    respond(listener, DISCOVERY, "", ABOUT)?
+    respond(listener, TICKET, "test", "{\"ticket\":\"ok\"}")?
+    let fd = accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    upgrade(fd, "ok", [])?
+    let project = asked(fd, 1, "projects.mutate")?
+    assert field(project, "type")? == "project.create" && field(project, "workspaceRoot")? == "/example"
+    assert field(project, "projectId")? == "p" && field(project, "commandId")? == "first"
+    let id: u64 = 2
+    for kind in ["thread.create", "message.dispatch", "thread.stop", "run.interrupt", "runtime-request.respond", "runtime-request.respond", "thread.settle", "thread.unsettle", "thread.archive", "thread.unarchive", "thread.pin", "thread.unpin"] {
+        let body = asked(fd, id, "orchestration.dispatchCommand")?
+        assert field(body, "type")? == kind && field(body, "commandId")? == "cmd$id" && field(body, "threadId")? == "t"
+        if id <= 3 { assert field(body, "createdBy")? == "user" && field(body, "creationSource")? == "web" }
+        match id {
+            2 => {
+                assert field(body, "title")? == "a \"test\"" && field(body, "projectId")? == "p"
+                assert body.contains(r#""modelSelection":{"instanceId":"sample","model":"model"}"#)
+                assert body.contains(r#""branch":null,"worktreePath":null"#)
+            }
+            3 => { assert field(body, "text")?.len == 70_000 && body.contains("queue_after_active") }
+            5 => assert field(body, "runId")? == "r"
+            6 => assert field(body, "requestId")? == "u" && field(body, "decision")? == "decline"
+            7 => assert body.contains(r#""answers":{"a":"b"}"#)
+            9 => assert field(body, "reason")? == "user"
+            _ => {}
+        }
+        id += 1
+    }
+    assert asked(fd, 14, "orchestration.getTurnDiff")? == r#"{"threadId":"t","fromTurnCount":2,"toTurnCount":3}"#
+    let _ = client_frame(fd, 8)?
+}
+
+priv fn issue(mut c: Client) needs { Wire } fails { Error } {
+    c.set_bearer("test")?
+    c.reconnect()?
+    let _ = c.create_project("first", "p", "Example", "/example")?
+    let _ = c.create_thread("cmd2", "t", "p", "a \"test\"", "sample", "model")?
+    let long = std.bytes.Bytes.new()
+    long.resize(70_000, 'b')
+    let _ = c.dispatch_message("cmd3", "t", "m", std.bytes.Bytes.into_str_lossy(move long), true)?
+    let _ = c.stop_thread("cmd4", "t")?
+    let _ = c.interrupt_run("cmd5", "t", "r")?
+    let _ = c.respond_runtime_request("cmd6", "t", "u", .Decision("decline"))?
+    let answers = std.json.Value.parse("{\"a\":\"b\"}") ?? fail Error.Protocol
+    let _ = c.respond_runtime_request("cmd7", "t", "u", .Answers(answers))?
+    let _ = c.settle_thread("cmd8", "t")?
+    let _ = c.settle_thread("cmd9", "t", false)?
+    let _ = c.archive_thread("cmd10", "t")?
+    let _ = c.archive_thread("cmd11", "t", false)?
+    let _ = c.pin_thread("cmd12", "t")?
+    let _ = c.pin_thread("cmd13", "t", false)?
+    let _ = c.get_turn_diff("t", 2, 3)?
+    c.disconnect()
+}
+
+test "high-level commands use direct protocol 2 payloads and caller receipt IDs" {
+    provide { Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = endpoint(l)?
+        let m = Manager.new()
+        defer m.close()
+        scope {
+            let t = fork { commands(l)? }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+            let i = m.add(at)?
+            issue(mut m.clients[i])?
+        }
+    }
+}
+
+test "poll returns on partial input, client ping and peer close are masked" {
+    provide { Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = endpoint(l)?
+        scope {
+            let t = fork {
+                let fd = accept(l)?
+                defer std.sys.Net.close_quiet(move fd)
+                upgrade(fd, "ok", b"\x81")?
+                assert client_frame(fd, 9)? == "test"
+                write(fd, b"\x02ok\x88\x02\x03\xe8")?
+                let _ = client_frame(fd, 8)?
+            }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+            let s = websocket(at, "/ws?orchestrationProtocol=2&wsTicket=ok")?
+            defer s.abort()
+            assert s.poll()? is .None
+            s.ping("test")?
+            let end = deadline(3000)
+            let received = false
+            loop {
+                match try s.poll() {
+                    .Ok(.Some(text)) => { assert text == "ok"; received = true }
+                    .Ok(.None) => std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                    .Err(e) => { assert e is .Disconnected && received; break }
+                }
+                assert std.perf.now_ns() < end
+            }
+        }
+    }
+}

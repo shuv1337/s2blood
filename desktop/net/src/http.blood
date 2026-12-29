@@ -1,0 +1,213 @@
+/// One HTTP exchange per TCP connection. Blood 0.0.26's TCP stream is a
+/// linear std.os.Fd operated on by std.sys.Net.
+namespace s2blood.net
+
+pub bundle Transport = { std.sys.Net, std.sys.Poll }
+pub bundle Wire = { Transport, std.sys.Random }
+
+/// Never include credentials, request targets or response bodies in errors.
+@derive(Show)
+pub enum Error {
+    Io(std.sys.IoKind)
+    Http(u16)
+    Protocol
+    Limit
+    Random
+    Disconnected
+    Stale
+    Environment
+    Auth
+}
+
+pub struct Endpoint {
+    address: std.sys.SocketAddr,
+    timeout_ms: u32 = 15_000,
+}
+
+pub enum Method { Get, Post }
+pub struct Response {
+    status: u16,
+    headers: Vec<(str, str)>,
+    body: std.bytes.Bytes,
+}
+
+const MAX_BODY: u64 = 128 << 20
+priv const MAX_HEAD: u64 = 64 << 10
+
+fn deadline(ms: u32) -> u64 { std.perf.now_ns() + ms.to_u64() * 1_000_000 }
+
+fn ready(fd: std.os.Fd, write: bool, until: u64) needs { std.sys.Poll } fails { Error } {
+    let poll = std.sys.Poll.open() catch { e => fail .Io(e.kind) }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, interest) catch { e => fail .Io(e.kind) }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.perf.now_ns()
+        if now >= until { fail .Io(.TimedOut) }
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) catch { e => fail .Io(e.kind) }
+        if n != 0 { return }
+    }
+}
+
+fn dial(at: Endpoint, until: u64) -> std.os.Fd needs { Transport } fails { Error } {
+    if std.perf.now_ns() >= until { fail .Io(.TimedOut) }
+    let start = std.sys.Net.connect_start(at.address) catch { e => fail .Io(e.kind) }
+    match move start {
+        .Connected { fd } => move fd
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            ready(fd, true, until)?
+            std.sys.Net.connect_finish(fd) catch { e => fail .Io(e.kind) }
+            move fd
+        }
+    }
+}
+
+/// Flush the unsent suffix. Without a deadline, stop on backpressure.
+fn flush(fd: std.os.Fd, mut tx: std.bytes.Bytes, until: Option<u64>) -> bool needs { Transport } fails { Error } {
+    let at: u64 = 0
+    while at < tx.len() {
+        if until is .Some(end) { if std.perf.now_ns() >= end { fail .Io(.TimedOut) } }
+        let n = std.sys.Net.send_from(fd, tx, at) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if until is .Some(end) { ready(fd, true, end)?; continue }
+                tx.consume(at)
+                return false
+            }
+            e => fail .Io(e.kind)
+        }
+        if n == 0 { fail .Disconnected }
+        at += n
+    }
+    tx.clear()
+    true
+}
+
+fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes, until: u64) -> bool needs { Transport } fails { Error } {
+    loop {
+        if std.perf.now_ns() >= until { fail .Io(.TimedOut) }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 64 << 10) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { ready(fd, false, until)?; continue }
+            e => fail .Io(e.kind)
+        }
+        return n > 0
+    }
+}
+
+fn line(fd: std.os.Fd, mut rx: std.bytes.Bytes, until: u64) -> str needs { Transport } fails { Error } {
+    loop {
+        let end = std.bytes.find(rx, 0, rx.len(), b"\r\n")
+        if end > MAX_HEAD { fail .Limit }
+        if end < rx.len() {
+            let s = rx.to_str_range(0, end) ?? fail Error.Protocol
+            rx.consume(end + 2)
+            return s
+        }
+        if !receive(fd, mut rx, until)? { fail .Io(.UnexpectedEof) }
+    }
+}
+
+fn header(lines: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in lines { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn parse_head(fd: std.os.Fd, mut rx: std.bytes.Bytes, until: u64) -> Response needs { Transport } fails { Error } {
+    let start = line(fd, mut rx, until)?
+    let words = std.text.split(start, " ")
+    if words.len() < 2 || words[0] != "HTTP/1.1" || words[1].len != 3 { fail .Protocol }
+    let status = std.num.parse_u64(words[1]) ?? fail Error.Protocol
+    if status < 100 || status > 599 { fail .Protocol }
+    let lines: Vec<(str, str)> = []
+    let size: u64 = 0
+    loop {
+        let s = line(fd, mut rx, until)?
+        if s.len == 0 { break }
+        size += s.len + 2
+        if size > MAX_HEAD { fail .Limit }
+        let colon = std.bytes.find_byte(s, 0, s.len, ':')
+        if colon == 0 || colon == s.len { fail .Protocol }
+        let key = std.text.ascii_lower_str(std.text.from_utf8_lossy(std.bytes.of_str(s)[..colon]))
+        let value = std.text.from_utf8_lossy(std.bytes.of_str(s)[colon + 1..]).trim().clone()
+        if (key == "content-length" || key == "transfer-encoding" || key == "sec-websocket-accept") && header(lines, key) is .Some(_) { fail .Protocol }
+        lines.push((key, value))
+    }
+    Response { status: status.to_u16(), headers: lines, body: std.bytes.Bytes.new() }
+}
+
+fn exchange(fd: std.os.Fd, at: Endpoint, method: Method, path: str, headers: Vec<(str, str)>, body: str, upgrade: bool, until: u64) -> Response needs { Transport } fails { Error } {
+    if !path.starts_with("/") || path.contains(" ") || path.contains("\r") || path.contains("\n") { fail .Protocol }
+    let verb = if method is .Get { "GET" } else { "POST" }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("$verb $path HTTP/1.1\r\nHost: ${at.address.text()}\r\n")
+    tx.push_str(if upgrade { "Connection: Upgrade\r\n" } else { "Connection: close\r\n" })
+    for (k, v) in headers {
+        if k.len == 0 || v.contains("\r") || v.contains("\n") { fail .Protocol }
+        for c in std.bytes.of_str(k) { if c <= 32 || c >= 127 || c == ':' { fail .Protocol } }
+        if std.text.ascii_lower_str(k) is "host" | "connection" | "content-length" | "transfer-encoding" { fail .Protocol }
+        tx.push_str("$k: $v\r\n")
+    }
+    if method is .Post || body.len > 0 { tx.push_str("Content-Length: ${body.len}\r\n") }
+    tx.push_str("\r\n")
+    tx.push_str(body)
+    let _ = flush(fd, mut tx, .Some(until))?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let r = parse_head(fd, mut rx, until)?
+        if r.status < 200 && r.status != 101 { continue }
+        // Keep bytes coalesced with the 101 for the WebSocket decoder.
+        r.body = move rx
+        return r
+    }
+}
+
+priv fn fill(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64, until: u64) needs { Transport } fails { Error } {
+    while rx.len() < n { if !receive(fd, mut rx, until)? { fail .Io(.UnexpectedEof) } }
+}
+
+priv fn chunks(fd: std.os.Fd, mut rx: std.bytes.Bytes, until: u64) -> std.bytes.Bytes needs { Transport } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let s = line(fd, mut rx, until)?
+        let size = std.text.split(s, ";")
+        if size.len() == 0 { fail .Protocol }
+        let n = std.num.parse_u64_radix(size[0].trim(), 16) ?? fail Error.Protocol
+        if n == 0 {
+            let trailers: u64 = 0
+            loop {
+                let trailer = line(fd, mut rx, until)?
+                if trailer.len == 0 { return out }
+                trailers += trailer.len + 2
+                if trailers > MAX_HEAD { fail .Limit }
+            }
+        }
+        if n > MAX_BODY - out.len() { fail .Limit }
+        fill(fd, mut rx, n + 2, until)?
+        if rx.view_of()[n] != 13 || rx.view_of()[n + 1] != 10 { fail .Protocol }
+        out.push_bytes(rx.view_of()[..n])
+        rx.consume(n + 2)
+    }
+}
+
+/// Single deadline for connect, send, headers and body. No redirects or retries.
+pub fn http(at: Endpoint, method: Method, path: str, headers: Vec<(str, str)>, body: str = "") -> Response needs { Transport } fails { Error } {
+    let until = deadline(at.timeout_ms)
+    let fd = dial(at, until)?
+    defer std.sys.Net.close_quiet(move fd)
+    let r = exchange(fd, at, method, path, headers, body, false, until)?
+    if r.status == 204 || r.status == 304 { r.body.clear(); return r }
+    let length = header(r.headers, "content-length")
+    if header(r.headers, "transfer-encoding") is .Some(encoding) {
+        if length is .Some(_) || std.text.ascii_lower_str(encoding) != "chunked" { fail .Protocol }
+        r.body = chunks(fd, mut r.body, until)?
+    } else if length is .Some(size) {
+        let n = std.num.parse_u64(size) ?? fail Error.Protocol
+        if n > MAX_BODY { fail .Limit }
+        fill(fd, mut r.body, n, until)?
+        r.body.truncate(n)
+    } else {
+        while receive(fd, mut r.body, until)? { if r.body.len() > MAX_BODY { fail .Limit } }
+    }
+    r
+}

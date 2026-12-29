@@ -1,0 +1,273 @@
+/// One stable slot per discovered environment. Use only over trusted local
+/// TCP or a protected tunnel: HTTP and WS here are plaintext.
+///
+/// In a function needing s2blood.net.Wire and failing with s2blood.net.Error:
+///   let m = s2blood.net.Manager.new()
+///   defer m.close()
+///   let i = m.add(s2blood.net.Endpoint { address: address })?
+///   m.clients[i].set_bearer(token)?
+///   m.clients[i].reconnect()?
+///   let shell = m.clients[i].subscribe_shell()?
+/// Keep the manager in the network worker. HTTP, connect and explicit sends
+/// have deadlines. Poll each online slot without waiting; match event.key to
+/// the returned Key. After a loss, reconnect and request fresh subscriptions.
+namespace s2blood.net
+
+pub enum State { Offline, Connecting, Online, Lost }
+
+pub linear struct Manager { clients: Vec<Client> }
+pub linear struct Client {
+    priv at: Endpoint,
+    priv descriptor: str,
+    priv bearer: str,
+    priv state: State,
+    priv router: Router,
+    priv socket: Vec<WebSocket>,
+}
+
+pub fn Manager.new() -> Manager { Manager { clients: Vec.new_linear<Client>() } }
+
+pub fn Manager.close(move m: Manager) needs { Wire } {
+    let Manager { clients } = move m
+    std.Vec.drain_with(move clients) { move c =>
+        let Client { socket, .. } = move c
+        std.Vec.drain_with(move socket) { move s => s.close() }
+    }
+}
+
+pub fn Manager.lookup(m: Manager, env: str) -> Option<u64> {
+    for i in 0..m.clients.len_linear() { if m.clients[i].router.env == env { return .Some(i) } }
+    .None
+}
+
+priv fn component(text: str) -> str {
+    let s = ""
+    std.enc.push_percent(mut s, text, .Component)
+    s
+}
+
+priv fn api(at: Endpoint, token: str, method: Method, path: str, body: str = "", form: bool = false) -> str needs { Transport } fails { Error } {
+    let headers: Vec<(str, str)> = [
+        ("Origin", "http://${at.address.text()}"),
+        ("x-t3-orchestration-protocol", "2"),
+    ]
+    if token.len > 0 { headers.push(("Authorization", "Bearer $token")) }
+    if method is .Post {
+        headers.push(("Content-Type", if form { "application/x-www-form-urlencoded" } else { "application/json" }))
+    }
+    let r = http(at, method, path, headers, body)?
+    if r.status < 200 || r.status >= 300 { fail .Http(r.status) }
+    let text = std.bytes.Bytes.into_str(move r.body) ?? fail Error.Protocol
+    let _ = document(text)?
+    text
+}
+
+priv fn field(text: str, name: str) -> str fails { Error } {
+    let v = try { std.json.Cursor.new(text).field(name)?.as_str()? } catch { _ => fail .Protocol }
+    if v.trim().len == 0 { fail .Protocol }
+    v
+}
+
+pub fn discover(at: Endpoint) -> str needs { Transport } fails { Error } {
+    let desc = api(at, "", .Get, "/.well-known/t3/environment")?
+    if (std.json.Cursor.new(desc).u64_or("orchestrationProtocolVersion", 0) ?? 0) != 2 { fail .Environment }
+    let _ = field(desc, "environmentId")?
+    desc
+}
+
+/// Reject duplicate IDs instead of switching an existing session's address.
+pub fn Manager.add(mut m: Manager, at: Endpoint) -> u64 needs { Transport } fails { Error } {
+    let desc = discover(at)?
+    let env = field(desc, "environmentId")?
+    if m.lookup(env) is .Some(_) { fail .Environment }
+    let i = m.clients.len_linear()
+    m.clients.push_linear(Client {
+        at: at.clone(), descriptor: desc, bearer: "", state: .Offline,
+        router: Router { env, pending: [] }, socket: Vec.new_linear<WebSocket>(),
+    })
+    i
+}
+
+pub fn Client.environment(c: Client) -> str { c.router.env.clone() }
+pub fn Client.descriptor(c: Client) -> str { c.descriptor.clone() }
+pub fn Client.generation(c: Client) -> u64 { c.router.gen }
+pub fn Client.state(c: Client) -> State { c.state }
+/// Check a queued event against both its intended request and the live
+/// connection. Completed requests have already left the pending table.
+pub fn Client.current(c: Client, key: Key, event: Event) -> bool {
+    key == event.key && c.state is .Online && c.router.env == key.env && c.router.gen == key.gen
+}
+
+pub fn Client.pending(c: Client, key: Key) -> bool {
+    c.state is .Online && c.router.find(key) is .Some(_)
+}
+
+/// Any transport failure invalidates all outstanding IDs. Even a partially
+/// written mutation may have executed; callers must reconcile via snapshots.
+priv fn lost(mut c: Client) needs { std.sys.Net } {
+    c.state = .Lost
+    c.router.reset()
+    let socket = c.socket.pop_linear() catch { _ => return }
+    socket.abort()
+}
+
+pub fn Client.disconnect(mut c: Client) needs { Wire } {
+    c.state = .Offline
+    c.router.reset()
+    let socket = c.socket.pop_linear() catch { _ => return }
+    socket.close()
+}
+
+pub fn Client.set_bearer(mut c: Client, token: str) needs { Wire } fails { Error } {
+    if token.trim().len == 0 || token.contains("\r") || token.contains("\n") { fail .Auth }
+    c.disconnect()
+    c.bearer = token.clone()
+}
+
+/// The pairing code is used once, then discarded. Return the bearer to the
+/// caller for optional storage in the host's credential store.
+pub fn Client.pair(mut c: Client, code: str) -> str needs { Wire } fails { Error } {
+    let form = "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap&requested_token_type=urn:ietf:params:oauth:token-type:access_token&client_device_type=desktop&subject_token=${component(code)}"
+    let reply = api(c.at, "", .Post, "/oauth/token", form, true)?
+    if field(reply, "token_type")? != "Bearer" { fail .Auth }
+    let token = field(reply, "access_token")?
+    c.set_bearer(token)?
+    token
+}
+
+pub fn Client.fetch_shell(c: Client) -> str needs { Transport } fails { Error } {
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Get, "/api/orchestration/shell")?
+}
+
+/// The current server accepts limit on this route but returns a whole thread.
+pub fn Client.fetch_thread(c: Client, thread: str, limit: u64 = 50) -> str needs { Transport } fails { Error } {
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Get, "/api/orchestration/threads/${component(thread)}?limit=$limit")?
+}
+
+/// Explicit initial connection or reconnect. Always mint a fresh ticket.
+/// Never restore subscriptions, replay requests or reuse buffered frames.
+pub fn Client.reconnect(mut c: Client) needs { Wire } fails { Error } {
+    if c.bearer.len == 0 { fail .Auth }
+    c.disconnect()
+    c.state = .Connecting
+    errdefer lost(mut c)
+    let reply = api(c.at, c.bearer, .Post, "/api/auth/websocket-ticket/rpc", "{}")?
+    let ticket = component(field(reply, "ticket")?)
+    let s = websocket(c.at, "/ws?orchestrationProtocol=2&wsTicket=$ticket")?
+    c.socket.push_linear(move s)
+    c.state = .Online
+}
+
+pub fn Client.call(mut c: Client, tag: str, payload: str, stream: bool = false) -> Key needs { Wire } fails { Error } {
+    if !(c.state is .Online) { fail .Disconnected }
+    let msg = request(c.router.next, tag, payload)?
+    let key = c.router.register(stream)
+    errdefer lost(mut c)
+    c.socket[0].send_text(msg)?
+    key
+}
+
+pub fn Client.cancel(mut c: Client, key: Key) needs { Wire } fails { Error } {
+    let i = c.router.find(key) ?? fail Error.Stale
+    let _ = c.router.pending.swap_remove(i) ?? fail Error.Stale
+    errdefer lost(mut c)
+    c.socket[0].send_text(interrupt(key.id))?
+}
+
+pub fn Client.heartbeat(mut c: Client) needs { Wire } fails { Error } {
+    if !(c.state is .Online) { fail .Disconnected }
+    errdefer lost(mut c)
+    c.socket[0].send_text(ping())?
+}
+
+/// The default server ackWindow is one. Ack once per delivered Chunk,
+/// regardless of the number of values in it.
+pub fn Client.poll(mut c: Client) -> Vec<Event> needs { Wire } fails { Error } {
+    if !(c.state is .Online) { fail .Disconnected }
+    errdefer lost(mut c)
+    let text = c.socket[0].poll()? ?? return []
+    let batch = decode(text, c.router.env, c.router.gen)?
+    let out: Vec<Event> = []
+    for event in move batch {
+        if !c.router.route(event) { continue }
+        if event.kind is .Chunk { c.socket[0].acknowledge(event.key.id)? }
+        out.push(move event)
+    }
+    out
+}
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+
+pub fn Client.get_config(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("server.getConfig", "{}")?
+}
+
+pub fn Client.subscribe_shell(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("orchestration.subscribeShell", "{}", true)?
+}
+
+pub fn Client.subscribe_thread(mut c: Client, thread: str) -> Key needs { Wire } fails { Error } {
+    c.call("orchestration.subscribeThread", "{\"threadId\":${q(thread)}}", true)?
+}
+
+pub fn Client.search_threads(mut c: Client, query: str, limit: u64 = 50) -> Key needs { Wire } fails { Error } {
+    c.call("orchestration.searchThreads", "{\"query\":${q(query)},\"limit\":$limit}")?
+}
+
+pub fn Client.get_turn_diff(mut c: Client, thread: str, from: u64, to: u64) -> Key needs { Wire } fails { Error } {
+    c.call("orchestration.getTurnDiff", "{\"threadId\":${q(thread)},\"fromTurnCount\":$from,\"toTurnCount\":$to}")?
+}
+
+/// Command IDs are caller-owned durable receipt IDs, distinct from RPC IDs.
+pub fn Client.create_project(mut c: Client, command: str, project: str, title: str, root: str) -> Key needs { Wire } fails { Error } {
+    c.call("projects.mutate", "{\"type\":\"project.create\",\"commandId\":${q(command)},\"projectId\":${q(project)},\"title\":${q(title)},\"workspaceRoot\":${q(root)}}")?
+}
+
+priv fn dispatch(mut c: Client, command: str, thread: str, kind: str, extra: str = "") -> Key needs { Wire } fails { Error } {
+    c.call("orchestration.dispatchCommand", "{\"type\":${q(kind)},\"commandId\":${q(command)},\"threadId\":${q(thread)}$extra}")?
+}
+
+priv const AUTHOR: str = r#","createdBy":"user","creationSource":"web""#
+
+pub fn Client.create_thread(mut c: Client, command: str, thread: str, project: str, title: str, instance: str, model: str, runtime: str = "approval-required", interaction: str = "default") -> Key needs { Wire } fails { Error } {
+    let selection = "{\"instanceId\":${q(instance)},\"model\":${q(model)}}"
+    dispatch(mut c, command, thread, "thread.create", "$AUTHOR,\"projectId\":${q(project)},\"title\":${q(title)},\"modelSelection\":$selection,\"runtimeMode\":${q(runtime)},\"interactionMode\":${q(interaction)},\"branch\":null,\"worktreePath\":null")?
+}
+
+pub fn Client.dispatch_message(mut c: Client, command: str, thread: str, message: str, text: str, queue: bool = false) -> Key needs { Wire } fails { Error } {
+    let mode = if queue { "queue_after_active" } else { "start_immediately" }
+    dispatch(mut c, command, thread, "message.dispatch", "$AUTHOR,\"messageId\":${q(message)},\"text\":${q(text)},\"attachments\":[],\"dispatchMode\":{\"type\":\"$mode\"}")?
+}
+
+pub fn Client.stop_thread(mut c: Client, command: str, thread: str) -> Key needs { Wire } fails { Error } {
+    dispatch(mut c, command, thread, "thread.stop")?
+}
+
+pub fn Client.interrupt_run(mut c: Client, command: str, thread: str, run: str) -> Key needs { Wire } fails { Error } {
+    dispatch(mut c, command, thread, "run.interrupt", ",\"runId\":${q(run)}")?
+}
+
+/// Approvals take a decision string; user-input requests take an answers object.
+pub enum RuntimeResponse { Decision(str), Answers(std.json.Value) }
+pub fn Client.respond_runtime_request(mut c: Client, command: str, thread: str, request_id: str, response: RuntimeResponse) -> Key needs { Wire } fails { Error } {
+    let value = match response {
+        .Decision(s) => "\"decision\":${q(s)}"
+        .Answers(v) => "\"answers\":${v.encode()}"
+    }
+    dispatch(mut c, command, thread, "runtime-request.respond", ",\"requestId\":${q(request_id)},$value")?
+}
+
+pub fn Client.settle_thread(mut c: Client, command: str, thread: str, on: bool = true) -> Key needs { Wire } fails { Error } {
+    if on { dispatch(mut c, command, thread, "thread.settle")? }
+    else { dispatch(mut c, command, thread, "thread.unsettle", ",\"reason\":\"user\"")? }
+}
+
+pub fn Client.archive_thread(mut c: Client, command: str, thread: str, on: bool = true) -> Key needs { Wire } fails { Error } {
+    dispatch(mut c, command, thread, if on { "thread.archive" } else { "thread.unarchive" })?
+}
+
+pub fn Client.pin_thread(mut c: Client, command: str, thread: str, on: bool = true) -> Key needs { Wire } fails { Error } {
+    dispatch(mut c, command, thread, if on { "thread.pin" } else { "thread.unpin" })?
+}

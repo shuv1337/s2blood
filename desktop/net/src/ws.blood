@@ -1,0 +1,161 @@
+/// RFC 6455 text transport. No extensions or application-level frameParts
+/// are negotiated. The socket stays non-blocking after the upgrade.
+namespace s2blood.net
+
+pub linear struct WebSocket {
+    priv fd: std.os.Fd,
+    priv timeout_ms: u32,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv text: std.bytes.Bytes,
+    priv fragmented: bool = false,
+    priv closing: bool = false,
+}
+
+fn accept_key(key: str) -> str {
+    std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+}
+
+priv fn has_token(r: Response, name: str, token: str) -> bool {
+    for (key, value) in r.headers {
+        if key == name {
+            for word in std.text.split(std.text.ascii_lower_str(value), ",") {
+                if word.trim() == token { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn websocket(at: Endpoint, path: str) -> WebSocket needs { Wire } fails { Error } {
+    let nonce = std.sys.Random.bytes(16) ?? fail Error.Random
+    let key = std.enc.base64_str(nonce, .Standard)
+    let headers: Vec<(str, str)> = [
+        ("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Key", key.clone()), ("Origin", "http://${at.address.text()}"),
+    ]
+    let until = deadline(at.timeout_ms)
+    let fd = dial(at, until)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let r = exchange(fd, at, .Get, path, headers, "", true, until)?
+    if r.status != 101 { fail .Http(r.status) }
+    if !has_token(r, "upgrade", "websocket") || !has_token(r, "connection", "upgrade")
+        || (header(r.headers, "sec-websocket-accept") ?? "") != accept_key(key)
+        || header(r.headers, "sec-websocket-extensions") is .Some(_)
+        || header(r.headers, "sec-websocket-protocol") is .Some(_) { fail .Protocol }
+    WebSocket { fd: move fd, timeout_ms: at.timeout_ms, rx: r.body, tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new() }
+}
+
+priv fn frame(mut tx: std.bytes.Bytes, op: u8, payload: [u8]) needs { std.sys.Random } fails { Error } {
+    if payload.len > MAX_BODY || (op >= 8 && payload.len > 125) { fail .Limit }
+    let mask = std.sys.Random.bytes(4) ?? fail Error.Random
+    tx.push_byte(0x80 | op)
+    if payload.len < 126 { tx.push_byte(0x80 | payload.len.to_u8()) }
+    else if payload.len <= 65535 { tx.push_byte(0xfe); tx.push_u16_be(payload.len.to_u16()) }
+    else { tx.push_byte(0xff); tx.push_u64_be(payload.len) }
+    tx.push_bytes(mask)
+    for i in 0..payload.len { tx.push_byte(payload[i] ^ mask[i % 4]) }
+}
+
+priv fn send(mut s: WebSocket, op: u8, payload: [u8]) needs { Wire } fails { Error } {
+    if s.closing { fail .Disconnected }
+    frame(mut s.tx, op, payload)?
+    let _ = flush(s.fd, mut s.tx, .Some(deadline(s.timeout_ms)))?
+}
+
+pub fn WebSocket.send_text(mut s: WebSocket, text: str) needs { Wire } fails { Error } { send(mut s, 1, text)? }
+pub fn WebSocket.ping(mut s: WebSocket, data: [u8]) needs { Wire } fails { Error } { send(mut s, 9, data)? }
+pub fn WebSocket.pong(mut s: WebSocket, data: [u8]) needs { Wire } fails { Error } { send(mut s, 10, data)? }
+
+/// Chunk acknowledgements belong to the non-blocking poll path. A partial
+/// write remains ahead of the next outgoing frame on this socket only.
+fn WebSocket.acknowledge(mut s: WebSocket, id: u64) needs { Wire } fails { Error } {
+    frame(mut s.tx, 1, ack(id))?
+    let _ = flush(s.fd, mut s.tx, .None)?
+}
+
+/// Release immediately on failure, without attempting another write.
+pub fn WebSocket.abort(move s: WebSocket) needs { std.sys.Net } {
+    let WebSocket { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn WebSocket.close(move s: WebSocket) needs { Wire } {
+    if !s.closing { let _ = try send(mut s, 8, b"\x03\xe8") }
+    s.abort()
+}
+
+priv struct Frame { op: u8, fin: bool, start: u64, end: u64 }
+
+priv fn peek(data: [u8], fragmented: bool, held: u64) -> Option<Frame> fails { Error } {
+    if data.len < 2 { return .None }
+    let op = data[0] & 15
+    let fin = (data[0] & 128) != 0
+    let n = data[1].to_u64()
+    if (data[0] & 112) != 0 || n >= 128 { fail .Protocol }
+    match op {
+        0 => if !fragmented { fail .Protocol }
+        1 => if fragmented { fail .Protocol }
+        8 | 9 | 10 => if !fin || n > 125 { fail .Protocol }
+        _ => fail .Protocol
+    }
+    let pos: u64 = 2
+    if n == 126 {
+        if data.len < 4 { return .None }
+        n = std.bytes.load_u16_be(data, 2).to_u64()
+        if n < 126 { fail .Protocol }
+        pos = 4
+    } else if n == 127 {
+        if data.len < 10 { return .None }
+        n = std.bytes.load_u64_be(data, 2)
+        if n <= 65535 || data[2] >= 128 { fail .Protocol }
+        pos = 10
+    }
+    if op < 8 && n > MAX_BODY - held { fail .Limit }
+    if data.len < pos + n { return .None }
+    .Some(Frame { op, fin, start: pos, end: pos + n })
+}
+
+priv fn check_close(data: [u8]) fails { Error } {
+    if data.len == 0 { return }
+    if data.len == 1 { fail .Protocol }
+    let code = std.bytes.load_u16_be(data, 0)
+    if code < 1000 || code is 1004 | 1005 | 1006 || (code >= 1015 && code < 3000) || code >= 5000 { fail .Protocol }
+    std.bytes.validate_utf8(data[2..]) catch { _ => fail .Protocol }
+}
+
+/// Process buffered frames and at most one read. A partial header, fragment
+/// or control frame never waits for the peer. A ping can split a UTF-8 scalar.
+pub fn WebSocket.poll(mut s: WebSocket) -> Option<str> needs { Wire } fails { Error } {
+    let read = false
+    loop {
+        if s.tx.len() > 0 && !flush(s.fd, mut s.tx, .None)? { return .None }
+        if s.closing { fail .Disconnected }
+        let .Some(f) = peek(s.rx.view_of(), s.fragmented, s.text.len())? else {
+            if read { return .None }
+            read = true
+            let n = std.sys.Net.recv_upto(s.fd, mut s.rx, 256 << 10) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => return .None
+                e => fail .Io(e.kind)
+            }
+            if n == 0 { fail .Disconnected }
+            continue
+        }
+        let data = s.rx.view_of()[f.start..f.end]
+        match f.op {
+            8 => {
+                check_close(data)?
+                frame(mut s.tx, 8, data)?
+                s.closing = true
+            }
+            9 => frame(mut s.tx, 10, data)?
+            10 => {}
+            _ => { s.text.push_bytes(data); s.fragmented = !f.fin }
+        }
+        s.rx.consume(f.end)
+        if f.op < 8 && f.fin {
+            let text = std.mem.replace(mut s.text, std.bytes.Bytes.new())
+            return .Some(std.bytes.Bytes.into_str(move text) ?? fail Error.Protocol)
+        }
+    }
+}
