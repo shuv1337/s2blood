@@ -1,0 +1,1106 @@
+/// Virtualized conversation timeline `ui.View` renderer for S2Blood desktop.
+/// Renders user/assistant Markdown turns, live streaming deltas, collapsible thinking
+/// accordions, collapsible tool-call cards (shell, file edit with inline diff, MCP, subagent),
+/// interactive approval/question cards, empty-thread state, and a floating jump-to-latest pill.
+namespace s2blood.render
+
+// ---------------------------------------------------------------------------
+// Timeline Data Model & Interactive Actions
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ToolStatus {
+    Running
+    Succeeded
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalDecision {
+    Pending
+    Accepted
+    AcceptedSession
+    Declined
+}
+
+pub enum ToolCallKind {
+    CommandExecution {
+        command: str
+        cwd: str
+        exit_code: Option<i32>
+        stdout: str
+        stderr: str
+    }
+    FileEdit {
+        path: str
+        diff_raw: str
+        diff_mode: DiffMode
+        collapsed_files: Vec<bool>
+    }
+    McpTool {
+        server: str
+        tool: str
+        args_json: str
+        result_text: str
+    }
+    Subagent {
+        role: str
+        agent_id: str
+        prompt: str
+        output: str
+    }
+}
+
+pub struct ToolCallCard {
+    pub title: str
+    pub status: ToolStatus
+    pub duration_ms: u64 = 0u64
+    pub expanded: bool = false
+    pub kind: ToolCallKind
+}
+
+pub struct ApprovalCard {
+    pub request_id: str
+    pub title: str
+    pub detail: str
+    pub scope_hint: str = ""
+    pub decision: ApprovalDecision = .Pending
+}
+
+pub struct QuestionOption {
+    pub id: str
+    pub label: str
+    pub description: str = ""
+}
+
+pub struct QuestionCard {
+    pub request_id: str
+    pub prompt: str
+    pub options: Vec<QuestionOption>
+    pub selected: Option<u64> = .None
+    pub submitted: bool = false
+}
+
+pub enum TimelineItem {
+    UserMessage { text: str }
+    AssistantMessage { text: str, streaming: bool = false, model_label: str = "" }
+    ThinkingBlock { summary: str, body: str, duration_ms: u64 = 0u64, expanded: bool = false, streaming: bool = false }
+    ToolCall { call: ToolCallCard }
+    Approval { card: ApprovalCard }
+    Question { card: QuestionCard }
+}
+
+pub struct TimelineEntry {
+    pub id: str
+    pub timestamp: str = ""
+    pub item: TimelineItem
+}
+
+pub enum TimelineAction {
+    CopyCode { entry_id: str, block_index: u64, code: str }
+    ToggleEntry { index: u64 }
+    ToggleDiffFile { entry_index: u64, file_index: u64 }
+    SwitchDiffMode { entry_index: u64, mode: DiffMode }
+    RespondApproval { entry_index: u64, decision: ApprovalDecision }
+    SelectAnswer { entry_index: u64, option_index: u64 }
+    SubmitAnswer { entry_index: u64 }
+    JumpToLatest
+    ScrollBy { dy: f32 }
+    SetTheme { theme: ui.tokens.Theme }
+}
+
+// ---------------------------------------------------------------------------
+// Height estimation & Virtualized Timeline State
+// ---------------------------------------------------------------------------
+
+priv fn count_text_lines(s: str) -> u64 {
+    if s.len() == 0u64 { return 1u64 }
+    let lines = 1u64
+    let col = 0u64
+    for i in 0u64..s.len() {
+        let b = std.text.byte(s, i)
+        if b == 10u8 {
+            lines += 1u64
+            col = 0u64
+        } else {
+            col += 1u64
+            if col >= 88u64 {
+                lines += 1u64
+                col = 0u64
+            }
+        }
+    }
+    lines
+}
+
+/// Estimates an entry's vertical height in points for `ui.VList` Fenwick-tree virtualization.
+pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
+    match entry.item {
+        .UserMessage { text } => {
+            let lines = count_text_lines(text).to_f32()
+            std.num.max<f32>(56.0, 38.0 + lines * 19.0)
+        }
+        .AssistantMessage { text, streaming, model_label } => {
+            let _ = model_label
+            let lines = count_text_lines(text).to_f32()
+            let extra = if streaming { 24.0 } else { 0.0 }
+            std.num.max<f32>(62.0, 40.0 + lines * 20.0 + extra)
+        }
+        .ThinkingBlock { summary, body, duration_ms, expanded, streaming } => {
+            let _ = summary
+            let _ = duration_ms
+            let _ = streaming
+            if !expanded { 38.0 }
+            else { 48.0 + count_text_lines(body).to_f32() * 18.0 }
+        }
+        .ToolCall { call } => {
+            if !call.expanded { return 42.0 }
+            match call.kind {
+                .CommandExecution { command, cwd, exit_code, stdout, stderr } => {
+                    let _ = command
+                    let _ = cwd
+                    let _ = exit_code
+                    let out_lines = count_text_lines(stdout) + if stderr.len() > 0u64 { count_text_lines(stderr) } else { 0u64 }
+                    let capped = if out_lines > 28u64 { 28u64 } else { out_lines }
+                    72.0 + capped.to_f32() * 16.5
+                }
+                .FileEdit { path, diff_raw, diff_mode, collapsed_files } => {
+                    let _ = path
+                    let _ = diff_mode
+                    let _ = collapsed_files
+                    let d_lines = count_text_lines(diff_raw)
+                    let capped = if d_lines > 36u64 { 36u64 } else { d_lines }
+                    84.0 + capped.to_f32() * 18.0
+                }
+                .McpTool { server, tool, args_json, result_text } => {
+                    let _ = server
+                    let _ = tool
+                    let lines = count_text_lines(args_json) + count_text_lines(result_text)
+                    let capped = if lines > 24u64 { 24u64 } else { lines }
+                    76.0 + capped.to_f32() * 16.5
+                }
+                .Subagent { role, agent_id, prompt, output } => {
+                    let _ = role
+                    let _ = agent_id
+                    let lines = count_text_lines(prompt) + count_text_lines(output)
+                    let capped = if lines > 24u64 { 24u64 } else { lines }
+                    78.0 + capped.to_f32() * 18.0
+                }
+            }
+        }
+        .Approval { card } => {
+            let lines = count_text_lines(card.detail).to_f32()
+            std.num.max<f32>(104.0, 76.0 + lines * 18.0)
+        }
+        .Question { card } => {
+            let opt_h = card.options.len().to_f32() * 44.0
+            86.0 + opt_h
+        }
+    }
+}
+
+pub struct TimelineState {
+    pub entries: Vec<TimelineEntry>
+    pub theme: ui.tokens.Theme = .Dark
+    pub vlist: ui.VList
+    pub vlist_cap: u64 = 128u64
+    pub viewport_h: f32 = 640.0
+    pub overscan: f32 = 240.0
+    pub pinned_to_bottom: bool = true
+    pub unread_below: u64 = 0u64
+    pub copied_key: str = ""
+    pub last_copied_code: str = ""
+    pub empty_title: str = "Start a conversation"
+    pub empty_subtitle: str = "Ask about your codebase, review diffs, or run tools in this thread."
+}
+
+priv fn build_vlist_for(entries: Vec<TimelineEntry>, viewport_h: f32, overscan: f32) -> (ui.VList, u64) {
+    let n = entries.len()
+    let cap = if n * 2u64 + 64u64 > 128u64 { n * 2u64 + 64u64 } else { 128u64 }
+    let heights = Vec<i64>.new()
+    let heads = Vec<bool>.new()
+    for e in entries {
+        heights.push(ui.engine.height_units(estimate_entry_height(e)))
+        heads.push(false)
+    }
+    (ui.VList.from(cap, 0u64, heights, heads, viewport_h, overscan), cap)
+}
+
+pub fn TimelineState.new(theme: ui.tokens.Theme, viewport_h: f32) -> TimelineState {
+    let empty = Vec<TimelineEntry>.new()
+    let (vl, cap) = build_vlist_for(empty, viewport_h, 240.0)
+    TimelineState {
+        entries: move empty
+        theme
+        vlist: move vl
+        vlist_cap: cap
+        viewport_h
+    }
+}
+
+pub fn TimelineState.from_entries(move entries: Vec<TimelineEntry>, theme: ui.tokens.Theme, viewport_h: f32) -> TimelineState {
+    let (vl, cap) = build_vlist_for(entries, viewport_h, 240.0)
+    let st = TimelineState {
+        entries: move entries
+        theme
+        vlist: move vl
+        vlist_cap: cap
+        viewport_h
+        pinned_to_bottom: true
+    }
+    st.scroll_to_bottom()
+    move st
+}
+
+pub fn TimelineState.total_height_units(s: TimelineState) -> i64 {
+    let sum = 0i64
+    for e in s.entries {
+        sum = sum.saturating_add(ui.engine.height_units(estimate_entry_height(e)))
+    }
+    sum
+}
+
+pub fn TimelineState.max_scroll_units(s: TimelineState) -> i64 {
+    let total = s.total_height_units()
+    let view = ui.engine.height_units(s.viewport_h)
+    let diff = total.saturating_sub(view)
+    if diff < 0i64 { 0i64 } else { diff }
+}
+
+pub fn TimelineState.is_at_bottom(s: TimelineState) -> bool {
+    if s.entries.len() == 0u64 { return true }
+    if s.pinned_to_bottom { return true }
+    let max_off = s.max_scroll_units()
+    let cur = s.vlist.offset()
+    // Within 24pt of the bottom counts as at-bottom
+    cur >= max_off.saturating_sub(ui.engine.units(24.0))
+}
+
+pub fn TimelineState.scroll_to_bottom(mut s: TimelineState) {
+    let max_off = s.max_scroll_units()
+    let _ = s.vlist.scroll_to(max_off)
+    s.pinned_to_bottom = true
+    s.unread_below = 0u64
+}
+
+pub fn TimelineState.scroll_to_top(mut s: TimelineState) {
+    let _ = s.vlist.scroll_to(0i64)
+    s.pinned_to_bottom = s.max_scroll_units() == 0i64
+}
+
+pub fn TimelineState.scroll_by(mut s: TimelineState, dy: f32) {
+    let _ = s.vlist.scroll_by(dy)
+    let max_off = s.max_scroll_units()
+    let cur = s.vlist.offset()
+    if cur >= max_off.saturating_sub(ui.engine.units(12.0)) {
+        s.pinned_to_bottom = true
+        s.unread_below = 0u64
+    } else {
+        s.pinned_to_bottom = false
+    }
+}
+
+pub fn TimelineState.set_viewport(mut s: TimelineState, viewport_h: f32) {
+    if viewport_h <= 0.0 { return }
+    let prev_off = s.vlist.offset()
+    let was_pinned = s.pinned_to_bottom
+    s.viewport_h = viewport_h
+    let (vl, cap) = build_vlist_for(s.entries, s.viewport_h, s.overscan)
+    s.vlist = move vl
+    s.vlist_cap = cap
+    if was_pinned {
+        s.scroll_to_bottom()
+    } else {
+        let _ = s.vlist.scroll_to(prev_off)
+    }
+}
+
+pub fn TimelineState.push_entry(mut s: TimelineState, move entry: TimelineEntry) {
+    let h = estimate_entry_height(entry)
+    s.entries.push(move entry)
+    if !s.vlist.push(h, false) {
+        let prev_off = s.vlist.offset()
+        let (vl, cap) = build_vlist_for(s.entries, s.viewport_h, s.overscan)
+        s.vlist = move vl
+        s.vlist_cap = cap
+        let _ = s.vlist.scroll_to(prev_off)
+    }
+    if s.pinned_to_bottom {
+        s.scroll_to_bottom()
+    } else {
+        s.unread_below += 1u64
+    }
+}
+
+/// Appends a live streaming delta to the given assistant message entry and updates virtualized height.
+pub fn TimelineState.append_streaming_delta(mut s: TimelineState, entry_index: u64, delta: str) -> bool {
+    if entry_index >= s.entries.len() { return false }
+    let updated = false
+    match s.entries[entry_index].item {
+        .AssistantMessage { text, streaming, model_label } => {
+            let next_text = text.clone()
+            next_text.push(delta)
+            let lbl = model_label.clone()
+            s.entries[entry_index].item = .AssistantMessage {
+                text: move next_text
+                streaming
+                model_label: move lbl
+            }
+            updated = true
+        }
+        .ThinkingBlock { summary, body, duration_ms, expanded, streaming } => {
+            let next_body = body.clone()
+            next_body.push(delta)
+            let sum = summary.clone()
+            s.entries[entry_index].item = .ThinkingBlock {
+                summary: move sum
+                body: move next_body
+                duration_ms
+                expanded
+                streaming
+            }
+            updated = true
+        }
+        _ => {}
+    }
+    if updated {
+        let h = estimate_entry_height(s.entries[entry_index])
+        let _ = s.vlist.resize(entry_index, h)
+        if s.pinned_to_bottom {
+            s.scroll_to_bottom()
+        }
+    }
+    updated
+}
+
+/// Returns the currently realized `ListAt` slice `[first, end)` from the internal `ui.VList`.
+pub fn TimelineState.visible_window(s: TimelineState) -> ui.ListAt {
+    if s.entries.len() == 0u64 {
+        ui.ListAt.none()
+    } else {
+        s.vlist.shown()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State reducer / update handler
+// ---------------------------------------------------------------------------
+
+pub fn timeline_update(mut s: TimelineState, move action: TimelineAction) {
+    match move action {
+        .CopyCode { entry_id, block_index, code } => {
+            s.copied_key = "${entry_id}:${block_index}"
+            s.last_copied_code = move code
+        }
+        .ToggleEntry { index } => {
+            if index >= s.entries.len() { return }
+            match s.entries[index].item {
+                .ThinkingBlock { summary, body, duration_ms, expanded, streaming } => {
+                    s.entries[index].item = .ThinkingBlock {
+                        summary: summary.clone()
+                        body: body.clone()
+                        duration_ms
+                        expanded: !expanded
+                        streaming
+                    }
+                    let _ = s.vlist.resize(index, estimate_entry_height(s.entries[index]))
+                }
+                .ToolCall { call } => {
+                    let next_call = ToolCallCard { expanded: !call.expanded, ..call.clone() }
+                    s.entries[index].item = .ToolCall { call: move next_call }
+                    let _ = s.vlist.resize(index, estimate_entry_height(s.entries[index]))
+                }
+                _ => {}
+            }
+        }
+        .ToggleDiffFile { entry_index, file_index } => {
+            if entry_index >= s.entries.len() { return }
+            if s.entries[entry_index].item is .ToolCall { call } {
+                if call.kind is .FileEdit { path, diff_raw, diff_mode, collapsed_files } {
+                    let flags = collapsed_files.clone()
+                    while flags.len() <= file_index { flags.push(false) }
+                    flags[file_index] = !flags[file_index]
+                    let next_call = ToolCallCard {
+                        kind: .FileEdit {
+                            path: path.clone()
+                            diff_raw: diff_raw.clone()
+                            diff_mode
+                            collapsed_files: move flags
+                        }
+                        ..call.clone()
+                    }
+                    s.entries[entry_index].item = .ToolCall { call: move next_call }
+                    let _ = s.vlist.resize(entry_index, estimate_entry_height(s.entries[entry_index]))
+                }
+            }
+        }
+        .SwitchDiffMode { entry_index, mode } => {
+            if entry_index >= s.entries.len() { return }
+            if s.entries[entry_index].item is .ToolCall { call } {
+                if call.kind is .FileEdit { path, diff_raw, diff_mode, collapsed_files } {
+                    let _ = diff_mode
+                    let next_call = ToolCallCard {
+                        kind: .FileEdit {
+                            path: path.clone()
+                            diff_raw: diff_raw.clone()
+                            diff_mode: mode
+                            collapsed_files: collapsed_files.clone()
+                        }
+                        ..call.clone()
+                    }
+                    s.entries[entry_index].item = .ToolCall { call: move next_call }
+                    let _ = s.vlist.resize(entry_index, estimate_entry_height(s.entries[entry_index]))
+                }
+            }
+        }
+        .RespondApproval { entry_index, decision } => {
+            if entry_index >= s.entries.len() { return }
+            if s.entries[entry_index].item is .Approval { card } {
+                if card.decision == .Pending {
+                    let next_card = ApprovalCard { decision, ..card.clone() }
+                    s.entries[entry_index].item = .Approval { card: move next_card }
+                }
+            }
+        }
+        .SelectAnswer { entry_index, option_index } => {
+            if entry_index >= s.entries.len() { return }
+            if s.entries[entry_index].item is .Question { card } {
+                if !card.submitted && option_index < card.options.len() {
+                    let next_card = QuestionCard { selected: .Some(option_index), ..card.clone() }
+                    s.entries[entry_index].item = .Question { card: move next_card }
+                }
+            }
+        }
+        .SubmitAnswer { entry_index } => {
+            if entry_index >= s.entries.len() { return }
+            if s.entries[entry_index].item is .Question { card } {
+                if !card.submitted && card.selected is .Some(_) {
+                    let next_card = QuestionCard { submitted: true, ..card.clone() }
+                    s.entries[entry_index].item = .Question { card: move next_card }
+                }
+            }
+        }
+        .JumpToLatest => {
+            s.scroll_to_bottom()
+        }
+        .ScrollBy { dy } => {
+            s.scroll_by(dy)
+        }
+        .SetTheme { theme } => {
+            s.theme = theme
+        }
+    }
+}
+
+/// `ui.Scene` / `ui.Window` compatible `on` callback for `TimelineState` + `TimelineAction`.
+pub fn timeline_on(mut s: TimelineState, move action: TimelineAction, move cmds: ui.Cmds<TimelineAction>) -> ui.Cmds<TimelineAction> {
+    timeline_update(mut s, move action)
+    move cmds
+}
+
+// ---------------------------------------------------------------------------
+// ui.View Rendering helpers
+// ---------------------------------------------------------------------------
+
+priv fn fmt_duration(ms: u64) -> str {
+    if ms == 0u64 { return "" }
+    if ms < 1000u64 { return "${ms}ms" }
+    let secs = ms / 1000u64
+    let tenths = (ms % 1000u64) / 100u64
+    "${secs}.${tenths}s"
+}
+
+priv fn copied_block_for(copied_key: str, entry_id: str) -> Option<u64> {
+    let prefix = "${entry_id}:"
+    if !std.text.starts_with(copied_key, prefix) { return .None }
+    let suffix = copied_key[prefix.len()..copied_key.len()].clone()
+    let parsed: Option<u64> = try { .Some(std.text.parse_u64(suffix)?) } catch { _ => .None }
+    parsed
+}
+
+priv fn tool_kind_badge(kind: ToolCallKind) -> str {
+    match kind {
+        .CommandExecution { .. } => "SHELL"
+        .FileEdit { .. } => "EDIT"
+        .McpTool { .. } => "MCP"
+        .Subagent { .. } => "AGENT"
+    }
+}
+
+priv fn tool_status_label(status: ToolStatus) -> str {
+    match status {
+        .Running => "Running"
+        .Succeeded => "Done"
+        .Failed => "Failed"
+    }
+}
+
+priv fn tool_status_color(status: ToolStatus, p: RenderPalette) -> ui.Color {
+    match status {
+        .Running => p.accent
+        .Succeeded => p.ok
+        .Failed => p.danger
+    }
+}
+
+priv fn render_tool_call(
+    mut v: ui.View<TimelineAction>,
+    key: str,
+    entry_index: u64,
+    entry_id: str,
+    call: ToolCallCard,
+    copied_key: str,
+    p: RenderPalette
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        clip_children: true
+    })
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        hover_bg: .Some(p.surface_alt_bg)
+        pad: ui.Insets.xy(11.0, 8.0)
+    })
+    let tag_st = v.style(ui.Style {
+        bg: .Some(p.surface_alt_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 1.5)
+    })
+    let tag_txt = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let faint_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+    let status_st = v.style(ui.Style {
+        color: .Some(tool_status_color(call.status, p))
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let body_st = v.style(ui.Style {
+        bg: .Some(p.code_bg)
+        pad: ui.Insets.all(10.0)
+    })
+    let mono_st = v.style(ui.Style { color: .Some(p.syn_plain), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+    let err_pane_st = v.style(ui.Style {
+        bg: .Some(p.danger_bg)
+        border_w: 1.0
+        border: .Some(p.danger)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let err_txt_st = v.style(ui.Style { color: .Some(p.danger), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+    let dur = fmt_duration(call.duration_ms)
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+        // Clickable header toggles expansion
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: hdr_st }) { mut v =>
+            v.on_click(.ToggleEntry { index: entry_index })
+            v.text("chev", if call.expanded { "▾" } else { "▸" }, muted_st)
+            v.row("badge", ui.Box { w: .Hug, h: .Hug, style: tag_st, align: .Center }) { mut v =>
+                v.text("b", tool_kind_badge(call.kind), tag_txt)
+            }
+            v.text("title", call.title, title_st)
+            v.space()
+            if dur.len() > 0u64 { v.text("dur", dur, faint_st) }
+            v.text("st", tool_status_label(call.status), status_st)
+        }
+
+        if call.expanded {
+            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: body_st }) { mut v =>
+                match call.kind {
+                    .CommandExecution { command, cwd, exit_code, stdout, stderr } => {
+                        v.row("cmd-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("prompt", "$ ${command}", mono_st)
+                            v.space()
+                            if cwd.len() > 0u64 { v.text("cwd", cwd, faint_st) }
+                            if exit_code is .Some(code) {
+                                let code_col = if code == 0i32 { p.ok } else { p.danger }
+                                let code_st = v.style(ui.Style {
+                                    color: .Some(code_col)
+                                    font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
+                                })
+                                v.text("exit", "exit ${code}", code_st)
+                            }
+                        }
+                        if stdout.len() > 0u64 {
+                            v.col("stdout", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                let out_lines = std.text.lines(stdout)
+                                for i in 0u64..out_lines.len() {
+                                    v.text("o-${i}", out_lines[i], mono_st)
+                                }
+                            }
+                        }
+                        if stderr.len() > 0u64 {
+                            v.col("stderr", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: err_pane_st }) { mut v =>
+                                v.text("lbl", "stderr", err_txt_st)
+                                let err_lines = std.text.lines(stderr)
+                                for i in 0u64..err_lines.len() {
+                                    v.text("e-${i}", err_lines[i], err_txt_st)
+                                }
+                            }
+                        }
+                    }
+                    .FileEdit { path, diff_raw, diff_mode, collapsed_files } => {
+                        let _ = path
+                        let diff_doc = parse_git_diff(diff_raw)
+                        render_diff_document(
+                            mut v,
+                            "diff",
+                            diff_doc,
+                            diff_mode,
+                            collapsed_files,
+                            p,
+                            |fi| { .Some(TimelineAction.ToggleDiffFile { entry_index, file_index: fi }) },
+                            |m| { .Some(TimelineAction.SwitchDiffMode { entry_index, mode: m }) }
+                        )
+                    }
+                    .McpTool { server, tool, args_json, result_text } => {
+                        v.row("mcp-meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("srv", "${server}.${tool}", title_st)
+                        }
+                        if args_json.len() > 0u64 {
+                            let is_copied = copied_key == "${entry_id}:mcp-args"
+                            render_code_block(
+                                mut v,
+                                "args",
+                                "json",
+                                args_json,
+                                true,
+                                is_copied,
+                                .Some(TimelineAction.CopyCode {
+                                    entry_id: "${entry_id}:mcp-args"
+                                    block_index: 0u64
+                                    code: args_json.clone()
+                                }),
+                                p
+                            )
+                        }
+                        if result_text.len() > 0u64 {
+                            v.col("res", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("lbl", "Result", muted_st)
+                                let res_lines = std.text.lines(result_text)
+                                for i in 0u64..res_lines.len() {
+                                    v.text("r-${i}", res_lines[i], mono_st)
+                                }
+                            }
+                        }
+                    }
+                    .Subagent { role, agent_id, prompt, output } => {
+                        v.row("sub-meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("role", role, title_st)
+                            if agent_id.len() > 0u64 { v.text("aid", agent_id, faint_st) }
+                        }
+                        if prompt.len() > 0u64 {
+                            v.text("prompt", prompt, muted_st)
+                        }
+                        if output.len() > 0u64 {
+                            let out_doc = parse_markdown(output)
+                            let cb = copied_block_for(copied_key, entry_id)
+                            render_markdown(mut v, "out", out_doc, p, cb) { bi, code =>
+                                .Some(TimelineAction.CopyCode { entry_id: entry_id.clone(), block_index: bi, code: code.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn render_approval_card(
+    mut v: ui.View<TimelineAction>,
+    key: str,
+    entry_index: u64,
+    card: ApprovalCard,
+    p: RenderPalette
+) {
+    let accent_col = match card.decision {
+        .Pending => p.warn
+        .Accepted | .AcceptedSession => p.ok
+        .Declined => p.danger
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: 1.0
+        border: .Some(if card.decision == .Pending { p.warn } else { p.border })
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let eyebrow_st = v.style(ui.Style { color: .Some(accent_col), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD) })
+    let detail_st = v.style(ui.Style {
+        bg: .Some(p.code_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 5.0
+        pad: ui.Insets.xy(9.0, 6.0)
+    })
+    let mono_st = v.style(ui.Style { color: .Some(p.syn_plain), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let hint_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+
+    let accept_st = v.style(ui.Style {
+        bg: .Some(p.ok_bg)
+        hover_bg: .Some(p.ok_gutter)
+        border_w: 1.0
+        border: .Some(p.ok)
+        radius: 6.0
+        pad: ui.Insets.xy(11.0, 5.0)
+    })
+    let accept_txt = v.style(ui.Style { color: .Some(p.ok), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let session_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        hover_bg: .Some(p.border_strong)
+        border_w: 1.0
+        border: .Some(p.accent)
+        radius: 6.0
+        pad: ui.Insets.xy(11.0, 5.0)
+    })
+    let session_txt = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let decline_st = v.style(ui.Style {
+        bg: .Some(p.danger_bg)
+        hover_bg: .Some(p.danger_gutter)
+        border_w: 1.0
+        border: .Some(p.danger)
+        radius: 6.0
+        pad: ui.Insets.xy(11.0, 5.0)
+    })
+    let decline_txt = v.style(ui.Style { color: .Some(p.danger), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+
+    let status_lbl = match card.decision {
+        .Pending => "APPROVAL REQUIRED"
+        .Accepted => "ACCEPTED"
+        .AcceptedSession => "ACCEPTED FOR SESSION"
+        .Declined => "DECLINED"
+    }
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("eyebrow", status_lbl, eyebrow_st)
+            v.space()
+            if card.scope_hint.len() > 0u64 { v.text("scope", card.scope_hint, hint_st) }
+        }
+        v.text("title", card.title, title_st)
+        if card.detail.len() > 0u64 {
+            v.row("detail", ui.Box { w: .Fill, h: .Hug, style: detail_st }) { mut v =>
+                v.text("txt", card.detail, mono_st)
+            }
+        }
+        if card.decision == .Pending {
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("accept", ui.Box { w: .Hug, h: .Hug, style: accept_st, align: .Center }) { mut v =>
+                    v.on_click(.RespondApproval { entry_index, decision: .Accepted })
+                    v.text("lbl", "Accept", accept_txt)
+                }
+                v.row("accept-session", ui.Box { w: .Hug, h: .Hug, style: session_st, align: .Center }) { mut v =>
+                    v.on_click(.RespondApproval { entry_index, decision: .AcceptedSession })
+                    v.text("lbl", "Accept Session", session_txt)
+                }
+                v.row("decline", ui.Box { w: .Hug, h: .Hug, style: decline_st, align: .Center }) { mut v =>
+                    v.on_click(.RespondApproval { entry_index, decision: .Declined })
+                    v.text("lbl", "Decline", decline_txt)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_question_card(
+    mut v: ui.View<TimelineAction>,
+    key: str,
+    entry_index: u64,
+    card: QuestionCard,
+    p: RenderPalette
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: 1.0
+        border: .Some(if card.submitted { p.border } else { p.accent })
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let eyebrow_st = v.style(ui.Style {
+        color: .Some(if card.submitted { p.ok } else { p.accent })
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let prompt_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD) })
+    let opt_idle_st = v.style(ui.Style {
+        bg: .Some(p.code_bg)
+        hover_bg: .Some(p.surface_alt_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let opt_sel_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.accent)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let opt_lbl_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    let opt_desc_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let submit_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        hover_bg: .Some(p.border_strong)
+        border_w: 1.0
+        border: .Some(p.accent)
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 5.0)
+    })
+    let submit_txt = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.text("eyebrow", if card.submitted { "ANSWER SUBMITTED" } else { "QUESTION" }, eyebrow_st)
+        v.text("prompt", card.prompt, prompt_st)
+        v.col("options", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            for oi in 0u64..card.options.len() {
+                let opt = card.options[oi]
+                let is_sel = match card.selected {
+                    .Some(s_ix) => s_ix == oi
+                    .None => false
+                }
+                v.row("opt-${oi}", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                    align: .Center
+                    style: if is_sel { opt_sel_st } else { opt_idle_st }
+                }) { mut v =>
+                    if !card.submitted {
+                        v.on_click(.SelectAnswer { entry_index, option_index: oi })
+                    }
+                    v.text("mark", if is_sel { "●" } else { "○" }, eyebrow_st)
+                    v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("lbl", opt.label, opt_lbl_st)
+                        if opt.description.len() > 0u64 {
+                            v.text("desc", opt.description, opt_desc_st)
+                        }
+                    }
+                }
+            }
+        }
+        if !card.submitted && card.selected is .Some(_) {
+            v.row("footer", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                v.row("submit", ui.Box { w: .Hug, h: .Hug, style: submit_st, align: .Center }) { mut v =>
+                    v.on_click(.SubmitAnswer { entry_index })
+                    v.text("lbl", "Confirm Answer", submit_txt)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_timeline_entry(
+    mut v: ui.View<TimelineAction>,
+    entry_index: u64,
+    entry: TimelineEntry,
+    copied_key: str,
+    p: RenderPalette
+) {
+    let user_card_st = v.style(ui.Style {
+        bg: .Some(p.user_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 9.0
+        pad: ui.Insets.xy(13.0, 10.0)
+    })
+    let assistant_card_st = v.style(ui.Style {
+        pad: ui.Insets.xy(4.0, 6.0)
+    })
+    let role_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
+    let time_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO) })
+    let cursor_bar_st = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
+    let stream_pill_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 1.5)
+    })
+    let stream_txt_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
+    let think_card_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 7.0
+        clip_children: true
+    })
+    let think_hdr_st = v.style(ui.Style {
+        hover_bg: .Some(p.surface_alt_bg)
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let think_body_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg)
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let think_lbl_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+
+    let eid = entry.id.clone()
+    let cb = copied_block_for(copied_key, eid)
+
+    v.col("entry-${entry.id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        match entry.item {
+            .UserMessage { text } => {
+                v.col("user", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: user_card_st }) { mut v =>
+                    v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("role", "You", role_st)
+                        v.space()
+                        if entry.timestamp.len() > 0u64 { v.text("ts", entry.timestamp, time_st) }
+                    }
+                    let doc = parse_markdown(text)
+                    render_markdown(mut v, "md", doc, p, cb) { bi, code =>
+                        .Some(TimelineAction.CopyCode { entry_id: eid.clone(), block_index: bi, code: code.clone() })
+                    }
+                }
+            }
+            .AssistantMessage { text, streaming, model_label } => {
+                v.col("assistant", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: assistant_card_st }) { mut v =>
+                    v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("role", if model_label.len() > 0u64 { model_label } else { "Assistant" }, role_st)
+                        if streaming {
+                            v.row("live", ui.Box { w: .Hug, h: .Hug, style: stream_pill_st, align: .Center }) { mut v =>
+                                v.text("t", "Streaming", stream_txt_st)
+                            }
+                        }
+                        v.space()
+                        if entry.timestamp.len() > 0u64 { v.text("ts", entry.timestamp, time_st) }
+                    }
+                    let doc = parse_markdown(text)
+                    render_markdown(mut v, "md", doc, p, cb) { bi, code =>
+                        .Some(TimelineAction.CopyCode { entry_id: eid.clone(), block_index: bi, code: code.clone() })
+                    }
+                    if streaming {
+                        v.row("cursor-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.rect("cursor", ui.Box { w: .Fixed(2.5), h: .Fixed(14.0), style: cursor_bar_st })
+                            v.text("hint", "Generating…", time_st)
+                        }
+                    }
+                }
+            }
+            .ThinkingBlock { summary, body, duration_ms, expanded, streaming } => {
+                let dur = fmt_duration(duration_ms)
+                v.col("thinking", ui.Box { w: .Fill, h: .Hug, style: think_card_st }) { mut v =>
+                    v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, style: think_hdr_st }) { mut v =>
+                        v.on_click(.ToggleEntry { index: entry_index })
+                        v.text("chev", if expanded { "▾" } else { "▸" }, think_lbl_st)
+                        let hdr_text = if summary.len() > 0u64 { summary }
+                            else if streaming { "Thinking…" }
+                            else { "Thought process" }
+                        v.text("lbl", hdr_text, think_lbl_st)
+                        v.space()
+                        if streaming { v.text("live", "live", stream_txt_st) }
+                        if dur.len() > 0u64 { v.text("dur", dur, time_st) }
+                    }
+                    if expanded {
+                        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: think_body_st }) { mut v =>
+                            let doc = parse_markdown(body)
+                            render_markdown(mut v, "md", doc, p, .None) { _bi, _code => .None }
+                        }
+                    }
+                }
+            }
+            .ToolCall { call } => {
+                render_tool_call(mut v, "tool", entry_index, eid, call, copied_key, p)
+            }
+            .Approval { card } => {
+                render_approval_card(mut v, "approval", entry_index, card, p)
+            }
+            .Question { card } => {
+                render_question_card(mut v, "question", entry_index, card, p)
+            }
+        }
+    }
+}
+
+priv fn render_empty_state(mut v: ui.View<TimelineAction>, s: TimelineState, p: RenderPalette) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 10.0
+        pad: ui.Insets.xy(24.0, 20.0)
+    })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.surface_alt_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let chip_txt = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+
+    v.col("empty-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("empty-card", ui.Box { w: .Fixed(420.0), h: .Hug, gap: 10.0, align: .Center, style: box_st }) { mut v =>
+            v.text("title", s.empty_title, title_st)
+            v.text("subtitle", s.empty_subtitle, sub_st)
+            v.row("hints", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("h1", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("t", "Markdown & code", chip_txt) }
+                v.row("h2", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("t", "Unified & split diffs", chip_txt) }
+                v.row("h3", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v => v.text("t", "Tool runs & approvals", chip_txt) }
+            }
+        }
+    }
+}
+
+/// Renders the full virtualized conversation timeline `ui.View`, including empty-thread state
+/// and the floating jump-to-latest pill when scrolled up.
+pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
+    let p = RenderPalette.for_theme(s.theme)
+    let root_st = v.style(ui.Style { bg: .Some(p.canvas_bg) })
+
+    v.stack("timeline-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        if s.entries.len() == 0u64 {
+            render_empty_state(mut v, s, p)
+        } else {
+            let at = s.visible_window()
+            let end_clamped = if at.end > s.entries.len() { s.entries.len() } else { at.end }
+            let first_clamped = if at.first > end_clamped { end_clamped } else { at.first }
+            let safe_at = ui.ListAt { first: first_clamped, end: end_clamped, ..at }
+
+            v.list("entries", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0) }, safe_at) { mut v =>
+                for idx in first_clamped..end_clamped {
+                    render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, p)
+                }
+            }
+
+            if !s.is_at_bottom() {
+                let overlay_wrap_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: false
+                    pad: ui.Insets { left: 16.0, top: 16.0, right: 20.0, bottom: 18.0 }
+                })
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(p.surface_alt_bg)
+                    hover_bg: .Some(p.accent_soft)
+                    border_w: 1.0
+                    border: .Some(p.border_strong)
+                    corners: .Capsule
+                    pad: ui.Insets.xy(14.0, 7.0)
+                    shadow_blur: 10.0
+                    shadow_dy: 3.0
+                    shadow_alpha: 0.28
+                })
+                let pill_txt = v.style(ui.Style {
+                    color: .Some(p.text)
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                })
+                let label = if s.unread_below > 0u64 {
+                    "↓ ${s.unread_below} new · Jump to latest"
+                } else {
+                    "↓ Jump to latest"
+                }
+
+                v.col("jump-overlay", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: overlay_wrap_st }) { mut v =>
+                    v.row("jump-pill", ui.Box { w: .Hug, h: .Hug, style: pill_st, align: .Center }) { mut v =>
+                        v.on_click(.JumpToLatest)
+                        v.text("lbl", label, pill_txt)
+                    }
+                }
+            }
+        }
+    }
+}

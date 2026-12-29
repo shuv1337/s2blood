@@ -1,0 +1,714 @@
+/// Comprehensive unit and headless `ui.Window.headless(.Dark/.Light)` render tests
+/// for `s2blood.render` (Markdown, syntax highlighting, unified/split Git diff, and
+/// 500-message virtualized conversation timeline).
+namespace s2blood.render
+
+// ---------------------------------------------------------------------------
+// 1. Markdown block & inline parser tests
+// ---------------------------------------------------------------------------
+
+test "markdown parses headings H1-H4, paragraphs, lists, quotes, rules, and tables" {
+    let b = std.text.Builder.new()
+    b.push_line("# Title One")
+    b.push_line("## Section **Two**")
+    b.push_line("### Subsection `three`")
+    b.push_line("#### Detail Four")
+    b.push_line("###### Clamped Six")
+    b.push_line("")
+    b.push_line("First line of paragraph")
+    b.push_line("second line joined cleanly.")
+    b.push_line("")
+    b.push_line("---")
+    b.push_line("")
+    b.push_line("> Quoted *thought* with [docs](https://example.com/docs)")
+    b.push_line("> Second quote line")
+    b.push_line("")
+    b.push_line("- Alpha ~~old~~ item")
+    b.push_line("  - Nested bullet")
+    b.push_line("- Beta item")
+    b.push_line("")
+    b.push_line("1. First step")
+    b.push_line("2. Second step")
+    b.push_line("")
+    b.push_line("| Name | Count | Align |")
+    b.push_line("|:-----|:-----:|------:|")
+    b.push_line("| `ui` | **42** | right |")
+    b.push_line("| diff | 7 | end |")
+    let md = b.finish()
+
+    let doc = parse_markdown(md)
+    assert !doc.has_unclosed_fence
+    assert doc.blocks.len() == 11u64
+
+    // Headings H1..H4 + H6 clamped to H4
+    if doc.blocks[0u64] is .Heading { level, spans } {
+        assert level == 1u8
+        assert spans.len() == 1u64 && spans[0u64].text == "Title One"
+    } else { assert false }
+
+    if doc.blocks[1u64] is .Heading { level, spans } {
+        assert level == 2u8
+        assert spans.len() == 2u64
+        assert spans[1u64].kind == .Bold && spans[1u64].text == "Two"
+    } else { assert false }
+
+    if doc.blocks[2u64] is .Heading { level, spans } {
+        assert level == 3u8
+        assert spans[1u64].kind == .Code && spans[1u64].text == "three"
+    } else { assert false }
+
+    if doc.blocks[3u64] is .Heading { level, .. } { assert level == 4u8 } else { assert false }
+    if doc.blocks[4u64] is .Heading { level, .. } { assert level == 4u8 } else { assert false }
+
+    // Coalesced paragraph
+    if doc.blocks[5u64] is .Paragraph { spans } {
+        assert spans.len() == 1u64
+        assert spans[0u64].text == "First line of paragraph second line joined cleanly."
+    } else { assert false }
+
+    // Horizontal rule
+    assert doc.blocks[6u64] is .HorizontalRule
+
+    // Blockquote with italic & link
+    if doc.blocks[7u64] is .Blockquote { lines } {
+        assert lines.len() == 2u64
+        let found_italic = false
+        let found_link = false
+        for sp in lines[0u64] {
+            if sp.kind == .Italic && sp.text == "thought" { found_italic = true }
+            if sp.kind == .Link && sp.text == "docs" && sp.url == "https://example.com/docs" { found_link = true }
+        }
+        assert found_italic && found_link
+    } else { assert false }
+
+    // Bullet list with nested indent + strikethrough
+    if doc.blocks[8u64] is .BulletList { items } {
+        assert items.len() == 3u64
+        assert items[0u64].indent == 0u64
+        assert items[1u64].indent == 1u64
+        let found_strike = false
+        for sp in items[0u64].spans {
+            if sp.kind == .Strike && sp.text == "old" { found_strike = true }
+        }
+        assert found_strike
+    } else { assert false }
+
+    // Ordered list
+    if doc.blocks[9u64] is .OrderedList { items } {
+        assert items.len() == 2u64
+        assert items[0u64].ordered && items[0u64].number == 1u64
+        assert items[1u64].number == 2u64
+    } else { assert false }
+
+    // GFM Table
+    if doc.blocks[10u64] is .Table { headers, aligns, rows } {
+        assert headers.len() == 3u64
+        assert aligns.len() == 3u64
+        assert aligns[0u64] == .Left && aligns[1u64] == .Center && aligns[2u64] == .Right
+        assert rows.len() == 2u64
+        assert rows[0u64].cells.len() == 3u64
+        assert rows[0u64].cells[0u64][0u64].kind == .Code
+        assert rows[0u64].cells[1u64][0u64].kind == .Bold
+    } else { assert false }
+}
+
+test "markdown inline parser preserves snake_case and degrades safely on streaming unclosed delimiters" {
+    let spans = parse_inline("Keep snake_case_var intact with *em* and **unclosed bold and `unclosed code")
+    let saw_em = false
+    let saw_snake = false
+    let saw_tail = false
+    for sp in spans {
+        if sp.kind == .Italic && sp.text == "em" { saw_em = true }
+        if sp.kind == .Plain && std.text.contains(sp.text, "snake_case_var") { saw_snake = true }
+        if sp.kind == .Plain && std.text.contains(sp.text, "`unclosed code") { saw_tail = true }
+    }
+    assert saw_em && saw_snake && saw_tail
+}
+
+test "markdown streaming parser handles unclosed then closed fenced code blocks" {
+    let partial = "Here is code:\n```blood\npub fn add(a: u64, b: u64) -> u64 {\n    a + b"
+    let d1 = parse_markdown(partial)
+    assert d1.has_unclosed_fence
+    assert d1.blocks.len() == 2u64
+    if d1.blocks[1u64] is .CodeBlock { lang, code, closed } {
+        assert lang == "blood"
+        assert !closed
+        assert std.text.contains(code, "pub fn add")
+    } else { assert false }
+
+    let complete = "${partial}\n}\n```\nDone."
+    let d2 = parse_markdown(complete)
+    assert !d2.has_unclosed_fence
+    assert d2.blocks.len() == 3u64
+    if d2.blocks[1u64] is .CodeBlock { lang, closed, .. } {
+        assert lang == "blood" && closed
+    } else { assert false }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-language syntax highlighter tests
+// ---------------------------------------------------------------------------
+
+priv fn has_token(toks: Vec<SyntaxToken>, kind: SyntaxKind, needle: str) -> bool {
+    for tk in toks {
+        if tk.kind == kind && std.text.contains(tk.text, needle) { return true }
+    }
+    false
+}
+
+test "syntax highlighter tokenizes Blood, Rust, TS/JS, Python, JSON, Bash, and Diff" {
+    let bl = highlight_line(.Blood, "@derive(Copy) pub fn sum(n: u64) -> bool { true } // ok")
+    assert has_token(bl, .Keyword, "@derive")
+    assert has_token(bl, .Keyword, "pub")
+    assert has_token(bl, .TypeName, "u64")
+    assert has_token(bl, .Literal, "true")
+    assert has_token(bl, .Comment, "// ok")
+
+    let rs = highlight_line(.Rust, "pub struct Foo { count: usize } // note")
+    assert has_token(rs, .Keyword, "struct")
+    assert has_token(rs, .TypeName, "Foo")
+    assert has_token(rs, .TypeName, "usize")
+    assert has_token(rs, .Comment, "// note")
+
+    let ts = highlight_line(.TypeScript, "export const msg: string = `hello` // 42")
+    assert has_token(ts, .Keyword, "export")
+    assert has_token(ts, .TypeName, "string")
+    assert has_token(ts, .Str, "`hello`")
+
+    let py = highlight_line(.Python, "def run(x: int) -> bool: return True # done")
+    assert has_token(py, .Keyword, "def")
+    assert has_token(py, .TypeName, "int")
+    assert has_token(py, .Literal, "True")
+    assert has_token(py, .Comment, "# done")
+
+    let js = highlight_line(.Json, "  \"status\": \"ok\", \"retries\": 3, \"live\": false")
+    assert has_token(js, .Key, "\"status\"")
+    assert has_token(js, .Str, "\"ok\"")
+    assert has_token(js, .Literal, "3")
+    assert has_token(js, .Literal, "false")
+
+    let sh = highlight_line(.Bash, "export PATH=\"$$HOME/bin\" # path")
+    assert has_token(sh, .Keyword, "export")
+    assert has_token(sh, .Str, "\"$$HOME/bin\"")
+    assert has_token(sh, .Comment, "# path")
+
+    let df_hunk = highlight_line(.Diff, "@@ -1,3 +1,4 @@ fn main()")
+    let df_add = highlight_line(.Diff, "+let x = 1")
+    let df_del = highlight_line(.Diff, "-let x = 0")
+    assert has_token(df_hunk, .DiffHunk, "@@")
+    assert has_token(df_add, .DiffAdd, "+let x = 1")
+    assert has_token(df_del, .DiffDel, "-let x = 0")
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unified & Split Git diff parser tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_multi_file_diff() -> str {
+    let b = std.text.Builder.new()
+    b.push_line("diff --git a/src/app.blood b/src/app.blood")
+    b.push_line("index 1111111..2222222 100644")
+    b.push_line("--- a/src/app.blood")
+    b.push_line("+++ b/src/app.blood")
+    b.push_line("@@ -10,4 +10,5 @@ pub fn run() {")
+    b.push_line(" let keep = 1u64")
+    b.push_line("-let old_val = 2u64")
+    b.push_line("+let new_val = 3u64")
+    b.push_line("+let extra = 4u64")
+    b.push_line(" return keep")
+    b.push_line("diff --git a/src/new_mod.blood b/src/new_mod.blood")
+    b.push_line("new file mode 100644")
+    b.push_line("--- /dev/null")
+    b.push_line("+++ b/src/new_mod.blood")
+    b.push_line("@@ -0,0 +1,2 @@")
+    b.push_line("+namespace s2blood.demo")
+    b.push_line("+pub fn ping() -> bool { true }")
+    b.push_line("\\ No newline at end of file")
+    b.push_line("diff --git a/assets/logo.png b/assets/logo.png")
+    b.push_line("Binary files a/assets/logo.png and b/assets/logo.png differ")
+    b.finish()
+}
+
+test "git diff parser extracts multi-file stats, hunks, line numbers, and split alignment" {
+    let doc = parse_git_diff(sample_multi_file_diff())
+    assert doc.files.len() == 3u64
+    assert doc.total_added == 4u64
+    assert doc.total_removed == 1u64
+
+    // File 0: modified
+    let f0 = doc.files[0u64]
+    assert f0.display_path == "src/app.blood"
+    assert f0.status == .Modified
+    assert f0.added == 2u64 && f0.removed == 1u64
+    assert f0.hunks.len() == 1u64
+
+    let h0 = f0.hunks[0u64]
+    assert h0.old_start == 10u64 && h0.old_count == 4u64
+    assert h0.new_start == 10u64 && h0.new_count == 5u64
+    assert h0.context_label == "pub fn run() {"
+    assert h0.lines.len() == 5u64
+    assert h0.lines[0u64].kind == .Context && h0.lines[0u64].old_line == .Some(10u64) && h0.lines[0u64].new_line == .Some(10u64)
+    assert h0.lines[1u64].kind == .Removed && h0.lines[1u64].old_line == .Some(11u64) && h0.lines[1u64].new_line == .None
+    assert h0.lines[2u64].kind == .Added && h0.lines[2u64].old_line == .None && h0.lines[2u64].new_line == .Some(11u64)
+    assert h0.lines[3u64].kind == .Added && h0.lines[3u64].new_line == .Some(12u64)
+    assert h0.lines[4u64].kind == .Context && h0.lines[4u64].old_line == .Some(12u64) && h0.lines[4u64].new_line == .Some(13u64)
+
+    // Side-by-side split alignment pairs the 1 removed line with the first of 2 added lines,
+    // leaving left = .None on the second added line.
+    let split = build_split_rows(h0.lines)
+    assert split.len() == 4u64
+    assert split[0u64].left is .Some(_) && split[0u64].right is .Some(_)
+    if split[1u64].left is .Some(lc) {
+        assert lc.kind == .Removed && lc.line_no == .Some(11u64)
+    } else { assert false }
+    if split[1u64].right is .Some(rc) {
+        assert rc.kind == .Added && rc.line_no == .Some(11u64)
+    } else { assert false }
+    assert split[2u64].left is .None
+    if split[2u64].right is .Some(rc2) {
+        assert rc2.kind == .Added && rc2.line_no == .Some(12u64)
+    } else { assert false }
+    assert split[3u64].left is .Some(_) && split[3u64].right is .Some(_)
+
+    // File 1: added + no-newline marker
+    let f1 = doc.files[1u64]
+    assert f1.status == .Added && f1.display_path == "src/new_mod.blood"
+    assert f1.added == 2u64 && f1.removed == 0u64
+    assert f1.hunks[0u64].lines[2u64].kind == .NoNewline
+
+    // File 2: binary
+    let f2 = doc.files[2u64]
+    assert f2.status == .Binary && f2.display_path == "assets/logo.png"
+}
+
+// ---------------------------------------------------------------------------
+// 4. Headless ui.Window.headless(.Dark / .Light) render & interaction tests
+// ---------------------------------------------------------------------------
+
+test "headless empty-thread state renders cleanly in Dark and Light themes" {
+    for th in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let state = TimelineState.new(th, 640.0)
+        let scene = ui.Scene.open<TimelineAction>(256u64, 960.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let win = ui.Window.headless(th)
+        let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+        let card_id = ui.key("timeline-root").child("empty-wrap").child("empty-card")
+        let rect = scene.rect_of(card_id)
+        assert rect is .Some(r) && r.w > 100.0 && r.h > 40.0
+        assert win.core.fb.quads.len() > 0u64
+        assert win.core.fb.runs.len() > 0u64
+    }
+}
+
+test "headless streaming assistant message renders live cursor, unclosed code fence, and copy button" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "u1"
+        timestamp: "09:14"
+        item: .UserMessage { text: "Show a small **Blood** helper." }
+    })
+    entries.push(TimelineEntry {
+        id: "a1"
+        timestamp: "09:14"
+        item: .AssistantMessage {
+            text: "Sure — here is a starter:\n```blood\npub fn double(x: u64) -> u64 {\n    x * 2u64"
+            streaming: true
+            model_label: "Claude"
+        }
+    })
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    let scene = ui.Scene.open<TimelineAction>(1024u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+
+    // Mid-stream render: live cursor is mounted
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let cursor_id = ui.key("timeline-root").child("entries").child("entry-a1").child("assistant").child("cursor-row")
+    assert scene.rect_of(cursor_id) is .Some(_)
+
+    // Click Copy button on the streaming code block
+    let copy_id = ui.key("timeline-root").child("entries").child("entry-a1").child("assistant").child("md").child("code-1").child("hdr").child("copy")
+    scene.input_with(mut state, .Activate { id: copy_id }, draw_timeline, timeline_on)
+    assert state.copied_key == "a1:1"
+    assert std.text.contains(state.last_copied_code, "pub fn double")
+
+    // Append closing delta and complete stream
+    assert state.append_streaming_delta(1u64, "\n}\n```\nReady to test.")
+    if state.entries[1u64].item is .AssistantMessage { text, model_label, .. } {
+        state.entries[1u64].item = .AssistantMessage {
+            text: text.clone()
+            streaming: false
+            model_label: model_label.clone()
+        }
+    }
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(cursor_id) is .None
+}
+
+test "headless thinking accordion and all four tool-call cards expand, collapse, and switch diff mode" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "th1"
+        item: .ThinkingBlock {
+            summary: "Checking parser invariants"
+            body: "Verified UTF-8 boundaries and Fenwick tree offsets."
+            duration_ms: 840u64
+            expanded: false
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "tc-shell"
+        item: .ToolCall {
+            call: ToolCallCard {
+                title: "Run unit tests"
+                status: .Succeeded
+                duration_ms: 1250u64
+                expanded: false
+                kind: .CommandExecution {
+                    command: "blood test"
+                    cwd: "desktop/render"
+                    exit_code: .Some(0i32)
+                    stdout: "ok: 12 passed"
+                    stderr: "warn: headless mode"
+                }
+            }
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "tc-edit"
+        item: .ToolCall {
+            call: ToolCallCard {
+                title: "Update src/app.blood"
+                status: .Succeeded
+                duration_ms: 140u64
+                expanded: true
+                kind: .FileEdit {
+                    path: "src/app.blood"
+                    diff_raw: sample_multi_file_diff()
+                    diff_mode: .Unified
+                    collapsed_files: Vec<bool>.new()
+                }
+            }
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "tc-mcp"
+        item: .ToolCall {
+            call: ToolCallCard {
+                title: "Query schema"
+                status: .Running
+                expanded: true
+                kind: .McpTool {
+                    server: "repo_radar"
+                    tool: "inspect"
+                    args_json: "{\"repo\":\"s2blood\",\"depth\":2}"
+                    result_text: "3 packages found"
+                }
+            }
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "tc-sub"
+        item: .ToolCall {
+            call: ToolCallCard {
+                title: "Diff reviewer"
+                status: .Succeeded
+                duration_ms: 2300u64
+                expanded: true
+                kind: .Subagent {
+                    role: "Code Reviewer"
+                    agent_id: "sub-01"
+                    prompt: "Check for regressions"
+                    output: "Looks **clean** with zero regressions."
+                }
+            }
+        }
+    })
+
+    let state = TimelineState.from_entries(move entries, .Dark, 900.0)
+    state.scroll_to_top()
+    let scene = ui.Scene.open<TimelineAction>(4096u64, 1024.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    // Thinking starts collapsed -> click header to expand
+    let th_body = ui.key("timeline-root").child("entries").child("entry-th1").child("thinking").child("body")
+    let th_hdr = ui.key("timeline-root").child("entries").child("entry-th1").child("thinking").child("hdr")
+    assert scene.rect_of(th_body) is .None
+    scene.input_with(mut state, .Activate { id: th_hdr }, draw_timeline, timeline_on)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(th_body) is .Some(_)
+
+    // Shell tool starts collapsed -> click header to expand and verify stdout/stderr mounted
+    let sh_hdr = ui.key("timeline-root").child("entries").child("entry-tc-shell").child("tool").child("hdr")
+    let sh_err = ui.key("timeline-root").child("entries").child("entry-tc-shell").child("tool").child("body").child("stderr")
+    assert scene.rect_of(sh_err) is .None
+    scene.input_with(mut state, .Activate { id: sh_hdr }, draw_timeline, timeline_on)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(sh_err) is .Some(_)
+
+    // FileEdit diff: switch from Unified to Split and collapse file 0
+    let split_btn = ui.key("timeline-root").child("entries").child("entry-tc-edit").child("tool").child("body").child("diff").child("summary").child("mode-split")
+    scene.input_with(mut state, .Activate { id: split_btn }, draw_timeline, timeline_on)
+    if state.entries[2u64].item is .ToolCall { call } {
+        if call.kind is .FileEdit { diff_mode, .. } {
+            assert diff_mode == .Split
+        } else { assert false }
+    } else { assert false }
+
+    let file0_hdr = ui.key("timeline-root").child("entries").child("entry-tc-edit").child("tool").child("body").child("diff").child("file-0").child("hdr")
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    scene.input_with(mut state, .Activate { id: file0_hdr }, draw_timeline, timeline_on)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let file0_hunk0 = ui.key("timeline-root").child("entries").child("entry-tc-edit").child("tool").child("body").child("diff").child("file-0").child("hunk-0")
+    assert scene.rect_of(file0_hunk0) is .None
+}
+
+test "headless interactive approval and question cards handle all user decisions" {
+    let opts = Vec<QuestionOption>.new()
+    opts.push(QuestionOption { id: "a", label: "Unified diff", description: "Compact single column" })
+    opts.push(QuestionOption { id: "b", label: "Split diff", description: "Side-by-side panes" })
+
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "ap1"
+        item: .Approval {
+            card: ApprovalCard {
+                request_id: "req-1"
+                title: "Run database migration"
+                detail: "blood run migrate --dry-run"
+                scope_hint: "workspace"
+            }
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "ap2"
+        item: .Approval {
+            card: ApprovalCard {
+                request_id: "req-2"
+                title: "Allow test runner for session"
+                detail: "blood test"
+            }
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "ap3"
+        item: .Approval {
+            card: ApprovalCard {
+                request_id: "req-3"
+                title: "Delete stale cache"
+                detail: "rm -rf build/cache"
+            }
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "q1"
+        item: .Question {
+            card: QuestionCard {
+                request_id: "q-1"
+                prompt: "Preferred default diff layout?"
+                options: move opts
+            }
+        }
+    })
+
+    let state = TimelineState.from_entries(move entries, .Dark, 800.0)
+    state.scroll_to_top()
+    let scene = ui.Scene.open<TimelineAction>(2048u64, 960.0, 800.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    // Accept, Accept Session, Decline
+    let accept1 = ui.key("timeline-root").child("entries").child("entry-ap1").child("approval").child("actions").child("accept")
+    let sess2 = ui.key("timeline-root").child("entries").child("entry-ap2").child("approval").child("actions").child("accept-session")
+    let decl3 = ui.key("timeline-root").child("entries").child("entry-ap3").child("approval").child("actions").child("decline")
+    scene.input_with(mut state, .Activate { id: accept1 }, draw_timeline, timeline_on)
+    scene.input_with(mut state, .Activate { id: sess2 }, draw_timeline, timeline_on)
+    scene.input_with(mut state, .Activate { id: decl3 }, draw_timeline, timeline_on)
+
+    if state.entries[0u64].item is .Approval { card } { assert card.decision == .Accepted } else { assert false }
+    if state.entries[1u64].item is .Approval { card } { assert card.decision == .AcceptedSession } else { assert false }
+    if state.entries[2u64].item is .Approval { card } { assert card.decision == .Declined } else { assert false }
+
+    // Question choice + submit
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let opt1 = ui.key("timeline-root").child("entries").child("entry-q1").child("question").child("options").child("opt-1")
+    scene.input_with(mut state, .Activate { id: opt1 }, draw_timeline, timeline_on)
+    if state.entries[3u64].item is .Question { card } {
+        assert card.selected == .Some(1u64) && !card.submitted
+    } else { assert false }
+
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let submit_btn = ui.key("timeline-root").child("entries").child("entry-q1").child("question").child("footer").child("submit")
+    scene.input_with(mut state, .Activate { id: submit_btn }, draw_timeline, timeline_on)
+    if state.entries[3u64].item is .Question { card } {
+        assert card.submitted
+    } else { assert false }
+}
+
+test "headless 500-message timeline virtualizes rows and toggles jump-to-latest pill" {
+    let entries = Vec<TimelineEntry>.new()
+    for i in 0u64..500u64 {
+        let mod4 = i % 4u64
+        if mod4 == 0u64 {
+            entries.push(TimelineEntry {
+                id: "m-${i}"
+                timestamp: "10:${i % 60u64}"
+                item: .UserMessage { text: "Message #${i}: check `module_${i}` performance." }
+            })
+        } else if mod4 == 1u64 {
+            entries.push(TimelineEntry {
+                id: "m-${i}"
+                item: .ThinkingBlock {
+                    summary: "Analyzing turn ${i}"
+                    body: "Step ${i} reasoning trace."
+                    duration_ms: 120u64
+                    expanded: false
+                }
+            })
+        } else if mod4 == 2u64 {
+            entries.push(TimelineEntry {
+                id: "m-${i}"
+                item: .ToolCall {
+                    call: ToolCallCard {
+                        title: "Check #${i}"
+                        status: .Succeeded
+                        duration_ms: 50u64
+                        expanded: false
+                        kind: .CommandExecution {
+                            command: "blood check"
+                            cwd: "desktop/render"
+                            exit_code: .Some(0i32)
+                            stdout: "ok"
+                            stderr: ""
+                        }
+                    }
+                }
+            })
+        } else {
+            entries.push(TimelineEntry {
+                id: "m-${i}"
+                timestamp: "10:${i % 60u64}"
+                item: .AssistantMessage {
+                    text: "Result #${i}: **ok**.\n```blood\nlet v = ${i}u64\n```"
+                    streaming: false
+                    model_label: "Assistant"
+                }
+            })
+        }
+    }
+
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    assert state.entries.len() == 500u64
+
+    // At bottom initially: only tail window realized, jump pill hidden
+    let win_bottom = state.visible_window()
+    assert win_bottom.end == 500u64
+    assert win_bottom.end - win_bottom.first < 45u64
+    assert state.is_at_bottom()
+
+    let scene = ui.Scene.open<TimelineAction>(4096u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    let jump_pill_id = ui.key("timeline-root").child("jump-overlay").child("jump-pill")
+    assert scene.rect_of(jump_pill_id) is .None
+    // Tail entry is realized; entry 0 is virtualized out
+    let entry0 = ui.key("timeline-root").child("entries").child("entry-m-0")
+    let entry499 = ui.key("timeline-root").child("entries").child("entry-m-499")
+    assert scene.rect_of(entry0) is .None
+    assert scene.rect_of(entry499) is .Some(_)
+
+    // Scroll to top + push new message -> unread_below increments and jump pill appears
+    state.scroll_to_top()
+    assert !state.is_at_bottom()
+    state.push_entry(TimelineEntry {
+        id: "m-500"
+        item: .AssistantMessage { text: "Fresh trailing turn #500." }
+    })
+    assert state.entries.len() == 501u64
+    assert state.unread_below == 1u64
+
+    let win_top = state.visible_window()
+    assert win_top.first == 0u64
+    assert win_top.end < 45u64
+
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(entry0) is .Some(_)
+    assert scene.rect_of(jump_pill_id) is .Some(_)
+
+    // Click jump-to-latest pill -> jumps to bottom, clears unread count, hides pill
+    scene.input_with(mut state, .Activate { id: jump_pill_id }, draw_timeline, timeline_on)
+    assert state.is_at_bottom()
+    assert state.unread_below == 0u64
+
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(jump_pill_id) is .None
+    let entry500 = ui.key("timeline-root").child("entries").child("entry-m-500")
+    assert scene.rect_of(entry500) is .Some(_)
+
+    // Switch to Light theme and re-render headless Light window cleanly
+    timeline_update(mut state, .SetTheme { theme: .Light })
+    state.set_viewport(720.0)
+    let win_light = ui.Window.headless(.Light)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win_light, ui.OutlineText {}, draw_timeline)
+    assert win_light.core.fb.quads.len() > 0u64
+    assert win_light.core.fb.runs.len() > 0u64
+}
+
+test "utf-8 multibyte text, bash variables, and renamed/deleted/bare diffs parse safely" {
+    // Multibyte UTF-8 in inline Markdown & syntax highlighter must never hit utf8_boundary
+    let spans = parse_inline("Éclair — **日本語** with `α + β` and [lien →](https://example.org)")
+    assert spans.len() >= 5u64
+    let sh_vars = highlight_line(.Bash, "echo $$HOME $${USER} && set -e")
+    assert has_token(sh_vars, .TypeName, "$$HOME")
+    assert has_token(sh_vars, .TypeName, "$${USER}")
+    assert has_token(sh_vars, .Keyword, "set")
+
+    // Renamed + deleted files
+    let b = std.text.Builder.new()
+    b.push_line("diff --git a/old_name.blood b/new_name.blood")
+    b.push_line("similarity index 95%")
+    b.push_line("rename from old_name.blood")
+    b.push_line("rename to new_name.blood")
+    b.push_line("--- a/old_name.blood")
+    b.push_line("+++ b/new_name.blood")
+    b.push_line("@@ -1 +1 @@")
+    b.push_line("-let a = 1")
+    b.push_line("+let a = 2")
+    b.push_line("diff --git a/obsolete.blood b/obsolete.blood")
+    b.push_line("deleted file mode 100644")
+    b.push_line("--- a/obsolete.blood")
+    b.push_line("+++ /dev/null")
+    b.push_line("@@ -1,2 +0,0 @@")
+    b.push_line("-line one")
+    b.push_line("-line two")
+    let doc = parse_git_diff(b.finish())
+    assert doc.files.len() == 2u64
+    assert doc.files[0u64].status == .Renamed
+    assert doc.files[0u64].display_path == "old_name.blood -> new_name.blood"
+    assert doc.files[0u64].hunks[0u64].old_count == 1u64
+    assert doc.files[0u64].hunks[0u64].new_count == 1u64
+    assert doc.files[1u64].status == .Deleted
+    assert doc.files[1u64].removed == 2u64
+    assert doc.total_added == 1u64 && doc.total_removed == 3u64
+}
