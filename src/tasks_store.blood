@@ -95,6 +95,18 @@ priv fn readable(s: t3.V, stored: bool) -> bool {
 pub fn row(db: t3.sqlite.Db, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
     t3.js(t3.store.text(db, "$ROW where task_id = ?", [.Text(id.clone())])? ?? "null")
 }
+/// A task row read on an exclusively held reader.
+pub fn read_row(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    row(db, id)?
+}
+/// A task as clients read it, on an exclusively held reader.
+pub fn read_find(id: str, relay: str) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    find(db, id, relay)?
+}
 /// A task as clients read it, `null` when there is none.
 pub fn find(db: t3.sqlite.Db, id: str, relay: str) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
     let r = row(db, id)?
@@ -102,7 +114,7 @@ pub fn find(db: t3.sqlite.Db, id: str, relay: str) -> t3.V needs { t3.World } fa
     task(r, relay) ?? fail Failed { message: "Could not decode schedule task row.", task: id.clone() }
 }
 pub fn load(id: str) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
-    let t = find(t3.store.Store.reader(), id, relay_base())?
+    let t = read_find(id, relay_base())?
     if t.is_null() { fail Failed { message: "Schedule task not found.", task: id.clone() } }
     t
 }
@@ -216,7 +228,7 @@ pub fn upsert(input: t3.V) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.
     let blocked = if hook { (t3.policy.denial("webhookTasks") ?? "") } else { "" }
     if i.bool("enabled") && blocked.len > 0 { fail Failed { message: blocked, task: i.str("id") } }
     let id = if i.has("id") { i.str("id") } else { "scheduled-task:${if i.has("commandId") { i.str("commandId") } else { t3.core.uuid() }}" }
-    let initial = find(t3.store.Store.reader(), id, "")?
+    let initial = read_find(id, "")?
     // A destination nobody changed is not checked again: its thread may be archived by now.
     if i.has("threadId") && i.str("threadId") == initial.str("threadId") { i.setn("threadId") }
     if i.has("threadId") && i.str("threadMode") != "new_thread" { destination(i.str("threadId"), i.str("projectId"), id)? }
@@ -334,7 +346,7 @@ priv fn schedule(s: t3.V, old: t3.V) -> t3.V {
 
 pub fn set_enabled(id: str, on: bool) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
     let relay = relay_base()
-    let old = find(t3.store.Store.reader(), id, relay)?
+    let old = read_find(id, relay)?
     if !old.is_null() && old.bool("enabled") == on { return old }
     let v = t3.store.tx { db =>
         let t = find(db, id, relay)?

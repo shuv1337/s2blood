@@ -71,6 +71,7 @@ pub fn background(kind: str) -> bool needs { t3.World } {
 /// Gives at most a minute's worth of free pages back, a few at a time so that others can write.
 priv fn reclaim() needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     if t3.store.int(db, "pragma auto_vacuum", [])? != 2 { return }
     let left = std.num.min(t3.store.int(db, "pragma freelist_count", [])?, 1024)
     while left > 0 && !t3.jobs.Jobs.stopped() {
@@ -104,6 +105,7 @@ priv fn publish() needs { t3.World } {
 
 priv fn status() -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let page = t3.store.int(db, "pragma page_size", [])?
     let v = t3.js("{}")
     v.seti("databaseBytes", t3.store.int(db, "pragma page_count", [])? * page)
@@ -146,7 +148,7 @@ priv fn real(path: str) -> str needs { t3.World } { std.sys.Fs.resolve(path) ?? 
 /// Checks that a repair can work, then ends the server; `at_exit` does it before the next start.
 priv fn request() -> t3.rpc.Reply needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
     if !supervised() { fail Refused { reason: "Stop T3 Code on this machine, then run: ${command()}" } }
-    if t3.store.int(t3.store.Store.reader(), "pragma auto_vacuum", [])? != 0 { fail Refused { reason: "This database already shrinks on its own. Nothing to reclaim." } }
+    if t3.store.read_int("pragma auto_vacuum", [])? != 0 { fail Refused { reason: "This database already shrinks on its own. Nothing to reclaim." } }
     if room()? is .Some(r) { fail Refused { reason: "Reclaiming needs ${gib(r.need)} of free disk space on this machine. ${gib(r.free)} is free." } }
     let _ = try std.sys.Fs.remove(failure())
     publish()
@@ -205,6 +207,7 @@ pub struct Short { dir: str, need: i64, free: i64 }
 /// What is missing: a repair copies the live pages to a temporary file and then to the log beside the database.
 pub fn room() -> Option<Short> needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let live = (t3.store.int(db, "pragma page_count", [])? - t3.store.int(db, "pragma freelist_count", [])?) * t3.store.int(db, "pragma page_size", [])?
     let copy = (live * 11 + 9) / 10
     let home = t3.core.Cfg.get().state.clone()

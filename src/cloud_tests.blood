@@ -84,6 +84,49 @@ test "used proofs are forgotten after a day, and nothing else is" {
     }
 }
 
+test "fork-owned cloud endpoints are explicit and never upstream" {
+    assert fork_origin("https://relay.example.invalid") == .Some("https://relay.example.invalid")
+    assert fork_origin("HTTPS://Relay.Example.Invalid/") == .Some("https://relay.example.invalid")
+    assert fork_origin("http://localhost:3000", true) == .Some("http://localhost:3000")
+    assert fork_origin("http://localhost:3000") is .None
+    for root in ["t3.codes", "t3coderelay.com", "t3tools.com", "ping.gg", "pingdotgg.github.io", "t3tools.github.io"] {
+        assert upstream_host(root) && upstream_host("sub.$root") && upstream_host("${root}.")
+        assert fork_origin("https://$root") is .None && fork_origin("https://sub.$root") is .None
+    }
+    for bad in ["https://relay.t3.codes", "https://clerk.T3.Codes.", "https://app.t3.codes/x", "http://relay.example.invalid", "https://u:p@relay.example.invalid", "https://relay.example.invalid/?x=1"] { assert fork_origin(bad) is .None }
+    let cfg = t3.core.Config { base: "", state: "", client: "", cwd: "", home: "", environment_id: "e", label: "l", machine: "laptop", started: "", env: ["S2CODE_RELAY_URL=https://relay.example.invalid", "T3CODE_RELAY_URL=https://ignored.invalid"] }
+    provide { std.sys.Host, t3.core.Cfg.Live(cfg) } {
+        assert t3.core.public_env("RELAY_URL") == .Some("https://relay.example.invalid")
+        let url = t3.cloud.relay_url() catch { t3.cloud.Refused { .. } => "" }
+        assert url == "https://relay.example.invalid"
+        let browser: Result<t3.cloud.BrowserSignIn, t3.cloud.Refused> = try t3.cloud.browser_sign_in()
+        assert browser is .Err(_)
+    }
+    for bad in ["https://relay.t3.codes", "https://sub.t3coderelay.com/", "http://relay.example.invalid", "https://relay.example.invalid/x"] {
+        assert t3.cloud.validated_connection(bad, "credential") is .None
+    }
+    match t3.cloud.validated_connection("HTTPS://Relay.Example.Invalid/", "credential") {
+        .Some((url, credential)) => assert url == "https://relay.example.invalid" && credential == "credential"
+        .None => assert false
+    }
+    assert t3.cloud.validated_connection("https://relay.example.invalid", "") is .None
+    let none = t3.core.Config { base: "", state: "", client: "", cwd: "", home: "", environment_id: "e", label: "l", machine: "laptop", started: "", env: [] }
+    provide { std.sys.Host, t3.core.Cfg.Live(none) } {
+        let url = t3.cloud.relay_url() catch { t3.cloud.Refused { .. } => "" }
+        assert url == ""
+    }
+    let upstream = t3.core.Config { base: "", state: "", client: "", cwd: "", home: "", environment_id: "e", label: "l", machine: "laptop", started: "", env: ["S2CODE_HOSTED_APP_URL=https://app.t3.codes"] }
+    provide { std.sys.Host, t3.core.Cfg.Live(upstream) } {
+        let browser: Result<t3.cloud.BrowserSignIn, t3.cloud.Refused> = try t3.cloud.browser_sign_in()
+        assert browser is .Err(_)
+    }
+    let app = t3.core.Config { base: "", state: "", client: "", cwd: "", home: "", environment_id: "e", label: "l", machine: "laptop", started: "", env: ["T3CODE_HOSTED_APP_URL=https://app.fork.test"] }
+    provide { std.sys.Host, t3.core.Cfg.Live(app) } {
+        let s = t3.cloud.browser_sign_in() catch { t3.cloud.Refused { .. } => t3.cloud.BrowserSignIn { address: "", state: "", verifier: "" } }
+        assert s.address.starts_with("https://app.fork.test/connect#state=")
+    }
+}
+
 test "a tunnel's null names are left out" {
     assert tunnel_in(t3.shape.parse("{\"endpointRuntime\":null}")) is .Null
     assert tunnel_in(t3.shape.parse("{\"endpointRuntime\":{\"connectorToken\":\"t\",\"tunnelId\":null,\"tunnelName\":\"n\"}}")).encode() == "{\"connectorToken\":\"t\",\"tunnelName\":\"n\"}"

@@ -6,13 +6,13 @@ desktop client port for S2Blood, folded into `shuv1337/s2blood` so the server
 
 ## Provenance & Current Status
 
-- **Imported from:** `s2blood-native` (`blood/desktop/` at commit `0c6249e607186a261cb70ce91c35b0677497a82e`), MIT-licensed.
+- **Imported from:** `s2blood-native` (`blood/desktop/` at commit `0c6249e607186a261cb70ce91c35b0677497a82e`), MIT-licensed; the historical preview CLI and loopback flow in [`PREVIEW.md`](PREVIEW.md) come from `blood/PREVIEW.md` at the same commit.
 - **Toolchain status:** Originally developed against Blood `0.0.25` (`pkg/ui` and `pkg/ui/tokens` from [anomalyco/blood](https://github.com/anomalyco/blood)). The repository target is now **Blood `0.0.26`**.
-- **Build status (WIP):** The root `t3b` server (`package.blood`, `src: "src"`) builds independently of `desktop/`. The `desktop/` package currently references the standalone inert preview modules (`s2blood.*` and `s2blood_wss_desk.*`) from its original prototype workspace and does **not** yet compile standalone against `t3b`'s `src/` Effect RPC server.
+- **Build status (WIP):** The root `t3b` server (`package.blood`, `src: "src"`) builds independently of `desktop/`. The `desktop/` package currently references un-imported prototype core packages (`s2blood.*` and `s2blood_wss_desk.*`) from its original prototype workspace and does **not** yet compile standalone against `t3b`'s `src/` Effect RPC server.
 
 ## Architecture & What Is Reusable
 
-The 20 `.blood` modules (~3,183 LOC) already establish working native Blood UI patterns:
+The 19 `.blood` source modules (~3,183 LOC) plus the `package.blood` manifest already establish working native Blood UI patterns:
 
 - **MVU window & scene loop:** `ui.Window`, `ui.Scene<Msg>`, `ui.View<Msg>`, `ui.Box`, `ui.Style`, `ui.kit.button`, and `ui.FieldSpec`.
 - **Non-blocking network + UI loop:** `poll_inputs_with` interleaving native UI events with non-blocking socket polling (`main.blood`, `preview_remote_window.blood`, `composer_window.blood`, `scoped_window.blood`).
@@ -21,7 +21,7 @@ The 20 `.blood` modules (~3,183 LOC) already establish working native Blood UI p
 
 ## Bridge Plan to `t3b` (Blood `0.0.26`)
 
-1. Retarget `desktop/package.blood` dependencies (`ui`, `ui.tokens`, `tls`, `tls.io`, `http`) to Blood `0.0.26` and decouple from the old `s2blood.*` / `s2blood_wss_desk.*` inert preview stubs.
+1. Retarget `desktop/package.blood` dependencies (`ui`, `ui.tokens`) to Blood `0.0.26`, add the missing `tls`, `tls.io`, and `http` packages, and decouple from the un-imported prototype core packages (`s2blood.*` / `s2blood_wss_desk.*`).
 2. Implement the S2Code wire client adapter targeting `t3b`:
    - Environment discovery (`GET /.well-known/t3/environment`)
    - Session auth (`POST /oauth/token`, Bearer / DPoP) and short-lived WebSocket tickets (`POST /api/auth/websocket-ticket/rpc`)

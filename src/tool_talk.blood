@@ -8,7 +8,7 @@ priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, m
 
 /// The newest turn of a thread a message can still join; "" when it runs none.
 pub fn steerable(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
-    t3.store.text(t3.store.Store.reader(), "select r.run_id from orchestration_v2_projection_runs r join orchestration_v2_projection_provider_turns p on p.run_attempt_id = json_extract(r.payload_json,'$.activeAttemptId') where r.thread_id = ? and r.status = 'running' and p.status = 'running' order by r.ordinal desc limit 1", [.Text(thread.clone())])? ?? ""
+    t3.store.read_text("select r.run_id from orchestration_v2_projection_runs r join orchestration_v2_projection_provider_turns p on p.run_attempt_id = json_extract(r.payload_json,'$.activeAttemptId') where r.thread_id = ? and r.status = 'running' and p.status = 'running' order by r.ordinal desc limit 1", [.Text(thread.clone())])? ?? ""
 }
 
 /// What was asked of a thread by a message: words, files, how, and for what.
@@ -174,7 +174,7 @@ priv fn next_of(runs: Vec<t3.V>, id: str) -> t3.V { for r in runs { if r.str("re
 
 /// The questions a running turn among these runs waits for.
 priv fn blocking(id: str, runs: Vec<str>) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
-    t3.shell_rows.column(t3.store.Store.reader(), "select q.runtime_request_id from orchestration_v2_projection_runtime_requests q join orchestration_v2_projection_nodes n on n.node_id = q.node_id join orchestration_v2_projection_runs r on r.run_id = n.run_id where q.thread_id = ? and q.status = 'pending' and q.kind = 'user_input' and json_extract(q.payload_json,'$.responseCapability.type') = 'live' and r.status not in ('queued','completed','failed','cancelled','interrupted','rolled_back') and r.run_id in (select value from json_each(?)) order by q.runtime_request_id", [.Text(id.clone()), .Text(t3.shell_rows.list_of(runs))])?
+    t3.shell_rows.read_column("select q.runtime_request_id from orchestration_v2_projection_runtime_requests q join orchestration_v2_projection_nodes n on n.node_id = q.node_id join orchestration_v2_projection_runs r on r.run_id = n.run_id where q.thread_id = ? and q.status = 'pending' and q.kind = 'user_input' and json_extract(q.payload_json,'$.responseCapability.type') = 'live' and r.status not in ('queued','completed','failed','cancelled','interrupted','rolled_back') and r.run_id in (select value from json_each(?)) order by q.runtime_request_id", [.Text(id.clone()), .Text(t3.shell_rows.list_of(runs))])?
 }
 
 /// The run whose result stands for all the work a run led to, `null` while some is left, and the runs that count.
@@ -283,7 +283,7 @@ pub fn interrupt(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wo
         if t3.tool_shared.dispatch(who, c)? is .Err(_) { return no("orchestration_error", "Unable to stop thread $id.") }
         if t3.tool_tasks.stop_under(id, command, why)? is .Some(_) { return no("orchestration_error", "Unable to stop thread $id.") }
         // From the stop's own events, so that a repeat names the same run.
-        let run = t3.store.text(t3.store.Store.reader(), "select json_extract(payload_json,'$.runId') from (select sequence, case event_type when 'run.updated' then json_set(payload_json,'$.runId',json_extract(payload_json,'$.id')) else payload_json end payload_json, event_type from orchestration_events where command_id = ? and event_type in ('run.updated','turn-item.updated')) where (event_type = 'run.updated' and json_extract(payload_json,'$.status') = 'interrupted') or (event_type = 'turn-item.updated' and json_extract(payload_json,'$.type') = 'run_interrupt_request' and json_extract(payload_json,'$.providerTurnId') is not null) order by sequence limit 1", [.Text(command.clone())])? ?? ""
+        let run = t3.store.read_text("select json_extract(payload_json,'$.runId') from (select sequence, case event_type when 'run.updated' then json_set(payload_json,'$.runId',json_extract(payload_json,'$.id')) else payload_json end payload_json, event_type from orchestration_events where command_id = ? and event_type in ('run.updated','turn-item.updated')) where (event_type = 'run.updated' and json_extract(payload_json,'$.status') = 'interrupted') or (event_type = 'turn-item.updated' and json_extract(payload_json,'$.type') = 'run_interrupt_request' and json_extract(payload_json,'$.providerTurnId') is not null) order by sequence limit 1", [.Text(command.clone())])? ?? ""
         return stopped(id, run, if run.len > 0 { "interrupt_requested" } else { "no_active_run" })
     }
     let runs = t3.orch.all("runs", id)?

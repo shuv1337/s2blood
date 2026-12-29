@@ -52,7 +52,7 @@ fn topic(thread: str, all: bool) -> str { if all { "vcs.setup.all/$thread" } els
 /// Older clients refuse a snapshot with a stage they do not know.
 fn without_check(text: str) -> str needs { t3.World } {
     if !text.contains("\"check-project\"") { return text.clone() }
-    let r: Option<str> = t3.store.text(t3.store.Store.reader(), "select json_remove(?1, '$.stages[0]')", [t3.sqlite.Val.Text(text.clone())]) catch { t3.sqlite.SqlError { .. } => .None }
+    let r: Option<str> = t3.store.read_text("select json_remove(?1, '$.stages[0]')", [t3.sqlite.Val.Text(text.clone())]) catch { t3.sqlite.SqlError { .. } => .None }
     r ?? text.clone()
 }
 
@@ -69,7 +69,7 @@ fn change(thread: str, expr: str, args: Vec<t3.sqlite.Val>) needs { t3.World } {
         let seq = t3.memory.Memory.add("vcs:setup-seq:$thread", 1)
         let all: Vec<t3.sqlite.Val> = [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))]
         for a in args { all.push(a.clone()) }
-        let r: Option<str> = t3.store.text(t3.store.Store.reader(), "select json_set($expr, '$.sequence', $seq)", all) catch { t3.sqlite.SqlError { .. } => .None }
+        let r: Option<str> = t3.store.read_text("select json_set($expr, '$.sequence', $seq)", all) catch { t3.sqlite.SqlError { .. } => .None }
         if r is .Some(text) {
             t3.memory.Memory.put(k, std.bytes.of_str(text))
             publish(thread, text, seq + 1)
@@ -331,7 +331,7 @@ fn find(thread: str, project: str, cwd: str, path: str, track: bool, when: str =
     let by = if project.len > 0 { "project_id = ?1" } else { "workspace_root = ?1 and deleted_at is null" }
     let settings = t3.settings.file().encode()
     let sql = "with s(j) as (select case when json_valid(?2) then ?2 else '{}' end), p as (select project_id id, workspace_root root, scripts_json own from projection_projects where $by limit 1), o as (select id, root, case when json_type(j, '$.projectSettingsOverrides.\"' || id || '\".defaultProjectScripts') is not null then json_extract(j, '$.projectSettingsOverrides.\"' || id || '\".defaultProjectScripts') when json_extract(j, '$.projectSettingsFolded') = 1 or json_type(j, '$.projectScriptOverrides.\"' || id || '\"') = 'null' then json_extract(j, '$.defaultProjectScripts') when json_type(j, '$.projectScriptOverrides.\"' || id || '\"') is not null then json_extract(j, '$.projectScriptOverrides.\"' || id || '\"') when json_array_length(own) > 0 then own else json_extract(j, '$.defaultProjectScripts') end scripts from p, s) select json_array(o.root, json_extract(value, '$.id'), json_extract(value, '$.name'), json_extract(value, '$.command'), json(case when json_extract(value, '$.async') = 0 then 'true' else 'false' end), json(iif(json_extract(value, '$.stopOnSettle') = 1, 'true', 'false'))) from o, json_each(coalesce(scripts, '[]')) where json_extract(value, '$.' || ?4) = 1 and not exists (select 1 from orchestration_v2_projection_threads where thread_id = ?3 and json_extract(payload_json, '$.linkOrigin') is not null and json_extract(payload_json, '$.linkOrigin.access') <> 'full-access' and coalesce(json_extract(payload_json, '$.linkOrigin.adopted'), 0) = 0) order by key limit 1"
-    let r: Option<str> = t3.store.text(t3.store.Store.reader(), sql, [text(if project.len > 0 { project } else { cwd }), text(settings), text(thread), text(when)]) catch { t3.sqlite.SqlError { .. } => .None }
+    let r: Option<str> = t3.store.read_text(sql, [text(if project.len > 0 { project } else { cwd }), text(settings), text(thread), text(when)]) catch { t3.sqlite.SqlError { .. } => .None }
     let .Some(row) = r else { return .None }
     let doc = t3.json.bytes(row)
     try {
@@ -458,7 +458,7 @@ fn settle(thread: str) needs { t3.World } {
     let k = "${key(thread)}:settle"
     t3.git.lock(k)
     if t3.memory.Memory.get(key(thread)) is .Some(b) {
-        let r: Option<str> = t3.store.text(t3.store.Store.reader(), "select 'x' where json_extract(?1, '$.phase') = 'running' and (select json_extract(value, '$.status') from json_each(?1, '$.stages') where json_extract(value, '$.id') = 'agent') = 'done' and (select json_extract(value, '$.status') from json_each(?1, '$.stages') where json_extract(value, '$.id') = 'setup-script') <> 'running'", [text(std.text.from_utf8_lossy(b.view_of()))]) catch { t3.sqlite.SqlError { .. } => .None }
+        let r: Option<str> = t3.store.read_text("select 'x' where json_extract(?1, '$.phase') = 'running' and (select json_extract(value, '$.status') from json_each(?1, '$.stages') where json_extract(value, '$.id') = 'agent') = 'done' and (select json_extract(value, '$.status') from json_each(?1, '$.stages') where json_extract(value, '$.id') = 'setup-script') <> 'running'", [text(std.text.from_utf8_lossy(b.view_of()))]) catch { t3.sqlite.SqlError { .. } => .None }
         if r is .Some(_) { finish(thread, "done", "") }
     }
     t3.git.unlock(k)

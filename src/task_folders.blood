@@ -45,6 +45,7 @@ priv fn settled(path: str) -> str needs { t3.World } {
 pub fn find(path: str) -> Option<TaskFolder> needs { t3.World } fails { t3.sqlite.SqlError } {
     if !path.starts_with("/") { return .None }
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     if t3.store.int(db, "select exists(select 1 from task_folders)", [])? == 0 { return .None }
     let named = t3.paths.resolve("/", path)
     let b = std.bytes.Bytes.new()
@@ -112,7 +113,7 @@ priv fn hash(command: str) -> str { std.enc.hex_32(std.crypto.sha256(command)) }
 
 /// Whether a person approved this exact text for this project. `kind` is `create` or `remove`.
 pub fn approved(project: str, kind: str, command: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
-    t3.store.text(t3.store.Store.reader(), "select command_hash from layout_command_approvals where project_id = ?1 and kind = ?2", [.Text(project.clone()), .Text(kind.clone())])? == .Some(hash(command))
+    t3.store.read_text("select command_hash from layout_command_approvals where project_id = ?1 and kind = ?2", [.Text(project.clone()), .Text(kind.clone())])? == .Some(hash(command))
 }
 
 /// A project's layout commands as its `t3.json` holds them now.
@@ -188,7 +189,9 @@ priv fn no(detail: str) -> Refused { Refused { operation: "add-repository", deta
 
 /// A thread's worktree, branch and project; `None` when it does not work in a worktree.
 priv fn thread_of(id: str) -> Option<(str, str, str)> needs { t3.World } fails { t3.sqlite.SqlError } {
-    let st = t3.store.Store.reader().prepare("select json_extract(payload_json, '$$.worktreePath'), json_extract(payload_json, '$$.branch'), project_id from orchestration_v2_projection_threads where thread_id = ?1 and deleted_at is null and json_extract(payload_json, '$$.worktreePath') is not null and json_extract(payload_json, '$$.branch') is not null")?
+    let read_st = t3.store.Store.reader()
+    defer t3.store.Store.release(read_st)
+    let st = read_st.prepare("select json_extract(payload_json, '$$.worktreePath'), json_extract(payload_json, '$$.branch'), project_id from orchestration_v2_projection_threads where thread_id = ?1 and deleted_at is null and json_extract(payload_json, '$$.worktreePath') is not null and json_extract(payload_json, '$$.branch') is not null")?
     defer st.finish()
     st.bind_all([.Text(id.clone())])?
     if st.step()? { .Some((st.text(0), st.text(1), st.text(2))) } else { .None }

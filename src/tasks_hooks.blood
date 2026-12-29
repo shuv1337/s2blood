@@ -165,7 +165,7 @@ priv struct Delivery {
 pub fn deliver(c: Incoming) -> Reply needs { t3.World } fails { t3.sqlite.SqlError } {
     if t3.policy.denied("webhookTasks") { return refuse(403, "blocked_by_policy", "blocked_by_policy") }
     let gone = refuse(404, "hook_not_found", "not_found")
-    let r = t3.tasks_store.row(t3.store.Store.reader(), c.hook.trim())?
+    let r = t3.tasks_store.read_row(c.hook.trim())?
     if !r.has("_token") || !std.crypto.ct_eq(std.crypto.sha256(std.bytes.of_str(c.token)), std.crypto.sha256(std.bytes.of_str(r.str("_token")))) { return gone }
     let task = t3.tasks_store.task(r, "") ?? return refuse(500, "internal_error", "error")
     if task.str("schedule.type") != "webhook" { return gone }
@@ -487,7 +487,7 @@ priv fn pending(task: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError
     // The task as it was when the request came, with the prompt it has now.
     let edited = false
     if state == "dispatching" {
-        let now = t3.tasks_store.row(t3.store.Store.reader(), task)?
+        let now = t3.tasks_store.read_row(task)?
         if now.str("createdAt") == snap.str("createdAt") && now.str("prompt") != snap.str("prompt") { snap.sets("prompt", now.str("prompt")); edited = true }
     }
     let p = t3.tasks_template.render(snap.str("prompt"), t3.tasks_template.read(request), frame(), false)
@@ -510,7 +510,7 @@ priv fn drop_pending(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
 /// Finishes the bookkeeping of a delivery whose command went through before the server stopped.
 priv fn finished(task: str, id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
     let key = "$task:webhook:$id"
-    let thread = t3.store.text(t3.store.Store.reader(), "select aggregate_id from orchestration_command_receipts where command_id = ? and status = 'accepted'", [.Text("scheduled-task:$key")])? ?? return false
+    let thread = t3.store.read_text("select aggregate_id from orchestration_command_receipts where command_id = ? and status = 'accepted'", [.Text("scheduled-task:$key")])? ?? return false
     let _: i64 = t3.store.tx { db =>
         if db.exec("update scheduled_tasks set run_count = run_count + 1 where task_id = ? and exists (select 1 from scheduled_task_webhook_pending where delivery_id = ? and state = 'running')", [.Text(task.clone()), .Text(id.clone())])? == 0 { return 0 }
         let _ = db.exec("update scheduled_task_webhook_deliveries set outcome = 'accepted', error = null where delivery_id = ?", [.Text(id.clone())])?

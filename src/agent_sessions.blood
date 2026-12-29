@@ -330,7 +330,9 @@ pub fn same(a: File, b: File) -> bool {
 /// Every transcript already imported, with the folder it was imported for.
 pub fn imports() -> Vec<Import> needs { t3.World } fails { t3.sqlite.SqlError } {
     let out: Vec<Import> = []
-    let st = t3.store.Store.reader().prepare("select r.thread_id, case when json_type(r.runtime_payload_json, '$.cwd') = 'text' then json_extract(r.runtime_payload_json, '$.cwd') else '' end, i.value from provider_session_runtime r, json_each(r.runtime_payload_json, '$.importedTranscripts') i where json_valid(r.runtime_payload_json) and json_type(r.runtime_payload_json, '$.importedTranscripts') = 'array' order by r.last_seen_at, r.thread_id")?
+    let read_st = t3.store.Store.reader()
+    defer t3.store.Store.release(read_st)
+    let st = read_st.prepare("select r.thread_id, case when json_type(r.runtime_payload_json, '$.cwd') = 'text' then json_extract(r.runtime_payload_json, '$.cwd') else '' end, i.value from provider_session_runtime r, json_each(r.runtime_payload_json, '$.importedTranscripts') i where json_valid(r.runtime_payload_json) and json_type(r.runtime_payload_json, '$.importedTranscripts') = 'array' order by r.last_seen_at, r.thread_id")?
     defer st.finish()
     while st.step()? {
         let _ = try {
@@ -557,7 +559,9 @@ priv fn scan() -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError 
     }
     // A project's folder may be reached through another link than its transcripts name.
     let saved: Vec<(str, str, str, str)> = []
-    let st = t3.store.Store.reader().prepare("select project_id, workspace_root from projection_projects where deleted_at is null order by created_at, project_id")?
+    let read_st = t3.store.Store.reader()
+    defer t3.store.Store.release(read_st)
+    let st = read_st.prepare("select project_id, workspace_root from projection_projects where deleted_at is null order by created_at, project_id")?
     defer st.finish()
     while st.step()? {
         let root = t3.paths.resolve(t3.core.Cfg.get().cwd, t3.paths.expand_home(st.text(1)))

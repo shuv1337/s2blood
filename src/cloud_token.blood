@@ -9,16 +9,20 @@ const CALLBACK_PORT: u16 = 34338
 
 /// Where Clerk answers for this build and the name this program has there.
 priv fn clerk() -> (str, str) needs { t3.core.Cfg } fails { Refused } {
-    let id = (t3.core.env("T3CODE_CLERK_CLI_OAUTH_CLIENT_ID") ?? "hzxSgY2cH10sDU2r").trim().clone()
-    let .Some(key) = t3.core.env("T3CODE_CLERK_PUBLISHABLE_KEY") else { return ("https://clerk.t3.codes", id) }
-    // `pk_live_` and the host in base64 with a closing `$`.
-    let part = key.trim().clone()
     let bad = no("internal", "Failed to derive Clerk Frontend API URL from the publishable key.")
+    let .Some(key) = t3.core.public_env("CLERK_PUBLISHABLE_KEY") else { fail no("internal", "Fork auth application is unconfigured or targets upstream.") }
+    let .Some(id) = t3.core.public_env("CLERK_CLI_OAUTH_CLIENT_ID") else { fail no("internal", "Fork auth application is unconfigured or targets upstream.") }
+    // `pk_live_`/`pk_test_` and the host in base64 with a closing `$`.
+    let part = key.trim().clone()
+    if !(part.starts_with("pk_live_") || part.starts_with("pk_test_")) { fail bad }
     let at = (part.rfind("_") ?? fail bad) + 1
     let raw = std.enc.base64_decode_vec(part[t3.cut.at(part, at)..part.len].clone().replace("=", ""), .StandardNoPad) catch { std.Malformed { .. } => fail bad }
     let host = std.text.from_utf8_lossy(raw.view_of())
-    if !host.ends_with("$") || relay_origin("https://${host[0..t3.cut.at(host, t3.cut.less(host.len, 1))]}") is .None { fail bad }
-    ("https://${host[0..t3.cut.at(host, t3.cut.less(host.len, 1))]}", id)
+    if !host.ends_with("$") { fail bad }
+    let name = host[0..t3.cut.at(host, t3.cut.less(host.len, 1))].clone()
+    let parsed = std.url.parse("https://$name") catch { std.Malformed { .. } => fail bad }
+    if fork_origin("https://$name") is .None || parsed.host != std.text.lower(name) { fail bad }
+    ("https://$name", id)
 }
 
 priv fn asked(path: str, fields: Vec<(str, str)>) -> Option<t3.web.Answer> needs { t3.World } fails { Refused } {
@@ -118,8 +122,9 @@ pub struct BrowserSignIn { address: str, state: str, verifier: str }
 
 pub fn browser_sign_in() -> BrowserSignIn needs { t3.core.Cfg, std.sys.Random } fails { Refused } {
     let failed = no("internal", "Could not authorize the T3 Connect CLI.")
+    let .Some(given) = t3.core.public_env("HOSTED_APP_URL") else { fail no("internal", "Hosted Connect is not configured in this build. Use direct or Tailscale pairing instead. Upstream accounts are separate.") }
+    let .Some(app) = fork_origin(given, true) else { fail no("internal", "Hosted Connect is not configured in this build. Use direct or Tailscale pairing instead. Upstream accounts are separate.") }
     let (state, verifier) = (std.enc.base64_str((try std.sys.Random.bytes(16)).ok() ?? fail failed, .UrlNoPad), std.enc.base64_str((try std.sys.Random.bytes(32)).ok() ?? fail failed, .UrlNoPad))
-    let app = t3.web.origin((try http.parse_url((t3.core.env("T3CODE_HOSTED_APP_URL") ?? "https://app.t3.codes").trim().clone())).ok() ?? fail failed)
     BrowserSignIn { address: "$app/connect#state=$state&challenge=${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)}&port=$CALLBACK_PORT", state, verifier }
 }
 

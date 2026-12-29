@@ -109,7 +109,7 @@ fn text(s: str) -> t3.sqlite.Val { t3.sqlite.Val.Text(s.clone()) }
 
 /// One text from the database; "" for none.
 fn query(sql: str, args: Vec<t3.sqlite.Val>) -> str needs { t3.World } {
-    let r: Option<str> = t3.store.text(t3.store.Store.reader(), sql, args) catch { t3.sqlite.SqlError { .. } => .None }
+    let r: Option<str> = t3.store.read_text(sql, args) catch { t3.sqlite.SqlError { .. } => .None }
     r ?? ""
 }
 
@@ -119,7 +119,9 @@ fn settings() -> str needs { t3.World } {
 
 /// The rows of a query whose one column is a JSON array of texts and numbers.
 fn table(sql: str, args: Vec<t3.sqlite.Val>) -> Vec<Vec<str>> needs { t3.World } fails { t3.sqlite.SqlError } {
-    let st = t3.store.Store.reader().prepare(sql)?
+    let read_st = t3.store.Store.reader()
+    defer t3.store.Store.release(read_st)
+    let st = read_st.prepare(sql)?
     defer st.finish()
     st.bind_all(args)?
     let out: Vec<Vec<str>> = []
@@ -474,7 +476,7 @@ fn holds_project(projects: Vec<str>, me: Row) -> bool {
 }
 
 fn scripts(rows: Vec<Row>, all: Vec<u64>) needs { t3.World } fails { Keep, t3.sqlite.SqlError } {
-    for i in all { if t3.store.int(t3.store.Store.reader(), "select count(*) from pending_settle_scripts where thread_id = ?1", [text(rows[i].id)])? > 0 { fail Keep { why: "settle script is queued" } } }
+    for i in all { if t3.store.read_int("select count(*) from pending_settle_scripts where thread_id = ?1", [text(rows[i].id)])? > 0 { fail Keep { why: "settle script is queued" } } }
 }
 
 /// Whether a terminal that runs was opened for the folder or in it.
@@ -490,7 +492,7 @@ fn occupied(me: Row) -> bool needs { t3.World } {
 /// What else keeps a folder: a project in it, unfinished deletion work, a live agent.
 fn blocked(me: Row, all: Vec<u64>) needs { t3.World } fails { Keep, t3.sqlite.SqlError } {
     let _ = all
-    if me.gone && t3.store.int(t3.store.Store.reader(), "select count(*) from orchestration_v2_effect_outbox where thread_id = ?1 and status not in ('succeeded', 'cancelled')", [text(me.id)])? > 0 { fail Keep { why: "thread deletion is still pending" } }
+    if me.gone && t3.store.read_int("select count(*) from orchestration_v2_effect_outbox where thread_id = ?1 and status not in ('succeeded', 'cancelled')", [text(me.id)])? > 0 { fail Keep { why: "thread deletion is still pending" } }
     for r in table("select json_array(provider_session_id, coalesce(json_extract(payload_json, '$.cwd'), '')) from orchestration_v2_projection_provider_sessions where status <> 'stopped'", [])? {
         if r[1].len > 0 && (at_or_in([me.path.clone(), me.key.clone()], r[1]) || at_or_in([me.key.clone()], real(r[1]))) && t3.jobs.Jobs.names("session:${r[0]}").len() > 0 { fail Keep { why: "provider session is still open" } }
     }
@@ -721,7 +723,7 @@ fn shipped(me: Row, r: Rules, head: str, untouched: bool, finished: bool, not_du
 fn scrap_ready(s: Sweep, me: Row, group: Vec<u64>, r: Rules) needs { t3.World } fails { Keep, t3.sqlite.SqlError } {
     if real(me.path) != std.path.join(real(up(me.path)), leaf(me.path)) { fail Keep { why: "folder is a symbolic link" } }
     if r.keep != "tracked-changes" { for e in std.sys.Fs.list(me.path) ?? [] { if e.name != "node_modules" { fail Keep { why: "has local files (${e.name})" } } } }
-    for g in group { if t3.store.int(t3.store.Store.reader(), "select count(*) from scheduled_tasks where enabled = 1 and thread_id = ?1", [text(s.rows[g].id)])? > 0 { fail Keep { why: "thread has a scheduled task" } } }
+    for g in group { if t3.store.read_int("select count(*) from scheduled_tasks where enabled = 1 and thread_id = ?1", [text(s.rows[g].id)])? > 0 { fail Keep { why: "thread has a scheduled task" } } }
 }
 
 /// Removes a folder of a thread without a project; nothing brings its files back.

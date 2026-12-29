@@ -163,7 +163,7 @@ priv fn secret_story(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
         let _ = db.exec("update orchestration_v2_projection_turn_items set payload_json = ? where turn_item_id = ?", [.Text(card.json()), .Text(id.clone())])?
         let _ = db.exec("update orchestration_v2_projection_runs set status = 'completed', payload_json = json_set(payload_json, '$.status', 'completed') where run_id = ?", [.Text(card.str("runId"))])?
     }?
-    let rows = t3.shell_rows.read(t3.store.Store.reader(), " AND t.thread_id = ?1", [.Text(t.clone())])?
+    let rows = t3.shell_rows.read_rows(" AND t.thread_id = ?1", [.Text(t.clone())])?
     assert rows.len() == 1 && t3.js(t3.doc.get(rows[0].fields, "pendingRuntimeRequest")).str("id") == id
     assert answer_secret(id, save)? == "done"
     assert answer_secret(id, save)? == "already_answered"
@@ -251,7 +251,16 @@ priv fn capture_story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } 
     t3.store.tx { db =>
         let _ = db.exec("update orchestration_v2_effect_outbox set status = 'running' where effect_id = ?", [.Text(effect.clone())])?
     }?
+    let projected = t3.queue.command_runs(t)?
+    let held = t3.orch.find(projected, first)
+    assert projected.len() == 2 && held.str("status") == "waiting" && !held.has("completedAt")
+    assert state(first)? == "completed" && t3.queue.latest_executed(projected).str("id") == first
+    // Command decisions see the hold: its projected run is active, while the durable row stays completed.
+    assert t3.mutate.unfinished_work(t, projected)? && t3.orch.active(held.str("status")) && !t3.orch.active(state(first)?)
     assert !t3.queue.start_next(t)?
+    // The queue command itself reads stored runs (as the pinned original does), so it is accepted;
+    // the start-next step then sees the hold and leaves the selected run queued.
+    assert send("queued-run.start", t, "{\"runId\":${t3.q(second)}}")?.starts_with("cmd-")
     assert state(first)? == "completed" && state(second)? == "queued"
     t3.store.tx { db =>
         let _ = db.exec("update orchestration_v2_effect_outbox set status = 'succeeded' where effect_id = ?", [.Text(effect.clone())])?

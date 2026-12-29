@@ -8,7 +8,9 @@ const KEEP: u64 = 1000
 /// Called once before jobs or clients can append events.
 pub fn begin() needs { t3.store.Store, t3.sqlite.Lib, t3.memory.Memory, std.sys.Clock, std.sys.Fs } fails { t3.sqlite.SqlError } {
     let runs = if t3.store.Store.readonly() || t3.fixture.readonly() {
-        t3.shell_rows.table(t3.store.Store.reader(), "select substr(projection_name, ${PREFIX.len + 1}), last_sequence from orchestration_v2_projection_metadata where projection_name like '$PREFIX%' order by rowid", [], 2)?
+        let db = t3.store.Store.reader()
+        defer t3.store.Store.release(db)
+        t3.shell_rows.table(db, "select substr(projection_name, ${PREFIX.len + 1}), last_sequence from orchestration_v2_projection_metadata where projection_name like '$PREFIX%' order by rowid", [], 2)?
     } else {
         t3.store.tx { db =>
             let _ = db.exec("insert into orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) select '$PREFIX' || lower(hex(randomblob(8))), 1, coalesce(max(sequence), 0), ?1 from orchestration_events", [.Text(t3.core.now_iso())])?

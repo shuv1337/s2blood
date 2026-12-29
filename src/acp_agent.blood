@@ -379,7 +379,7 @@ priv fn refuse(reason: str, message: str) -> t3.rpc.Reply { t3.acp_registry.fail
 /// `(folder of the project, instance)` for a management call, or the refusal.
 priv fn place(p: std.json.Value) -> Result<(str, t3.instances.Instance), t3.rpc.Reply> needs { t3.World } fails { t3.sqlite.SqlError } {
     let project = t3.dom.text(p, "projectId")
-    let root = t3.store.text(t3.store.Store.reader(), "SELECT workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL", [.Text(project.clone())])? ?? return .Err(refuse("project_not_found", "Project $project was not found."))
+    let root = t3.store.read_text("SELECT workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL", [.Text(project.clone())])? ?? return .Err(refuse("project_not_found", "Project $project was not found."))
     match agent(t3.dom.text(p, "instanceId")) { .Ok(i) => .Ok((root, i)), .Err(r) => .Err(r) }
 }
 
@@ -423,6 +423,7 @@ AND thread.deleted_at IS NULL ORDER BY thread.updated_at DESC LIMIT 1"###
 /// The thread that holds a saved session and whether its history still has to be copied.
 priv fn holder(id: str, session: str) -> Option<(str, bool)> needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let owner = t3.store.text(db, OWNER, [.Text(id.clone()), .Text(session.clone())])? ?? "thread:provider:acpRegistry:provider-instance:$id:native-thread:${t3.acp_probe.component(session)}"
     let v = t3.store.text(db, "SELECT json_object('origin', json_extract(payload_json, '$.historyOrigin'), 'run', (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id LIMIT 1)) FROM orchestration_v2_projection_threads AS t WHERE thread_id = ? AND deleted_at IS NULL", [.Text(owner.clone())])? ?? return .None
     let t = t3.dom.parse(v)

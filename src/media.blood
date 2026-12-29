@@ -366,6 +366,7 @@ priv fn theme_id(id: str) -> bool {
 /// The folder a thread works in.
 priv fn workspace(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError, No } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let st = db.prepare("select json_extract(t.payload_json, '$.worktreePath'), p.workspace_root from orchestration_v2_projection_threads t left join projection_projects p on p.project_id = t.project_id and p.deleted_at is null where t.thread_id = ?1")?
     defer st.finish()
     st.bind_all([t3.sqlite.Val.Text(thread.clone())])?
@@ -424,6 +425,7 @@ priv fn token(mime: str) -> bool {
 priv fn icon(r: std.json.Cursor) -> Link needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError, No } {
     let cwd = t3.attachments.clean(r, "cwd", 4096)?
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let row = t3.store.text(db, "select coalesce(favicon_path, '') from projection_projects where workspace_root = ?1 and deleted_at is null order by created_at limit 1", [t3.sqlite.Val.Text(cwd.clone())])?
     let chosen = row ?? fail no("WorkspaceContextNotFoundError")
     let root = root_of(cwd)?
@@ -453,6 +455,7 @@ priv fn icon(r: std.json.Cursor) -> Link needs { t3.World } fails { std.json.Bad
 /// The picture at `index` among those a tool call answered with.
 priv fn tool_image(thread: str, item: str, index: u64) -> Option<(str, Vec<u8>)> needs { t3.World } fails { t3.sqlite.SqlError } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let text = t3.store.text(db, "select json_extract(payload_json, '$.output') from orchestration_v2_projection_turn_items where thread_id = ?1 and turn_item_id = ?2 and type = 'dynamic_tool'", [t3.sqlite.Val.Text(thread.clone()), t3.sqlite.Val.Text(item.clone())])? ?? return .None
     picture(text, index) catch { std.json.Bad { .. } => .None }
 }

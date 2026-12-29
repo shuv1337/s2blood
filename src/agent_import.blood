@@ -281,6 +281,7 @@ priv fn differs(have: Vec<(str, str)>, o: One) -> Vec<u64> {
 /// Takes the changes of a transcript into the thread it was imported as, as long as nobody went on there.
 priv fn renewed(o: One, created: str) -> Outcome needs { t3.World } fails { t3.sqlite.SqlError, Stop } {
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let have = stored(db, o.thread)?
     let changed = differs(have, o)
     let runs = t3.store.int(db, RUNS, [.Text(o.thread.clone())])?
@@ -299,7 +300,7 @@ priv fn renewed(o: One, created: str) -> Outcome needs { t3.World } fails { t3.s
         shortened(mut events, o, created, true)
         for i in changed { said(mut events, o, i, true) }
         // ponytail: checked just before and not in the guard, which cannot fail through a call that needs `Tasks` (the compiler refuses it).
-        unchanged(t3.store.Store.reader(), o.thread, have.len())?
+        unchanged(db, o.thread, have.len())?
         let _ = t3.events.commit(t3.events.Commit { thread: o.thread.clone(), events }, { _ => })?
     }
     resumable(o)?
@@ -328,6 +329,7 @@ priv fn bring(o: One) -> Outcome needs { t3.World } fails { t3.sqlite.SqlError, 
         if !t3.agent_sessions.uuid(s) || s.byte(14) < 49 || s.byte(14) > 56 || !"89abAB".contains(s[t3.cut.from(s, 19, 20)..t3.cut.at(s, 20)]) { return .Skipped }
     }
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     let row = t3.store.text(db, "select json_object('project', json_extract(payload_json, '$.projectId'), 'origin', json_extract(payload_json, '$.historyOrigin'), 'gone', json_extract(payload_json, '$.deletedAt') is not null, 'created', json_extract(payload_json, '$.createdAt')) from orchestration_v2_projection_threads where thread_id = ?1", [.Text(o.thread.clone())])?
     if row is .Some(text) {
         let made = ""
@@ -341,7 +343,7 @@ priv fn bring(o: One) -> Outcome needs { t3.World } fails { t3.sqlite.SqlError, 
         return if there { renewed(o, made)? } else { .Skipped }
     }
     // The fixed event ids refuse a second thread of the same id; the rest is checked just before, as in `renewed`.
-    free(t3.store.Store.reader(), o)?
+    free(db, o)?
     let _ = t3.events.commit(t3.events.Commit { thread: o.thread.clone(), events: story(o, mode(o.project)) }, { _ => })?
     resumable(o)?
     noted(o.thread, o.source, o.talk.session, o.file)?
@@ -357,6 +359,7 @@ priv fn import(project: str, root: str) -> (i64, i64) needs { t3.World } fails {
     // Transcripts of a deleted thread, or of one in another project, are read again.
     let done: Vec<t3.agent_sessions.Import> = []
     let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
     for i in t3.agent_sessions.imports()? {
         if t3.store.int(db, "select exists(select 1 from orchestration_v2_projection_threads where thread_id = ?1 and json_extract(payload_json, '$.projectId') = ?2 and json_extract(payload_json, '$.deletedAt') is null)", [.Text(i.thread.clone()), .Text(project.clone())])? > 0 { done.push(i.clone()) }
     }
@@ -440,7 +443,7 @@ priv fn import(project: str, root: str) -> (i64, i64) needs { t3.World } fails {
 /// The record of a thread whose agent already holds a conversation it does not show yet; null when it needs none.
 priv fn waiting(thread: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
     let t = t3.orch.thread(thread)?
-    let runs = t3.store.int(t3.store.Store.reader(), RUNS, [.Text(thread.clone())])?
+    let runs = t3.store.read_int(RUNS, [.Text(thread.clone())])?
     if t.is_null() || t.has("deletedAt") || t.str("historyOrigin") == "v1_import" || runs > 0 { t3.js_null() } else { t }
 }
 

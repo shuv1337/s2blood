@@ -37,12 +37,12 @@ pub fn client(id: str) -> bool {
 }
 
 /// Where a person may be sent back to: this app's own pages, with nothing else in the address.
-pub fn return_url(value: str) -> Option<str> {
+pub fn return_url(value: str, hosted: str = "") -> Option<str> {
     let u = std.url.parse(value) catch { std.Malformed { .. } => return .None }
     let host = std.text.ascii_lower_str(u.host)
     let near = host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "::1" || host == "[::1]"
     let desktop = (u.scheme == "t3code" || u.scheme == "t3code-dev") && u.host == "app" && u.port is .None
-    let web = (u.scheme == "http" || u.scheme == "https") && (near || u.origin() == "https://app.t3.codes")
+    let web = (u.scheme == "http" || u.scheme == "https") && (near || (hosted.len > 0 && u.origin() == hosted))
     let welcome = u.path == "/welcome"
     if u.userinfo.len > 0 || !(desktop || web) || !(welcome || u.path == "/settings" || u.path.starts_with("/settings/")) { return .None }
     let query: str = ""
@@ -103,7 +103,7 @@ priv fn signed_in(k: t3.chatgpt.Keep, i: t3.instances.Instance, flow: str, metho
     defer { if move page is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
     if answer.len == 0 { return false }
     let end = try redeemed(k, i, flow, answer, Asked { back, state, nonce, verifier, known, app, previous, apps })
-    if page is .Some(fd) { let _ = try std.sys.Net.send(fd, std.bytes.of_str(shown(end is .Ok(_), return_url(k.back), random(24)))) }
+    if page is .Some(fd) { let _ = try std.sys.Net.send(fd, std.bytes.of_str(shown(end is .Ok(_), return_url(k.back, t3.mcp.hosted_app()), random(24)))) }
     end?
 }
 
@@ -246,5 +246,7 @@ test "what a browser may come back with" {
 test "return addresses" {
     assert (return_url("http://127.0.0.1:3773/welcome?x=1#agents:codex") ?? "") == "http://127.0.0.1:3773/welcome#agents:codex"
     assert (return_url("t3code://app/settings/providers?machine=m&evil=1#x") ?? "") == "t3code://app/settings/providers?machine=m"
-    for no in ["https://evil.invalid/welcome", "http://localhost/other", "javascript:alert(1)", "http://u:p@localhost/welcome"] { assert return_url(no) is .None }
+    for no in ["https://evil.invalid/welcome", "http://localhost/other", "javascript:alert(1)", "http://u:p@localhost/welcome", "https://app.t3.codes/welcome", "https://app.t3.codes/settings"] { assert return_url(no) is .None }
+    assert return_url("https://app.t3.codes/welcome", "https://app.fork.test") is .None
+    assert (return_url("https://app.fork.test/welcome", "https://app.fork.test") ?? "") == "https://app.fork.test/welcome"
 }

@@ -105,7 +105,7 @@ pub fn begin(run: str, tag: str, key: str, input: str) -> bool needs { t3.World 
 
 /// How a run stands: `none` until it first rests, `suspended`, `failed` (with its `cause`) or `complete`.
 pub fn poll(run: str, tag: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
-    let r = t3.js(t3.store.text(t3.store.Store.reader(), "select r.payload from cluster_messages m join cluster_replies r on r.request_id = m.id where m.message_id = ?", [t("Workflow/$tag/$run/run/")])? ?? "")
+    let r = t3.js(t3.store.read_text("select r.payload from cluster_messages m join cluster_replies r on r.request_id = m.id where m.message_id = ?", [t("Workflow/$tag/$run/run/")])? ?? "")
     let o = t3.js("{}")
     o.sets("state", if r.is_null() { "none" } else if r.str("value._tag") != "Suspended" { "complete" } else if r.bool("value.failed") { "failed" } else { "suspended" })
     o.set("cause", r.get("value.cause"))
@@ -125,7 +125,7 @@ pub fn open(run: str, tag: str) -> t3.V needs { t3.World } fails { t3.sqlite.Sql
         }
     })?
     if !goes { return t3.js_null() }
-    t3.js(t3.store.text(t3.store.Store.reader(), r#"select json_object('payload', json(m.payload),
+    t3.js(t3.store.read_text(r#"select json_object('payload', json(m.payload),
         'activities', (select json_group_object(json_extract(a.payload, '$.name') || '/' || json_extract(a.payload, '$.attempt'), json(json_extract(r.payload, '$.value.exit')))
             from cluster_messages a join cluster_replies r on r.request_id = a.id where a.entity_type = m.entity_type and a.entity_id = m.entity_id and a.tag = 'activity' and json_extract(r.payload, '$.value._tag') = 'Complete'),
         'deferreds', (select json_group_object(json_extract(d.payload, '$.name'), json(json_extract(d.payload, '$.exit')))
@@ -182,7 +182,7 @@ pub fn clock(run: str, tag: str, name: str, at: i64) needs { t3.World } fails { 
     let _ = t3.store.tx({ db => put(db, CLOCK, run, "run", name, "{\"name\":${t3.q(name)},\"workflowName\":${t3.q(tag)},\"wakeUp\":$at}", "", .Int(at))? })?
 }
 /// Whether a sleep is over.
-pub fn due(now: i64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), "select count(*) from cluster_messages where entity_type = ? and processed = 0 and deliver_at <= ?", [t(CLOCK), .Int(now)])? > 0 }
+pub fn due(now: i64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.read_int("select count(*) from cluster_messages where entity_type = ? and processed = 0 and deliver_at <= ?", [t(CLOCK), .Int(now)])? > 0 }
 /// Wakes the runs whose sleeps are over.
 pub fn ring() needs { t3.World } fails { t3.sqlite.SqlError } {
     for m in t3.orch.rows("select json_object('id', id, 'run', entity_id, 'payload', json(payload)) from cluster_messages where entity_type = ? and processed = 0 and deliver_at <= ? order by deliver_at limit 200", [t(CLOCK), .Int(t3.core.now_ms())])? {

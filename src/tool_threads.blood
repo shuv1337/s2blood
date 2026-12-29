@@ -38,7 +38,7 @@ priv fn readable(id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError }
     let e = encoded(id)
     if e.len > 0 && !id.contains("%") && id[t3.cut.at(id, 22)..id.len].contains(":") { e } else { id.clone() }
 }
-priv fn linked(id: str) -> bool { id.contains("t3-thread://v") || id.contains("https://app.t3.codes/threads/") }
+priv fn linked(id: str) -> bool { id.contains("t3-thread://v") }
 /// What a pasted id may have meant: a thread's full id, or the thread its link names.
 priv fn guesses(id: str, here: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -54,7 +54,7 @@ priv fn guesses(id: str, here: str) -> Vec<str> {
         return out
     }
     // ponytail: reads links by where they start and end, not as Markdown, so one inside a code block counts too.
-    for (head, hosted) in [("t3-thread://v2/", false), ("t3-thread://v1/", false), ("https://app.t3.codes/threads/", true)] {
+    for head in ["t3-thread://v2/", "t3-thread://v1/"] {
         let from: u64 = 0
         while (try id.find_from(head, from)) is .Ok(at) {
             from = at + head.len
@@ -65,10 +65,10 @@ priv fn guesses(id: str, here: str) -> Vec<str> {
             if head != "t3-thread://v1/" {
                 let cut = path.find("/") ?? continue
                 let environment = path[0..t3.cut.at(path, cut)].clone()
-                if (if hosted { plain(environment) } else { environment }) != here { continue }
+                if environment != here { continue }
                 thread = path[t3.cut.at(path, cut + 1)..path.len].clone()
             }
-            if !hosted { out.push(thread.clone()) }
+            out.push(thread.clone())
             out.push(plain(thread))
         }
     }
@@ -213,7 +213,7 @@ pub fn list(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World }
     let listed = if !i.has("includeSubagents") || i.bool("includeSubagents") { "" } else { " and json_extract(payload_json,'$.lineage.relationshipToParent') is not 'subagent' and json_extract(payload_json,'$.lineage.workflowStep') is not 1 and json_type(payload_json,'$.delegatedFrom') is not 'object'" }
     let all: Vec<Entry> = []
     let sql = "select thread_id, title, updated_at, json_extract(payload_json,'$.settledOverride') is 'settled', coalesce(json_extract(payload_json,'$.snoozedUntil'),'') from orchestration_v2_projection_threads where deleted_at is null and archived_at is ${if archived { "not null" } else { "null" }} and (?1 = '' or project_id = ?1) and (?2 = '' or thread_id = ?2) and json_extract(payload_json,'$.lineage.sideChat') is not 1$listed order by updated_at desc, thread_id desc"
-    for r in t3.shell_rows.table(t3.store.Store.reader(), sql, args.view_of(), 5)? { all.push(Entry { id: r[0].clone(), title: r[1].clone(), updated: r[2].clone(), settled: r[3] == "1", until: r[4].clone() }) }
+    for r in t3.shell_rows.read_table(sql, args.view_of(), 5)? { all.push(Entry { id: r[0].clone(), title: r[1].clone(), updated: r[2].clone(), settled: r[3] == "1", until: r[4].clone() }) }
     // The original breaks ties as people sort text; ids that differ only there are rare enough to leave.
     let now = t3.core.now_ms()
     let words = std.text.lower(i.str("titleContains"))
@@ -440,7 +440,7 @@ priv fn run_of(r: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } 
 
 /// The questions a running turn of the thread waits for an answer to.
 pub fn questions(thread: str) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
-    t3.shell_rows.column(t3.store.Store.reader(), "select r.runtime_request_id from orchestration_v2_projection_runtime_requests r join orchestration_v2_projection_provider_turns p on p.provider_turn_id = json_extract(r.payload_json,'$.providerTurnId') where r.thread_id = ? and r.status = 'pending' and r.kind = 'user_input' and p.status = 'running' and json_extract(r.payload_json,'$.responseCapability.type') = 'live' order by r.created_at, r.runtime_request_id", [.Text(thread.clone())])?
+    t3.shell_rows.read_column("select r.runtime_request_id from orchestration_v2_projection_runtime_requests r join orchestration_v2_projection_provider_turns p on p.provider_turn_id = json_extract(r.payload_json,'$.providerTurnId') where r.thread_id = ? and r.status = 'pending' and r.kind = 'user_input' and p.status = 'running' and json_extract(r.payload_json,'$.responseCapability.type') = 'live' order by r.created_at, r.runtime_request_id", [.Text(thread.clone())])?
 }
 
 pub fn read(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {

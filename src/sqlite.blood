@@ -120,6 +120,10 @@ pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib, std.sys.Fs } fails 
     if asleep is .Err(e) { if e.code == CANTOPEN { db.close(); db = Db.with(path, OPEN_READWRITE)?; db.script("pragma query_only = 1")? } }
     db
 }
+/// A fresh read-only connection, with a private in-memory fallback for a database that cannot be reopened while stopping.
+pub fn Db.fresh_readonly(path: str) -> Db needs { Lib, std.sys.Fs } {
+    Db.open(path, true) catch { SqlError { .. } => Db.with(":memory:", OPEN_READWRITE | OPEN_CREATE) catch { SqlError { .. } => Db { raw: 0 } } }
+}
 /// Only to read, and never waiting for whoever has it locked.
 pub fn Db.peek(path: str) -> Db needs { Lib, std.sys.Fs } fails { SqlError } {
     if t3.fixture.readonly() && path != ":memory:" { let db = Db.immutable(path)?; let _ = Lib.busy_timeout(db.raw, 0); return db }
@@ -192,6 +196,9 @@ pub fn Db.give_view(owner: Db, db: Db, move plans: Vec<Stmt>) needs { Lib } {
 /// Whether a statement is still reading or writing: until it ends, everything on this connection sees the
 /// database as it was when that one began.
 pub fn Db.busy(db: Db) -> bool needs { Lib } { Lib.txn_state(db.raw, 0) > 0 }
+
+/// The underlying connection pointer, for telling two checked-out handles apart in tests.
+pub fn Db.handle(db: Db) -> u64 { db.raw }
 
 /// Runs every statement in `sql`.
 pub fn Db.script(db: Db, sql: str) needs { Lib } fails { SqlError } {

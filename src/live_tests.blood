@@ -38,6 +38,8 @@ priv fn item(text: str, streaming: bool) -> str {
 }
 
 priv fn watch() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError, t3.events.Stale } {
+    let read = t3.store.Store.reader()
+    defer t3.store.Store.release(read)
     let slot = t3.hub.Hub.open(100000) ?? return
     // The list's job has only just been started.
     for _ in 0..600 { if t3.jobs.Jobs.names("shell").len() > 0 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
@@ -47,7 +49,7 @@ priv fn watch() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError, t3.
     assert seq == 2
     // The same command again stores nothing.
     assert commit([change("thread.created", thread)], "c1")? == seq
-    assert t3.events.sequence(t3.store.Store.reader())? == seq
+    assert t3.events.sequence(read)? == seq
     // A later step of one command sees what an earlier one did to a link, and nothing older than the whole thread's last event.
     let plan = t3.orch.system("t")
     let linked = t3.js(thread)
@@ -93,11 +95,11 @@ priv fn watch() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError, t3.
     assert until(slot, "\"done\":true").contains("\"chunk\":\".\"")
 
     // A guard that fails leaves nothing behind.
-    let before = t3.events.sequence(t3.store.Store.reader())?
+    let before = t3.events.sequence(read)?
     let stale: Option<i64> = try t3.events.commit(t3.events.Commit { thread: "t", command: "c2", events: [change("thread.deleted", thread)] }, { db => let _ = t3.events.thread(db, "t")?; fail t3.events.Stale {} })
     assert stale is .None
-    assert t3.events.sequence(t3.store.Store.reader())? == before
-    assert t3.events.receipt(t3.store.Store.reader(), "c2")? is .None
+    assert t3.events.sequence(read)? == before
+    assert t3.events.receipt(read, "c2")? is .None
 
     let _ = commit([change("thread.metadata-updated", thread.replace("\"One\"", "\"Two\""))], "")?
     let changed = until(slot, "\"requestId\":\"1\"")

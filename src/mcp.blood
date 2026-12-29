@@ -343,19 +343,15 @@ priv fn look_up(thread: str) needs { t3.World } {
     let _ = t3.memory.Memory.remove("mcp-forge-asked:$thread")
 }
 
-/// The page outside clients' thread links open on.
-pub fn hosted_app(usual: str = HOSTED) -> str needs { t3.World } {
-    let given = t3.core.env("T3CODE_HOSTED_APP_URL") ?? ""
-    let u = std.url.parse(given.trim().clone()) catch { std.Malformed { .. } => return usual.clone() }
-    let near = u.scheme == "http" && (u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]")
-    if (u.scheme != "https" && !near) || !(u.path == "" || u.path == "/") || u.query is .Some(_) || u.fragment is .Some(_) { return usual.clone() }
-    t3.web.origin((try http.parse_url(u.text)).ok() ?? return usual.clone())
+/// The page outside clients' thread links open on; "" when no fork-owned app is configured.
+pub fn hosted_app(usual: str = "") -> str needs { t3.World } {
+    let .Some(given) = t3.core.public_env("HOSTED_APP_URL") else { return usual.clone() }
+    t3.cloud.fork_origin(given, true) ?? usual.clone()
 }
-priv const HOSTED: str = "https://app.t3.codes"
 
 /// Whether an outside client's session still holds.
 pub fn signed_in(client: str) -> bool needs { t3.World } {
-    let n: Option<i64> = try t3.store.int(t3.store.Store.reader(), "select count(*) from auth_sessions where session_id = ? and revoked_at is null and (expires_at is null or expires_at > ?)", [.Text(client.clone()), .Text(t3.core.now_iso())])
+    let n: Option<i64> = try t3.store.read_int("select count(*) from auth_sessions where session_id = ? and revoked_at is null and (expires_at is null or expires_at > ?)", [.Text(client.clone()), .Text(t3.core.now_iso())])
     (n ?? 0) > 0
 }
 

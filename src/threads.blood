@@ -323,6 +323,7 @@ fn turn_item(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.
     let id = p.field("itemId")?.as_str()?
     let made: Option<str> = try {
         let db = t3.store.Store.reader()
+        defer t3.store.Store.release(db)
         let item = t3.store.text(db, "select payload_json from orchestration_v2_projection_turn_items where turn_item_id = ?1 and thread_id = ?2", [.Text(id), .Text(thread.clone())])? ?? ""
         let cut = if t3.doc.text(item, "type") == "notification" && t3.tool.blank(t3.doc.text(item, "detail")) && t3.doc.text(item, "runId") != "" { cut_command(item) } else { "" }
         if cut != "" {
@@ -390,7 +391,7 @@ fn real(p: str) -> str needs { t3.World } fails { std.sys.IoError } {
 
 fn suggestion(id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
     let .Some(s) = t3.memory.Memory.get("suggestion:$id") else { return "null" }
-    if t3.store.int(t3.store.Store.reader(), "select count(*) from orchestration_v2_projection_threads where thread_id = ?1 and deleted_at is null", [.Text(id.clone())])? == 0 { return "null" }
+    if t3.store.read_int("select count(*) from orchestration_v2_projection_threads where thread_id = ?1 and deleted_at is null", [.Text(id.clone())])? == 0 { return "null" }
     std.text.from_utf8_lossy(s.view_of())
 }
 

@@ -97,6 +97,12 @@ priv fn merge(db: t3.sqlite.Db, from: str, label: str, records: t3.V, now: str, 
     }
 }
 
+priv fn local_read(here: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    local(db, here)?
+}
+
 priv fn local(db: t3.sqlite.Db, here: str) -> t3.V needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let st = db.prepare(LOCAL)?
     defer st.finish()
@@ -136,7 +142,9 @@ pub fn transition(instance: std.json.Value, r: t3.V) -> Option<std.json.Value> {
 priv struct Pending { state: t3.V, checked: str, applied: bool }
 
 priv fn pending(here: str, now: str, limit: str) -> Vec<Pending> needs { t3.World } fails { t3.sqlite.SqlError } {
-    let st = t3.store.Store.reader().prepare(r#"SELECT account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message,checked,applied
+    let read_st = t3.store.Store.reader()
+    defer t3.store.Store.release(read_st)
+    let st = read_st.prepare(r#"SELECT account,driver,spent,changed_at,reset_at,origin_environment_id,origin_label,message,checked,applied
         FROM provider_account_usage_limits WHERE origin_environment_id != ? AND (spent=1 OR applied=0) ORDER BY account"#)?
     defer st.finish()
     st.bind(1, .Text(here.clone()))?
@@ -213,7 +221,7 @@ pub fn exchange(who: t3.tools.Caller, input: t3.V) -> t3.tools.Answer needs { t3
     let here = t3.core.Cfg.get().environment_id
     let result = t3.js("{}")
     result.sets("environmentId", here)
-    result.set("records", local(t3.store.Store.reader(), here)?)
+    result.set("records", local_read(here)?)
     .Ok(result.bytes())
 }
 
