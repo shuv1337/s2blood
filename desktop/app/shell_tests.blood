@@ -1,0 +1,282 @@
+/// Headless render, layout, theme toggle, keyboard shortcut, and `SurfaceMode.Headless` smoke tests
+/// for Blood Rune desktop (`s2blood.desktop`).
+namespace s2blood.desktop
+
+priv fn root_path() -> ui.Id {
+    ui.key("chrome-stack").child("chrome-root")
+}
+
+priv fn update_scene(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+test "S2Code dark and light palettes satisfy AA text contrast and distinct surface hierarchy" {
+    let dark = dark_palette()
+    let light = light_palette()
+    assert dark.mode == .Dark && light.mode == .Light
+    assert dark.canvas_bg != light.canvas_bg
+    assert dark.sidebar_bg != dark.canvas_bg
+    assert dark.surface_bg != dark.canvas_bg
+    assert light.sidebar_bg != light.surface_bg
+    assert dark.diff_add != dark.diff_del
+    assert light.diff_add != light.diff_del
+
+    // Primary text vs canvas & surface AA contrast checks (>= 4.5:1).
+    assert ui.tokens.meets_aa(0xe7ecf3u32, 0x0c1119u32)
+    assert ui.tokens.meets_aa(0xe7ecf3u32, 0x161d28u32)
+    assert ui.tokens.meets_aa(0x1c1a17u32, 0xfaf8f5u32)
+    assert ui.tokens.meets_aa(0x1c1a17u32, 0xffffffu32)
+}
+
+test "headless 3-pane chrome renders expected pane geometry at 1440x900" {
+    let state = demo_state()
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    let kind = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+    assert !(kind is .Idle)
+    assert sh.core.presented == 1u64
+    assert sh.core.fb.quads.len() > 12u64
+    assert sh.core.fb.runs.len() > 24u64
+
+    let root = root_path()
+    let .Some(hdr) = scene.rect_of(root.child("header-bar")) else { assert false; return }
+    assert hdr.x == 0.0 && hdr.y == 0.0 && hdr.w == 1440.0 && hdr.h == HEADER_HEIGHT
+
+    let body = root.child("workspace-body")
+    let .Some(rail) = scene.rect_of(body.child("sidebar-pane")) else { assert false; return }
+    let .Some(center) = scene.rect_of(body.child("center-pane")) else { assert false; return }
+    let .Some(insp) = scene.rect_of(body.child("inspector-pane")) else { assert false; return }
+
+    assert rail.x == 0.0 && rail.w == SIDEBAR_DEFAULT_WIDTH
+    assert center.x == SIDEBAR_DEFAULT_WIDTH + BORDER_HAIRLINE_PT
+    assert insp.w == INSPECTOR_DEFAULT_WIDTH
+    assert insp.right() == 1440.0
+    assert center.w == 1440.0 - SIDEBAR_DEFAULT_WIDTH - INSPECTOR_DEFAULT_WIDTH - 2.0 * BORDER_HAIRLINE_PT
+
+    let .Some(status) = scene.rect_of(root.child("status-bar")) else { assert false; return }
+    assert status.h == STATUS_BAR_HEIGHT && status.bottom() == 900.0
+}
+
+test "theme switch and sidebar/inspector toggles update MVU state and reflow headless layout" {
+    let state = demo_state()
+    let sh_dark = ui.Window.headless(.Dark)
+    let sh_light = ui.Window.headless(.Light)
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    let _ = scene.step_with(state, mut sh_dark, ui.OutlineText {}, draw_chrome)
+    assert state.theme == .Dark
+
+    let hdr_right = root_path().child("header-bar").child("header-right")
+    let hdr_left = root_path().child("header-bar").child("header-left")
+    let body = root_path().child("workspace-body")
+
+    // Toggle Dark -> Light via header button.
+    scene.input_with(mut state, .Activate { id: hdr_right.child("toggle-theme") }, draw_chrome, update_scene)
+    assert state.theme == .Light
+    let k_light = scene.step_with(state, mut sh_light, ui.OutlineText {}, draw_chrome)
+    assert !(k_light is .Idle) && sh_light.core.presented == 1u64
+
+    // Collapse left sidebar and verify center pane expands to x=0.
+    scene.input_with(mut state, .Activate { id: hdr_left.child("toggle-sidebar") }, draw_chrome, update_scene)
+    assert !state.sidebar.open
+    let _ = scene.step_with(state, mut sh_light, ui.OutlineText {}, draw_chrome)
+    assert scene.rect_of(body.child("sidebar-pane")) is .None
+    let .Some(center_no_rail) = scene.rect_of(body.child("center-pane")) else { assert false; return }
+    assert center_no_rail.x == 0.0
+    assert center_no_rail.w == 1440.0 - INSPECTOR_DEFAULT_WIDTH - BORDER_HAIRLINE_PT
+
+    // Collapse right inspector and verify center pane fills full 1440pt viewport width.
+    scene.input_with(mut state, .Activate { id: hdr_right.child("toggle-inspector") }, draw_chrome, update_scene)
+    assert !state.inspector.open
+    let _ = scene.step_with(state, mut sh_light, ui.OutlineText {}, draw_chrome)
+    assert scene.rect_of(body.child("inspector-pane")) is .None
+    let .Some(center_full) = scene.rect_of(body.child("center-pane")) else { assert false; return }
+    assert center_full.x == 0.0 && center_full.w == 1440.0
+}
+
+test "keyboard shortcuts Ctrl/Cmd+K, Ctrl/Cmd+B, Ctrl/Cmd+N, and Ctrl/Cmd+, fire in headless scene" {
+    let state = demo_state()
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+    let initial_threads = state.threads.len()
+
+    // Ctrl/Cmd+B toggles sidebar under both cmd (macOS / Linux XKB primary) and explicit ctrl.
+    scene.input_with(mut state, .Key { key: .Char { ch: KEY_B }, mods: ui.Mods { cmd: true } }, draw_chrome, update_scene)
+    assert !state.sidebar.open
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+    scene.input_with(mut state, .Key { key: .Char { ch: KEY_B }, mods: ui.Mods { ctrl: true } }, draw_chrome, update_scene)
+    assert state.sidebar.open
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+
+    // Ctrl/Cmd+K opens command palette overlay; Escape closes it.
+    scene.input_with(mut state, .Key { key: .Char { ch: KEY_K }, mods: ui.Mods { cmd: true } }, draw_chrome, update_scene)
+    assert state.search.open
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+    assert scene.rect_of(ui.key("chrome-stack").child("command-palette-overlay")) is .Some(_)
+    scene.input_with(mut state, .Key { key: .Escape, mods: ui.Mods {} }, draw_chrome, update_scene)
+    assert !state.search.open
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+
+    // Ctrl/Cmd+, opens workspace settings overlay and closes on second press.
+    scene.input_with(mut state, .Key { key: .Char { ch: KEY_COMMA }, mods: ui.Mods { ctrl: true } }, draw_chrome, update_scene)
+    assert state.settings.open
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+    assert scene.rect_of(ui.key("chrome-stack").child("settings-overlay")) is .Some(_)
+    scene.input_with(mut state, .Key { key: .Char { ch: KEY_COMMA }, mods: ui.Mods { cmd: true } }, draw_chrome, update_scene)
+    assert !state.settings.open
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+
+    // Ctrl/Cmd+N creates and selects a new draft thread.
+    scene.input_with(mut state, .Key { key: .Char { ch: KEY_N }, mods: ui.Mods { cmd: true } }, draw_chrome, update_scene)
+    assert state.threads.len() == initial_threads + 1u64
+    assert state.selected_thread_id == "thread-draft-1"
+}
+
+test "inspector tabs, approval decision, and read-only environment guard work deterministically" {
+    let state = demo_state()
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+
+    // Switch inspector tabs: Diff -> Files -> Terminal.
+    let tabs = root_path().child("workspace-body").child("inspector-pane").child("inspector-tabs")
+    scene.input_with(mut state, .Activate { id: tabs.child("tab-files") }, draw_chrome, update_scene)
+    assert state.inspector.active_tab == .Files
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+
+    scene.input_with(mut state, .Activate { id: tabs.child("tab-terminal") }, draw_chrome, update_scene)
+    assert state.inspector.active_tab == .Terminal
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, draw_chrome)
+
+    // Approve pending tool request on active operate environment.
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut state, .DecideApproval { request_id: "req-headless-smoke", approve: true }, mut cmds)
+    if state.active_thread is .Some(detail) {
+        assert detail.run_state == .Running
+    } else {
+        assert false
+    }
+
+    // Switch to read-only environment and confirm mutations are refused.
+    let before_count = state.threads.len()
+    update(mut state, .SelectEnv("staging-ro"), mut cmds)
+    assert active_env_is_read_only(state)
+    update(mut state, .NewThread, mut cmds)
+    assert state.threads.len() == before_count
+    update(mut state, .UpdateComposerDraft("should not send"), mut cmds)
+    update(mut state, .SubmitComposer, mut cmds)
+    assert state.composer.draft == "should not send"
+}
+
+test "SurfaceMode.Headless Retina2x window renders offscreen and verifies optional PNG screenshot" {
+    let state = demo_state()
+    let h2 = ui.Window.headless_with(.Dark, .Headless { scale: .Retina2x }, ui.Capabilities.none())
+    assert h2.mode == ui.SurfaceMode.Headless { scale: .Retina2x }
+    let w2 = ui.Scene.open<Msg>(1024u64, 1440.0, 900.0)
+    defer w2.close()
+    w2.prefer(.Instant)
+    let k2 = w2.step_with(state, mut h2, ui.OutlineText {}, draw_chrome)
+    assert !(k2 is .Idle) && h2.core.presented == 1u64
+
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost } {
+        let sh = ui.Window.open(1440.0, 900.0, "Blood Rune Headless", .Dark, .Headless { scale: .Retina2x })
+        assert sh.mode == ui.SurfaceMode.Headless { scale: .Retina2x }
+        let host_ready = sh.is_open() && !ui.host_capabilities().is_empty()
+        sh.close()
+
+        if host_ready {
+            let td = std.r#test.TempDir.with_prefix("s2blood-b1-shot")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let shot_path = td.join("chrome-dark.png")?
+            let rc = render_headless_shot(demo_state(), shot_path, 1440.0, 900.0)
+            assert rc == 0u8
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(shot_path, 16777216u64)?
+            let view_b = bytes.view_of()
+            assert view_b.len > 1024u64
+            // PNG magic header: 89 50 4E 47 0D 0A 1A 0A
+            assert view_b[0u64] == 0x89u8 && view_b[1u64] == 0x50u8 && view_b[2u64] == 0x4eu8 && view_b[3u64] == 0x47u8
+        }
+    }
+}
+
+test "CLI flags --env, --token, --ro-env, and --headless-shot parse cleanly without leaking secrets" {
+    let args: [str; 8] = [
+        "--env", "https://live.example.test",
+        "--token", "tok_test_fixture_opaque_value",
+        "--ro-env", "https://ro.example.test",
+        "--headless-shot", "/tmp/blood-rune-smoke.png",
+    ]
+    let .Ok(opts) = parse_cli_args(args) else { assert false; return }
+    assert opts.env_url == "https://live.example.test"
+    assert opts.token == "tok_test_fixture_opaque_value"
+    assert opts.ro_env_url == "https://ro.example.test"
+    assert opts.headless_shot == "/tmp/blood-rune-smoke.png"
+
+    let st = build_initial_state(opts)
+    assert st.environments.len() == 2u64
+    assert st.active_env_id == "primary"
+    assert st.environments[0u64].token_configured && !st.environments[0u64].read_only
+    assert st.environments[1u64].read_only && (st.environments[1u64].status is .ReadOnly)
+    assert !st.status_notice.contains("tok_test_fixture_opaque_value")
+}
+
+test "3-pane chrome passes ui.lint_layout across dark, light, command palette, and settings states" {
+    let state = demo_state()
+    let sh_dark = ui.Window.headless(.Dark)
+    let sh_light = ui.Window.headless(.Light)
+    let scene = ui.Scene.open<Msg>(1024u64, 1440.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let text = ui.OutlineText {}
+
+    let _ = scene.step_with(state, mut sh_dark, text, draw_chrome)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh_dark, text, draw_chrome)
+
+    let dark_cfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 1440.0, 900.0)
+        theme: .Dark
+        check_viewport_read: true
+        check_text_below_6pt: true
+    }
+    let dark_findings = ui.lint_layout(scene, dark_cfg)
+    assert dark_findings.len() == 0u64
+
+    // Light appearance audit.
+    state.theme = .Light
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh_light, text, draw_chrome)
+    let light_cfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 1440.0, 900.0)
+        theme: .Light
+        check_viewport_read: true
+        check_text_below_6pt: true
+    }
+    assert ui.lint_layout(scene, light_cfg).len() == 0u64
+
+    // Command palette modal audit.
+    state.search.open = true
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh_light, text, draw_chrome)
+    assert ui.lint_layout(scene, light_cfg).len() == 0u64
+
+    // Workspace settings modal audit.
+    state.search.open = false
+    state.settings.open = true
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh_light, text, draw_chrome)
+    assert ui.lint_layout(scene, light_cfg).len() == 0u64
+}

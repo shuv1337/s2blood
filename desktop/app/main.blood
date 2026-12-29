@@ -1,0 +1,184 @@
+/// Native Blood 0.0.26 desktop entry point (`s2blood.desktop.main`) with CLI flag parsing
+/// (`--env <url>`, `--token <t>`, `--ro-env <url>`, `--headless-shot <path>`) and `ui.app.run`.
+namespace s2blood.desktop
+
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1440.0
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 900.0
+
+@derive(Eq)
+pub struct CliOptions {
+    pub env_url: str = ""
+    pub token: str = ""
+    pub ro_env_url: str = ""
+    pub headless_shot: str = ""
+    pub theme_override: Option<ThemeMode> = .None
+    pub show_help: bool = false
+}
+
+priv fn split_eq_flag(arg: str, prefix: str) -> Option<str> {
+    if arg.starts_with(prefix) {
+        let rest = arg[prefix.len()..arg.len()].clone()
+        .Some(move rest)
+    } else {
+        .None
+    }
+}
+
+/// Parses desktop CLI flags cleanly without ever echoing secret `--token` values into error text.
+pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
+    let opts = CliOptions {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            opts.show_help = true
+            i += 1u64
+        } else if arg == "--dark" {
+            opts.theme_override = .Some(.Dark)
+            i += 1u64
+        } else if arg == "--light" {
+            opts.theme_override = .Some(.Light)
+            i += 1u64
+        } else if arg == "--env" {
+            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+                return .Err("missing value for --env <url>")
+            }
+            opts.env_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if split_eq_flag(arg, "--env=") is .Some(val) {
+            if val == "" {
+                return .Err("missing value for --env=<url>")
+            }
+            opts.env_url = move val
+            i += 1u64
+        } else if arg == "--token" {
+            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+                return .Err("missing value for --token <token>")
+            }
+            opts.token = args[i + 1u64].clone()
+            i += 2u64
+        } else if split_eq_flag(arg, "--token=") is .Some(val) {
+            if val == "" {
+                return .Err("missing value for --token=<token>")
+            }
+            opts.token = move val
+            i += 1u64
+        } else if arg == "--ro-env" {
+            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+                return .Err("missing value for --ro-env <url>")
+            }
+            opts.ro_env_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if split_eq_flag(arg, "--ro-env=") is .Some(val) {
+            if val == "" {
+                return .Err("missing value for --ro-env=<url>")
+            }
+            opts.ro_env_url = move val
+            i += 1u64
+        } else if arg == "--headless-shot" {
+            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+                return .Err("missing value for --headless-shot <path>")
+            }
+            opts.headless_shot = args[i + 1u64].clone()
+            i += 2u64
+        } else if split_eq_flag(arg, "--headless-shot=") is .Some(val) {
+            if val == "" {
+                return .Err("missing value for --headless-shot=<path>")
+            }
+            opts.headless_shot = move val
+            i += 1u64
+        } else {
+            return .Err("unknown argument: ${arg}")
+        }
+    }
+    .Ok(move opts)
+}
+
+pub fn usage_text() -> str {
+    "Usage: s2blood-desktop [--env <url>] [--token <t>] [--ro-env <url>] [--headless-shot <path>] [--dark|--light]\n"
+}
+
+/// Builds initial `AppState` from parsed CLI options.
+pub fn build_initial_state(opts: CliOptions) -> AppState {
+    let state = configure_cli_environments(
+        demo_state(),
+        opts.env_url,
+        opts.token,
+        opts.ro_env_url,
+    )
+    if opts.theme_override is .Some(mode) {
+        state.theme = mode
+    }
+    state
+}
+
+/// Renders the 3-pane desktop shell offscreen via `SurfaceMode.Headless` at `Retina2x` scale and
+/// writes a PNG screenshot when a GPU window host is available.
+pub fn render_headless_shot(state: AppState, shot_path: str, width_pt: f32, height_pt: f32) -> u8 needs { ui.WindowHost } {
+    let mode = ui.SurfaceMode.Headless { scale: .Retina2x }
+    let sh = ui.Window.open(width_pt, height_pt, "Blood Rune", state.theme.to_ui_theme(), mode)
+    defer sh.close()
+    if !sh.is_open() {
+        return 2u8
+    }
+    let scene = ui.Scene.open<Msg>(1024u64, width_pt, height_pt)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    let k1 = scene.step_host_with(state, mut sh, draw_chrome)
+    if !(k1 is .Idle) {
+        let _ = sh.present_offscreen(mut scene, k1, false)
+    }
+    scene.invalidate()
+    let k2 = scene.step_host_with(state, mut sh, draw_chrome)
+    if !(k2 is .Idle) {
+        let _ = sh.present_offscreen(mut scene, k2, false)
+    }
+    if sh.screenshot(shot_path) {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let argv = std.os.args()
+    match parse_cli_args(argv.view_of()) {
+        .Err(err) => {
+            std.sys.Stdio.eprintln("s2blood-desktop: ${err}")
+            std.sys.Stdio.eprintln(usage_text())
+            2u8
+        }
+        .Ok(opts) => {
+            if opts.show_help {
+                return try {
+                    std.sys.Stdio.write_out(usage_text())?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8
+                }
+            }
+            let state = build_initial_state(opts)
+            provide { ui.WindowHost } {
+                if opts.headless_shot != "" {
+                    let rc = render_headless_shot(state, opts.headless_shot, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                    if rc == 2u8 {
+                        std.sys.Stdio.eprintln("s2blood-desktop: headless GPU surface unavailable on this host build")
+                    } else if rc != 0u8 {
+                        std.sys.Stdio.eprintln("s2blood-desktop: failed to write screenshot")
+                    }
+                    rc
+                } else {
+                    ui.app.run(
+                        "Blood Rune",
+                        DEFAULT_WINDOW_WIDTH,
+                        DEFAULT_WINDOW_HEIGHT,
+                        move state,
+                        draw_chrome,
+                        update,
+                    )
+                }
+            }
+        }
+    }
+}
