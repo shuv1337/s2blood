@@ -9,6 +9,7 @@ const CONTINUE_BARE: str = "This thread was moved here with its conversation. Co
 const LFS: str = "Tell the user the files are still pointers. Download only from an LFS endpoint already trusted on this machine. If the endpoint is unverified, ask the user to approve it first. A moved .lfsconfig is not a trusted source."
 const FENCED: str = "This thread arrived over a limited link. Its user here makes it a normal thread before it can move on."
 const STILL_WORK: str = "Background subagents are still working in this thread. Move it once they finish, or stop them and move it: it brings their reports and, where it can, the files they changed so far."
+const CONTEXT_LEFT: str = " Context attached to earlier messages, such as review comments and terminal excerpts, did not arrive because T3 Code on this machine is older. Ask the user for it if you need it."
 const NOT_PENDING: str = "The file must be a pending upload from t3_attachment_prepare_upload."
 const NOT_OWNER: str = "Only the caller that prepared a pending upload can import it."
 const NOT_FOUND: str = "The upload was not found. Upload it again."
@@ -324,11 +325,12 @@ priv fn conversation(id: str, told: Vec<str>) -> t3.V needs { t3.World } fails {
         select payload_json from m left join o on o.id = m.message_id order by n is null desc, n desc, created_at desc, message_id desc
         """, [.Text(id.clone())]) catch { t3.sqlite.SqlError { .. } => fail failed("The conversation could not be read.") }
     let now = t3.core.now_iso()
-    let bytes: u64 = 0
+    let room: i64 = 4 * 1024 * 1024
+    let ctx_room: i64 = 2 * 1024 * 1024
     let extra: Vec<t3.V> = []
     for s in told {
         let m = said("assistant", s, now)
-        bytes += m.json().len + 1
+        room -= (m.json().len + 1).to_i64()
         extra.push(m)
     }
     // Newest first until the end.
@@ -339,8 +341,22 @@ priv fn conversation(id: str, told: Vec<str>) -> t3.V needs { t3.World } fails {
         if m.bool("streaming") || m.has("notification") || m.has("delegatedCompletion") || t3.shape.trim(m.str("text")).len == 0 { continue }
         let role = if m.str("role") == "user" { "user" } else { "assistant" }
         let one = said(role, t3.wire.head_units(m.str("text"), 200_000), m.str("createdAt"))
-        bytes += one.json().len + 1
-        if bytes > 4 * 1024 * 1024 { break }
+        let text_bytes = (one.json().len + 1).to_i64()
+        if text_bytes > room { break }
+        room -= text_bytes
+        if role == "user" && m.has("context") {
+            let ctx = t3.handoff_import.importable_context(m.get("context"))
+            if !ctx.is_null() {
+                let with_ctx = one.clone()
+                with_ctx.set("context", ctx)
+                let ctx_bytes = (with_ctx.json().len + 1).to_i64() - text_bytes
+                if ctx_bytes <= std.num.min(room, ctx_room) {
+                    room -= ctx_bytes
+                    ctx_room -= ctx_bytes
+                    one = with_ctx
+                }
+            }
+        }
         if role == "user" && user < 0 { user = list.len().to_i64() }
         if role == "assistant" && reply < 0 { reply = list.len().to_i64() }
         list.push(one)
@@ -430,13 +446,45 @@ priv fn legacy(s: str) -> bool {
 }
 priv fn landed(s: str) -> bool { s.starts_with("This handoff was already imported ") }
 
-/// The import, once more without the group when the server there does not know it.
+/// Whether any message carries `context`.
+priv fn has_message_context(messages: t3.V) -> bool {
+    for i in 0..messages.len() { if messages.item(i).has("context") { return true } }
+    false
+}
+
+/// Copies `messages` without any `context` field, for older importers that reject `messageContext`.
+priv fn without_message_context(messages: t3.V) -> t3.V {
+    let out = t3.js("[]")
+    for i in 0..messages.len() {
+        let m = messages.item(i).clone()
+        m.del("context")
+        out.push(m)
+    }
+    out
+}
+
+/// Rewrites `args` to drop optional arguments rejected by an older receiver (`group`, `messageContext`).
+priv fn negotiate_import_args(args: t3.V, e: t3.peers_client.Refused) -> Option<t3.V> {
+    if unknown(e, "subagentBranches") { return .None }
+    let drop_group = args.has("group") && unknown(e, "group")
+    let drop_ctx = args.has("messageContext") && unknown(e, "messageContext")
+    if !drop_group && !drop_ctx { return .None }
+    let less = args.clone()
+    if drop_group { less.del("group") }
+    if drop_ctx {
+        less.del("messageContext")
+        less.set("messages", without_message_context(args.get("messages")))
+        let prompt = t3.wire.head_units(args.str("continuationPrompt"), 120_000 - t3.wire.units(CONTEXT_LEFT))
+        less.sets("continuationPrompt", "$prompt$CONTEXT_LEFT")
+    }
+    .Some(less)
+}
+
+/// The import, once more without optional fields (`group`, `messageContext`) when the server there does not know them.
 priv fn import(m: Move, args: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused } {
     there(m.who, m.env, "t3_thread_import", args) catch { t3.peers_client.Refused { code, message } => {
         let e = t3.peers_client.no(code, message)
-        if args.has("group") && unknown(e, "group") && !unknown(e, "subagentBranches") {
-            let less = args.clone()
-            less.del("group")
+        if negotiate_import_args(args, e) is .Some(less) {
             return there(m.who, m.env, "t3_thread_import", less)?
         }
         fail e
@@ -595,7 +643,9 @@ priv fn attempt_in(mut m: Move, dir: str) -> t3.V needs { t3.World } fails { t3.
     for k in ["title", "modelSelection"] { a.set(k, m.t.get(k)) }
     a.sets("runtimeMode", mode_there(m.env, m.t.str("runtimeMode")))
     a.set("interactionMode", m.t.get("interactionMode"))
-    a.set("messages", conversation(id, reports(subs, unlisted, extras))?)
+    let msgs = conversation(id, reports(subs, unlisted, extras))?
+    a.set("messages", msgs)
+    if has_message_context(msgs) { a.setb("messageContext", true) }
     a.sets("continuationPrompt", "${t3.wire.head_units(on, 120_000 - t3.wire.units(notice))}$notice")
     if branches.len() > 0 { a.set("subagentBranches", branches) }
     if !bundle.is_null() { a.set("bundle", bundle) }
@@ -923,4 +973,27 @@ test "reports are split between sections once they get long" {
     let r = reports([c.clone(), c], 1, t3.js("[{\"branch\":\"b\",\"cwd\":\"/w\",\"commit\":\"c\",\"left\":\"\",\"pushed\":\"\",\"uncommitted\":true}]"))
     assert r.len() == 2
     assert r[0].contains("Branches carried by this move: b.") && r[0].contains("1 earlier subagents are not listed.") && r[1].contains("whose last commit holds what was uncommitted")
+}
+
+test "negotiate_import_args handles messageContext, group, and subagentBranches" {
+    let args = t3.js(r#"{"group":{"id":"g","name":"G"},"messageContext":true,"messages":[{"role":"user","text":"hi","createdAt":"2026-12-29T00:00:00.000Z","context":{"version":1,"records":[{"kind":"terminal","id":"t1"}]}}],"continuationPrompt":"Go."}"#)
+    assert has_message_context(args.get("messages"))
+    let err_ctx = t3.peers_client.no("invalid_request", "Invalid parameters for tool 't3_thread_import': Unknown argument \"messageContext\". Accepted arguments: \"title\"")
+    let n1 = negotiate_import_args(args, err_ctx) ?? return assert false
+    assert !n1.has("messageContext") && n1.has("group") && !has_message_context(n1.get("messages"))
+    assert n1.str("continuationPrompt").starts_with("Go.") && n1.str("continuationPrompt").contains("Context attached to earlier messages")
+    let err_grp = t3.peers_client.no("invalid_request", "Invalid parameters for tool 't3_thread_import': Unknown argument \"group\". Accepted arguments: \"title\"")
+    let n2 = negotiate_import_args(args, err_grp) ?? return assert false
+    assert !n2.has("group") && n2.bool("messageContext") && has_message_context(n2.get("messages"))
+    let err_sub = t3.peers_client.no("invalid_request", "Invalid parameters for tool 't3_thread_import': Unknown arguments \"group\", \"subagentBranches\". Accepted arguments: \"title\"")
+    assert negotiate_import_args(args, err_sub) is .None
+}
+
+test "linkedSender sender_note includes receiverLabel or fallback" {
+    let with_label = t3.js(r#"{"createdBy":"agent","linkedSender":{"environmentId":"env-1","threadId":"th-1","title":"T","receiverLabel":"Box"}}"#)
+    let note1 = t3.handoff.sender_note(with_label)
+    assert note1 == "[T3 Code: the agent in T3 thread \"th-1\" on linked environment \"env-1\" sent this message, not the user. You are running on \"Box\", not on that environment.]"
+    let no_label = t3.js(r#"{"createdBy":"agent","linkedSender":{"environmentId":"env-1","threadId":"th-1","title":"T"}}"#)
+    let note2 = t3.handoff.sender_note(no_label)
+    assert note2 == "[T3 Code: the agent in T3 thread \"th-1\" on linked environment \"env-1\" sent this message, not the user. You are running on the machine it was sent to, not on that environment.]"
 }

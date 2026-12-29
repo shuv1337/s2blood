@@ -180,10 +180,7 @@ pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Re
                 let l = links.item(i)
                 if l.has("watch") && (c.bool("afterPush") || l.get("watch").defined("checksPending")) {
                     changed = true
-                    let w = l.get("watch")
-                    w.del("checksPending")
-                    if c.bool("afterPush") { w.sets("pushedAt", p.now) }
-                    l.set("watch", w)
+                    l.set("watch", reopen_watch(l.get("watch"), c.bool("afterPush"), p.now))
                 }
                 out.push(l)
             }
@@ -240,6 +237,15 @@ pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Re
     true
 }
 
+priv fn reopen_watch(w: t3.V, after_push: bool, now: str) -> t3.V {
+    let out = w.clone()
+    let running = out.bool("checksPending") && !out.has("checksAwaitedSince")
+    out.del("checksPending")
+    if running { out.setb("checksExpected", true) }
+    if after_push { out.sets("pushedAt", now) }
+    out
+}
+
 priv fn until(mut w: t3.V, x: str) {
     let have = if w.has("until") { w.str("until") } else { "checks" }
     if x.len == 0 || x == have { return }
@@ -259,6 +265,7 @@ priv fn fresh(l: t3.V, c: t3.V, now: str) -> t3.V {
         let pending = if c.defined("checksPending") { c.bool("checksPending") } else { l.str("snapshot.checksState") == "pending" || e.bool("checksPending") }
         if pending { w.setb("checksPending", true) }
         if e.defined("checksAwaitedSince") { w.set("checksAwaitedSince", e.get("checksAwaitedSince")) }
+        if e.bool("checksExpected") { w.setb("checksExpected", true) }
         w.sets("remarksThrough", now)
         w.set("remarkIds", t3.js("[]"))
         w.seti("wakes", 0)
@@ -305,4 +312,18 @@ test "links: one pull request has one key however it is written" {
 
 test "links: a GitCafe link keeps the page's own address" {
     assert kept("https://git.cafe/a/b/pull/1/files") == "https://git.cafe/a/b/pulls/1" && kept("https://github.com/a/b/pull/1/files") == "https://github.com/a/b/pull/1/files"
+}
+
+test "links: reopen_watch and fresh preserve checksExpected" {
+    let running = t3.js(r#"{"startedAt":"2026-10-02T12:00:00.000Z","headSha":"aaa","checksPending":true}"#)
+    let after = reopen_watch(running, true, "2026-10-02T12:05:00.000Z")
+    assert !after.defined("checksPending") && after.bool("checksExpected") && after.str("pushedAt") == "2026-10-02T12:05:00.000Z"
+    // A watch that was only waiting for checks (checksAwaitedSince set) does not become checksExpected.
+    let awaiting = t3.js(r#"{"startedAt":"2026-10-02T12:00:00.000Z","headSha":"aaa","checksPending":true,"checksAwaitedSince":"2026-10-02T12:00:00.000Z"}"#)
+    let after2 = reopen_watch(awaiting, true, "2026-10-02T12:05:00.000Z")
+    assert !after2.defined("checksPending") && !after2.bool("checksExpected")
+    // Restarting an ended watch preserves checksExpected.
+    let ended_link = t3.js(r#"{"number":1,"endedWatch":{"startedAt":"2026-10-02T12:00:00.000Z","headSha":"aaa","failedChecks":[],"passed":false,"passedChecks":[],"conflicting":false,"checksExpected":true}}"#)
+    let restarted = fresh(ended_link, t3.js("{}"), "2026-10-02T12:10:00.000Z")
+    assert restarted.bool("checksExpected")
 }

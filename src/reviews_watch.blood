@@ -144,13 +144,18 @@ pub fn evaluate(watch: t3.V, detail: t3.V, remarks: t3.V, now: i64) -> Report {
         if gate_failed { told_passed = [] } else if !passes { told_passed = told } else if required.len() > 0 { told_passed = gates } else { told_passed = []; for n in told { add(mut told_passed, n) }; for n in gates { add(mut told_passed, n) } }
     }
 
-    // Only a head never read with checks waits for them. Running out of time is news only where a host always
-    // reports checks: elsewhere an empty list can mean there are none.
-    let awaited = if checks.len() > 0 { "" } else if moved || watch.str("awaitingBaseline") == "all" { t3.core.iso(now) } else { watch.str("checksAwaitedSince") }
+    // Only a head never read with checks waits for them; a legacy watch's clock starts at its next
+    // push. CI can register late on any host, so every host waits, but running out of time is news
+    // only where a host always reports checks, checks ran before the push, or the watch holds its
+    // thread until merge: elsewhere an empty list can mean there are none.
+    let checks_running = watch.bool("checksPending") && !watch.has("checksAwaitedSince")
+    let awaited = if checks.len() > 0 { "" } else if moved || watch.str("awaitingBaseline") == "all" { t3.core.iso(now) } else if watch.has("checksAwaitedSince") { watch.str("checksAwaitedSince") } else if watch.bool("checksExpected") { t3.core.iso(now) } else { "" }
+    let expected = awaited.len > 0 && (watch.bool("checksExpected") || checks_running)
     let waited = if awaited.len > 0 { now - t3.core.parse_iso(awaited) } else { 0i64 }
     if !unread && waited >= NO_CHECKS {
-        if detail.bool("capabilities.checksAlwaysReport") { changes.push(Change { kind: "no-checks", count: (waited + 30_000) / 60_000 }) }
+        if detail.bool("capabilities.checksAlwaysReport") || expected || watch.str("until") == "merged" { changes.push(Change { kind: "no-checks", count: (waited + 30_000) / 60_000 }) }
         awaited = ""
+        expected = false
         waits = false
     } else if awaited.len > 0 { waits = true }
 
@@ -212,6 +217,7 @@ pub fn evaluate(watch: t3.V, detail: t3.V, remarks: t3.V, now: i64) -> Report {
     if baseline && (unread || (!detail.has("headSha") && checks.len() == 0)) { n.sets("awaitingBaseline", "checks") }
     n.setq("checksAwaitedSince", awaited)
     n.setb("checksPending", waits)
+    if expected { n.setb("checksExpected", true) }
     if watch.has("until") { n.set("until", watch.get("until")) }
     Report { changes, next: n, exhausted: only_remarks && wakes >= WAKES }
 }
@@ -219,7 +225,7 @@ pub fn evaluate(watch: t3.V, detail: t3.V, remarks: t3.V, now: i64) -> Report {
 /// Whether storing `next` would change nothing the watch goes by.
 pub fn same(a: t3.V, b: t3.V) -> bool {
     for k in ["startedAt", "headSha", "failedChecks", "passed", "passedChecks", "remarksThrough", "remarkIds", "conflicting", "wakes"] { if !a.get(k).same(b.get(k)) { return false } }
-    for k in ["rebaseRequired", "mergeQueueRemovalId", "awaitingBaseline", "checksAwaitedSince", "checksPending", "until"] { if a.defined(k) != b.defined(k) || !a.get(k).same(b.get(k)) { return false } }
+    for k in ["rebaseRequired", "mergeQueueRemovalId", "awaitingBaseline", "checksAwaitedSince", "checksPending", "checksExpected", "until"] { if a.defined(k) != b.defined(k) || !a.get(k).same(b.get(k)) { return false } }
     for k in ["owedChecks", "awaitingApproval"] { if list(a.get(k)) != list(b.get(k)) { return false } }
     a.bool("approvalAnnounced") == b.bool("approvalAnnounced")
 }

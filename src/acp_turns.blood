@@ -126,12 +126,21 @@ priv fn send_prompt(mut s: Session) needs { t3.World } {
     s.t.prompts.push(s.t.prompt)
 }
 
-/// One prompt of the turn: its first, or with `meta` a message put into it.
-priv fn send_words(mut s: Session, blocks: str, meta: str) needs { t3.World } {
+priv fn record_opening_prompt_sent_at(mut s: Session, sid: str, ts: i64, is_opening: bool) {
+    if is_opening && s.t.prompts.len() == 0 {
+        s.turn_prompt_sent_at.retain(|e| e.0 != sid)
+        s.turn_prompt_sent_at.push((sid.clone(), ts))
+    }
+}
+
+/// One prompt of the turn: its first (`is_opening = true`), or a steer/retry message put into it.
+priv fn send_words(mut s: Session, blocks: str, meta: str, is_opening: bool = true) needs { t3.World } {
     if google(s) {
         s.t.log_from = google_step(s, s.t.session) ?? -2
         if s.t.prompts.len() == 0 { s.t.log_turn = s.t.log_from }
         s.t.moved = t3.core.now_ms()
+        s.t.prompt_sent_at = s.t.moved
+        record_opening_prompt_sent_at(mut s, s.t.session, s.t.moved, is_opening)
         if s.t.settled || s.t.moves == 0 { let (_, marks) = crew_moves(s.g.profile, s.t.session, s.since) ?? (false, []); s.t.marks = marks }
         if s.t.moves == 0 { let id = s.t.id.clone(); after_ms(mut s, SILENCE, "silent", id, 0) }
         s.t.moves += 1
@@ -193,7 +202,7 @@ priv fn prompt_ended(mut s: Session, body: str) needs { t3.World } {
         if o.why.len > 0 && o.again && s.takes && !s.t.resumed {
             s.t.resumed = true
             retrying(mut s, o.why)
-            send_words(mut s, t3.wire.list([text_block("continue")]), "")
+            send_words(mut s, t3.wire.list([text_block("continue")]), "", false)
             return
         }
         if o.why.len > 0 {
@@ -415,7 +424,7 @@ priv fn steer(mut s: Session, input: str) needs { t3.World } fails { Refused } {
         blocks.push(text_block(words))
         s.t.apps = offered
         s.t.steer = t3.wire.list(blocks)
-        send_words(mut s, s.t.steer.clone(), "{\"fx\":{\"steer\":true}}")
+        send_words(mut s, s.t.steer.clone(), "{\"fx\":{\"steer\":true}}", false)
         return
     }
     let until = t3.core.now_ms() + BRIEF
