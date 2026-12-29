@@ -1,0 +1,632 @@
+/// The project and thread sidebar.
+///
+/// The sidebar keeps one flat list of rows (section heads, project heads, threads) and rebuilds
+/// it only when the data, the filter or a fold changes. A frame then declares just the rows
+/// under the viewport, so 74 projects and twelve thousand threads cost the same to draw as
+/// twenty: `draw` is O(visible rows), never O(threads).
+///
+/// Embed it with `v.scope("sidebar", wrap) { mut v => s2blood.views.sidebar.draw(m, mut v) }`,
+/// pass each `Msg` to `update`, and act on the `Intent` it returns.
+namespace s2blood.views.sidebar
+
+/// Where a thread's latest turn stands.
+@derive(Copy, Eq, Show)
+pub enum Run { Idle, Running, Waiting, Done, Failed }
+
+/// The sections, top to bottom. Each thread is in exactly one: the first that fits.
+@derive(Copy, Eq, Show)
+pub enum Section { Pinned, Working, Unread, Active, Settled }
+
+pub const SECTIONS: [Section; 5] = [Section.Pinned, Section.Working, Section.Unread, Section.Active, Section.Settled]
+
+pub fn Section.index(s: Section) -> u64 {
+    match s {
+        Section.Pinned => 0
+        Section.Working => 1
+        Section.Unread => 2
+        Section.Active => 3
+        Section.Settled => 4
+    }
+}
+
+pub fn Section.label(s: Section) -> str {
+    match s {
+        Section.Pinned => "PINNED"
+        Section.Working => "WORKING"
+        Section.Unread => "UNREAD"
+        Section.Active => "ACTIVE"
+        Section.Settled => "SETTLED"
+    }
+}
+
+/// Active and Settled group their threads under project heads; the rest are short flat lists.
+pub fn Section.is_tree(s: Section) -> bool { s is Section.Active | Section.Settled }
+
+/// A project, in the environment at index `environment`.
+pub struct Project {
+    pub name: str
+    pub environment: u64 = 0
+}
+
+/// A thread, in the project at index `project`.
+pub struct Thread {
+    pub title: str
+    pub project: u64 = 0
+    pub run: Run = .Idle
+    pub unread: bool = false
+    pub pinned: bool = false
+    pub settled: bool = false
+    pub archived: bool = false
+    /// Unix seconds of its last activity.
+    pub updated_s: u64 = 0
+}
+
+/// The section a thread is listed in.
+pub fn Thread.section(t: Thread) -> Section {
+    if t.pinned { .Pinned }
+    else if t.run is Run.Running | Run.Waiting { .Working }
+    else if t.unread { .Unread }
+    else if t.settled { .Settled }
+    else { .Active }
+}
+
+/// One line of the list.
+@derive(Copy, Eq, Show)
+pub enum Row {
+    Section { section: Section, count: u64 }
+    Project { section: Section, project: u64, count: u64 }
+    Thread { section: Section, thread: u64 }
+}
+
+/// The rows a frame declares: `first..end`, with row `anchor` drawn `top` points below the
+/// list's top edge (zero or less: the anchor row may be cut by the edge).
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub first: u64
+    pub end: u64
+    pub anchor: u64
+    pub top: f32
+}
+
+/// What the person did. Indexes are into `Sidebar.threads`, `projects` and `environments`.
+pub enum Msg {
+    Scroll { dy: f32 }
+    ToggleSection { section: Section }
+    ToggleProject { section: Section, project: u64 }
+    Open { thread: u64 }
+    Settle { thread: u64 }
+    Pin { thread: u64 }
+    Archive { thread: u64 }
+    NewThread { project: Option<u64> }
+    PickEnvironment { environment: u64 }
+    Filter { text: str }
+}
+
+/// What the host should now do. The sidebar has already applied the change to its own rows,
+/// so the list answers at once; the host sends it to the server and corrects on failure.
+@derive(Copy, Eq, Show)
+pub enum Intent {
+    None
+    Open { thread: u64 }
+    Settle { thread: u64, settled: bool }
+    Pin { thread: u64, pinned: bool }
+    Archive { thread: u64 }
+    NewThread { project: Option<u64> }
+    /// The environment filter changed; `.None` shows every environment.
+    Environment { environment: Option<u64> }
+}
+
+/// Rows kept beyond each edge of the viewport, so a small scroll never shows a gap.
+pub const OVERSCAN: u64 = 2
+
+priv const CAPTION_H: f32 = 30.0
+priv const ENVIRONMENT_H: f32 = 26.0
+priv const TOOLS_H: f32 = 40.0
+priv const FOOT_H: f32 = 26.0
+
+@derive(Copy, Eq, Ord)
+priv struct Key { group: u64, newest: u64, thread: u64 }
+
+pub struct Sidebar {
+    pub theme: ui.tokens.Theme = .Dark
+    pub width: f32 = 288.0
+    /// Unix seconds now, for the row timestamps.
+    pub now_s: u64 = 0
+    priv environments: Vec<s2blood.views.Environment> = []
+    priv projects: Vec<Project> = []
+    priv threads: Vec<Thread> = []
+    priv environment: Option<u64> = .None
+    priv selected: Option<u64> = .None
+    priv query: str = ""
+    /// One bit per closed section. Settled starts closed: it is most of the threads.
+    priv closed: u64 = 16
+    priv folded: Set<u64> = Set.new<u64>()
+    priv rows: Vec<Row> = []
+    priv counts: [u64; 5] = [0, 0, 0, 0, 0]
+    priv per_environment: Vec<u64> = []
+    priv listed: u64 = 0
+    priv scroll: f32 = 0.0
+    priv height: f32 = 720.0
+}
+
+pub fn Sidebar.new(move environments: Vec<s2blood.views.Environment>, move projects: Vec<Project>, move threads: Vec<Thread>, now_s: u64) -> Sidebar {
+    let m = Sidebar { now_s, environments: move environments, projects: move projects, threads: move threads }
+    m.reindex()
+    m
+}
+
+/// Replaces the data, keeping the filter, folds, selection and scroll.
+pub fn Sidebar.set_data(mut m: Sidebar, move environments: Vec<s2blood.views.Environment>, move projects: Vec<Project>, move threads: Vec<Thread>) {
+    m.environments = move environments
+    m.projects = move projects
+    m.threads = move threads
+    if m.environment is .Some(e) && e >= m.environments.len() { m.environment = .None }
+    if m.selected is .Some(t) && t >= m.threads.len() { m.selected = .None }
+    m.reindex()
+}
+
+/// Changes one thread in place, such as when the server reports a turn finished.
+pub fn Sidebar.set_thread(mut m: Sidebar, thread: u64, move t: Thread) {
+    if thread >= m.threads.len() { return }
+    m.threads[thread] = move t
+    m.reindex()
+}
+
+/// The sidebar's whole height in points. Call it on open and on every resize.
+pub fn Sidebar.set_height(mut m: Sidebar, height: f32) {
+    m.height = ui.nonneg_f32(height)
+    m.clamp_scroll()
+}
+
+pub fn Sidebar.select(mut m: Sidebar, thread: Option<u64>) { m.selected = thread }
+pub fn Sidebar.selected(m: Sidebar) -> Option<u64> { m.selected }
+pub fn Sidebar.environment(m: Sidebar) -> Option<u64> { m.environment }
+pub fn Sidebar.query(m: Sidebar) -> view str { m.query }
+pub fn Sidebar.rows(m: Sidebar) -> [Row] { m.rows }
+pub fn Sidebar.threads(m: Sidebar) -> [Thread] { m.threads }
+pub fn Sidebar.projects(m: Sidebar) -> [Project] { m.projects }
+pub fn Sidebar.environments(m: Sidebar) -> [s2blood.views.Environment] { m.environments }
+pub fn Sidebar.scroll(m: Sidebar) -> f32 { m.scroll }
+
+/// How many listed threads are in `section`, under the current filter.
+pub fn Sidebar.count(m: Sidebar, section: Section) -> u64 { m.counts[section.index()] }
+
+pub fn Sidebar.is_open(m: Sidebar, section: Section) -> bool { m.closed & (1u64 << section.index()) == 0 }
+
+priv fn fold_key(section: Section, project: u64) -> u64 { (section.index() << 48) | project }
+
+pub fn Sidebar.is_unfolded(m: Sidebar, section: Section, project: u64) -> bool {
+    !m.folded.contains(fold_key(section, project))
+}
+
+/// Whether the thread's environment accepts changes.
+pub fn Sidebar.is_writable(m: Sidebar, thread: u64) -> bool {
+    if thread >= m.threads.len() { return false }
+    let p = m.threads[thread].project
+    if p >= m.projects.len() { return false }
+    let e = m.projects[p].environment
+    e < m.environments.len() && !m.environments[e].read_only
+}
+
+/// Whether a new thread can start: in the filtered environment, or in any when none is picked.
+pub fn Sidebar.can_start(m: Sidebar) -> bool {
+    match m.environment {
+        .Some(e) => e < m.environments.len() && !m.environments[e].read_only
+        .None => {
+            for e in m.environments { if !e.read_only { return true } }
+            false
+        }
+    }
+}
+
+priv fn Sidebar.chrome_height(m: Sidebar) -> f32 {
+    CAPTION_H + m.environments.len().to_f32() * ENVIRONMENT_H + TOOLS_H + FOOT_H + 3.0
+}
+
+/// The height left for the list once the fixed parts are placed.
+pub fn Sidebar.list_height(m: Sidebar) -> f32 { ui.nonneg_f32(m.height - m.chrome_height()) }
+
+priv fn Sidebar.max_scroll(m: Sidebar) -> f32 {
+    ui.nonneg_f32(m.rows.len().to_f32() * s2blood.views.ROW_H - m.list_height())
+}
+
+priv fn Sidebar.clamp_scroll(mut m: Sidebar) {
+    let most = m.max_scroll()
+    if !(m.scroll > 0.0) { m.scroll = 0.0 } else if m.scroll > most { m.scroll = most }
+}
+
+pub fn Sidebar.scroll_by(mut m: Sidebar, dy: f32) {
+    if !std.f32.is_finite(dy) { return }
+    m.scroll = m.scroll + dy
+    m.clamp_scroll()
+}
+
+/// The rows to declare this frame. Its size depends on the viewport alone, not on the data.
+pub fn Sidebar.window(m: Sidebar) -> Window {
+    let h = s2blood.views.ROW_H
+    let n = m.rows.len()
+    if n == 0 { return Window { first: 0, end: 0, anchor: 0, top: 0.0 } }
+    let anchor = std.num.min((m.scroll / h).to_u64(), n - 1)
+    let visible = (m.list_height() / h).to_u64() + 2
+    let first = if anchor > OVERSCAN { anchor - OVERSCAN } else { 0 }
+    let end = std.num.min(n, anchor + visible + OVERSCAN)
+    Window { first, end, anchor, top: anchor.to_f32() * h - m.scroll }
+}
+
+/// Rebuilds the rows from the data, the filter and the folds: O(threads log threads), and only
+/// here. Everything a frame reads afterwards is a lookup.
+priv fn Sidebar.reindex(mut m: Sidebar) {
+    let buckets: Vec<Vec<Key>> = [[], [], [], [], []]
+    m.per_environment = Vec.filled(m.environments.len(), 0u64)
+    m.listed = 0
+    for i in 0..m.threads.len() {
+        let t = m.threads[i]
+        if t.archived || t.project >= m.projects.len() { continue }
+        let p = m.projects[t.project]
+        if p.environment < m.per_environment.len() { m.per_environment[p.environment] += 1 }
+        if m.environment is .Some(e) && p.environment != e { continue }
+        if !m.query.is_empty() && !s2blood.views.contains_folded(t.title, m.query) && !s2blood.views.contains_folded(p.name, m.query) { continue }
+        let s = t.section()
+        let group = if s.is_tree() { t.project } else { 0 }
+        buckets[s.index()].push(Key { group, newest: std.u64.MAX - t.updated_s, thread: i })
+        m.listed += 1
+    }
+    m.rows.clear()
+    for section in SECTIONS {
+        let at = section.index()
+        buckets[at].sort()
+        let n = buckets[at].len()
+        m.counts[at] = n
+        if n == 0 && !section.is_tree() { continue }
+        m.rows.push(Row.Section { section, count: n })
+        if !m.is_open(section) { continue }
+        if !section.is_tree() {
+            for k in buckets[at] { m.rows.push(Row.Thread { section, thread: k.thread }) }
+            continue
+        }
+        // Keys are sorted by project, so one pass pairs each project with its run of threads.
+        // Active also lists projects with nothing in it: that is where a new thread starts.
+        let every = section is Section.Active && m.query.is_empty()
+        let cursor: u64 = 0
+        for project in 0..m.projects.len() {
+            let from = cursor
+            while cursor < n && buckets[at][cursor].group == project { cursor += 1 }
+            if cursor == from {
+                if !every { continue }
+                if m.environment is .Some(e) && m.projects[project].environment != e { continue }
+            }
+            m.rows.push(Row.Project { section, project, count: cursor - from })
+            if !m.is_unfolded(section, project) { continue }
+            for j in from..cursor { m.rows.push(Row.Thread { section, thread: buckets[at][j].thread }) }
+        }
+    }
+    m.clamp_scroll()
+}
+
+/// Opens whatever hides `thread` and scrolls its row into the viewport.
+pub fn Sidebar.reveal(mut m: Sidebar, thread: u64) {
+    if thread >= m.threads.len() || m.threads[thread].archived { return }
+    let section = m.threads[thread].section()
+    m.closed = m.closed & ~(1u64 << section.index())
+    let _ = m.folded.remove(fold_key(section, m.threads[thread].project))
+    m.reindex()
+    for i in 0..m.rows.len() {
+        if m.rows[i] is Row.Thread { section: _, thread: t } && t == thread {
+            let h = s2blood.views.ROW_H
+            let top = i.to_f32() * h
+            if top < m.scroll { m.scroll = top }
+            else if top + h > m.scroll + m.list_height() { m.scroll = top + h - m.list_height() }
+            m.clamp_scroll()
+            return
+        }
+    }
+}
+
+pub fn update(mut m: Sidebar, move msg: Msg) -> Intent {
+    match move msg {
+        Msg.Scroll { dy } => {
+            m.scroll_by(dy)
+            Intent.None
+        }
+        Msg.ToggleSection { section } => {
+            m.closed = m.closed ^ (1u64 << section.index())
+            m.reindex()
+            Intent.None
+        }
+        Msg.ToggleProject { section, project } => {
+            let key = fold_key(section, project)
+            if !m.folded.remove(key) { let _ = m.folded.insert(key) }
+            m.reindex()
+            Intent.None
+        }
+        Msg.Open { thread } => {
+            if thread >= m.threads.len() { return Intent.None }
+            m.selected = .Some(thread)
+            if m.threads[thread].unread && m.is_writable(thread) {
+                m.threads[thread].unread = false
+                m.reindex()
+            }
+            Intent.Open { thread }
+        }
+        Msg.Settle { thread } => {
+            if !m.is_writable(thread) { return Intent.None }
+            let settled = !m.threads[thread].settled
+            m.threads[thread].settled = settled
+            if settled { m.threads[thread].pinned = false }
+            m.reindex()
+            Intent.Settle { thread, settled }
+        }
+        Msg.Pin { thread } => {
+            if !m.is_writable(thread) { return Intent.None }
+            let pinned = !m.threads[thread].pinned
+            m.threads[thread].pinned = pinned
+            m.reindex()
+            Intent.Pin { thread, pinned }
+        }
+        Msg.Archive { thread } => {
+            if !m.is_writable(thread) { return Intent.None }
+            m.threads[thread].archived = true
+            if m.selected == .Some(thread) { m.selected = .None }
+            m.reindex()
+            Intent.Archive { thread }
+        }
+        Msg.NewThread { project } => {
+            if project is .Some(p) {
+                if p >= m.projects.len() { return Intent.None }
+                let e = m.projects[p].environment
+                if e >= m.environments.len() || m.environments[e].read_only { return Intent.None }
+            } else if !m.can_start() { return Intent.None }
+            Intent.NewThread { project }
+        }
+        Msg.PickEnvironment { environment } => {
+            if environment >= m.environments.len() { return Intent.None }
+            m.environment = if m.environment == .Some(environment) { .None } else { .Some(environment) }
+            m.scroll = 0.0
+            m.reindex()
+            Intent.Environment { environment: m.environment }
+        }
+        Msg.Filter { text } => {
+            m.query = text.trim()
+            m.scroll = 0.0
+            m.reindex()
+            Intent.None
+        }
+    }
+}
+
+/// Style ids for the list rows, interned once a frame and shared by every row.
+@derive(Copy)
+priv struct Looks {
+    head: ui.StyleId
+    project: ui.StyleId
+    thread: ui.StyleId
+    chosen: ui.StyleId
+    lead: ui.StyleId
+    nested: ui.StyleId
+    label: ui.StyleId
+    name: ui.StyleId
+    title: ui.StyleId
+    fresh: ui.StyleId
+    count: ui.StyleId
+    time: ui.StyleId
+    actions: ui.StyleId
+    tray: ui.StyleId
+    idle: ui.StyleId
+}
+
+priv fn looks(mut v: ui.View<Msg>, p: s2blood.views.Colors) -> Looks {
+    let small = s2blood.views.SMALL_PT
+    let text = s2blood.views.TEXT_PT
+    let row = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 5.0 }
+    Looks {
+        head: v.style(row)
+        project: v.style(row)
+        thread: v.style(row)
+        chosen: v.style(ui.Style { bg: .Some(p.selected), hover_bg: .Some(p.selected), ..row })
+        lead: v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 8.0 } })
+        nested: v.style(ui.Style { pad: ui.Insets { left: 22.0, right: 8.0 } })
+        label: v.style(ui.Style {
+            font: ui.Font { letter_spacing: 0.4, ..ui.Font.sized(10.5, ui.FACE_SEMIBOLD) }, color: .Some(p.faint)
+        })
+        name: v.style(ui.Style { font: ui.Font.sized(text, ui.FACE_MEDIUM), color: .Some(p.muted) })
+        title: v.style(ui.Style { font: ui.Font.sized(text, ui.FACE_REGULAR), color: .Some(p.muted) })
+        fresh: v.style(ui.Style { font: ui.Font.sized(text, ui.FACE_MEDIUM), color: .Some(p.text) })
+        count: v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(small, ui.FACE_REGULAR) }, color: .Some(p.faint) })
+        time: v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.aligned(small, ui.FACE_REGULAR, .Right) }, color: .Some(p.faint) })
+        actions: v.style(ui.Style { pad: ui.Insets { right: 4.0 } })
+        // Hidden until the pointer is on the row; no rebuild is needed to show it.
+        tray: v.style(ui.Style { bg: .Some(p.hover), radius: 5.0, opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+        idle: v.style(ui.Style { border: .Some(p.faint), border_w: 1.0, corners: .Circle })
+    }
+}
+
+priv fn chevron(mut v: ui.View<Msg>, open: bool, p: s2blood.views.Colors) {
+    v.system_symbol("fold", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, ui.FACE_REGULAR, .Color { color: p.faint })
+    v.decorative()
+}
+
+priv fn section_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, count: u64, p: s2blood.views.Colors, k: Looks) {
+    let open = m.is_open(section)
+    v.row_at("section", section.index(), ui.Box { style: k.head, h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+        v.on_click(Msg.ToggleSection { section })
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            chevron(mut v, open, p)
+            v.text("label", section.label(), k.label)
+            v.text("count", s2blood.views.grouped(count), k.count)
+        }
+    }
+}
+
+priv fn project_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, project: u64, count: u64, p: s2blood.views.Colors, k: Looks) {
+    let open = m.is_unfolded(section, project)
+    let pr = m.projects[project]
+    let writable = pr.environment < m.environments.len() && !m.environments[pr.environment].read_only
+    v.stack_at("project", fold_key(section, project), ui.Box { style: k.project, h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+        v.on_click(Msg.ToggleProject { section, project })
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            chevron(mut v, open && count > 0, p)
+            v.text_box("name", pr.name, .Fill, .Fixed(16.0), k.name)
+            v.text("count", s2blood.views.grouped(count), k.count)
+        }
+        if writable {
+            v.row("actions", ui.Box { style: k.actions, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                v.row("tray", ui.Box { style: k.tray, w: .Hug, h: .Hug }) { mut v =>
+                    s2blood.views.icon_button(mut v, "new", "New thread in ${pr.name}", "plus", 22.0, p, Msg.NewThread { project: .Some(project) })
+                }
+            }
+        }
+    }
+}
+
+priv fn status(mut v: ui.View<Msg>, t: Thread, p: s2blood.views.Colors, k: Looks) {
+    let live: Option<ui.Color> = match t.run {
+        Run.Running => .Some(p.accent)
+        Run.Waiting => .Some(p.warn)
+        Run.Failed => .Some(p.danger)
+        Run.Done => if t.unread { .Some(p.text) } else { .Some(p.ok) }
+        Run.Idle => if t.unread { .Some(p.text) } else { .None }
+    }
+    match live {
+        .Some(color) => s2blood.views.dot(mut v, "status", 7.0, color)
+        .None => {
+            v.rect("status", ui.Box { style: k.idle, w: .Fixed(7.0), h: .Fixed(7.0) })
+            v.decorative()
+        }
+    }
+}
+
+priv fn Run.word(run: Run, unread: bool) -> str {
+    match run {
+        Run.Running => "running"
+        Run.Waiting => "waiting"
+        Run.Failed => "failed"
+        Run.Done => if unread { "unread" } else { "done" }
+        Run.Idle => if unread { "unread" } else { "" }
+    }
+}
+
+priv fn thread_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, thread: u64, p: s2blood.views.Colors, k: Looks) {
+    let t = m.threads[thread]
+    let chosen = m.selected == .Some(thread)
+    let writable = m.is_writable(thread)
+    v.stack_at("thread", thread, ui.Box { style: if chosen { k.chosen } else { k.thread }, h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+        v.on_click(Msg.Open { thread })
+        v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, t.run.word(t.unread))
+        v.row("in", ui.Box { style: if section.is_tree() { k.nested } else { k.lead }, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            status(mut v, t, p, k)
+            v.text_box("title", t.title, .Fill, .Fixed(16.0), if t.unread || chosen { k.fresh } else { k.title })
+            if !section.is_tree() && t.project < m.projects.len() {
+                s2blood.views.chip(mut v, "project", m.projects[t.project].name, p.muted, p.border)
+            }
+            v.text_box("time", s2blood.views.age(m.now_s, t.updated_s), .Fixed(26.0), .Fixed(14.0), k.time)
+        }
+        if writable {
+            v.row("actions", ui.Box { style: k.actions, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                v.row("tray", ui.Box { style: k.tray, w: .Hug, h: .Hug }) { mut v =>
+                    if t.settled {
+                        s2blood.views.icon_button(mut v, "settle", "Reopen", "arrow.counterclockwise", 22.0, p, Msg.Settle { thread })
+                    } else {
+                        s2blood.views.icon_button(mut v, "settle", "Settle", "checkmark", 22.0, p, Msg.Settle { thread })
+                    }
+                    s2blood.views.icon_button(mut v, "pin", if t.pinned { "Unpin" } else { "Pin" }, if t.pinned { "pin.fill" } else { "pin" }, 22.0, p, Msg.Pin { thread })
+                    s2blood.views.icon_button(mut v, "archive", "Archive", "tray", 22.0, p, Msg.Archive { thread })
+                }
+            }
+        }
+    }
+}
+
+priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0 } })
+    v.row("caption", ui.Box { style: pad, h: .Fixed(CAPTION_H), align: .Center }) { mut v =>
+        s2blood.views.caption(mut v, "label", "ENVIRONMENTS", p)
+    }
+    let name = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.muted)
+    let picked = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_MEDIUM, p.text)
+    let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.warn)
+    let count = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_REGULAR) }, color: .Some(p.faint) })
+    let rest = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), pad: ui.Insets { left: 12.0, right: 12.0 } })
+    let on = v.style(ui.Style { bg: .Some(p.selected), hover_bg: .Some(p.selected), pad: ui.Insets { left: 12.0, right: 12.0 } })
+    for i in 0..m.environments.len() {
+        let e = m.environments[i]
+        let chosen = m.environment == .Some(i)
+        v.row_at("environment", i, ui.Box { style: if chosen { on } else { rest }, h: .Fixed(ENVIRONMENT_H), gap: 8.0, align: .Center }) { mut v =>
+            v.on_click(Msg.PickEnvironment { environment: i })
+            v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, e.link.label())
+            s2blood.views.dot(mut v, "link", 7.0, p.link(e.link))
+            v.text_box("name", e.name, .Fill, .Fixed(16.0), if chosen { picked } else { name })
+            if e.link is s2blood.views.Link.Reconnecting { v.text("state", "reconnecting", note) }
+            if e.link is s2blood.views.Link.Offline { v.text("state", "offline", count) }
+            if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
+            v.text("count", s2blood.views.grouped(m.per_environment[i]), count)
+        }
+    }
+}
+
+priv fn tools(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 10.0 } })
+    v.row("tools", ui.Box { style: pad, h: .Fixed(TOOLS_H), gap: 6.0, align: .Center }) { mut v =>
+        let id = v.scope_id().child("filter")
+        let field = v.style(ui.Style {
+            font: ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_REGULAR)
+            pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0
+            color: .Some(if m.query.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.accent), focus_for: id
+        })
+        v.field("filter", "Filter threads", m.query, ui.FieldSpec { h: .Fixed(s2blood.views.ROW_H), style: field }) { move text => Msg.Filter { text: move text } }
+        s2blood.views.button(mut v, "new", "+ New Thread", .Outline, m.can_start(), p, Msg.NewThread { project: .None })
+    }
+}
+
+priv fn list(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 4.0, right: 4.0 } })
+    v.stack("rows", ui.Box { style: pad, h: .Fill }) { mut v =>
+        let w = m.window()
+        let k = looks(mut v, p)
+        let at = ui.ListAt { first: w.first, end: w.end, anchor: w.anchor, top: w.top, sticky: .None, count: m.rows.len() }
+        v.list("list", ui.Box { h: .Fill }, at) { mut v =>
+            for i in w.first..w.end {
+                match m.rows[i] {
+                    Row.Section { section, count } => section_row(m, mut v, section, count, p, k)
+                    Row.Project { section, project, count } => project_row(m, mut v, section, project, count, p, k)
+                    Row.Thread { section, thread } => thread_row(m, mut v, section, thread, p, k)
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        match e.kind {
+            ui.InputKind.Wheel { dx: _, dy, precise: _ } => .Send(Msg.Scroll { dy })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn foot(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0 } })
+    v.row("foot", ui.Box { style: pad, h: .Fixed(FOOT_H), align: .Center }) { mut v =>
+        let text = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+        let shown = if m.query.is_empty() && m.environment is .None {
+            "${s2blood.views.grouped(m.projects.len())} projects · ${s2blood.views.grouped(m.listed)} threads"
+        } else {
+            "${s2blood.views.grouped(m.listed)} of ${s2blood.views.grouped(m.threads.len())} threads"
+        }
+        v.text("counts", shown, text)
+    }
+}
+
+/// Declares the sidebar: environments, the filter and New Thread, the virtual list, the counts.
+pub fn draw(m: Sidebar, mut v: ui.View<Msg>) {
+    let p = s2blood.views.Colors.of(m.theme)
+    let well = v.style(ui.Style { bg: .Some(p.well) })
+    v.col("sidebar", ui.Box { style: well, w: .Fixed(m.width), h: .Fill }) { mut v =>
+        environments(m, mut v, p)
+        s2blood.views.rule(mut v, "rule-top", p.border)
+        tools(m, mut v, p)
+        s2blood.views.rule(mut v, "rule-mid", p.border)
+        list(m, mut v, p)
+        s2blood.views.rule(mut v, "rule-foot", p.border)
+        foot(m, mut v, p)
+    }
+}

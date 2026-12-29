@@ -1,0 +1,905 @@
+/// Unit and headless tests for the Blood Rune views. Every scene here runs through
+/// `ui.Window.headless`, so nothing opens a window and nothing needs a GPU.
+namespace s2blood.views.tests
+
+priv const NOW_S: u64 = 1_800_000_000
+
+priv const WORDS: [str; 16] = [
+    "Fix", "websocket", "replay", "cursor", "Port", "sidebar", "virtual", "list",
+    "Audit", "sqlite", "migration", "Review", "composer", "queue", "Trace", "latency",
+]
+
+/// A thread title made from `i` alone, so every run builds the same corpus.
+priv fn title(i: u64) -> str {
+    let a = WORDS[i % 16]
+    let b = WORDS[(i / 16 + 3) % 16]
+    let c = WORDS[(i / 256 + 7) % 16]
+    "$a $b $c #$i"
+}
+
+priv fn environments() -> Vec<s2blood.views.Environment> {
+    [
+        s2blood.views.Environment { name: "S2Blood Live Sandbox", url: "https://sandbox.example.test" },
+        s2blood.views.Environment { name: "S2Blood Real-DB 21.5G (RO)", url: "https://realdb.example.test", read_only: true },
+        s2blood.views.Environment { name: "Staging", url: "https://staging.example.test", link: .Reconnecting },
+    ]
+}
+
+/// `n` projects, dealt over the three environments in turn.
+priv fn projects(n: u64) -> Vec<s2blood.views.sidebar.Project> {
+    let ps: Vec<s2blood.views.sidebar.Project> = []
+    for i in 0..n {
+        ps.push(s2blood.views.sidebar.Project { name: "project-$i", environment: i % 3 })
+    }
+    ps
+}
+
+/// `n` threads dealt over `projects` projects. Most are settled, as in a real database; a few
+/// are pinned, working or unread.
+priv fn threads(projects: u64, n: u64) -> Vec<s2blood.views.sidebar.Thread> {
+    let ts: Vec<s2blood.views.sidebar.Thread> = []
+    for i in 0..n {
+        let run: s2blood.views.sidebar.Run = if i % 97 == 5 { .Running } else if i % 131 == 7 { .Waiting } else if i % 5 == 0 { .Done } else { .Idle }
+        ts.push(s2blood.views.sidebar.Thread {
+            title: title(i)
+            project: i % projects
+            run
+            unread: i % 53 == 11
+            pinned: i % 1999 == 3
+            settled: i % 10 != 0
+            updated_s: NOW_S - i * 90
+        })
+    }
+    ts
+}
+
+priv fn corpus(projects_n: u64, threads_n: u64) -> s2blood.views.sidebar.Sidebar {
+    s2blood.views.sidebar.Sidebar.new(environments(), projects(projects_n), threads(projects_n, threads_n), NOW_S)
+}
+
+priv struct Side {
+    m: s2blood.views.sidebar.Sidebar
+    last: s2blood.views.sidebar.Intent = .None
+}
+
+priv fn side_draw(s: Side, mut v: ui.View<s2blood.views.sidebar.Msg>) { s2blood.views.sidebar.draw(s.m, mut v) }
+
+priv fn side_on(mut s: Side, move msg: s2blood.views.sidebar.Msg, move cmds: ui.Cmds<s2blood.views.sidebar.Msg>) -> ui.Cmds<s2blood.views.sidebar.Msg> {
+    s.last = s2blood.views.sidebar.update(mut s.m, move msg)
+    cmds
+}
+
+priv fn list_id() -> ui.Id { ui.key("sidebar").child("rows").child("list") }
+
+test "helpers: age, grouping and folded search" {
+    assert s2blood.views.age(1000, 990) == "now"
+    assert s2blood.views.age(1000, 700) == "5m"
+    assert s2blood.views.age(100_000, 100_000 - 7200) == "2h"
+    assert s2blood.views.age(1_000_000, 1_000_000 - 3 * 86400) == "3d"
+    assert s2blood.views.age(5, 900) == "now"
+    assert s2blood.views.grouped(0) == "0"
+    assert s2blood.views.grouped(999) == "999"
+    assert s2blood.views.grouped(11568) == "11,568"
+    assert s2blood.views.grouped(1234567) == "1,234,567"
+    assert s2blood.views.contains_folded("Fix WebSocket replay", "websocket")
+    assert s2blood.views.contains_folded("anything", "")
+    assert !s2blood.views.contains_folded("short", "longer needle")
+}
+
+test "sidebar: every listed thread is in exactly one section" {
+    let m = corpus(74, 11568)
+    let total: u64 = 0
+    for s in s2blood.views.sidebar.SECTIONS { total += m.count(s) }
+    assert total == 11568
+    assert m.count(.Pinned) == 6
+    assert m.count(.Settled) > 9000
+    // Settled starts closed, so the list is short however many threads there are.
+    assert !m.is_open(.Settled)
+    let threads: u64 = 0
+    for r in m.rows() {
+        if r is s2blood.views.sidebar.Row.Thread { section, thread: _ } {
+            assert !(section is s2blood.views.sidebar.Section.Settled)
+            threads += 1
+        }
+    }
+    assert threads == 11568 - m.count(.Settled)
+}
+
+test "sidebar: sections fold, projects fold and the filter narrows" {
+    let m = corpus(74, 11568)
+    let before = m.rows().len()
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleSection { section: .Settled })
+    assert m.is_open(.Settled)
+    assert m.rows().len() == before + m.count(.Settled) + 74
+    let open = m.rows().len()
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleProject { section: .Settled, project: 0 })
+    assert !m.is_unfolded(.Settled, 0)
+    assert m.rows().len() < open
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleProject { section: .Settled, project: 0 })
+    assert m.rows().len() == open
+
+    let _ = s2blood.views.sidebar.update(mut m, .Filter { text: "  #11567 " })
+    assert m.query() == "#11567"
+    let hits: u64 = 0
+    for s in s2blood.views.sidebar.SECTIONS { hits += m.count(s) }
+    assert hits == 1
+
+    let _ = s2blood.views.sidebar.update(mut m, .Filter { text: "" })
+    let picked = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 1 })
+    assert picked == s2blood.views.sidebar.Intent.Environment { environment: .Some(1) }
+    for r in m.rows() {
+        if r is s2blood.views.sidebar.Row.Thread { section: _, thread } {
+            assert m.projects()[m.threads()[thread].project].environment == 1
+        }
+    }
+    let cleared = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 1 })
+    assert cleared == s2blood.views.sidebar.Intent.Environment { environment: .None }
+}
+
+test "sidebar: quick actions move a thread between sections and read-only refuses them" {
+    let m = corpus(6, 60)
+    // Thread 0 is in project 0, environment 0 (writable), idle and not settled: Active.
+    assert m.threads()[0].section() is s2blood.views.sidebar.Section.Active
+    assert s2blood.views.sidebar.update(mut m, .Pin { thread: 0 }) == s2blood.views.sidebar.Intent.Pin { thread: 0, pinned: true }
+    assert m.threads()[0].section() is s2blood.views.sidebar.Section.Pinned
+    assert s2blood.views.sidebar.update(mut m, .Settle { thread: 0 }) == s2blood.views.sidebar.Intent.Settle { thread: 0, settled: true }
+    assert m.threads()[0].section() is s2blood.views.sidebar.Section.Settled
+    let listed = m.count(.Settled)
+    assert s2blood.views.sidebar.update(mut m, .Archive { thread: 0 }) == s2blood.views.sidebar.Intent.Archive { thread: 0 }
+    assert m.count(.Settled) == listed - 1
+
+    // Thread 1 is in project 1, environment 1: the read-only database.
+    assert !m.is_writable(1)
+    let settled = m.threads()[1].settled
+    assert s2blood.views.sidebar.update(mut m, .Settle { thread: 1 }) == s2blood.views.sidebar.Intent.None
+    assert s2blood.views.sidebar.update(mut m, .Pin { thread: 1 }) == s2blood.views.sidebar.Intent.None
+    assert s2blood.views.sidebar.update(mut m, .Archive { thread: 1 }) == s2blood.views.sidebar.Intent.None
+    assert s2blood.views.sidebar.update(mut m, .NewThread { project: .Some(1) }) == s2blood.views.sidebar.Intent.None
+    assert m.threads()[1].settled == settled && !m.threads()[1].archived
+    // Opening is always allowed.
+    assert s2blood.views.sidebar.update(mut m, .Open { thread: 1 }) == s2blood.views.sidebar.Intent.Open { thread: 1 }
+    assert m.selected() == .Some(1)
+
+    let _ = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 1 })
+    assert !m.can_start()
+    assert s2blood.views.sidebar.update(mut m, .NewThread { project: .None }) == s2blood.views.sidebar.Intent.None
+}
+
+test "sidebar: 12,000 threads draw as many nodes as 120" {
+    let small = Side { m: corpus(74, 120) }
+    let big = Side { m: corpus(74, 12000) }
+    small.m.set_height(720.0)
+    big.m.set_height(720.0)
+    let _ = s2blood.views.sidebar.update(mut small.m, .ToggleSection { section: .Settled })
+    let _ = s2blood.views.sidebar.update(mut big.m, .ToggleSection { section: .Settled })
+    assert big.m.rows().len() > 12000
+    assert small.m.rows().len() < 300
+
+    let text = ui.OutlineText {}
+    let ws = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 288.0, 720.0)
+    let shs = ui.Window.headless(.Dark)
+    let _ = ws.step_with(small, mut shs, text, side_draw)
+    let wb = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 288.0, 720.0)
+    let shb = ui.Window.headless(.Dark)
+    let _ = wb.step_with(big, mut shb, text, side_draw)
+
+    // The window is sized by the viewport, so a hundred times the threads adds no rows.
+    let win = big.m.window()
+    let most = (big.m.list_height() / s2blood.views.ROW_H).to_u64() + 2 + 2 * s2blood.views.sidebar.OVERSCAN
+    assert win.end - win.first <= most
+    assert win.end - win.first == small.m.window().end - small.m.window().first
+    // A thread row is at most 24 nodes; nothing in the frame scales with the corpus.
+    assert wb.node_count() < 24 * most + 80
+    let near = if wb.node_count() > ws.node_count() { wb.node_count() - ws.node_count() } else { ws.node_count() - wb.node_count() }
+    assert near < 24 * 6
+
+    // Wheel to the very end: still one viewport of rows, ending on the last row.
+    for _ in 0..40 {
+        wb.input_with(mut big, .Wheel { x: 100.0, y: 400.0, dy: 100000.0 }, side_draw, side_on)
+        let _ = wb.step_with(big, mut shb, text, side_draw)
+    }
+    let end = big.m.window()
+    assert end.end == big.m.rows().len()
+    assert end.end - end.first <= most
+    assert wb.node_count() < 24 * most + 80
+    assert big.m.scroll() > 300000.0
+
+    // And back: a single wheel notch moves by exactly its delta.
+    let at = big.m.scroll()
+    wb.input_with(mut big, .Wheel { x: 100.0, y: 400.0, dy: -84.0 }, side_draw, side_on)
+    assert big.m.scroll() == at - 84.0
+    assert big.m.window().top <= 0.0 && big.m.window().top > 0.0 - s2blood.views.ROW_H
+}
+
+test "sidebar: a click opens a thread and its hover actions settle it" {
+    let app = Side { m: corpus(6, 60) }
+    app.m.set_height(720.0)
+    let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 288.0, 720.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, side_draw)
+
+    // Thread 20 is active, in project 2, environment 2 (writable).
+    assert app.m.is_writable(20)
+    let row = list_id().child("thread").index(20)
+    w.input_with(mut app, .Activate { id: row }, side_draw, side_on)
+    assert app.last == s2blood.views.sidebar.Intent.Open { thread: 20 }
+    assert app.m.selected() == .Some(20)
+    let _ = w.step_with(app, mut sh, text, side_draw)
+    let .Some(node) = w.a11y.node(row) else { assert false; return }
+    assert (node.flags & ui.SELECTED) != 0u8
+
+    // The actions are hidden until the pointer is on the row; a real click must still land.
+    let settle = row.child("actions").child("tray").child("settle").child("action")
+    let .Some(r) = w.rect_of(settle) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, .Move { x, y }, side_draw, side_on)
+    let _ = w.step_with(app, mut sh, text, side_draw)
+    w.input_with(mut app, .Down { x, y }, side_draw, side_on)
+    w.input_with(mut app, .Up { x, y }, side_draw, side_on)
+    let _ = w.step_with(app, mut sh, text, side_draw)
+    assert app.last == s2blood.views.sidebar.Intent.Settle { thread: 20, settled: true }
+    assert app.m.threads()[20].settled
+
+    let fresh = ui.key("sidebar").child("tools").child("new")
+    w.input_with(mut app, .Activate { id: fresh }, side_draw, side_on)
+    assert app.last == s2blood.views.sidebar.Intent.NewThread { project: .None }
+
+    let env = ui.key("sidebar").child("environment").index(1)
+    w.input_with(mut app, .Activate { id: env }, side_draw, side_on)
+    assert app.m.environment() == .Some(1)
+    let _ = w.step_with(app, mut sh, text, side_draw)
+    // In the read-only environment New Thread is no longer a button.
+    let before = app.last
+    w.input_with(mut app, .Activate { id: fresh }, side_draw, side_on)
+    assert app.last == before
+}
+
+test "sidebar: reveal opens the fold and scrolls to the row" {
+    let m = corpus(74, 12000)
+    m.set_height(720.0)
+    // Thread 11999 is settled: hidden behind the closed section.
+    assert m.threads()[11999].section() is s2blood.views.sidebar.Section.Settled
+    m.reveal(11999)
+    assert m.is_open(.Settled)
+    let w = m.window()
+    let seen = false
+    for i in w.first..w.end {
+        if m.rows()[i] is s2blood.views.sidebar.Row.Thread { section: _, thread } && thread == 11999 { seen = true }
+    }
+    assert seen
+}
+
+priv struct Desk {
+    c: s2blood.views.composer.Composer
+    last: s2blood.views.composer.Intent = .None
+}
+
+priv fn desk_draw(s: Desk, mut v: ui.View<s2blood.views.composer.Msg>) { s2blood.views.composer.draw(s.c, mut v) }
+
+priv fn desk_on(mut s: Desk, move msg: s2blood.views.composer.Msg, move cmds: ui.Cmds<s2blood.views.composer.Msg>) -> ui.Cmds<s2blood.views.composer.Msg> {
+    s.last = s2blood.views.composer.update(mut s.c, move msg)
+    cmds
+}
+
+priv fn desk() -> Desk {
+    let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    c.workspace = s2blood.views.composer.Workspace { branch: "s2/wave-1", worktree: "b4" }
+    c.set_files(["desktop/views/src/composer_view.blood", "desktop/views/src/sidebar_view.blood", "README.md", "src/main.blood"])
+    Desk { c: move c }
+}
+
+priv fn line_id() -> ui.Id { ui.key("composer").child("text").child("line") }
+priv fn bar_id(name: str) -> ui.Id { ui.key("composer").child("bar").child(name) }
+
+/// Types `text` at the caret, the way the window does for a focused field.
+priv fn type_text(mut w: ui.Scene<s2blood.views.composer.Msg>, mut app: Desk, mut sh: ui.Window, text: str) {
+    let at = app.c.draft().column()
+    let change = ui.FieldChange { operation: .Type, text: text.clone(), selection: .{ anchor: at, caret: at } }
+    assert w.edit_field_with(mut app, line_id(), change, desk_draw, desk_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+}
+
+priv fn press(mut w: ui.Scene<s2blood.views.composer.Msg>, mut app: Desk, mut sh: ui.Window, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut app, .Key { key, mods }, desk_draw, desk_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+}
+
+test "draft: lines split, join and keep the caret's column" {
+    let d = s2blood.views.composer.Draft.new()
+    assert d.is_blank() && d.line_count() == 1 && d.text() == ""
+    d.set_text("first line\nsecond\r\nthird")
+    assert d.line_count() == 3 && d.row() == 2 && d.column() == 5
+    assert d.text() == "first line\nsecond\nthird"
+    assert d.line(0) == "first line" && d.line(1) == "second" && d.line(2) == "third"
+
+    assert d.up() && d.row() == 1 && d.column() == 5
+    assert d.up() && d.row() == 0 && d.column() == 5
+    assert !d.up()
+    d.break_line()
+    assert d.line_count() == 4 && d.row() == 1 && d.column() == 0
+    assert d.text() == "first\n line\nsecond\nthird"
+    assert d.join_up() && d.text() == "first line\nsecond\nthird" && d.column() == 5
+    assert !d.join_up()
+    assert d.forward() && d.row() == 1 && d.column() == 0
+    assert d.back() && d.row() == 0 && d.column() == 10
+    assert d.join_down() && d.text() == "first linesecond\nthird" && d.column() == 10
+    d.go_to(9)
+    assert d.row() == 1
+    assert !d.down() && !d.join_down()
+
+    d.set_text("a b")
+    assert d.up() == false
+    d.insert("\nX\n")
+    assert d.text() == "a b\nX\n" && d.row() == 2
+    d.set_text("  \n\t\n ")
+    assert d.is_blank()
+}
+
+test "draft: the mention under the caret" {
+    let d = s2blood.views.composer.Draft.new()
+    d.set_text("see @comp")
+    assert d.mention_start() == .Some(4)
+    assert d.mention_query() == .Some("comp")
+    d.set_text("mail me at a@b")
+    assert d.mention_start() is .None
+    d.set_text("@")
+    assert d.mention_query() == .Some("")
+    d.set_text("@done ")
+    assert d.mention_start() is .None
+}
+
+test "composer: the buttons fit the turn, the draft and the environment" {
+    let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    let idle = c.actions()
+    assert idle.send is s2blood.views.composer.Ability.Disabled && idle.stop is s2blood.views.composer.Ability.Hidden
+    c.set_text("go")
+    assert c.actions().send is s2blood.views.composer.Ability.Enabled
+    assert c.actions().queue is s2blood.views.composer.Ability.Hidden
+
+    c.turn = .Running
+    let busy = c.actions()
+    assert busy.send is s2blood.views.composer.Ability.Hidden
+    assert busy.queue is s2blood.views.composer.Ability.Enabled
+    assert busy.interrupt is s2blood.views.composer.Ability.Enabled
+    assert busy.stop is s2blood.views.composer.Ability.Enabled
+    c.set_text("")
+    assert c.actions().queue is s2blood.views.composer.Ability.Disabled
+    assert c.actions().interrupt is s2blood.views.composer.Ability.Hidden
+    assert c.actions().stop is s2blood.views.composer.Ability.Enabled
+
+    c.set_text("go")
+    c.read_only = true
+    let ro = c.actions()
+    assert ro.send is s2blood.views.composer.Ability.Disabled
+    assert ro.queue is s2blood.views.composer.Ability.Hidden && ro.interrupt is s2blood.views.composer.Ability.Hidden && ro.stop is s2blood.views.composer.Ability.Hidden
+    assert s2blood.views.composer.update(mut c, .Send) == s2blood.views.composer.Intent.None
+    assert s2blood.views.composer.update(mut c, .Submit) == s2blood.views.composer.Intent.None
+    assert s2blood.views.composer.update(mut c, .Stop) == s2blood.views.composer.Intent.None
+    assert s2blood.views.composer.update(mut c, .Attach) == s2blood.views.composer.Intent.None
+    assert c.text() == "go"
+}
+
+test "composer: the picker walks provider, model and effort" {
+    let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    assert c.choice_label() == "Codex · GPT-5.2 Codex · high"
+    assert s2blood.views.composer.Runtime.ApprovalRequired.id() == "approval-required"
+    assert s2blood.views.composer.Runtime.FullAccess.id() == "full-access"
+    assert s2blood.views.composer.Interaction.Plan.id() == "plan"
+    let _ = s2blood.views.composer.update(mut c, .TogglePicker)
+    assert c.is_picking()
+    let _ = s2blood.views.composer.update(mut c, .PickProvider { provider: 1 })
+    assert c.choice_label() == "Claude · Claude Opus 4.5 · medium"
+    let _ = s2blood.views.composer.update(mut c, .PickModel { model: 1 })
+    let _ = s2blood.views.composer.update(mut c, .PickEffort { effort: 2 })
+    assert c.choice_label() == "Claude · Claude Sonnet 4.5 · high"
+    let _ = s2blood.views.composer.update(mut c, .PickProvider { provider: 2 })
+    assert c.choice_label() == "OpenCode · Server default"
+    let _ = s2blood.views.composer.update(mut c, .PickProvider { provider: 99 })
+    assert c.choice_label() == "OpenCode · Server default"
+    c.choose("antigravity", "gemini-3-pro", "low")
+    assert c.choice_label() == "Antigravity · Gemini 3 Pro · low"
+    let _ = s2blood.views.composer.update(mut c, .SetRuntime { runtime: .FullAccess })
+    let _ = s2blood.views.composer.update(mut c, .SetInteraction { interaction: .Plan })
+    c.set_text("plan it")
+    let sent = s2blood.views.composer.update(mut c, .Send)
+    let s2blood.views.composer.Intent.Send { submission } = sent else { assert false; return }
+    assert submission.provider == "antigravity" && submission.model == "gemini-3-pro" && submission.effort == "low"
+    assert submission.runtime is s2blood.views.composer.Runtime.FullAccess
+    assert submission.interaction is s2blood.views.composer.Interaction.Plan
+    assert !c.is_picking()
+}
+
+test "composer: Shift+Enter starts a line and Enter sends" {
+    let app = desk()
+    let w = ui.Scene.open<s2blood.views.composer.Msg>(256, 760.0, 320.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+    // Nothing to send yet: Send is drawn, but it is not a control.
+    w.input_with(mut app, .Activate { id: bar_id("send") }, desk_draw, desk_on)
+    assert app.last == s2blood.views.composer.Intent.None
+
+    w.input_with(mut app, .Focus { id: line_id() }, desk_draw, desk_on)
+    type_text(mut w, mut app, mut sh, "hello")
+    assert app.c.text() == "hello"
+    press(mut w, mut app, mut sh, .Enter, ui.Mods { shift: true })
+    assert app.c.draft().line_count() == 2 && app.c.draft().row() == 1
+    assert app.last == s2blood.views.composer.Intent.None
+    // The field keeps the focus across the line break.
+    assert w.focused() == line_id()
+    type_text(mut w, mut app, mut sh, "world")
+    assert app.c.text() == "hello\nworld"
+
+    press(mut w, mut app, mut sh, .Up, ui.Mods {})
+    assert app.c.draft().row() == 0
+    press(mut w, mut app, mut sh, .Down, ui.Mods {})
+    assert app.c.draft().row() == 1
+
+    press(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    let s2blood.views.composer.Intent.Send { submission } = app.last else { assert false; return }
+    assert submission.text == "hello\nworld"
+    assert submission.provider == "codex" && submission.model == "gpt-5.2-codex" && submission.effort == "high"
+    assert submission.runtime is s2blood.views.composer.Runtime.ApprovalRequired
+    assert app.c.text() == "" && app.c.draft().line_count() == 1
+}
+
+test "composer: a running turn offers Queue, Interrupt and Stop" {
+    let app = desk()
+    app.c.turn = .Running
+    let w = ui.Scene.open<s2blood.views.composer.Msg>(256, 760.0, 320.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+    assert w.rect_of(bar_id("send")) is .None
+    assert w.rect_of(bar_id("stop")) is .Some(_)
+    assert w.rect_of(bar_id("interrupt")) is .None
+
+    w.input_with(mut app, .Focus { id: line_id() }, desk_draw, desk_on)
+    type_text(mut w, mut app, mut sh, "also check the tests")
+    assert w.rect_of(bar_id("interrupt")) is .Some(_)
+    press(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    let s2blood.views.composer.Intent.Queue { submission } = app.last else { assert false; return }
+    assert submission.text == "also check the tests"
+
+    type_text(mut w, mut app, mut sh, "stop, do this instead")
+    w.input_with(mut app, .Activate { id: bar_id("interrupt") }, desk_draw, desk_on)
+    let s2blood.views.composer.Intent.Interrupt { submission: urgent } = app.last else { assert false; return }
+    assert urgent.text == "stop, do this instead"
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+
+    w.input_with(mut app, .Activate { id: bar_id("stop") }, desk_draw, desk_on)
+    assert app.last == s2blood.views.composer.Intent.Stop
+}
+
+test "composer: a read-only environment shows the badge and sends nothing" {
+    let app = desk()
+    app.c.set_text("cannot send this")
+    app.c.read_only = true
+    let w = ui.Scene.open<s2blood.views.composer.Msg>(256, 760.0, 320.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+
+    assert w.rect_of(bar_id("ro")) is .Some(_)
+    let .Some(send) = w.a11y.node(bar_id("send")) else { assert false; return }
+    assert (send.flags & ui.DISABLED) != 0u8
+    assert w.rect_of(bar_id("attach")) is .None
+    assert w.rect_of(bar_id("stop")) is .None
+
+    w.input_with(mut app, .Activate { id: bar_id("send") }, desk_draw, desk_on)
+    assert app.last == s2blood.views.composer.Intent.None
+    w.input_with(mut app, .Activate { id: bar_id("choice") }, desk_draw, desk_on)
+    assert !app.c.is_picking()
+    w.input_with(mut app, .Focus { id: line_id() }, desk_draw, desk_on)
+    press(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    assert app.last == s2blood.views.composer.Intent.None
+    assert app.c.text() == "cannot send this"
+    // A mode change is refused too.
+    let full = ui.key("composer").child("modes").child("runtime").child("Full access")
+    w.input_with(mut app, .Activate { id: full }, desk_draw, desk_on)
+    assert app.c.runtime is s2blood.views.composer.Runtime.ApprovalRequired
+}
+
+test "composer: @ suggests files and Enter attaches the highlighted one" {
+    let app = desk()
+    let w = ui.Scene.open<s2blood.views.composer.Msg>(256, 760.0, 360.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+    w.input_with(mut app, .Focus { id: line_id() }, desk_draw, desk_on)
+    type_text(mut w, mut app, mut sh, "look at @view")
+    assert app.c.suggestions().len() == 2
+    press(mut w, mut app, mut sh, .Down, ui.Mods {})
+    press(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    // Enter took the mention; it did not send.
+    assert app.last == s2blood.views.composer.Intent.None
+    assert app.c.text() == "look at @desktop/views/src/sidebar_view.blood "
+    assert app.c.attachments().len() == 1
+    assert app.c.attachments()[0].kind is s2blood.views.composer.Attachment.Kind.Mention
+    assert app.c.suggestions().is_empty()
+
+    app.c.attach(.File, "notes.txt")
+    app.c.attach(.File, "notes.txt")
+    assert app.c.attachments().len() == 2
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+    let remove = ui.key("composer").child("chips").index(0).child("remove").child("action")
+    w.input_with(mut app, .Activate { id: remove }, desk_draw, desk_on)
+    assert app.c.attachments().len() == 1 && app.c.attachments()[0].path == "notes.txt"
+
+    press(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    let s2blood.views.composer.Intent.Send { submission } = app.last else { assert false; return }
+    assert submission.attachments.len() == 1
+    assert app.c.attachments().is_empty()
+}
+
+/// The palette's corpus: `n` threads, most recent first, each naming its project.
+priv fn entries(n: u64) -> Vec<s2blood.views.search.Entry> {
+    let out: Vec<s2blood.views.search.Entry> = []
+    for i in 0..n {
+        out.push(s2blood.views.search.Entry { title: title(i), detail: "project-${i % 74}", thread: i })
+    }
+    out
+}
+
+priv struct Finder {
+    s: s2blood.views.search.Search
+    last: s2blood.views.search.Intent = .None
+}
+
+priv fn finder_draw(f: Finder, mut v: ui.View<s2blood.views.search.Msg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.text("behind", "window", ui.StyleId.none())
+        s2blood.views.search.draw(f.s, mut v)
+    }
+}
+
+priv fn finder_on(mut f: Finder, move msg: s2blood.views.search.Msg, move cmds: ui.Cmds<s2blood.views.search.Msg>) -> ui.Cmds<s2blood.views.search.Msg> {
+    let opened = !f.s.is_open()
+    f.last = s2blood.views.search.update(mut f.s, move msg)
+    if opened && f.s.is_open() { cmds.focus(s2blood.views.search.query_id(ui.key("root"))) }
+    cmds
+}
+
+test "search: letters in order match, and tighter fits score higher" {
+    assert s2blood.views.search.score("Fix websocket replay", "xyz") is .None
+    assert s2blood.views.search.score("Fix websocket replay", "fwr") is .Some(_)
+    assert s2blood.views.search.score("abc", "abcd") is .None
+    assert s2blood.views.search.score("anything", "") == .Some(0)
+
+    let .Some(whole) = s2blood.views.search.score("Port sidebar list", "sidebar") else { assert false; return }
+    let .Some(spread) = s2blood.views.search.score("solid inner debate bar", "sidebar") else { assert false; return }
+    assert whole > spread
+    // A word's first letter beats the same letter mid-word.
+    let .Some(start) = s2blood.views.search.score("review composer", "rc") else { assert false; return }
+    let .Some(inner) = s2blood.views.search.score("trace orchard", "rc") else { assert false; return }
+    assert start > inner
+    // Case is ignored, and terms match in any order.
+    assert s2blood.views.search.score("Audit SQLite Migration", "sqlite AUDIT") is .Some(_)
+    assert s2blood.views.search.score("Audit SQLite Migration", "sqlite composer") is .None
+    // An early match beats a late one.
+    let .Some(early) = s2blood.views.search.score("queue the composer", "queue") else { assert false; return }
+    let .Some(late) = s2blood.views.search.score("the composer has a queue", "queue") else { assert false; return }
+    assert early > late
+}
+
+test "search: an empty palette lists the commands, then recent threads" {
+    let s = s2blood.views.search.Search.new()
+    s.set_entries(entries(40))
+    assert s.hits().len() == 6 + s2blood.views.search.RECENT
+    assert s.hits()[0].target == s2blood.views.search.Target.Command { command: .NewThread }
+    assert s.hits()[5].target == s2blood.views.search.Target.Command { command: .Settings }
+    assert s.hits()[6].target == s2blood.views.search.Target.Thread { entry: 0 }
+
+    s.set_query("theme")
+    assert s.hits()[0].target == s2blood.views.search.Target.Command { command: .ToggleTheme }
+    s.set_query("new")
+    assert s.hits()[0].target == s2blood.views.search.Target.Command { command: .NewThread }
+    s.set_query("inspector")
+    assert s.hits()[0].target == s2blood.views.search.Target.Command { command: .ToggleInspector }
+    s.set_query("dark")
+    assert s.hits()[0].target == s2blood.views.search.Target.Command { command: .ToggleTheme }
+    s.set_query("switch env")
+    assert s.hits()[0].target == s2blood.views.search.Target.Command { command: .SwitchEnvironment }
+    assert s2blood.views.search.update(mut s, .Toggle) == s2blood.views.search.Intent.None
+    s.set_query("sidebar")
+    assert s.hits()[0].target == s2blood.views.search.Target.Command { command: .ToggleSidebar }
+    assert s2blood.views.search.update(mut s, .Accept) == s2blood.views.search.Intent.Command { command: .ToggleSidebar }
+    assert !s.is_open() && s.query() == ""
+}
+
+test "search: 11,568 threads rank in milliseconds" {
+    let s = s2blood.views.search.Search.new()
+    s.set_entries(entries(11568))
+
+    // Fuzzy matching lets a few other titles through; the exact one still ranks first.
+    s.set_query("#11567")
+    assert s.matched() >= 1 && s.matched() < 20
+    assert s.hits()[0].target == s2blood.views.search.Target.Thread { entry: 11567 }
+    let _ = s2blood.views.search.update(mut s, .Toggle)
+    s.set_query("#11567")
+    assert s2blood.views.search.update(mut s, .Accept) == s2blood.views.search.Intent.Thread { thread: 11567 }
+
+    s.set_query("sqlite migration")
+    assert s.matched() > 100
+    assert s.hits().len() == s2blood.views.search.LIMIT
+    for h in s.hits() {
+        if h.target is s2blood.views.search.Target.Thread { entry } {
+            let t = s.entries()[entry].title
+            assert s2blood.views.contains_folded(t, "sqlite") && s2blood.views.contains_folded(t, "migration")
+        }
+    }
+    for i in 1..s.hits().len() { assert s.hits()[i - 1].score >= s.hits()[i].score }
+
+    // Each query is ranked from scratch over the whole corpus. The best of several rounds is
+    // taken, so a busy machine does not fail the test; the bound holds even unoptimized.
+    let queries: [str; 8] = ["sq", "sidebar list", "fwr", "composer queue", "latency", "port virtual", "#42", "review"]
+    let best: u64 = std.u64.MAX
+    for _ in 0..5 {
+        let began = std.perf.now_ns()
+        for q in queries { s.set_query(q) }
+        let took = (std.perf.now_ns() - began) / 8
+        if took < best { best = took }
+    }
+    assert s.matched() > 0
+
+    assert best < 5_000_000
+}
+
+test "search: Ctrl+K opens, typing narrows, Enter opens the thread, Esc closes" {
+    let app = Finder { s: s2blood.views.search.Search.new() }
+    app.s.set_entries(entries(11568))
+    let w = ui.Scene.open<s2blood.views.search.Msg>(256, 900.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    let closed = w.node_count()
+    assert closed < 8
+
+    w.input_with(mut app, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, finder_draw, finder_on)
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    assert app.s.is_open()
+    let query = s2blood.views.search.query_id(ui.key("root"))
+    assert w.focused() == query
+    // Ten rows at most, however many threads there are.
+    assert w.node_count() < 160
+
+    let change = ui.FieldChange { operation: .Type, text: "latency #7", selection: .{ anchor: 0, caret: 0 } }
+    assert w.edit_field_with(mut app, query, change, finder_draw, finder_on)
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    assert app.s.query() == "latency #7"
+    assert app.s.matched() > 0 && w.node_count() < 160
+
+    w.input_with(mut app, .Key { key: .Down }, finder_draw, finder_on)
+    assert app.s.cursor() == 1
+    w.input_with(mut app, .Key { key: .Up }, finder_draw, finder_on)
+    assert app.s.cursor() == 0
+    let s2blood.views.search.Target.Thread { entry } = app.s.hits()[0].target else { assert false; return }
+    w.input_with(mut app, .Key { key: .Enter }, finder_draw, finder_on)
+    assert app.last == s2blood.views.search.Intent.Thread { thread: entry }
+    assert !app.s.is_open()
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    assert w.node_count() == closed
+
+    w.input_with(mut app, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, finder_draw, finder_on)
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    assert app.s.is_open()
+    // A click on a row takes it.
+    let row = ui.key("root").child("palette").child("frame").child("panel").child("hits").child("hit").index(2)
+    w.input_with(mut app, .Activate { id: row }, finder_draw, finder_on)
+    assert app.last == s2blood.views.search.Intent.Command { command: .ToggleSidebar }
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+
+    w.input_with(mut app, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, finder_draw, finder_on)
+    let _ = w.step_with(app, mut sh, text, finder_draw)
+    w.input_with(mut app, .Key { key: .Escape }, finder_draw, finder_on)
+    assert !app.s.is_open()
+}
+
+priv struct Prefs {
+    s: s2blood.views.settings.Settings
+    theme: ui.tokens.Theme = .Dark
+    removed: u64 = 99
+    closed: bool = false
+}
+
+priv fn prefs_draw(f: Prefs, mut v: ui.View<s2blood.views.settings.Msg>) { s2blood.views.settings.draw(f.s, mut v) }
+
+priv fn prefs_on(mut f: Prefs, move msg: s2blood.views.settings.Msg, move cmds: ui.Cmds<s2blood.views.settings.Msg>) -> ui.Cmds<s2blood.views.settings.Msg> {
+    match s2blood.views.settings.update(mut f.s, move msg) {
+        s2blood.views.settings.Intent.Theme { theme } => f.theme = theme
+        s2blood.views.settings.Intent.Remove { environment } => f.removed = environment
+        s2blood.views.settings.Intent.Close => f.closed = true
+        _ => {}
+    }
+    cmds
+}
+
+priv fn cards() -> Vec<s2blood.views.settings.Card> {
+    let out: Vec<s2blood.views.settings.Card> = []
+    let details: [str; 3] = ["412 threads", "21.5G · 74 projects · 11,568 threads", ""]
+    let at: u64 = 0
+    for e in move environments() {
+        out.push(s2blood.views.settings.Card { environment: move e, detail: details[at].clone() })
+        at += 1
+    }
+    out
+}
+
+test "settings: the form checks the address, the code and the token" {
+    assert s2blood.views.settings.is_address("https://server.example.test")
+    assert s2blood.views.settings.is_address("  http://192.0.2.5:3773/ ")
+    assert !s2blood.views.settings.is_address("server.example.test")
+    assert !s2blood.views.settings.is_address("https://")
+    assert !s2blood.views.settings.is_address("https://bad host")
+    assert !s2blood.views.settings.is_address("ftp://server.example.test")
+    assert s2blood.views.settings.normal_address(" https://a.test// ") == "https://a.test"
+    assert s2blood.views.settings.is_code("ABCD-1234")
+    assert !s2blood.views.settings.is_code("abc") && !s2blood.views.settings.is_code("has space")
+    assert s2blood.views.settings.is_token("0123456789abcdef-token")
+    assert !s2blood.views.settings.is_token("short") && !s2blood.views.settings.is_token("0123456789 abcdefgh")
+}
+
+test "settings: pairing hands over the code once and forgets it" {
+    let s = s2blood.views.settings.Settings.new(cards())
+    let nothing = s2blood.views.settings.update(mut s, .Submit)
+    assert nothing is s2blood.views.settings.Intent.None
+    assert s.problem() is s2blood.views.settings.Problem.Address
+
+    s.fill("https://sandbox.example.test/", "ABCD-1234")
+    let known = s2blood.views.settings.update(mut s, .Submit)
+    assert known is s2blood.views.settings.Intent.None && s.problem() is s2blood.views.settings.Problem.Known
+
+    s.fill("https://new.example.test/", "no good!")
+    let bad = s2blood.views.settings.update(mut s, .Submit)
+    assert bad is s2blood.views.settings.Intent.None && s.problem() is s2blood.views.settings.Problem.Code
+
+    s.fill("https://new.example.test/", " ABCD-1234 ")
+    let sent = s2blood.views.settings.update(mut s, .Submit)
+    let s2blood.views.settings.Intent.Pair { address, code } = sent else { assert false; return }
+    assert address == "https://new.example.test" && code == "ABCD-1234"
+    assert s.is_waiting() && s.problem() is s2blood.views.settings.Problem.None
+    // A second press while waiting asks for nothing, and has no code to give.
+    let again = s2blood.views.settings.update(mut s, .Submit)
+    assert again is s2blood.views.settings.Intent.None
+
+    s.failed("Pairing code expired")
+    assert !s.is_waiting() && s.failure() == "Pairing code expired" && s.address() == "https://new.example.test/"
+    let retry = s2blood.views.settings.update(mut s, .Submit)
+    assert retry is s2blood.views.settings.Intent.None && s.problem() is s2blood.views.settings.Problem.Code
+
+    s.fill("https://new.example.test", "WXYZ-9876")
+    let _ = s2blood.views.settings.update(mut s, .Submit)
+    s.added(s2blood.views.settings.Card { environment: s2blood.views.Environment { name: "New", url: "https://new.example.test" } })
+    assert s.environments().len() == 4 && !s.is_waiting() && s.address() == ""
+}
+
+test "settings: a read-only token adds a read-only environment" {
+    let s = s2blood.views.settings.Settings.new([])
+    let _ = s2blood.views.settings.update(mut s, .SetAccess { access: .ReadOnly })
+    s.fill("https://realdb.example.test", "tiny")
+    let bad = s2blood.views.settings.update(mut s, .Submit)
+    assert bad is s2blood.views.settings.Intent.None && s.problem() is s2blood.views.settings.Problem.Token
+    s.fill("https://realdb.example.test", "fixture-read-only-token-0001")
+    let sent = s2blood.views.settings.update(mut s, .Submit)
+    let s2blood.views.settings.Intent.AddReadOnly { address, token } = sent else { assert false; return }
+    assert address == "https://realdb.example.test" && token == "fixture-read-only-token-0001"
+    s.added(s2blood.views.settings.Card { environment: s2blood.views.Environment { name: "Real-DB", url: move address, read_only: true } })
+    assert s.environments()[0].environment.read_only
+}
+
+test "settings: the page renders in both themes and its controls answer" {
+    let app = Prefs { s: s2blood.views.settings.Settings.new(cards()) }
+    let w = ui.Scene.open<s2blood.views.settings.Msg>(512, 760.0, 900.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, prefs_draw)
+    let body = ui.key("settings").child("body")
+    // Every shortcut has a row: the six fixed ones and one per command.
+    let keys = s2blood.views.settings.shortcuts().len()
+    assert keys == 12
+    assert w.rect_of(body.child("shortcuts").child("card").child("shortcut").index(keys - 1)) is .Some(_)
+    // The read-only database carries its badge; the sandbox does not.
+    let list = body.child("environments").child("card")
+    assert w.rect_of(list.child("environment").index(1).child("about").child("head").child("ro")) is .Some(_)
+    assert w.rect_of(list.child("environment").index(0).child("about").child("head").child("ro")) is .None
+    // Only an environment that is not online offers Reconnect.
+    assert w.rect_of(list.child("environment").index(0).child("reconnect")) is .None
+    assert w.rect_of(list.child("environment").index(2).child("reconnect")) is .Some(_)
+
+    let light = body.child("appearance").child("card").child("theme").child("pick").child("Light")
+    w.input_with(mut app, .Activate { id: light }, prefs_draw, prefs_on)
+    assert app.theme is ui.tokens.Theme.Light && app.s.theme is ui.tokens.Theme.Light
+    let wl = ui.Scene.open<s2blood.views.settings.Msg>(512, 760.0, 900.0)
+    let shl = ui.Window.headless(.Light)
+    let _ = wl.step_with(app, mut shl, text, prefs_draw)
+    assert wl.node_count() == w.node_count()
+
+    w.input_with(mut app, .Activate { id: list.child("environment").index(2).child("remove") }, prefs_draw, prefs_on)
+    assert app.removed == 2 && app.s.environments().len() == 2
+    w.input_with(mut app, .Activate { id: ui.key("settings").child("head").child("close").child("action") }, prefs_draw, prefs_on)
+    assert app.closed
+}
+
+priv fn bench_draw(b: s2blood.views.workbench.Workbench, mut v: ui.View<s2blood.views.workbench.Msg>) { s2blood.views.workbench.draw(b, mut v) }
+
+priv fn bench_on(mut b: s2blood.views.workbench.Workbench, move msg: s2blood.views.workbench.Msg, move cmds: ui.Cmds<s2blood.views.workbench.Msg>) -> ui.Cmds<s2blood.views.workbench.Msg> {
+    s2blood.views.workbench.update(mut b, move msg, mut cmds)
+    cmds
+}
+
+priv fn chord(mut w: ui.Scene<s2blood.views.workbench.Msg>, mut app: s2blood.views.workbench.Workbench, mut sh: ui.Window, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut app, .Key { key, mods }, bench_draw, bench_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, bench_draw)
+}
+
+/// Opens the palette, types `query` and takes the first hit.
+priv fn find(mut w: ui.Scene<s2blood.views.workbench.Msg>, mut app: s2blood.views.workbench.Workbench, mut sh: ui.Window, query: str) {
+    chord(mut w, mut app, mut sh, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    let field = s2blood.views.search.query_id(s2blood.views.workbench.search_id())
+    assert app.search.is_open() && w.focused() == field
+    let change = ui.FieldChange { operation: .Type, text: query.clone(), selection: .{ anchor: 0, caret: 0 } }
+    assert w.edit_field_with(mut app, field, change, bench_draw, bench_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, bench_draw)
+    chord(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    assert !app.search.is_open()
+}
+
+test "workbench: one window over 74 projects and 11,568 threads" {
+    let app = s2blood.views.workbench.Workbench.new(environments(), projects(74), threads(74, 11568), NOW_S)
+    app.set_height(800.0)
+    let w = ui.Scene.open<s2blood.views.workbench.Msg>(1024, 1280.0, 800.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, bench_draw)
+    // Sidebar, thread page and composer together: a few hundred nodes for 11,568 threads.
+    let whole = w.node_count()
+    assert whole < 700
+
+    // Ctrl+K finds a thread in the writable sandbox; the composer takes the focus and can send.
+    find(mut w, mut app, mut sh, "#11000")
+    assert app.sidebar.selected() == .Some(11000) && !app.composer.read_only
+    assert w.focused() == s2blood.views.workbench.composer_id()
+    let change = ui.FieldChange { operation: .Type, text: "ship it", selection: .{ anchor: 0, caret: 0 } }
+    assert w.edit_field_with(mut app, s2blood.views.workbench.composer_id(), change, bench_draw, bench_on)
+    let _ = w.step_with(app, mut sh, text, bench_draw)
+    chord(mut w, mut app, mut sh, .Enter, ui.Mods {})
+    let asked = app.take_requests()
+    assert asked.len() == 2
+    let s2blood.views.workbench.Request.Open { thread: opened } = asked[0] else { assert false; return }
+    assert opened == 11000
+    let s2blood.views.workbench.Request.Send { thread, submission } = asked[1] else { assert false; return }
+    assert thread == .Some(11000) && submission.text == "ship it"
+    assert app.take_requests().is_empty()
+
+    // A thread in the read-only database opens, with the composer locked and badged.
+    find(mut w, mut app, mut sh, "#11001")
+    assert app.sidebar.selected() == .Some(11001) && app.composer.read_only
+    let dock = ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer")
+    assert w.rect_of(dock.child("bar").child("ro")) is .Some(_)
+    let head = ui.key("workbench").child("frame").child("main").child("head")
+    assert w.rect_of(head.child("ro")) is .Some(_)
+
+    // The commands' own shortcuts.
+    chord(mut w, mut app, mut sh, .Char { ch: 'b' }, ui.Mods { cmd: true })
+    assert !app.sidebar_open && w.node_count() < whole
+    chord(mut w, mut app, mut sh, .Char { ch: 'b' }, ui.Mods { cmd: true })
+    assert app.sidebar_open
+    chord(mut w, mut app, mut sh, .Char { ch: 'i' }, ui.Mods { cmd: true })
+    assert app.inspector_open && w.rect_of(ui.key("workbench").child("frame").child("inspector")) is .Some(_)
+    chord(mut w, mut app, mut sh, .Char { ch: 'l' }, ui.Mods { cmd: true, shift: true })
+    assert app.theme() is ui.tokens.Theme.Light
+    assert app.sidebar.theme is ui.tokens.Theme.Light && app.composer.theme is ui.tokens.Theme.Light
+    assert app.search.theme is ui.tokens.Theme.Light && app.settings.theme is ui.tokens.Theme.Light
+    chord(mut w, mut app, mut sh, .Char { ch: ',' }, ui.Mods { cmd: true })
+    assert app.page is s2blood.views.workbench.Page.Settings
+    let settings = ui.key("workbench").child("frame").child("main").child("settings").child("settings")
+    assert w.rect_of(settings) is .Some(_)
+
+    // The palette runs commands too: back to the dark theme, then a new thread.
+    find(mut w, mut app, mut sh, "toggle theme")
+    assert app.theme() is ui.tokens.Theme.Dark
+    find(mut w, mut app, mut sh, "new thread")
+    assert app.page is s2blood.views.workbench.Page.Thread && app.sidebar.selected() is .None
+    assert w.focused() == s2blood.views.workbench.composer_id()
+    let last = app.take_requests()
+    assert last.len() == 2
+    assert last[1] is s2blood.views.workbench.Request.NewThread { project: .None }
+}

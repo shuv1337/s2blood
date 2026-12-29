@@ -1,0 +1,475 @@
+/// The search and command palette (Ctrl/Cmd+K).
+///
+/// Thread titles are folded to lower case once, into one byte pool, with a letter mask per
+/// title. A keystroke then walks the masks, scores only the titles that hold every letter of
+/// the query, and keeps the best fifty: no allocation per title, and well under a millisecond
+/// for twelve thousand threads. A frame declares at most ten result rows, whatever matched.
+///
+/// Put `draw` last in the window's root `v.stack`, inside
+/// `v.scope("search", wrap) { mut v => s2blood.views.search.draw(s, mut v) }`. It registers the
+/// shortcut while closed and covers the window while open. After a `Toggle` that opens it,
+/// focus `query_id(ui.key("search"))`.
+namespace s2blood.views.search
+
+/// The commands the palette offers beside threads.
+@derive(Copy, Eq, Show)
+pub enum Command { NewThread, SwitchEnvironment, ToggleSidebar, ToggleInspector, ToggleTheme, Settings }
+
+pub const COMMANDS: [Command; 6] = [
+    Command.NewThread, Command.SwitchEnvironment, Command.ToggleSidebar,
+    Command.ToggleInspector, Command.ToggleTheme, Command.Settings,
+]
+
+pub fn Command.title(c: Command) -> str {
+    match c {
+        Command.NewThread => "New thread"
+        Command.SwitchEnvironment => "Switch environment"
+        Command.ToggleSidebar => "Toggle sidebar"
+        Command.ToggleInspector => "Toggle inspector"
+        Command.ToggleTheme => "Toggle theme"
+        Command.Settings => "Settings"
+    }
+}
+
+/// Other words that find the command.
+priv fn Command.words(c: Command) -> str {
+    match c {
+        Command.NewThread => "new thread create start chat"
+        Command.SwitchEnvironment => "switch environment server connect sandbox"
+        Command.ToggleSidebar => "toggle sidebar projects threads hide show"
+        Command.ToggleInspector => "toggle inspector details panel hide show"
+        Command.ToggleTheme => "toggle theme dark light appearance"
+        Command.Settings => "settings preferences environments shortcuts"
+    }
+}
+
+/// The command's shortcut, as the palette and the settings page print it.
+pub fn Command.keys(c: Command) -> str {
+    match c {
+        Command.NewThread => "Ctrl N"
+        Command.SwitchEnvironment => "Ctrl E"
+        Command.ToggleSidebar => "Ctrl B"
+        Command.ToggleInspector => "Ctrl I"
+        Command.ToggleTheme => "Ctrl Shift L"
+        Command.Settings => "Ctrl ,"
+    }
+}
+
+/// A thread the palette can find. `thread` is the host's own handle, handed back on a pick.
+pub struct Entry {
+    pub title: str
+    /// Shown beside the title and searched with it: the project's name.
+    pub detail: str = ""
+    pub thread: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Command { command: Command }
+    /// An index into the entries given to `Search.set_entries`.
+    Thread { entry: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub target: Target
+    pub score: i64
+    /// Breaks ties: commands first, then threads in the order they were given.
+    priv order: u64
+}
+
+pub enum Msg {
+    /// Ctrl/Cmd+K: opens, or closes when open.
+    Toggle
+    Close
+    Edit { change: ui.FieldChange }
+    Move { down: bool }
+    /// Enter: takes the highlighted hit.
+    Accept
+    Pick { hit: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Intent {
+    None
+    Thread { thread: u64 }
+    Command { command: Command }
+}
+
+/// Hits kept for a query. The list shows `ROWS` of them at a time.
+pub const LIMIT: u64 = 50
+pub const ROWS: u64 = 10
+/// Threads listed under the commands before anything is typed.
+pub const RECENT: u64 = 8
+priv const COMMAND_BONUS: i64 = 24
+
+priv fn is_boundary(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 47u8 || b == 46u8 || b == 58u8 || b == 35u8
+}
+
+/// One bit per byte value, folded to 64: a title can only match if it has every bit the query has.
+priv fn letter(b: u8) -> u64 { 1u64 << (b & 63u8).to_u64() }
+
+/// How well `term` fits `text`, both already folded. `.None` unless every byte of `term` is in
+/// `text` in order. Runs of adjacent letters and letters that start a word score high; gaps and
+/// a late start cost.
+pub fn score_term(text: [u8], term: [u8]) -> Option<i64> {
+    let n = text.len
+    let m = term.len
+    if m == 0 { return .Some(0) }
+    if m > n { return .None }
+    // Forward: the earliest place the term can end.
+    let k: u64 = 0
+    let end: u64 = 0
+    for i in 0..n {
+        if text[i] == term[k] {
+            k += 1
+            if k == m {
+                end = i
+                break
+            }
+        }
+    }
+    if k < m { return .None }
+    // Backward from there: the latest place it can start, which is the tightest fit.
+    let at = end + 1
+    let left = m
+    while left > 0 {
+        at -= 1
+        if text[at] == term[left - 1] { left -= 1 }
+    }
+    let total: i64 = 0
+    let run = false
+    k = 0
+    for i in at..end + 1 {
+        if k < m && text[i] == term[k] {
+            total += 16
+            if run { total += 12 }
+            if i == 0 || is_boundary(text[i - 1]) { total += 10 }
+            run = true
+            k += 1
+        } else {
+            run = false
+            total -= 2
+        }
+    }
+    .Some(total - std.num.min(at, 12).to_i64())
+}
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// The query folded, with where each space-separated term is and the letters all of them need.
+priv struct Query {
+    bytes: Vec<u8> = []
+    terms: Vec<Span> = []
+    mask: u64 = 0
+}
+
+priv fn Query.from(text: str) -> Query {
+    let q = Query {}
+    let t: [u8] = text
+    let from: u64 = 0
+    for i in 0..t.len {
+        let b = s2blood.views.fold(t[i])
+        q.bytes.push(b)
+        if b == 32u8 {
+            if i > from { q.terms.push(Span { from, to: i }) }
+            from = i + 1
+        } else {
+            q.mask = q.mask | letter(b)
+        }
+    }
+    if t.len > from { q.terms.push(Span { from, to: t.len }) }
+    q
+}
+
+/// Every term must fit; the score is their sum.
+priv fn Query.score(q: Query, text: [u8]) -> Option<i64> {
+    let total: i64 = 0
+    for t in q.terms {
+        total += score_term(text, q.bytes[t.from..t.to])?
+    }
+    .Some(total)
+}
+
+/// How well `query` fits `text`, ignoring ASCII case. For tests and one-off use; the palette
+/// folds its corpus once instead.
+pub fn score(text: str, query: str) -> Option<i64> {
+    let folded: Vec<u8> = []
+    let t: [u8] = text
+    for i in 0..t.len { folded.push(s2blood.views.fold(t[i])) }
+    Query.from(query).score(folded)
+}
+
+priv fn beats(a: Hit, b: Hit) -> bool { a.score > b.score || (a.score == b.score && a.order < b.order) }
+
+/// Keeps `hits` sorted best first and no longer than `LIMIT`.
+priv fn keep(mut hits: Vec<Hit>, hit: Hit) {
+    let n = hits.len()
+    if n >= LIMIT {
+        if !beats(hit, hits[n - 1]) { return }
+        hits.truncate(n - 1)
+    }
+    hits.push(hit)
+    let at = hits.len() - 1
+    while at > 0 && beats(hit, hits[at - 1]) {
+        hits[at] = hits[at - 1]
+        at -= 1
+    }
+    hits[at] = hit
+}
+
+pub struct Search {
+    pub theme: ui.tokens.Theme = .Dark
+    priv open: bool = false
+    priv query: ui.TextField = ui.TextField {}
+    priv entries: Vec<Entry> = []
+    /// Every entry's title and detail, folded, end to end; entry `i` is `pool[starts[i]..starts[i + 1]]`.
+    priv pool: Vec<u8> = []
+    priv starts: Vec<u64> = [0]
+    priv masks: Vec<u64> = []
+    priv hits: Vec<Hit> = []
+    priv matched: u64 = 0
+    priv cursor: u64 = 0
+    priv top: u64 = 0
+}
+
+pub fn Search.new() -> Search {
+    let s = Search {}
+    s.rank()
+    s
+}
+
+/// The threads to search, most recent first: that order breaks ties and fills the empty palette.
+pub fn Search.set_entries(mut s: Search, move entries: Vec<Entry>) {
+    s.pool.clear()
+    s.starts.clear()
+    s.masks.clear()
+    s.starts.push(0)
+    for e in entries {
+        let mask: u64 = 0
+        let t: [u8] = e.title
+        for i in 0..t.len {
+            let b = s2blood.views.fold(t[i])
+            s.pool.push(b)
+            mask = mask | letter(b)
+        }
+        let d: [u8] = e.detail
+        if d.len > 0 { s.pool.push(32u8) }
+        for i in 0..d.len {
+            let b = s2blood.views.fold(d[i])
+            s.pool.push(b)
+            mask = mask | letter(b)
+        }
+        s.masks.push(mask)
+        s.starts.push(s.pool.len())
+    }
+    s.entries = move entries
+    s.rank()
+}
+
+pub fn Search.is_open(s: Search) -> bool { s.open }
+pub fn Search.query(s: Search) -> view str { s.query.value }
+pub fn Search.hits(s: Search) -> [Hit] { s.hits }
+pub fn Search.entries(s: Search) -> [Entry] { s.entries }
+pub fn Search.cursor(s: Search) -> u64 { s.cursor }
+/// How many threads and commands fit the query, including those beyond `LIMIT`.
+pub fn Search.matched(s: Search) -> u64 { s.matched }
+
+/// Sets the query as if typed, and ranks.
+pub fn Search.set_query(mut s: Search, text: str) {
+    s.query.set(text)
+    s.rank()
+}
+
+/// Ranks the commands and every entry against the query. The only work per keystroke.
+priv fn Search.rank(mut s: Search) {
+    s.hits.clear()
+    s.matched = 0
+    s.cursor = 0
+    s.top = 0
+    let q = Query.from(s.query.value.trim())
+    if q.terms.is_empty() {
+        for i in 0..COMMANDS.len() {
+            s.hits.push(Hit { target: .Command { command: COMMANDS[i] }, score: 0, order: i })
+        }
+        for i in 0..std.num.min(RECENT, s.entries.len()) {
+            s.hits.push(Hit { target: .Thread { entry: i }, score: 0, order: 1000 + i })
+        }
+        s.matched = s.hits.len()
+        return
+    }
+    for i in 0..COMMANDS.len() {
+        let name = score(COMMANDS[i].title(), s.query.value.trim())
+        let other = score(COMMANDS[i].words(), s.query.value.trim())
+        let best: Option<i64> = match (name, other) {
+            (.Some(a), .Some(b)) => .Some(std.num.max(a + COMMAND_BONUS, b))
+            (.Some(a), .None) => .Some(a + COMMAND_BONUS)
+            (.None, .Some(b)) => .Some(b)
+            (.None, .None) => .None
+        }
+        if best is .Some(points) {
+            s.matched += 1
+            keep(mut s.hits, Hit { target: .Command { command: COMMANDS[i] }, score: points, order: i })
+        }
+    }
+    for i in 0..s.masks.len() {
+        if s.masks[i] & q.mask != q.mask { continue }
+        if q.score(s.pool[s.starts[i]..s.starts[i + 1]]) is .Some(points) {
+            s.matched += 1
+            keep(mut s.hits, Hit { target: .Thread { entry: i }, score: points, order: 1000 + i })
+        }
+    }
+}
+
+priv fn Search.close(mut s: Search) {
+    s.open = false
+    s.query.set("")
+    s.rank()
+}
+
+priv fn Search.take(mut s: Search, hit: u64) -> Intent {
+    if hit >= s.hits.len() { return Intent.None }
+    let intent = match s.hits[hit].target {
+        Target.Command { command } => Intent.Command { command }
+        Target.Thread { entry } => Intent.Thread { thread: s.entries[entry].thread }
+    }
+    s.close()
+    intent
+}
+
+pub fn update(mut s: Search, move msg: Msg) -> Intent {
+    match move msg {
+        Msg.Toggle => {
+            if s.open { s.close() } else { s.open = true }
+            Intent.None
+        }
+        Msg.Close => {
+            s.close()
+            Intent.None
+        }
+        Msg.Edit { change } => {
+            let before = s.query.rev
+            let _ = s.query.apply_change(change)
+            if s.query.rev != before { s.rank() }
+            Intent.None
+        }
+        Msg.Move { down } => {
+            let n = s.hits.len()
+            if n > 0 {
+                s.cursor = if down { (s.cursor + 1) % n } else { (s.cursor + n - 1) % n }
+                if s.cursor < s.top { s.top = s.cursor }
+                if s.cursor >= s.top + ROWS { s.top = s.cursor + 1 - ROWS }
+            }
+            Intent.None
+        }
+        Msg.Accept => s.take(s.cursor)
+        Msg.Pick { hit } => s.take(hit)
+    }
+}
+
+/// The query field's id, for `cmds.focus`, given the id the palette is scoped under.
+pub fn query_id(root: ui.Id) -> ui.Id { root.child("palette").child("frame").child("panel").child("search").child("query") }
+
+priv fn hit_row(s: Search, mut v: ui.View<Msg>, at: u64, p: s2blood.views.Colors) {
+    let hit = s.hits[at]
+    let on = at == s.cursor
+    let row = v.style(ui.Style {
+        bg: .Some(if on { p.selected } else { ui.Color.clear() }), hover_bg: .Some(if on { p.selected } else { p.hover })
+        pressed_bg: .Some(p.pressed), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let title = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { p.text } else { p.muted })
+    let detail = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+    v.row_at("hit", at, ui.Box { style: row, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(Msg.Pick { hit: at })
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        match hit.target {
+            Target.Command { command } => {
+                v.system_symbol("kind", "chevron.right", 14.0, 11.0, ui.FACE_MEDIUM, .Color { color: p.accent })
+                v.decorative()
+                v.text_box("title", command.title(), .Fill, .Fixed(16.0), title)
+                s2blood.views.keycap(mut v, "keys", command.keys(), p)
+            }
+            Target.Thread { entry } => {
+                let e = s.entries[entry]
+                v.row("kind", ui.Box { w: .Fixed(14.0), justify: .Center }) { mut v =>
+                    s2blood.views.dot(mut v, "dot", 6.0, if on { p.muted } else { p.faint })
+                }
+                v.text_box("title", e.title, .Fill, .Fixed(16.0), title)
+                if !e.detail.is_empty() { v.text("detail", e.detail, detail) }
+            }
+        }
+    }
+}
+
+priv fn panel(s: Search, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(p.raised), border: .Some(p.border), border_w: 1.0, radius: 10.0
+        shadow_blur: 24.0, shadow_dy: 10.0, shadow_alpha: 0.30, clip_children: true
+    })
+    v.col("panel", ui.Box { style: panel, w: .Fixed(580.0) }) { mut v =>
+        v.describe_dialog()
+        // The field is one line tall inside a padded row, so its caret is as tall as the text.
+        let well = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+        v.row("search", ui.Box { style: well, h: .Fixed(44.0), align: .Center }) { mut v =>
+            let field = v.style(ui.Style {
+                font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(if s.query.value.is_empty() { p.faint } else { p.text })
+                bg: .Some(ui.Color.clear()), border_w: 0.0, radius: 0.0, pad: ui.Insets.zero(), caret_ink: .Some(p.accent)
+            })
+            v.text_field("query", "Search threads and commands", s.query, ui.FieldSpec { h: .Fixed(22.0), style: field }) { move change => Msg.Edit { change: move change } }
+            v.on_key(.Down, ui.Mods {}, Msg.Move { down: true })
+            v.on_key(.Up, ui.Mods {}, Msg.Move { down: false })
+            v.on_key(.Enter, ui.Mods {}, Msg.Accept)
+        }
+        s2blood.views.rule(mut v, "rule", p.border)
+        let pad = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+        v.col("hits", ui.Box { style: pad }) { mut v =>
+            let end = std.num.min(s.hits.len(), s.top + ROWS)
+            for at in s.top..end { hit_row(s, mut v, at, p) }
+            if s.hits.is_empty() {
+                let none = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.faint)
+                v.row("none", ui.Box { h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v =>
+                    v.text("text", "No thread or command matches", none)
+                }
+            }
+        }
+        s2blood.views.rule(mut v, "rule-foot", p.border)
+        let foot = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("foot", ui.Box { style: foot, h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+            let hint = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+            s2blood.views.keycap(mut v, "move", "Up Down", p)
+            v.text("move-does", "move", hint)
+            s2blood.views.keycap(mut v, "enter", "Enter", p)
+            v.text("enter-does", "open", hint)
+            s2blood.views.keycap(mut v, "esc", "Esc", p)
+            v.text("esc-does", "close", hint)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            let shown = if s.query.value.trim().is_empty() {
+                "${s2blood.views.grouped(s.entries.len())} threads"
+            } else {
+                "${s2blood.views.grouped(s.matched)} of ${s2blood.views.grouped(s.entries.len() + COMMANDS.len())}"
+            }
+            v.text("count", shown, hint)
+        }
+    }
+}
+
+/// Registers Ctrl/Cmd+K, and while open covers the window with the palette.
+pub fn draw(s: Search, mut v: ui.View<Msg>) {
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.Toggle)
+    if !s.open { return }
+    let p = s2blood.views.Colors.of(s.theme)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim) })
+    v.stack("palette", ui.Box { style: scrim, w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Close)
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(Msg.Close)
+        v.decorative()
+        let frame = v.style(ui.Style { pad: ui.Insets { top: 88.0, left: 16.0, right: 16.0, bottom: 16.0 } })
+        v.row("frame", ui.Box { style: frame, h: .Fill, justify: .Center }) { mut v =>
+            panel(s, mut v, p)
+        }
+    }
+}

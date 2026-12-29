@@ -1,0 +1,898 @@
+/// The message composer.
+///
+/// A draft is several lines; the line holding the caret is a real `ui.TextField`, so typing,
+/// selection, the clipboard, undo and input methods behave as in any field, while Enter and
+/// Shift+Enter are the composer's own: Enter sends (or queues while a turn runs), Shift+Enter
+/// starts a new line. Below the text sit the provider, model and reasoning picker, the runtime
+/// and interaction modes, the branch, and the buttons that fit the moment: Send when idle;
+/// Queue, Interrupt and Stop while a turn runs; nothing live in a read-only environment.
+///
+/// Embed it with `v.scope("composer", wrap) { mut v => s2blood.views.composer.draw(c, mut v) }`,
+/// pass each `Msg` to `update`, and act on the `Intent` it returns.
+namespace s2blood.views.composer
+
+/// A model a provider offers, with the reasoning efforts it accepts (none for a model that
+/// has no such setting).
+@derive(Eq, Show)
+pub struct Model {
+    pub id: str
+    pub name: str
+    pub efforts: Vec<str> = []
+}
+
+/// An agent provider, such as `codex` or `claudeAgent`.
+@derive(Eq, Show)
+pub struct Provider {
+    pub id: str
+    pub name: str
+    pub models: Vec<Model> = []
+}
+
+priv fn efforts(names: [str]) -> Vec<str> { [n.clone() for n in names] }
+
+/// A starting catalogue for previews and tests. A host replaces it with what its server offers.
+pub fn catalog() -> Vec<Provider> {
+    [
+        Provider { id: "codex", name: "Codex", models: [
+            Model { id: "gpt-5.2-codex", name: "GPT-5.2 Codex", efforts: efforts(["low", "medium", "high", "xhigh"]) },
+            Model { id: "gpt-5.2", name: "GPT-5.2", efforts: efforts(["low", "medium", "high"]) },
+        ] },
+        Provider { id: "claudeAgent", name: "Claude", models: [
+            Model { id: "claude-opus-4-5", name: "Claude Opus 4.5", efforts: efforts(["low", "medium", "high"]) },
+            Model { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", efforts: efforts(["low", "medium", "high"]) },
+        ] },
+        Provider { id: "opencode", name: "OpenCode", models: [
+            Model { id: "opencode/default", name: "Server default" },
+        ] },
+        Provider { id: "antigravity", name: "Antigravity", models: [
+            Model { id: "gemini-3-pro", name: "Gemini 3 Pro", efforts: efforts(["low", "high"]) },
+        ] },
+    ]
+}
+
+/// Whether the agent asks before it acts.
+@derive(Copy, Eq, Show)
+pub enum Runtime { ApprovalRequired, FullAccess }
+
+/// The name the server knows the mode by.
+pub fn Runtime.id(r: Runtime) -> str {
+    match r {
+        Runtime.ApprovalRequired => "approval-required"
+        Runtime.FullAccess => "full-access"
+    }
+}
+
+/// Whether the agent acts or only plans.
+@derive(Copy, Eq, Show)
+pub enum Interaction { Default, Plan }
+
+pub fn Interaction.id(i: Interaction) -> str {
+    match i {
+        Interaction.Default => "default"
+        Interaction.Plan => "plan"
+    }
+}
+
+/// Whether the thread's agent is working now.
+@derive(Copy, Eq, Show)
+pub enum Turn { Idle, Running }
+
+@derive(Copy, Eq, Show)
+pub enum Attachment.Kind { Mention, File }
+
+/// A file sent with the message: one named with `@`, or one attached.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub kind: Attachment.Kind
+    pub path: str
+}
+
+/// Where the thread works. An empty `worktree` is the main checkout.
+pub struct Workspace {
+    pub branch: str = ""
+    pub worktree: str = ""
+}
+
+/// What is sent: the text and everything chosen below it.
+@derive(Eq, Show)
+pub struct Submission {
+    pub text: str
+    pub attachments: Vec<Attachment>
+    pub provider: str
+    pub model: str
+    pub effort: str
+    pub runtime: Runtime
+    pub interaction: Interaction
+}
+
+/// What the host should now do.
+@derive(Eq, Show)
+pub enum Intent {
+    None
+    /// Start a turn with this message.
+    Send { submission: Submission }
+    /// Hold this message until the running turn ends.
+    Queue { submission: Submission }
+    /// Stop the running turn and send this message at once.
+    Interrupt { submission: Submission }
+    /// Stop the running turn.
+    Stop
+    /// Open a file picker, then call `Composer.attach`.
+    Attach
+    /// Open a branch or worktree picker.
+    Branch
+}
+
+/// Whether a button shows, and whether it can be pressed.
+@derive(Copy, Eq, Show)
+pub enum Ability { Hidden, Disabled, Enabled }
+
+/// The buttons for the composer's state. `Composer.actions` is the one place that decides.
+@derive(Copy, Eq, Show)
+pub struct Actions {
+    pub send: Ability
+    pub queue: Ability
+    pub interrupt: Ability
+    pub stop: Ability
+}
+
+pub enum Msg {
+    Edit { change: ui.FieldChange }
+    /// Shift+Enter.
+    BreakLine
+    /// Enter: send when idle, queue while a turn runs, or take the highlighted mention.
+    Submit
+    /// Ctrl/Cmd+Enter, and the Interrupt button.
+    Interrupt
+    Send
+    Queue
+    Stop
+    Up
+    Down
+    Back
+    Forward
+    JoinUp
+    JoinDown
+    GoTo { row: u64 }
+    TogglePicker
+    PickProvider { provider: u64 }
+    PickModel { model: u64 }
+    PickEffort { effort: u64 }
+    SetRuntime { runtime: Runtime }
+    SetInteraction { interaction: Interaction }
+    Attach
+    Detach { attachment: u64 }
+    Suggest { down: bool }
+    Mention { file: u64 }
+    DismissMentions
+    Branch
+}
+
+/// The text being written. Lines above and below the caret's are plain strings; the caret's
+/// line is a `ui.TextField`.
+pub struct Draft {
+    priv above: Vec<str> = []
+    priv line: ui.TextField = ui.TextField {}
+    /// The lines below, nearest last, so moving down pops.
+    priv below: Vec<str> = []
+}
+
+pub fn Draft.new() -> Draft { Draft {} }
+
+pub fn Draft.line_count(d: Draft) -> u64 { d.above.len() + 1 + d.below.len() }
+
+/// The caret's line, counted from zero.
+pub fn Draft.row(d: Draft) -> u64 { d.above.len() }
+
+/// The caret's byte offset in its line.
+pub fn Draft.column(d: Draft) -> u64 { d.line.selection.caret }
+
+pub fn Draft.line(d: Draft, row: u64) -> view str {
+    let a = d.above.len()
+    if row < a { d.above[row] }
+    else if row == a { d.line.value }
+    else if row - a <= d.below.len() { d.below[d.below.len() - (row - a)] }
+    else { "" }
+}
+
+pub fn Draft.text(d: Draft) -> str {
+    let out = ""
+    for l in d.above {
+        out.push(l)
+        out.push("\n")
+    }
+    out.push(d.line.value)
+    for i in 0..d.below.len() {
+        out.push("\n")
+        out.push(d.below[d.below.len() - 1 - i])
+    }
+    out
+}
+
+/// True when there is nothing to send: no text, or only spaces and empty lines.
+pub fn Draft.is_blank(d: Draft) -> bool {
+    for row in 0..d.line_count() {
+        if !d.line(row).trim().is_empty() { return false }
+    }
+    true
+}
+
+pub fn Draft.clear(mut d: Draft) {
+    d.above.clear()
+    d.below.clear()
+    d.line.set("")
+}
+
+/// Replaces the draft, leaving the caret at its end.
+pub fn Draft.set_text(mut d: Draft, text: str) {
+    d.clear()
+    d.insert(text)
+}
+
+priv fn Draft.place(mut d: Draft, move text: str, column: u64) {
+    d.line.set(text)
+    d.line.select(column, column)
+}
+
+/// Puts `text` where the caret is, over any selection. Line breaks in it start new lines.
+pub fn Draft.insert(mut d: Draft, text: str) {
+    let parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if parts.len() <= 1 {
+        let _ = d.line.paste(text)
+        return
+    }
+    let lo = d.line.selection.start()
+    let hi = d.line.selection.end()
+    let first = d.line.value[0..lo].clone()
+    first.push(parts[0])
+    let tail = d.line.value[hi..d.line.value.len()].clone()
+    d.above.push(move first)
+    let last = parts.len() - 1
+    for i in 1..last { d.above.push(parts[i].clone()) }
+    let end = parts[last].clone()
+    let column = end.len()
+    end.push(tail)
+    d.place(move end, column)
+}
+
+/// Applies an edit from the field. Typed or pasted text that holds line breaks becomes lines.
+pub fn Draft.apply(mut d: Draft, change: ui.FieldChange) {
+    if change.operation is ui.FieldOperation.Paste | ui.FieldOperation.Type | ui.FieldOperation.Commit {
+        if change.text.contains("\n") || change.text.contains("\r") {
+            d.line.select(change.selection.anchor, change.selection.caret)
+            d.insert(change.text)
+            return
+        }
+    }
+    let _ = d.line.apply_change(change)
+}
+
+/// Splits the caret's line at the caret, which moves to the start of the new line.
+pub fn Draft.break_line(mut d: Draft) {
+    let lo = d.line.selection.start()
+    let hi = d.line.selection.end()
+    let head = d.line.value[0..lo].clone()
+    let tail = d.line.value[hi..d.line.value.len()].clone()
+    d.above.push(move head)
+    d.place(move tail, 0)
+}
+
+/// Moves the caret to `row`, keeping its column where the line is long enough.
+pub fn Draft.go_to(mut d: Draft, row: u64) {
+    let column = d.column()
+    let to = std.num.min(row, d.line_count() - 1)
+    while d.row() > to {
+        let Result.Ok(prev) = try d.above.pop() else { return }
+        d.below.push(d.line.value.clone())
+        d.place(move prev, column)
+    }
+    while d.row() < to {
+        let Result.Ok(next) = try d.below.pop() else { return }
+        d.above.push(d.line.value.clone())
+        d.place(move next, column)
+    }
+}
+
+pub fn Draft.up(mut d: Draft) -> bool {
+    if d.above.is_empty() { return false }
+    d.go_to(d.row() - 1)
+    true
+}
+
+pub fn Draft.down(mut d: Draft) -> bool {
+    if d.below.is_empty() { return false }
+    d.go_to(d.row() + 1)
+    true
+}
+
+/// Left at the start of a line: to the end of the line above.
+pub fn Draft.back(mut d: Draft) -> bool {
+    if !d.up() { return false }
+    let end = d.line.value.len()
+    d.line.select(end, end)
+    true
+}
+
+/// Right at the end of a line: to the start of the line below.
+pub fn Draft.forward(mut d: Draft) -> bool {
+    if !d.down() { return false }
+    d.line.select(0, 0)
+    true
+}
+
+/// Backspace at the start of a line: joins it to the line above.
+pub fn Draft.join_up(mut d: Draft) -> bool {
+    let Result.Ok(prev) = try d.above.pop() else { return false }
+    let column = prev.len()
+    prev.push(d.line.value)
+    d.place(move prev, column)
+    true
+}
+
+/// Delete at the end of a line: joins the line below to it.
+pub fn Draft.join_down(mut d: Draft) -> bool {
+    let Result.Ok(next) = try d.below.pop() else { return false }
+    let joined = d.line.value.clone()
+    let column = joined.len()
+    joined.push(next)
+    d.place(move joined, column)
+    true
+}
+
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+/// The `@word` the caret is in or just after: where its `@` is. `.None` when the caret is not
+/// in one, or the line has a selection.
+pub fn Draft.mention_start(d: Draft) -> Option<u64> {
+    if !d.line.selection.is_empty() { return .None }
+    let b: [u8] = d.line.value
+    let caret = std.num.min(d.line.selection.caret, b.len)
+    let at = caret
+    while at > 0 && !is_space(b[at - 1]) { at -= 1 }
+    if at < caret && b[at] == 64u8 { .Some(at) } else { .None }
+}
+
+/// The text typed after the `@`, to match against file paths.
+pub fn Draft.mention_query(d: Draft) -> Option<str> {
+    let at = d.mention_start()?
+    .Some(d.line.value[at + 1..d.line.selection.caret].clone())
+}
+
+/// How many mention suggestions the menu shows.
+pub const SUGGESTIONS: u64 = 6
+/// How many lines of a long draft show at once.
+pub const LINES: u64 = 8
+priv const LINE_H: f32 = 20.0
+
+pub struct Composer {
+    pub theme: ui.tokens.Theme = .Dark
+    /// The thread is in a read-only environment: nothing can be sent.
+    pub read_only: bool = false
+    pub turn: Turn = .Idle
+    /// Messages already waiting behind the running turn.
+    pub queued: u64 = 0
+    pub workspace: Workspace = Workspace {}
+    pub runtime: Runtime = .ApprovalRequired
+    pub interaction: Interaction = .Default
+    priv providers: Vec<Provider> = []
+    priv provider: u64 = 0
+    priv model: u64 = 0
+    priv effort: u64 = std.u64.MAX
+    priv picking: bool = false
+    priv draft: Draft = Draft {}
+    priv attachments: Vec<Attachment> = []
+    priv files: Vec<str> = []
+    priv suggestions: Vec<u64> = []
+    priv suggestion: u64 = 0
+}
+
+pub fn Composer.new(move providers: Vec<Provider>) -> Composer {
+    let c = Composer { providers: move providers }
+    c.settle_choice()
+    c
+}
+
+/// The files `@` can name, such as the workspace's tracked files.
+pub fn Composer.set_files(mut c: Composer, move files: Vec<str>) {
+    c.files = move files
+    c.refresh_suggestions()
+}
+
+pub fn Composer.set_providers(mut c: Composer, move providers: Vec<Provider>) {
+    c.providers = move providers
+    c.settle_choice()
+}
+
+/// Chooses by the server's names, such as when a thread is opened. Unknown names are left as
+/// they were.
+pub fn Composer.choose(mut c: Composer, provider: str, model: str, effort: str) {
+    for p in 0..c.providers.len() {
+        if c.providers[p].id != provider { continue }
+        c.provider = p
+        for m in 0..c.providers[p].models.len() {
+            if c.providers[p].models[m].id != model { continue }
+            c.model = m
+            for e in 0..c.providers[p].models[m].efforts.len() {
+                if c.providers[p].models[m].efforts[e] == effort { c.effort = e }
+            }
+        }
+    }
+    c.settle_choice()
+}
+
+pub fn Composer.draft(c: Composer) -> view Draft { c.draft }
+pub fn Composer.text(c: Composer) -> str { c.draft.text() }
+pub fn Composer.set_text(mut c: Composer, text: str) {
+    c.draft.set_text(text)
+    c.refresh_suggestions()
+}
+pub fn Composer.attachments(c: Composer) -> [Attachment] { c.attachments }
+pub fn Composer.is_picking(c: Composer) -> bool { c.picking }
+pub fn Composer.suggestions(c: Composer) -> [u64] { c.suggestions }
+
+/// Adds a file, once. A path already attached stays as it is.
+pub fn Composer.attach(mut c: Composer, kind: Attachment.Kind, path: str) {
+    for a in c.attachments { if a.path == path { return } }
+    c.attachments.push(Attachment { kind, path: path.clone() })
+}
+
+priv fn Composer.settle_choice(mut c: Composer) {
+    if c.provider >= c.providers.len() { c.provider = 0 }
+    if c.providers.is_empty() {
+        c.model = 0
+        c.effort = 0
+        return
+    }
+    let models = c.providers[c.provider].models.len()
+    if c.model >= models { c.model = 0 }
+    let efforts = if models == 0 { 0 } else { c.providers[c.provider].models[c.model].efforts.len() }
+    if c.effort >= efforts { c.effort = if efforts == 0 { 0 } else { efforts / 2 } }
+}
+
+pub fn Composer.provider(c: Composer) -> Option<view Provider> { c.providers.get_view(c.provider) }
+
+pub fn Composer.model(c: Composer) -> Option<view Model> {
+    let p = c.providers.get_view(c.provider)?
+    p.models.get_view(c.model)
+}
+
+pub fn Composer.effort(c: Composer) -> view str {
+    let .Some(m) = c.model() else { return "" }
+    if c.effort < m.efforts.len() { m.efforts[c.effort] } else { "" }
+}
+
+/// What the picker button says: `Codex · GPT-5.2 Codex · high`.
+pub fn Composer.choice_label(c: Composer) -> str {
+    let .Some(p) = c.provider() else { return "No provider" }
+    let .Some(m) = c.model() else { return p.name.clone() }
+    let effort = c.effort()
+    if effort.is_empty() { "${p.name} · ${m.name}" } else { "${p.name} · ${m.name} · $effort" }
+}
+
+/// Whether there is something to send: text, or at least one attachment.
+pub fn Composer.has_content(c: Composer) -> bool { !c.draft.is_blank() || !c.attachments.is_empty() }
+
+pub fn Composer.actions(c: Composer) -> Actions {
+    if c.read_only {
+        return Actions { send: .Disabled, queue: .Hidden, interrupt: .Hidden, stop: .Hidden }
+    }
+    let ready = c.has_content() && c.model() is .Some(_)
+    match c.turn {
+        Turn.Idle => Actions { send: if ready { .Enabled } else { .Disabled }, queue: .Hidden, interrupt: .Hidden, stop: .Hidden }
+        Turn.Running => Actions {
+            send: .Hidden
+            queue: if ready { .Enabled } else { .Disabled }
+            interrupt: if ready { .Enabled } else { .Hidden }
+            stop: .Enabled
+        }
+    }
+}
+
+priv fn Composer.refresh_suggestions(mut c: Composer) {
+    c.suggestions.clear()
+    c.suggestion = 0
+    if c.read_only { return }
+    let .Some(query) = c.draft.mention_query() else { return }
+    for i in 0..c.files.len() {
+        if c.suggestions.len() >= SUGGESTIONS { break }
+        if s2blood.views.contains_folded(c.files[i], query) { c.suggestions.push(i) }
+    }
+}
+
+priv fn Composer.take_mention(mut c: Composer, file: u64) {
+    if file >= c.files.len() { return }
+    let .Some(at) = c.draft.mention_start() else { return }
+    let path = c.files[file].clone()
+    c.draft.line.select(at, c.draft.line.selection.caret)
+    let _ = c.draft.line.paste("@$path ")
+    c.attach(.Mention, path)
+    c.refresh_suggestions()
+}
+
+/// Takes the draft and attachments as a submission, leaving the composer empty.
+priv fn Composer.submit(mut c: Composer) -> Submission {
+    let text = c.draft.text().trim()
+    let attachments = std.mem.take(mut c.attachments)
+    c.draft.clear()
+    c.suggestions.clear()
+    c.picking = false
+    Submission {
+        text
+        attachments: move attachments
+        provider: match c.provider() { .Some(p) => p.id.clone(), .None => "" }
+        model: match c.model() { .Some(m) => m.id.clone(), .None => "" }
+        effort: c.effort().to_owned()
+        runtime: c.runtime
+        interaction: c.interaction
+    }
+}
+
+pub fn update(mut c: Composer, move msg: Msg) -> Intent {
+    let acts = c.actions()
+    match move msg {
+        Msg.Edit { change } => {
+            if !c.read_only {
+                c.draft.apply(change)
+                c.refresh_suggestions()
+            }
+            Intent.None
+        }
+        Msg.BreakLine => {
+            if !c.read_only {
+                c.draft.break_line()
+                c.refresh_suggestions()
+            }
+            Intent.None
+        }
+        Msg.Submit => {
+            if !c.suggestions.is_empty() {
+                c.take_mention(c.suggestions[std.num.min(c.suggestion, c.suggestions.len() - 1)])
+                Intent.None
+            } else if acts.send is Ability.Enabled {
+                Intent.Send { submission: c.submit() }
+            } else if acts.queue is Ability.Enabled {
+                Intent.Queue { submission: c.submit() }
+            } else { Intent.None }
+        }
+        Msg.Send => if acts.send is Ability.Enabled { Intent.Send { submission: c.submit() } } else { Intent.None }
+        Msg.Queue => if acts.queue is Ability.Enabled { Intent.Queue { submission: c.submit() } } else { Intent.None }
+        Msg.Interrupt => {
+            if acts.interrupt is Ability.Enabled { Intent.Interrupt { submission: c.submit() } }
+            else if acts.send is Ability.Enabled { Intent.Send { submission: c.submit() } }
+            else { Intent.None }
+        }
+        Msg.Stop => if acts.stop is Ability.Enabled { Intent.Stop } else { Intent.None }
+        Msg.Up => {
+            let _ = c.draft.up()
+            c.refresh_suggestions()
+            Intent.None
+        }
+        Msg.Down => {
+            let _ = c.draft.down()
+            c.refresh_suggestions()
+            Intent.None
+        }
+        Msg.Back => {
+            let _ = c.draft.back()
+            c.refresh_suggestions()
+            Intent.None
+        }
+        Msg.Forward => {
+            let _ = c.draft.forward()
+            c.refresh_suggestions()
+            Intent.None
+        }
+        Msg.JoinUp => {
+            if !c.read_only { let _ = c.draft.join_up() }
+            c.refresh_suggestions()
+            Intent.None
+        }
+        Msg.JoinDown => {
+            if !c.read_only { let _ = c.draft.join_down() }
+            c.refresh_suggestions()
+            Intent.None
+        }
+        Msg.GoTo { row } => {
+            c.draft.go_to(row)
+            c.refresh_suggestions()
+            Intent.None
+        }
+        Msg.TogglePicker => {
+            c.picking = !c.picking && !c.read_only
+            Intent.None
+        }
+        Msg.PickProvider { provider } => {
+            if !c.read_only && provider < c.providers.len() && provider != c.provider {
+                c.provider = provider
+                c.model = 0
+                c.effort = std.u64.MAX
+                c.settle_choice()
+            }
+            Intent.None
+        }
+        Msg.PickModel { model } => {
+            if !c.read_only && c.provider < c.providers.len() && model < c.providers[c.provider].models.len() && model != c.model {
+                c.model = model
+                c.effort = std.u64.MAX
+                c.settle_choice()
+            }
+            Intent.None
+        }
+        Msg.PickEffort { effort } => {
+            if !c.read_only && c.model() is .Some(m) && effort < m.efforts.len() { c.effort = effort }
+            Intent.None
+        }
+        Msg.SetRuntime { runtime } => {
+            if !c.read_only { c.runtime = runtime }
+            Intent.None
+        }
+        Msg.SetInteraction { interaction } => {
+            if !c.read_only { c.interaction = interaction }
+            Intent.None
+        }
+        Msg.Attach => if c.read_only { Intent.None } else { Intent.Attach }
+        Msg.Detach { attachment } => {
+            if !c.read_only && attachment < c.attachments.len() { let _ = try c.attachments.remove(attachment) }
+            Intent.None
+        }
+        Msg.Suggest { down } => {
+            let n = c.suggestions.len()
+            if n > 0 { c.suggestion = if down { (c.suggestion + 1) % n } else { (c.suggestion + n - 1) % n } }
+            Intent.None
+        }
+        Msg.Mention { file } => {
+            if !c.read_only { c.take_mention(file) }
+            Intent.None
+        }
+        Msg.DismissMentions => {
+            c.suggestions.clear()
+            Intent.None
+        }
+        Msg.Branch => if c.read_only { Intent.None } else { Intent.Branch }
+    }
+}
+
+priv fn option(mut v: ui.View<Msg>, ix: u64, label: str, on: bool, p: s2blood.views.Colors, move msg: Msg) {
+    let id = v.scope_id().index(ix)
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(s2blood.views.TEXT_PT, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }), text_trim: .Cap
+        pad: ui.Insets.xy(8.0, 0.0), radius: 5.0
+        bg: .Some(if on { p.selected } else { ui.Color.clear() })
+        hover_bg: .Some(if on { p.selected } else { p.hover }), pressed_bg: .Some(p.pressed)
+        color: .Some(if on { p.text } else { p.muted })
+        focus_for: id
+    })
+    v.row_ix(ix, ui.Box { h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+        v.button_box("pick", label, .Fill, .Fill, st, move msg)
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    }
+}
+
+/// Providers, the chosen provider's models, the chosen model's reasoning efforts: side by side.
+priv fn picker(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+    v.row("picker", ui.Box { style: pad, gap: 8.0 }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.TogglePicker)
+        v.col("providers", ui.Box { gap: 2.0 }) { mut v =>
+            s2blood.views.caption(mut v, "label", "PROVIDER", p)
+            for i in 0..c.providers.len() {
+                option(mut v, i, c.providers[i].name, i == c.provider, p, Msg.PickProvider { provider: i })
+            }
+        }
+        v.col("models", ui.Box { gap: 2.0 }) { mut v =>
+            s2blood.views.caption(mut v, "label", "MODEL", p)
+            if c.provider() is .Some(pr) {
+                for i in 0..pr.models.len() {
+                    option(mut v, i, pr.models[i].name, i == c.model, p, Msg.PickModel { model: i })
+                }
+            }
+        }
+        v.col("efforts", ui.Box { w: .Fixed(120.0), gap: 2.0 }) { mut v =>
+            s2blood.views.caption(mut v, "label", "REASONING", p)
+            if c.model() is .Some(m) {
+                for i in 0..m.efforts.len() {
+                    option(mut v, i, m.efforts[i], i == c.effort, p, Msg.PickEffort { effort: i })
+                }
+                if m.efforts.is_empty() {
+                    let none = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+                    v.text("none", "Not adjustable", none)
+                }
+            }
+        }
+    }
+    s2blood.views.rule(mut v, "picker-rule", p.border)
+}
+
+priv fn mentions(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+    v.col("mentions", ui.Box { style: pad, gap: 2.0 }) { mut v =>
+        for i in 0..c.suggestions.len() {
+            let file = c.suggestions[i]
+            let on = i == c.suggestion
+            let id = v.scope_id().index(i)
+            let st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MONO)
+                pad: ui.Insets.xy(8.0, 0.0), radius: 5.0
+                bg: .Some(if on { p.selected } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed)
+                color: .Some(if on { p.text } else { p.muted })
+                focus_for: id
+            })
+            v.row_ix(i, ui.Box { h: .Fixed(24.0) }) { mut v =>
+                v.button_box("pick", c.files[file], .Fill, .Fill, st, Msg.Mention { file })
+            }
+        }
+    }
+    s2blood.views.rule(mut v, "mentions-rule", p.border)
+}
+
+priv fn chips(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0 } })
+    v.row("chips", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
+        let chip = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 5.0, pad: ui.Insets { left: 7.0, right: 2.0 } })
+        let text = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted)
+        let mark = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.accent)
+        for i in 0..c.attachments.len() {
+            let a = c.attachments[i]
+            v.row_ix(i, ui.Box { style: chip, w: .Hug, h: .Fixed(22.0), gap: 3.0, align: .Center }) { mut v =>
+                v.text("kind", if a.kind is Attachment.Kind.Mention { "@" } else { "+" }, mark)
+                v.text("path", a.path, text)
+                if c.read_only {
+                    v.spacer("end", .Fixed(5.0), .Fixed(1.0))
+                } else {
+                    s2blood.views.icon_button(mut v, "remove", "Remove ${a.path}", "xmark", 18.0, p, Msg.Detach { attachment: i })
+                }
+            }
+        }
+    }
+}
+
+priv fn editor(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, top: 10.0, bottom: 8.0 } })
+    v.col("text", ui.Box { style: pad }) { mut v =>
+        let total = c.draft.line_count()
+        let row = c.draft.row()
+        let shown = std.num.min(total, LINES)
+        let first = if total <= LINES { 0 } else { std.num.min(if row > 3 { row - 3 } else { 0 }, total - LINES) }
+        let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+        let plain = v.style(ui.Style { font, color: .Some(p.text) })
+        // An empty field draws its hint in the field's own colour, so the colour follows the text.
+        let field = v.style(ui.Style {
+            font, color: .Some(if c.draft.line.value.is_empty() { p.faint } else { p.text })
+            bg: .Some(ui.Color.clear()), border_w: 0.0, pad: ui.Insets.zero(), radius: 0.0
+            caret_ink: .Some(p.accent)
+        })
+        for i in first..first + shown {
+            if i != row {
+                v.row_at("line", i, ui.Box { h: .Fixed(LINE_H), align: .Center }) { mut v =>
+                    v.on_click(Msg.GoTo { row: i })
+                    v.text_box("text", c.draft.line(i), .Fill, .Fixed(16.0), plain)
+                }
+                continue
+            }
+            let hint = if c.read_only { "Read-only environment" }
+                else if total > 1 { "" }
+                else if c.turn is Turn.Running { "Queue a follow-up, or interrupt" }
+                else { "Ask anything, @ to mention a file" }
+            v.text_field("line", hint, c.draft.line, ui.FieldSpec { h: .Fixed(LINE_H), style: field }) { move change => Msg.Edit { change: move change } }
+            v.on_key(.Enter, ui.Mods {}, Msg.Submit)
+            v.on_key(.Enter, ui.Mods { shift: true }, Msg.BreakLine)
+            v.on_key(.Enter, ui.Mods { cmd: true }, Msg.Interrupt)
+            if !c.suggestions.is_empty() {
+                v.on_key(.Up, ui.Mods {}, Msg.Suggest { down: false })
+                v.on_key(.Down, ui.Mods {}, Msg.Suggest { down: true })
+                v.on_key(.Tab, ui.Mods {}, Msg.Submit)
+                v.on_key(.Escape, ui.Mods {}, Msg.DismissMentions)
+            } else {
+                let caret = c.draft.line.selection
+                if row > 0 { v.on_key(.Up, ui.Mods {}, Msg.Up) }
+                if row + 1 < total { v.on_key(.Down, ui.Mods {}, Msg.Down) }
+                if caret.is_empty() && caret.caret == 0 && row > 0 {
+                    v.on_key(.Backspace, ui.Mods {}, Msg.JoinUp)
+                    v.on_key(.Left, ui.Mods {}, Msg.Back)
+                }
+                if caret.is_empty() && caret.caret >= c.draft.line.value.len() && row + 1 < total {
+                    v.on_key(.Delete, ui.Mods {}, Msg.JoinDown)
+                    v.on_key(.Right, ui.Mods {}, Msg.Forward)
+                }
+            }
+        }
+    }
+}
+
+priv fn branch(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    if c.workspace.branch.is_empty() { return }
+    let id = v.scope_id().child("branch")
+    let label = if c.workspace.worktree.is_empty() { c.workspace.branch.clone() } else { "${c.workspace.branch} · ${c.workspace.worktree}" }
+    let base = ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO), pad: ui.Insets.xy(8.0, 0.0), corners: .Capsule
+        bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, color: .Some(p.muted), focus_for: id
+    }
+    if c.read_only {
+        let st = v.style(base)
+        v.text_box("branch", label, .Hug, .Fixed(22.0), st)
+    } else {
+        let st = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), ..base })
+        v.button_box("branch", label, .Hug, .Fixed(22.0), st, Msg.Branch)
+    }
+    v.describe_label(if c.workspace.worktree.is_empty() { "Branch ${c.workspace.branch}" } else { "Branch ${c.workspace.branch}, worktree ${c.workspace.worktree}" })
+}
+
+priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let acts = c.actions()
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } })
+    v.row("bar", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
+        let id = v.scope_id().child("choice")
+        let choice = v.style(ui.Style {
+            font: ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM), text_trim: .Cap, pad: ui.Insets.xy(8.0, 0.0), radius: 6.0
+            bg: .Some(if c.picking { p.selected } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed)
+            color: .Some(if c.read_only { p.faint } else { p.text }), focus_for: id
+        })
+        if c.read_only {
+            v.text_box("choice", c.choice_label(), .Hug, .Fixed(s2blood.views.ROW_H), choice)
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.button_box("choice", c.choice_label(), .Hug, .Fixed(s2blood.views.ROW_H), choice, Msg.TogglePicker)
+            v.describe(if c.picking { ui.EXPANDED } else { 0u8 }, "")
+        }
+        branch(c, mut v, p)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if c.read_only {
+            s2blood.views.read_only_chip(mut v, "ro", p)
+            let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.muted)
+            v.text("ro-note", "Read-only environment", note)
+        } else {
+            if c.queued > 0 {
+                let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.muted)
+                v.text("queued", "${c.queued} queued", note)
+            }
+            s2blood.views.button(mut v, "attach", "Attach", .Quiet, true, p, Msg.Attach)
+        }
+        if !(acts.stop is Ability.Hidden) {
+            s2blood.views.button(mut v, "stop", "Stop", .Danger, acts.stop is Ability.Enabled, p, Msg.Stop)
+        }
+        if !(acts.interrupt is Ability.Hidden) {
+            s2blood.views.button(mut v, "interrupt", "Interrupt", .Outline, acts.interrupt is Ability.Enabled, p, Msg.Interrupt)
+        }
+        if !(acts.queue is Ability.Hidden) {
+            s2blood.views.button(mut v, "queue", "Queue", .Accent, acts.queue is Ability.Enabled, p, Msg.Queue)
+        }
+        if !(acts.send is Ability.Hidden) {
+            s2blood.views.button(mut v, "send", "Send", .Accent, acts.send is Ability.Enabled, p, Msg.Send)
+        }
+    }
+}
+
+priv fn pick_runtime(i: u64) -> Msg { Msg.SetRuntime { runtime: if i == 0 { .ApprovalRequired } else { .FullAccess } } }
+priv fn pick_interaction(i: u64) -> Msg { Msg.SetInteraction { interaction: if i == 0 { .Default } else { .Plan } } }
+
+priv fn modes(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 12.0 } })
+    v.row("modes", ui.Box { style: pad, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
+        s2blood.views.segments(mut v, "runtime", ["Approval required", "Full access"], if c.runtime is Runtime.ApprovalRequired { 0 } else { 1 }, !c.read_only, p, pick_runtime)
+        s2blood.views.segments(mut v, "interaction", ["Default", "Plan"], if c.interaction is Interaction.Default { 0 } else { 1 }, !c.read_only, p, pick_interaction)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if !c.read_only {
+            let hint = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+            s2blood.views.keycap(mut v, "enter", "Enter", p)
+            v.text("enter-does", if c.turn is Turn.Running { "queue" } else { "send" }, hint)
+            s2blood.views.keycap(mut v, "shift-enter", "Shift Enter", p)
+            v.text("shift-enter-does", "new line", hint)
+        }
+    }
+}
+
+/// Declares the composer card: the picker and mention menu when open, attachment chips, the
+/// text, then the action bar and the mode row.
+pub fn draw(c: Composer, mut v: ui.View<Msg>) {
+    let p = s2blood.views.Colors.of(c.theme)
+    let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 10.0, clip_children: true })
+    v.col("composer", ui.Box { style: card }) { mut v =>
+        if c.picking { picker(c, mut v, p) }
+        if !c.suggestions.is_empty() { mentions(c, mut v, p) }
+        if !c.attachments.is_empty() { chips(c, mut v, p) }
+        editor(c, mut v, p)
+        bar(c, mut v, p)
+        s2blood.views.rule(mut v, "rule", p.border)
+        modes(c, mut v, p)
+    }
+}

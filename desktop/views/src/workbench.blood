@@ -1,0 +1,347 @@
+/// The four views wired into one window: a reference for the desktop app, and what the
+/// previews and the end-to-end tests run.
+///
+/// Each view keeps its own message type and is mounted with `v.scope`; `update` routes a
+/// message to its view and turns the view's intent into local changes (which page shows, what
+/// is selected, the theme) or into a `Request` for the host to carry out. The workbench talks
+/// to no server: the host drains `take_requests` after each update.
+namespace s2blood.views.workbench
+
+@derive(Copy, Eq, Show)
+pub enum Page { Thread, Settings }
+
+pub enum Msg {
+    Sidebar { msg: s2blood.views.sidebar.Msg }
+    Composer { msg: s2blood.views.composer.Msg }
+    Search { msg: s2blood.views.search.Msg }
+    Settings { msg: s2blood.views.settings.Msg }
+    /// A command's own shortcut, such as Ctrl/Cmd+B.
+    Run { command: s2blood.views.search.Command }
+}
+
+/// Work for the host. `thread`, `project` and `environment` index the sidebar's data.
+pub enum Request {
+    Open { thread: u64 }
+    Send { thread: Option<u64>, submission: s2blood.views.composer.Submission }
+    Queue { thread: Option<u64>, submission: s2blood.views.composer.Submission }
+    Interrupt { thread: Option<u64>, submission: s2blood.views.composer.Submission }
+    Stop { thread: Option<u64> }
+    Settle { thread: u64, settled: bool }
+    Pin { thread: u64, pinned: bool }
+    Archive { thread: u64 }
+    NewThread { project: Option<u64> }
+    Pair { address: str, code: str }
+    AddReadOnly { address: str, token: str }
+    Reconnect { environment: u64 }
+    Remove { environment: u64 }
+    Attach
+    Branch
+}
+
+pub struct Workbench {
+    pub sidebar: s2blood.views.sidebar.Sidebar
+    pub composer: s2blood.views.composer.Composer
+    pub search: s2blood.views.search.Search
+    pub settings: s2blood.views.settings.Settings
+    pub page: Page = .Thread
+    pub sidebar_open: bool = true
+    pub inspector_open: bool = false
+    priv theme: ui.tokens.Theme = .Dark
+    priv requests: Vec<Request> = []
+}
+
+pub fn Workbench.new(
+    move environments: Vec<s2blood.views.Environment>,
+    move projects: Vec<s2blood.views.sidebar.Project>,
+    move threads: Vec<s2blood.views.sidebar.Thread>,
+    now_s: u64,
+) -> Workbench {
+    let cards: Vec<s2blood.views.settings.Card> = []
+    for e in environments {
+        cards.push(s2blood.views.settings.Card {
+            environment: s2blood.views.Environment { name: e.name.clone(), url: e.url.clone(), link: e.link, read_only: e.read_only }
+        })
+    }
+    let w = Workbench {
+        sidebar: s2blood.views.sidebar.Sidebar.new(move environments, move projects, move threads, now_s)
+        composer: s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+        search: s2blood.views.search.Search.new()
+        settings: s2blood.views.settings.Settings.new(move cards)
+    }
+    w.index_search()
+    w
+}
+
+/// Gives the palette every thread that is not archived, most recent first.
+pub fn Workbench.index_search(mut w: Workbench) {
+    let order: Vec<(u64, u64)> = []
+    let threads = w.sidebar.threads()
+    for i in 0..threads.len() {
+        if !threads[i].archived { order.push((std.u64.MAX - threads[i].updated_s, i)) }
+    }
+    order.sort()
+    let projects = w.sidebar.projects()
+    let entries: Vec<s2blood.views.search.Entry> = []
+    for o in order {
+        let t = threads[o.1]
+        let detail = if t.project < projects.len() { projects[t.project].name.clone() } else { "" }
+        entries.push(s2blood.views.search.Entry { title: t.title.clone(), detail, thread: o.1 })
+    }
+    w.search.set_entries(move entries)
+}
+
+pub fn Workbench.theme(w: Workbench) -> ui.tokens.Theme { w.theme }
+
+pub fn Workbench.set_theme(mut w: Workbench, theme: ui.tokens.Theme) {
+    w.theme = theme
+    w.sidebar.theme = theme
+    w.composer.theme = theme
+    w.search.theme = theme
+    w.settings.theme = theme
+}
+
+/// The window's height in points. Call it on open and on every resize.
+pub fn Workbench.set_height(mut w: Workbench, height: f32) { w.sidebar.set_height(height) }
+
+/// The requests made since the last call, oldest first.
+pub fn Workbench.take_requests(mut w: Workbench) -> Vec<Request> { std.mem.take(mut w.requests) }
+
+priv fn Workbench.show(mut w: Workbench, thread: u64) {
+    w.page = .Thread
+    w.sidebar.select(.Some(thread))
+    w.composer.read_only = !w.sidebar.is_writable(thread)
+    let run = w.sidebar.threads()[thread].run
+    w.composer.turn = if run is s2blood.views.sidebar.Run.Running | s2blood.views.sidebar.Run.Waiting { .Running } else { .Idle }
+    w.requests.push(Request.Open { thread })
+}
+
+priv fn Workbench.run(mut w: Workbench, command: s2blood.views.search.Command) {
+    match command {
+        s2blood.views.search.Command.NewThread => {
+            if !w.sidebar.can_start() { return }
+            w.page = .Thread
+            w.sidebar.select(.None)
+            w.composer.read_only = false
+            w.composer.turn = .Idle
+            w.requests.push(Request.NewThread { project: .None })
+        }
+        s2blood.views.search.Command.SwitchEnvironment => {
+            let n = w.sidebar.environments().len()
+            if n == 0 { return }
+            // The next environment in turn; after the last, all of them again.
+            let next = match w.sidebar.environment() {
+                .Some(e) => e + 1
+                .None => 0
+            }
+            if next < n {
+                let _ = s2blood.views.sidebar.update(mut w.sidebar, .PickEnvironment { environment: next })
+            } else if w.sidebar.environment() is .Some(e) {
+                let _ = s2blood.views.sidebar.update(mut w.sidebar, .PickEnvironment { environment: e })
+            }
+        }
+        s2blood.views.search.Command.ToggleSidebar => w.sidebar_open = !w.sidebar_open
+        s2blood.views.search.Command.ToggleInspector => w.inspector_open = !w.inspector_open
+        s2blood.views.search.Command.ToggleTheme => w.set_theme(if w.theme is ui.tokens.Theme.Dark { .Light } else { .Dark })
+        s2blood.views.search.Command.Settings => w.page = if w.page is Page.Settings { .Thread } else { .Settings }
+    }
+}
+
+/// Where the composer's text field is, for `cmds.focus`.
+pub fn composer_id() -> ui.Id {
+    ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer").child("text").child("line")
+}
+
+pub fn search_id() -> ui.Id { ui.key("workbench").child("search") }
+
+pub fn update(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.Sidebar { msg } => {
+            match s2blood.views.sidebar.update(mut w.sidebar, move msg) {
+                s2blood.views.sidebar.Intent.None => {}
+                s2blood.views.sidebar.Intent.Open { thread } => w.show(thread)
+                s2blood.views.sidebar.Intent.Settle { thread, settled } => w.requests.push(Request.Settle { thread, settled })
+                s2blood.views.sidebar.Intent.Pin { thread, pinned } => w.requests.push(Request.Pin { thread, pinned })
+                s2blood.views.sidebar.Intent.Archive { thread } => {
+                    w.requests.push(Request.Archive { thread })
+                    w.index_search()
+                }
+                s2blood.views.sidebar.Intent.NewThread { project } => {
+                    w.page = .Thread
+                    w.sidebar.select(.None)
+                    w.composer.read_only = false
+                    w.composer.turn = .Idle
+                    w.requests.push(Request.NewThread { project })
+                    cmds.focus(composer_id())
+                }
+                s2blood.views.sidebar.Intent.Environment { environment: _ } => {}
+            }
+        }
+        Msg.Composer { msg } => {
+            let thread = w.sidebar.selected()
+            match s2blood.views.composer.update(mut w.composer, move msg) {
+                s2blood.views.composer.Intent.None => {}
+                s2blood.views.composer.Intent.Send { submission } => w.requests.push(Request.Send { thread, submission: move submission })
+                s2blood.views.composer.Intent.Queue { submission } => {
+                    w.composer.queued += 1
+                    w.requests.push(Request.Queue { thread, submission: move submission })
+                }
+                s2blood.views.composer.Intent.Interrupt { submission } => w.requests.push(Request.Interrupt { thread, submission: move submission })
+                s2blood.views.composer.Intent.Stop => w.requests.push(Request.Stop { thread })
+                s2blood.views.composer.Intent.Attach => w.requests.push(Request.Attach)
+                s2blood.views.composer.Intent.Branch => w.requests.push(Request.Branch)
+            }
+        }
+        Msg.Search { msg } => {
+            let was_open = w.search.is_open()
+            match s2blood.views.search.update(mut w.search, move msg) {
+                s2blood.views.search.Intent.None => {}
+                s2blood.views.search.Intent.Thread { thread } => {
+                    w.sidebar.reveal(thread)
+                    w.show(thread)
+                }
+                s2blood.views.search.Intent.Command { command } => w.run(command)
+            }
+            if !was_open && w.search.is_open() { cmds.focus(s2blood.views.search.query_id(search_id())) }
+            if was_open && !w.search.is_open() && w.page is Page.Thread { cmds.focus(composer_id()) }
+        }
+        Msg.Settings { msg } => {
+            match s2blood.views.settings.update(mut w.settings, move msg) {
+                s2blood.views.settings.Intent.None => {}
+                s2blood.views.settings.Intent.Theme { theme } => w.set_theme(theme)
+                s2blood.views.settings.Intent.Pair { address, code } => w.requests.push(Request.Pair { address: move address, code: move code })
+                s2blood.views.settings.Intent.AddReadOnly { address, token } => w.requests.push(Request.AddReadOnly { address: move address, token: move token })
+                s2blood.views.settings.Intent.Reconnect { environment } => w.requests.push(Request.Reconnect { environment })
+                s2blood.views.settings.Intent.Remove { environment } => w.requests.push(Request.Remove { environment })
+                s2blood.views.settings.Intent.Close => w.page = .Thread
+            }
+        }
+        Msg.Run { command } => w.run(command)
+    }
+}
+
+priv fn wrap_sidebar(move msg: s2blood.views.sidebar.Msg) -> Msg { Msg.Sidebar { msg: move msg } }
+priv fn wrap_composer(move msg: s2blood.views.composer.Msg) -> Msg { Msg.Composer { msg: move msg } }
+priv fn wrap_search(move msg: s2blood.views.search.Msg) -> Msg { Msg.Search { msg: move msg } }
+priv fn wrap_settings(move msg: s2blood.views.settings.Msg) -> Msg { Msg.Settings { msg: move msg } }
+
+priv fn side_rule(mut v: ui.View<Msg>, key: str, p: s2blood.views.Colors) {
+    let st = v.style(ui.Style { bg: .Some(p.border) })
+    v.rect(key, ui.Box { style: st, w: .Fixed(1.0), h: .Fill })
+    v.decorative()
+}
+
+priv fn run_word(run: s2blood.views.sidebar.Run) -> str {
+    match run {
+        s2blood.views.sidebar.Run.Idle => "Idle"
+        s2blood.views.sidebar.Run.Running => "Running"
+        s2blood.views.sidebar.Run.Waiting => "Waiting for you"
+        s2blood.views.sidebar.Run.Done => "Done"
+        s2blood.views.sidebar.Run.Failed => "Failed"
+    }
+}
+
+priv fn thread_page(w: Workbench, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let head = v.style(ui.Style { pad: ui.Insets { left: 20.0, right: 16.0 } })
+    v.row("head", ui.Box { style: head, h: .Fixed(44.0), gap: 10.0, align: .Center }) { mut v =>
+        let title = s2blood.views.ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+        let quiet = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.muted)
+        match w.sidebar.selected() {
+            .Some(thread) => {
+                let t = w.sidebar.threads()[thread]
+                v.text_box("title", t.title, .Fill, .Fixed(18.0), title)
+                v.describe_heading()
+                if t.project < w.sidebar.projects().len() {
+                    let project = w.sidebar.projects()[t.project]
+                    s2blood.views.chip(mut v, "project", project.name, p.muted, p.border)
+                    if project.environment < w.sidebar.environments().len() {
+                        let e = w.sidebar.environments()[project.environment]
+                        s2blood.views.dot(mut v, "link", 7.0, p.link(e.link))
+                        v.text("environment", e.name, quiet)
+                        if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
+                    }
+                }
+            }
+            .None => {
+                v.text_box("title", "New thread", .Fill, .Fixed(18.0), title)
+                v.describe_heading()
+            }
+        }
+    }
+    s2blood.views.rule(mut v, "rule", p.border)
+    v.col("transcript", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        let quiet = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.faint)
+        v.text("empty", if w.sidebar.selected() is .Some(_) { "The transcript goes here." } else { "Pick a thread, or write the first message." }, quiet)
+    }
+    let dock = v.style(ui.Style { pad: ui.Insets { left: 20.0, right: 20.0, bottom: 16.0 } })
+    v.row("dock", ui.Box { style: dock, justify: .Center }) { mut v =>
+        v.col("composer", ui.Box { max_w: 860.0 }) { mut v =>
+            v.scope("composer", wrap_composer) { mut v => s2blood.views.composer.draw(w.composer, mut v) }
+        }
+    }
+}
+
+priv fn inspector(w: Workbench, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let well = v.style(ui.Style { bg: .Some(p.well), pad: ui.Insets.all(14.0) })
+    v.col("inspector", ui.Box { style: well, w: .Fixed(260.0), h: .Fill, gap: 10.0 }) { mut v =>
+        s2blood.views.caption(mut v, "label", "INSPECTOR", p)
+        let name = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+        let value = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.text)
+        let .Some(thread) = w.sidebar.selected() else {
+            v.text("none", "No thread is open.", name)
+            return
+        }
+        let t = w.sidebar.threads()[thread]
+        v.col("status", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("name", "Status", name)
+            v.text("value", run_word(t.run), value)
+        }
+        if t.project < w.sidebar.projects().len() {
+            let project = w.sidebar.projects()[t.project]
+            v.col("project", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("name", "Project", name)
+                v.text("value", project.name, value)
+            }
+            if project.environment < w.sidebar.environments().len() {
+                v.col("environment", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("name", "Environment", name)
+                    v.text("value", w.sidebar.environments()[project.environment].name, value)
+                }
+            }
+        }
+        v.col("updated", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("name", "Last activity", name)
+            v.text("value", s2blood.views.age(w.sidebar.now_s, t.updated_s), value)
+        }
+    }
+}
+
+/// Declares the window: sidebar, the open page, the inspector, and the palette over them all.
+pub fn draw(w: Workbench, mut v: ui.View<Msg>) {
+    let p = s2blood.views.Colors.of(w.theme)
+    let window = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("workbench", ui.Box { style: window, w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.Run { command: .NewThread })
+        v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, Msg.Run { command: .SwitchEnvironment })
+        v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, Msg.Run { command: .ToggleSidebar })
+        v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, Msg.Run { command: .ToggleInspector })
+        v.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, Msg.Run { command: .ToggleTheme })
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, Msg.Run { command: .Settings })
+        v.row("frame", ui.Box.fill()) { mut v =>
+            if w.sidebar_open {
+                v.scope("sidebar", wrap_sidebar) { mut v => s2blood.views.sidebar.draw(w.sidebar, mut v) }
+                side_rule(mut v, "sidebar-rule", p)
+            }
+            v.col("main", ui.Box.fill()) { mut v =>
+                match w.page {
+                    Page.Thread => thread_page(w, mut v, p)
+                    Page.Settings => v.scope("settings", wrap_settings) { mut v => s2blood.views.settings.draw(w.settings, mut v) }
+                }
+            }
+            if w.inspector_open {
+                side_rule(mut v, "inspector-rule", p)
+                inspector(w, mut v, p)
+            }
+        }
+        v.scope("search", wrap_search) { mut v => s2blood.views.search.draw(w.search, mut v) }
+    }
+}
