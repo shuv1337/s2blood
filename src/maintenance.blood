@@ -60,9 +60,120 @@ priv fn low(s: str) -> str { std.text.ascii_lower_str(s) }
 
 priv fn is_file(path: str) -> bool needs { t3.World } { (try std.sys.Fs.exists(path)).ok() ?? false }
 
+const SHUVCODE_PATTERN: str = "^shuvcode(?:-node)?(?:-(?:darwin|linux|windows)-(?:x64|arm64|arm)(?:-baseline)?(?:-musl)?)?$$"
+
+/// The package whose `latest` a shuvcode wrapper/platform package follows, "" for any other.
+priv fn shuvcode_package(name: str) -> str {
+    let n = low(name.trim())
+    if !t3.acp.matches(SHUVCODE_PATTERN, n) { return "" }
+    if n.starts_with("shuvcode-node") { "shuvcode-node" } else { "shuvcode" }
+}
+
+priv fn shuvcode_command(path: str) -> bool { t3.acp.matches("^shuvcode(?:\\.(?:cmd|bat|exe|ps1))?$$", low(name_of(path.trim()))) }
+
+priv fn manifest_name(dir: str) -> str needs { t3.World } {
+    let raw = (try std.sys.Fs.read_text("$dir/package.json")).ok() ?? ""
+    if raw.len == 0 { return "" }
+    low(t3.dom.text(t3.dom.parse(raw), "name").trim())
+}
+
+/// The package directory and manifest name a path under `node_modules` belongs to.
+priv fn node_package(path: str, wanted: str) -> (str, str) needs { t3.World } {
+    let p = path.replace("\\", "/")
+    let l = low(p)
+    let target = low(wanted)
+    let dir = ""
+    let name = ""
+    let from: u64 = 0
+    loop {
+        let at = l.find_from("/node_modules/", from) ?? break
+        let start = at + 14u64
+        let slash = l.find_from("/", start) ?? l.len
+        if slash <= start { from = start + 1; continue }
+        let first = p[start..t3.cut.at(p, slash)].clone()
+        let end = if first.starts_with("@") {
+            let next = l.find_from("/", slash + 1) ?? l.len
+            if next > slash + 1 { next } else { slash }
+        } else { slash }
+        let pkg_dir = p[start..t3.cut.at(p, end)].clone()
+        let manifest = manifest_name(p[0..t3.cut.at(p, end)].clone())
+        if manifest.len > 0 {
+            if low(pkg_dir) == target { return (pkg_dir, manifest) }
+            dir = pkg_dir
+            name = manifest
+        }
+        from = if end > from { end } else { from + 1 }
+    }
+    (dir, name)
+}
+
+/// A Bun global alias install of a shuvcode package: package name, update spec and Bun root.
+priv fn bun_shuvcode(real: str) -> (str, str, str) needs { t3.World } {
+    let p = real.replace("\\", "/")
+    let l = low(p)
+    let mark = "/install/global/node_modules/"
+    let at = l.find(mark) ?? return ("", "", "")
+    let root = if at == 0 { "/" } else { p[0..t3.cut.at(p, at)].clone() }
+    let from = at + mark.len
+    let slash = l.find_from("/", from) ?? l.len
+    if slash <= from { return ("", "", "") }
+    let first = p[from..t3.cut.at(p, slash)].clone()
+    let end = if first.starts_with("@") {
+        let next = l.find_from("/", slash + 1) ?? l.len
+        if next > slash + 1 { next } else { slash }
+    } else { slash }
+    let key = p[from..t3.cut.at(p, end)].clone()
+    let name = manifest_name("$root/install/global/node_modules/$key")
+    if shuvcode_package(name).len == 0 && shuvcode_package(key).len == 0 { return ("", "", "") }
+    let manifest = t3.dom.parse((try std.sys.Fs.read_text("$root/install/global/package.json")).ok() ?? "")
+    let spec = t3.dom.text(t3.dom.get(manifest, "dependencies"), key)
+    let update = ""
+    if spec.len > 0 {
+        if name.len > 0 && spec.starts_with("npm:${name}@") { update = "${key}@npm:${name}@latest" } else if low(key) == name && !spec.contains(":") { update = "${key}@latest" }
+    }
+    if update.len == 0 { return ("", "", "") }
+    (if name.len > 0 { name } else { low(key) }, update, root)
+}
+
+/// How an OpenCode command was installed: package, "native"/"bun"/"manual", Bun update spec and Bun root.
+priv fn opencode_install(found: str, real: str, upstream: str) -> (str, str, str, str) needs { t3.World } {
+    let (dir, name) = node_package(real, upstream)
+    if dir.len == 0 {
+        let (d2, n2) = node_package(found, upstream)
+        dir = d2
+        name = n2
+    }
+    let (bun_name, bun_spec, bun_root) = bun_shuvcode(real)
+    if bun_spec.len > 0 { return (bun_name, "bun", bun_spec, bun_root) }
+    let pkg = shuvcode_package(name)
+    let dir_pkg = shuvcode_package(dir)
+    if pkg.len > 0 || dir_pkg.len > 0 {
+        if name.len > 0 && dir.len > 0 && low(dir) != low(name) { return (if pkg.len > 0 { pkg } else { dir_pkg }, "manual", "", "") }
+        return (if pkg.len > 0 { pkg } else { dir_pkg }, "native", "", "")
+    }
+    if name.len > 0 && dir.len > 0 && low(dir) != low(name) { return (name, "manual", "", "") }
+    if shuvcode_command(found) || shuvcode_command(real) { return ("shuvcode", "manual", "", "") }
+    ("", "", "", "")
+}
+
 /// The npm package of `i`'s agent, "" when it has none.
 pub fn package(i: t3.instances.Instance) -> str needs { t3.World } {
-    match i.driver { "codex" => "@openai/codex", "claudeAgent" => "@anthropic-ai/claude-code", "opencode" => match t3.opencode.generation(i) { 1 => "opencode-ai", 2 => "@opencode/cli", _ => "" }, "pi" => "@earendil-works/pi-coding-agent", _ => "" }
+    match i.driver {
+        "codex" => "@openai/codex"
+        "claudeAgent" => "@anthropic-ai/claude-code"
+        "opencode" => {
+            let upstream = match t3.opencode.generation(i) { 1 => "opencode-ai", 2 => "@opencode/cli", _ => "" }
+            let found = t3.instances.locate(i) ?? ""
+            if found.len > 0 {
+                let (pkg, _, _, _) = opencode_install(found, t3.instances.real(found), upstream)
+                if pkg.len > 0 { return pkg }
+            }
+            if shuvcode_command(i.binary) { return "shuvcode" }
+            upstream
+        }
+        "pi" => "@earendil-works/pi-coding-agent"
+        _ => ""
+    }
 }
 
 /// The program behind `i`, asked again at most once an hour unless `fresh`.
@@ -145,6 +256,17 @@ priv fn resolve(i: t3.instances.Instance, found: str, real: str) -> Plan needs {
             return p
         }
         _ => return Plan { package }
+    }
+    if i.driver == "opencode" {
+        let upstream = match t3.opencode.generation(i) { 1 => "opencode-ai", 2 => "@opencode/cli", _ => "" }
+        let (detected, kind, spec, root) = opencode_install(found, real, upstream)
+        if kind == "manual" {
+            let m = manual.clone()
+            if detected.len > 0 { m.package = detected }
+            return m
+        }
+        if kind == "native" { return action(i, detected, "opencode-native", found, ["upgrade"], "shuvcode", []) }
+        if kind == "bun" { return action(i, detected, "bun-global", "bun", ["i", "-g", "--trust", spec], "bun", [root]) }
     }
     let a = low(found)
     let b = low(real)
@@ -470,4 +592,66 @@ pub fn advisory(version: str, latest: str, p: Plan, at: str) -> std.json.Value {
         ("canUpdate", .Some(t3.dom.of_bool(p.lock.len > 0))), ("canInstallVersion", .Some(t3.dom.of_bool(targeted(p, "0.0.0") is .Some(_)))),
         ("checkedAt", .Some(t3.dom.of_str(at))), ("message", .Some(or_null(message))),
     ])
+}
+
+test "OpenCode maintenance recognizes shuvcode and shuvcode-node packages" {
+    assert shuvcode_package("shuvcode") == "shuvcode" && shuvcode_package("shuvcode-node") == "shuvcode-node"
+    assert shuvcode_package("shuvcode-node-darwin-arm64") == "shuvcode-node" && shuvcode_package("shuvcode-linux-x64") == "shuvcode"
+    assert shuvcode_package("opencode-ai") == "" && shuvcode_package("@opencode/cli") == ""
+    assert shuvcode_command("/usr/local/bin/shuvcode") && shuvcode_command("shuvcode.cmd") && !shuvcode_command("opencode")
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-maint-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/userdata/a.sqlite")?
+        defer { conns.close(); let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            let npm_bin = "$dir/npm/lib/node_modules/shuvcode/bin/launcher.mjs"
+            std.sys.Fs.make_dir_all("$dir/npm/lib/node_modules/shuvcode/bin")?
+            std.sys.Fs.write(npm_bin, std.bytes.of_str("#!/bin/sh\n"))?
+            let _ = t3.instances.run(["/bin/chmod", "755", npm_bin.clone()], "/", ["PATH=/usr/bin:/bin"], 5)
+            std.sys.Fs.write("$dir/npm/lib/node_modules/shuvcode/package.json", std.bytes.of_str("{\"name\":\"shuvcode\"}"))?
+            let npm = t3.instances.Instance { id: "opencode", driver: "opencode", label: "", config: t3.dom.parse("{\"binaryPath\":\"$npm_bin\"}"), enabled: true, env: ["PATH=/usr/bin:/bin"], group: "", binary: npm_bin.clone(), home: "" }
+            assert package(npm) == "shuvcode"
+            let np = plan(npm, true)
+            assert np.package == "shuvcode" && np.lock == "opencode-native" && np.program == npm_bin && np.args == ["upgrade"]
+
+            let node_bin = "$dir/node/lib/node_modules/shuvcode-node/bin/launcher.mjs"
+            std.sys.Fs.make_dir_all("$dir/node/lib/node_modules/shuvcode-node/bin")?
+            std.sys.Fs.write(node_bin, std.bytes.of_str("#!/bin/sh\n"))?
+            let _ = t3.instances.run(["/bin/chmod", "755", node_bin.clone()], "/", ["PATH=/usr/bin:/bin"], 5)
+            std.sys.Fs.write("$dir/node/lib/node_modules/shuvcode-node/package.json", std.bytes.of_str("{\"name\":\"shuvcode-node\"}"))?
+            let node = t3.instances.Instance { id: "opencode", driver: "opencode", label: "", config: t3.dom.parse("{\"binaryPath\":\"$node_bin\"}"), enabled: true, env: ["PATH=/usr/bin:/bin"], group: "", binary: node_bin.clone(), home: "" }
+            assert package(node) == "shuvcode-node" && plan(node, true).package == "shuvcode-node" && plan(node, true).lock == "opencode-native"
+
+            let mismatch_bin = "$dir/mismatch/lib/node_modules/@opencode/cli/bin/opencode"
+            std.sys.Fs.make_dir_all("$dir/mismatch/lib/node_modules/@opencode/cli/bin")?
+            std.sys.Fs.write(mismatch_bin, std.bytes.of_str("#!/bin/sh\n"))?
+            let _ = t3.instances.run(["/bin/chmod", "755", mismatch_bin.clone()], "/", ["PATH=/usr/bin:/bin"], 5)
+            std.sys.Fs.write("$dir/mismatch/lib/node_modules/@opencode/cli/package.json", std.bytes.of_str("{\"name\":\"shuvcode\"}"))?
+            let mismatch = t3.instances.Instance { id: "opencode", driver: "opencode", label: "", config: t3.dom.parse("{\"binaryPath\":\"$mismatch_bin\"}"), enabled: true, env: ["PATH=/usr/bin:/bin"], group: "", binary: mismatch_bin.clone(), home: "" }
+            let mp = plan(mismatch, true)
+            assert mp.package == "shuvcode" && mp.lock == "" && mp.program == ""
+
+            let loose = "$dir/bin/shuvcode"
+            std.sys.Fs.make_dir_all("$dir/bin")?
+            std.sys.Fs.write(loose, std.bytes.of_str("#!/bin/sh\n"))?
+            let _ = t3.instances.run(["/bin/chmod", "755", loose.clone()], "/", ["PATH=/usr/bin:/bin"], 5)
+            let unowned = t3.instances.Instance { id: "opencode", driver: "opencode", label: "", config: t3.dom.parse("{\"binaryPath\":\"$loose\"}"), enabled: true, env: ["PATH=/usr/bin:/bin"], group: "", binary: loose.clone(), home: "" }
+            let up = plan(unowned, true)
+            assert package(unowned) == "shuvcode" && up.package == "shuvcode" && up.lock == ""
+
+            let bun_launcher = "$dir/bun/install/global/node_modules/opencode-fork-alias/bin/launcher"
+            std.sys.Fs.make_dir_all("$dir/bun/install/global/node_modules/opencode-fork-alias/bin")?
+            std.sys.Fs.write(bun_launcher, std.bytes.of_str("#!/bin/sh\n"))?
+            let _ = t3.instances.run(["/bin/chmod", "755", bun_launcher.clone()], "/", ["PATH=/usr/bin:/bin"], 5)
+            std.sys.Fs.write("$dir/bun/install/global/node_modules/opencode-fork-alias/package.json", std.bytes.of_str("{\"name\":\"shuvcode-node-darwin-arm64\",\"version\":\"2.0.30\"}"))?
+            std.sys.Fs.write("$dir/bun/install/global/package.json", std.bytes.of_str("{\"dependencies\":{\"opencode-fork-alias\":\"npm:shuvcode-node-darwin-arm64@^2.0.0\"}}"))?
+            std.sys.Fs.make_dir_all("$dir/bun/bin")?
+            std.sys.Fs.symlink(bun_launcher, "$dir/bun/bin/opencode")?
+            let bun_bin = "$dir/bun/bin/opencode"
+            let bun = t3.instances.Instance { id: "opencode", driver: "opencode", label: "", config: t3.dom.parse("{\"binaryPath\":\"$bun_bin\"}"), enabled: true, env: ["PATH=/usr/bin:/bin"], group: "", binary: bun_bin.clone(), home: "" }
+            let bp = plan(bun, true)
+            assert bp.package == "shuvcode-node-darwin-arm64" && bp.lock == "bun-global" && bp.args.contains("opencode-fork-alias@npm:shuvcode-node-darwin-arm64@latest")
+        }
+    }
 }

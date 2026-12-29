@@ -133,7 +133,7 @@ priv fn o2_poll(mut s: O2) needs { t3.World } {
 priv fn o2_close(mut s: O2, bye: str) needs { t3.World } {
     s.over = true
     if s.external { for n in 0..s.threads.len() { if s.threads[n].turn >= 0 { let _ = o2_stop_session(s, s.threads[n].native, 1000) } } }
-    if s.server.pid == 0 && s.server.up { for n in 0..s.threads.len() { for (name, dir) in s.threads[n].servers.clone() { let _ = o2_drop_mcp(s, name, dir) } } }
+    if s.server.pid == 0 && s.server.up { for n in 0..s.threads.len() { if s.threads[n].mcp.len > 0 { let _ = o2_drop_mcp(s, peek(s.threads[n].mcp, "name"), peek(s.threads[n].mcp, "directory")) }; for (name, dir) in s.threads[n].servers.clone() { let _ = o2_drop_mcp(s, name, dir) } } }
     if s.server.pid > 0 && !s.exited {
         t3.child.signal(s.server.pid, 15)
         let until = t3.core.now_ms() + 1000
@@ -168,6 +168,23 @@ priv fn o2_reconnect(mut s: O2) needs { t3.World } {
     if !found { o2_fail_all(mut s) }
 }
 
+/// Restores T3's runtime MCP registrations after the stream or server reconnects.
+priv fn o2_reconnect_mcp(mut s: O2, saved: Vec<(u64, str)>) needs { t3.World } {
+    let reachable = o2_mcp_reachable(s)
+    let restore = o2_restore_plan(saved, reachable)
+    if restore.is_empty() { return }
+    let restored = false
+    for (i, reg) in restore {
+        if i >= s.threads.len() { continue }
+        let name = peek(reg, "name")
+        let dir = peek(reg, "directory")
+        if o2_add_mcp(s, name, dir, o2_mcp_config(reg)) {
+            if i < s.threads.len() { s.threads[i].mcp = reg.clone(); restored = true }
+        }
+    }
+    if restored && !o2_newer(s, "2.2.6") { std.sys.Clock.sleep(std.time.millis(250)) }
+}
+
 priv fn o2_again(mut s: O2) needs { t3.World } fails { No } {
     if t3.jobs.Jobs.stopped() { s.over = true; fail o2_no(s, "The OpenCode session is closed.") }
     if s.external { s.server.up = true } else if s.server.up {
@@ -180,11 +197,14 @@ priv fn o2_again(mut s: O2) needs { t3.World } fails { No } {
             m = t3.jobs.Jobs.try_take(s.box)
         }
     }
+    let server_exited = !s.external && s.exited
     o2_connect(mut s)?
     s.json = with(s.json, [("capabilities", with(raw(s.json, "capabilities"), [("turns", with(raw(raw(s.json, "capabilities"), "turns"), [("supportsNativeGoals", yes(o2_goals(s)))]))]))])
-    for i in 0..s.threads.len() { s.threads[i].mcp = ""; s.threads[i].fresh = false; for n in 0..s.threads[i].outside.len() { s.threads[i].outside[n].2 = false } }
+    let saved_mcp = o2_take_mcp(mut s)
+    for i in 0..s.threads.len() { s.threads[i].fresh = false; for n in 0..s.threads[i].outside.len() { s.threads[i].outside[n].2 = false } }
+    o2_reconnect_mcp(mut s, saved_mcp)
     if o2_goals(s) { for i in 0..s.threads.len() { let _ = o2_read_goal(mut s, i) } }
-    for i in 0..s.threads.len() { o2_recover_shells(mut s, i) }
+    for i in 0..s.threads.len() { o2_recover_shells(mut s, i, true, server_exited) }
     o2_reconcile(mut s)?
 }
 
@@ -282,14 +302,14 @@ priv fn o2_catch_up(mut s: O2, i: u64, t: u64, p: str) needs { t3.World } {
 }
 
 /// Finds the shells and commands a session left running.
-priv fn o2_recover_shells(mut s: O2, i: u64) needs { t3.World } {
-    if o2_newer(s, "2.2.1") { let _ = try o2_find_shells(mut s, i) }
+priv fn o2_recover_shells(mut s: O2, i: u64, reconnected: bool, server_exited: bool) needs { t3.World } {
+    if o2_newer(s, "2.2.1") { let _ = try o2_find_shells(mut s, i, reconnected, server_exited) }
     let all = o2_all(s, i)
     for h in s.shells.clone() { if h.running && !h.published { for n in all { if n == h.thread { o2_put_shell(mut s, h.id, "running", .None) } } } }
     o2_roster_up(mut s, i)
 }
 
-priv fn o2_find_shells(mut s: O2, i: u64) needs { t3.World } fails { No } {
+priv fn o2_find_shells(mut s: O2, i: u64, reconnected: bool, server_exited: bool) needs { t3.World } fails { No } {
     let list: Vec<(str, str, str)> = []
     let jobs = false
     if o2_newer(s, "2.2.6") {
@@ -308,10 +328,12 @@ priv fn o2_find_shells(mut s: O2, i: u64) needs { t3.World } fails { No } {
         let needs_user = false
         for task in rows(s.threads[i].provider, "pendingBackgroundTasks") { if peek(task, "taskId") == id { waits = flag(task, "awaited"); needs_user = flag(task, "needsUserAction") } }
         if o2_launch(s, i, id) is .Some(w) { if has(s.threads[w.0].wakes[w.1].awaited, id) { waits = true }; if has(s.threads[w.0].wakes[w.1].needs, id) { needs_user = true } }
-        let run = "null"
-        let app = peek(s.threads[n].provider, "appThreadId")
-        if num(s.threads[n].provider, "lastRunOrdinal") is .Some(k) { run = q("run:thread:${t3.ids.enc(if app.len > 0 { app } else { s.thread.clone() })}:ordinal:$k") }
         let turn: i64 = if o2_target(s, s.threads[n].native) is .Some(x) { x.1.to_i64() } else { -1 }
+        let run = "null"
+        if turn >= 0 { run = s.turns[turn.to_u64()].place.run.clone() } else {
+            let app = peek(s.threads[n].provider, "appThreadId")
+            if num(s.threads[n].provider, "lastRunOrdinal") is .Some(k) { run = q("run:thread:${t3.ids.enc(if app.len > 0 { app } else { s.thread.clone() })}:ordinal:$k") }
+        }
         s.shells.push(O2Shell { id: id.clone(), thread: n, turn, tool: O2Tool { id: if turn >= 0 { id.clone() } else { "" }, name: "shell", input: ob([("command", q(command))]) }, command: command.clone(), awaited: waits, needs: needs_user, run })
     }
     let all = o2_all(s, i)
@@ -323,7 +345,19 @@ priv fn o2_find_shells(mut s: O2, i: u64) needs { t3.World } fails { No } {
         let n = o2_shell(s, h.id) ?? continue
         let info = match r {
             .Ok(v) => raw(v, "data")
-            .Err(e) => { if peek(e.cause, "_tag") == "ShellNotFoundError" { s.shells[n].running = false; o2_put_shell(mut s, h.id, "interrupted", .None); o2_drop_shell(mut s, h.id) } else if !h.published { o2_put_shell(mut s, h.id, "running", .None) }; continue }
+            .Err(e) => {
+                if peek(e.cause, "_tag") == "ShellNotFoundError" {
+                    let root = o2_root(s, h.thread)
+                    let lost = o2_lost_task(s, h)
+                    if lost.len > 0 && flag(lost, "awaited") && ((s.external && reconnected) || server_exited) {
+                        tell(s.w, "background_work.lost", o2_lost_fields(s, root, lost))
+                    }
+                    s.shells[n].running = false
+                    o2_put_shell(mut s, h.id, "interrupted", .None)
+                    o2_drop_shell(mut s, h.id)
+                } else if !h.published { o2_put_shell(mut s, h.id, "running", .None) }
+                continue
+            }
         }
         s.shells[n].started = t3.core.iso(num(raw(info, "time"), "started") ?? 0)
         let running = peek(info, "status") == "running"
@@ -561,7 +595,7 @@ priv fn o2_resume(mut s: O2, provider: str, policy: str) -> str needs { t3.World
     if !loaded {
         o2_stop_leftovers(mut s, i)
         if o2_goals(s) { let _ = o2_read_goal(mut s, i) }
-        o2_recover_shells(mut s, i)
+        o2_recover_shells(mut s, i, false, false)
         if o2_newer(s, "2.3.1") { if !o2_background(s, i) { s.threads[i].scoped = true }; s.threads[i].discovery = .Some([]) }
     }
     if s.threads[i].discovery is .Some(_) { o2_recover_scripts(mut s, i) }
@@ -583,13 +617,16 @@ priv fn o2_prepare(mut s: O2, i: u64, input: str, variant: str) needs { t3.World
     let policy = or_null(raw(input, "runtimePolicy"))
     let mcp = mcp_of(thread)
     let dir = o2_dir(s, policy)
-    let wanted = if mcp.len == 0 || s.external { "" } else { ob([("name", q(o2_mcp_name(thread))), ("directory", q(dir)), ("credential", raw(mcp, "authorizationHeader"))]) }
+    let wanted = if mcp.len == 0 { "" } else {
+        let addresses = o2_local_addresses()
+        o2_t3_registration(s.server.url, addresses, mcp, thread, dir)
+    }
     if s.threads[i].mcp.len > 0 && s.threads[i].mcp != wanted { let _ = o2_drop_mcp(s, peek(s.threads[i].mcp, "name"), peek(s.threads[i].mcp, "directory")); s.threads[i].mcp = "" }
     let there = false
     let settle = false
     if wanted.len > 0 {
         let fresh = s.threads[i].mcp.len == 0
-        there = o2_add_mcp(s, o2_mcp_name(thread), dir, ob([("type", "\"remote\""), ("url", raw(mcp, "endpoint")), ("headers", ob([("Authorization", raw(mcp, "authorizationHeader"))])), ("oauth", "false")]))
+        there = o2_add_mcp(s, o2_mcp_name(thread), dir, o2_mcp_config(wanted))
         if there { s.threads[i].mcp = wanted; settle = fresh }
     }
     let servers = rows(raw(mcp, "tools"), "servers")
