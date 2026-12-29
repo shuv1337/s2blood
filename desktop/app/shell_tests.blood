@@ -302,8 +302,9 @@ test "cross-environment (env_id, thread_id) scoping isolates thread selection an
     update(mut state, .SubmitComposer, mut cmds)
     assert state.composer.draft == "cross-env write attempt"
     update(mut state, .DecideApproval { request_id: "req-headless-smoke", approve: true }, mut cmds)
+    update(mut state, .ToggleToolCall("tc-pkg-check"), mut cmds)
     if find_thread_detail_scoped(state, "local", "th-foundation") is .Some(orig) {
-        assert orig.run_state == .WaitingApproval
+        assert orig.run_state == .WaitingApproval && orig.revision == 4u64 && (orig.entries[1u64].tool_call is .Some(otc)) && otc.expanded
     } else {
         assert false
     }
@@ -312,8 +313,11 @@ test "cross-environment (env_id, thread_id) scoping isolates thread selection an
     update(mut state, .SelectEnv("local"), mut cmds)
     assert state.selected_thread_env_id == "local" && state.selected_thread_id == "th-foundation"
     update(mut state, .DecideApproval { request_id: "req-headless-smoke", approve: true }, mut cmds)
+    state.environments[0u64].read_only = true
+    update(mut state, .ToggleToolCall("tc-pkg-check"), mut cmds)
     if state.active_thread is .Some(approved) {
-        assert approved.env_id == "local" && approved.run_state == .Running
+        assert approved.env_id == "local" && approved.run_state == .Running && approved.revision == 5u64
+        assert (approved.entries[1u64].tool_call is .Some(tc)) && !tc.expanded
     } else {
         assert false
     }
@@ -397,14 +401,16 @@ test "CLI parser rejects missing flag values without echoing secrets and support
         }
     }
 
-    // Unknown `--flag=<secret>` strips `=<secret>` and unexpected positional redacts value.
+    // Unknown `--flag=<secret>`, `--token:<secret>`, and positional args never echo raw values.
     let bad_eq: [str; 1] = ["--bogus-token=super_secret_should_never_echo"]
     match parse_cli_args(bad_eq) {
         .Ok(_) => assert false
-        .Err(msg) => {
-            assert msg == "unknown option: --bogus-token"
-            assert !msg.contains("super_secret_should_never_echo")
-        }
+        .Err(msg) => assert msg == "unknown argument at index 0" && !msg.contains("super_secret_should_never_echo")
+    }
+    let bad_colon: [str; 1] = ["--token:super_secret_should_never_echo"]
+    match parse_cli_args(bad_colon) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "unknown argument at index 0" && !msg.contains("super_secret_should_never_echo")
     }
 
     let bad_pos: [str; 1] = ["super_secret_positional"]
