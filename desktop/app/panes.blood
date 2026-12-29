@@ -1,0 +1,78 @@
+namespace s2blood.desktop
+
+@derive(Copy, Eq)
+pub struct PaneWant {
+    pub sidebar: bool
+    pub inspector: bool
+    pub side_pane: bool
+    /// In compact layouts, keep the Side Pane full width if the sidebar would shrink it.
+    pub prefer_side: bool
+}
+
+@derive(Copy, Eq)
+pub enum InspectorMode { Hidden, Inline, Popover }
+
+@derive(Copy, Eq)
+pub struct PaneLayout {
+    pub sidebar_w: f32
+    pub center_w: f32
+    /// Width of the popover when overlaid; only inline mode uses row space.
+    pub inspector_w: f32
+    pub inspector_mode: InspectorMode
+    pub side_w: f32
+    pub dividers: u64
+}
+
+priv const MIN_CENTER_W: f32 = 398.0
+priv const MIN_SIDE_W: f32 = 200.0
+
+/// Resolve the inline row and Inspector overlay for a viewport. Vertical space does
+/// not affect horizontal allocation; the caller sizes and scrolls pane contents.
+/// Non-finite widths and widths below the center minimum resolve at that minimum.
+pub fn resolve_panes(vp_w: f32, _vp_h: f32, want: PaneWant) -> PaneLayout {
+    let eff_w = if std.f32.is_finite(vp_w) && vp_w >= MIN_CENTER_W { vp_w } else { MIN_CENTER_W }
+    let wide = eff_w >= 1360.0
+    let compact = !wide && eff_w >= 1120.0
+    let center_min: f32 = if compact { 630.0 } else { MIN_CENTER_W }
+    let full_side: f32 = 408.0
+    let sidebar_w: f32 = 0.0
+    if want.sidebar {
+        sidebar_w = if wide {
+            if want.side_pane { 248.0 } else { 256.0 }
+        } else if compact { 216.0 } else { 204.0 }
+
+        let room_with_side = eff_w - full_side - sidebar_w - 2.0
+        if (want.side_pane && (!compact || want.prefer_side) && room_with_side < center_min)
+            || eff_w - sidebar_w - 1.0 < center_min {
+            sidebar_w = 0.0
+        }
+    }
+
+    let sidebar_divider: u64 = if sidebar_w > 0.0 { 1 } else { 0 }
+    let room = eff_w - sidebar_w - sidebar_divider.to_f32()
+    let side_room = room - center_min - 1.0
+    let side_w = if want.side_pane && side_room >= MIN_SIDE_W {
+        std.num.min<f32>(side_room, full_side)
+    } else { 0.0 }
+    let side_divider: u64 = if side_w > 0.0 { 1 } else { 0 }
+    let inspector_w: f32 = if !want.inspector { 0.0 } else if wide && side_w > 0.0 { 272.0 } else { 280.0 }
+    let remaining = room - side_w - side_divider.to_f32()
+    let inspector_mode: InspectorMode = if !want.inspector {
+        .Hidden
+    } else if (!wide && side_w > 0.0) || remaining - inspector_w - 1.0 < center_min {
+        .Popover
+    } else {
+        .Inline
+    }
+
+    let inline_w = if inspector_mode is .Inline { inspector_w } else { 0.0 }
+    let dividers = sidebar_divider + side_divider + (if inspector_mode is .Inline { 1 } else { 0 })
+    PaneLayout {
+        sidebar_w
+        center_w: eff_w - sidebar_w - inline_w - side_w - dividers.to_f32()
+        inspector_w
+        inspector_mode
+        side_w
+        dividers
+    }
+}
