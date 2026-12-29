@@ -1,0 +1,930 @@
+/// 3-pane S2Code-faithful desktop chrome: top header bar, collapsible left project/thread sidebar,
+/// center thread timeline & docked composer, collapsible right diff/files/terminal inspector,
+/// bottom connection/model status bar, and command palette / settings overlays.
+namespace s2blood.desktop
+
+pub const KEY_K: u32 = 107u32
+pub const KEY_B: u32 = 98u32
+pub const KEY_N: u32 = 110u32
+pub const KEY_COMMA: u32 = 44u32
+
+@derive(Copy, Eq)
+pub struct PaneLayout {
+    pub viewport_w: f32
+    pub show_sidebar: bool
+    pub sidebar_w: f32
+    pub show_inspector: bool
+    pub inspector_w: f32
+    pub center_w: f32
+}
+
+/// Computes responsive 3-pane widths across standard (`1440pt`+), compact (`1120..1360pt`),
+/// and narrow (`960..1120pt`, e.g. `1024x768`) viewports.
+pub fn resolve_pane_layout(s: AppState, vw: f32) -> PaneLayout {
+    let eff_vw = if vw > 0.0 { vw } else { s.viewport_w }
+    let show_sidebar = s.sidebar.open
+    let show_inspector = if eff_vw < 1120.0 && s.sidebar.open && !s.inspector.manual_override {
+        false
+    } else {
+        s.inspector.open
+    }
+
+    let sidebar_w = if !show_sidebar {
+        0.0
+    } else if eff_vw >= 1360.0 {
+        s.sidebar.width_pt
+    } else if eff_vw >= 1120.0 {
+        SIDEBAR_COMPACT_WIDTH
+    } else {
+        204.0
+    }
+
+    let inspector_w = if !show_inspector {
+        0.0
+    } else if eff_vw >= 1360.0 {
+        s.inspector.width_pt
+    } else if eff_vw >= 1120.0 {
+        INSPECTOR_COMPACT_WIDTH
+    } else {
+        280.0
+    }
+
+    let dividers = (if show_sidebar { BORDER_HAIRLINE_PT } else { 0.0 })
+        + (if show_inspector { BORDER_HAIRLINE_PT } else { 0.0 })
+    let rem = eff_vw - sidebar_w - inspector_w - dividers
+    let center_w = if rem > 240.0 { rem } else { 240.0 }
+
+    PaneLayout {
+        viewport_w: eff_vw
+        show_sidebar: show_sidebar
+        sidebar_w: sidebar_w
+        show_inspector: show_inspector
+        inspector_w: inspector_w
+        center_w: center_w
+    }
+}
+
+/// Binds cross-platform desktop shortcuts (`Ctrl/Cmd+K`, `Ctrl/Cmd+B`, `Ctrl/Cmd+N`, `Ctrl/Cmd+,`).
+pub fn bind_chrome_shortcuts(s: AppState, mut v: ui.View<Msg>) {
+    let primary = ui.Mods { cmd: true }
+    let ctrl_only = ui.Mods { ctrl: true }
+    v.key(.Char { ch: KEY_K }, primary, .ToggleCommandPalette)
+    v.key(.Char { ch: KEY_K }, ctrl_only, .ToggleCommandPalette)
+    v.key(.Char { ch: KEY_B }, primary, .ToggleSidebar)
+    v.key(.Char { ch: KEY_B }, ctrl_only, .ToggleSidebar)
+    v.key(.Char { ch: KEY_N }, primary, .NewThread)
+    v.key(.Char { ch: KEY_N }, ctrl_only, .NewThread)
+    v.key(.Char { ch: KEY_COMMA }, primary, .ToggleSettings)
+    v.key(.Char { ch: KEY_COMMA }, ctrl_only, .ToggleSettings)
+    if s.search.open || s.settings.open {
+        v.key(.Escape, ui.Mods {}, .CloseOverlays)
+    }
+}
+
+pub fn bind_overlay_shortcuts(mut v: ui.View<Msg>) {
+    let primary = ui.Mods { cmd: true }
+    let ctrl_only = ui.Mods { ctrl: true }
+    v.key(.Escape, ui.Mods {}, .CloseOverlays)
+    v.key(.Char { ch: KEY_K }, primary, .ToggleCommandPalette)
+    v.key(.Char { ch: KEY_K }, ctrl_only, .ToggleCommandPalette)
+    v.key(.Char { ch: KEY_COMMA }, primary, .ToggleSettings)
+    v.key(.Char { ch: KEY_COMMA }, ctrl_only, .ToggleSettings)
+}
+
+priv fn env_badge_style(p: Palette, status: EnvStatus, active: bool) -> ui.Style {
+    let base = match status {
+        .Connected => status_green(p)
+        .ReadOnly => status_blue(p)
+        .Connecting | .AuthRequired | .Degraded => status_amber(p)
+        .Disconnected => status_red(p)
+    }
+    if active {
+        base.with_border(BORDER_HAIRLINE_PT, p.accent)
+    } else {
+        base
+    }
+}
+
+priv fn run_state_badge_style(p: Palette, st: ThreadRunState) -> ui.Style {
+    match st {
+        .Running => status_blue(p)
+        .WaitingApproval => status_amber(p)
+        .Completed => status_green(p)
+        .Failed => status_red(p)
+        .Idle => status_badge_style(p.text_muted, p.surface_raised)
+    }
+}
+
+/// Top workspace header bar with flexible/ellipsized breadcrumb, environment badges,
+/// command palette trigger, sidebar/inspector toggles, and Dark/Light theme switch.
+pub fn draw_header_bar(s: AppState, p: Palette, layout: PaneLayout, mut v: ui.View<Msg>) {
+    let compact = layout.viewport_w < 1200.0
+    let medium = layout.viewport_w < 1360.0
+
+    let header_st = v.style(ui.Style {
+        bg: .Some(p.header_bg)
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let left_clip_st = v.style(ui.Style { clip_children: true })
+    let brand_st = v.style(text_semibold_style(p, FONT_SM))
+    let crumb_proj_st = v.style(text_muted_style(p, FONT_SM))
+    let crumb_sep_st = v.style(text_faint_style(p, FONT_SM))
+    let crumb_title_st = v.style(text_medium_style(p, FONT_MD))
+    let branch_pill_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: BORDER_HAIRLINE_PT
+        border: .Some(p.border_subtle)
+        color: .Some(p.text_muted)
+        radius: RADIUS_SM_PT
+        pad: ui.Insets.xy(7.0, 2.0)
+        font: font_mono(FONT_2XS)
+    })
+
+    let sidebar_btn_st = v.style(toolbar_button_style(p, layout.show_sidebar))
+    let inspector_btn_st = v.style(toolbar_button_style(p, layout.show_inspector))
+    let search_btn_st = v.style(toolbar_button_style(p, s.search.open))
+    let theme_btn_st = v.style(toolbar_button_style(p, !s.theme.is_dark()))
+    let settings_btn_st = v.style(toolbar_button_style(p, s.settings.open))
+    let new_btn_st = v.style(accent(p))
+
+    let title_budget = if compact { 20u64 } else if medium { 28u64 } else { 42u64 }
+
+    v.row("header-bar", ui.Box { w: .Fill, h: .Fixed(HEADER_HEIGHT), align: .Center, gap: 8.0, style: header_st }) { mut v =>
+        v.row("header-left", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, style: left_clip_st }) { mut v =>
+            v.button_styled(
+                "toggle-sidebar",
+                if layout.show_sidebar { "Sidebar" } else { "Show Rail" },
+                sidebar_btn_st,
+                .ToggleSidebar
+            )
+            if !compact {
+                v.text("brand-title", "Blood Rune", brand_st)
+                v.text("brand-sep", "/", crumb_sep_st)
+            }
+            if s.active_thread is .Some(detail) {
+                v.text("crumb-project", ui.tokens.fit(detail.project_name, 16u64, .Right), crumb_proj_st)
+                v.text("crumb-slash", "/", crumb_sep_st)
+                v.text("crumb-thread", ui.tokens.fit(detail.title, title_budget, .Right), crumb_title_st)
+                if !compact {
+                    v.text("crumb-branch", ui.tokens.fit(detail.branch, 18u64, .Right), branch_pill_st)
+                }
+            } else {
+                v.text("crumb-empty", "Workspace", crumb_title_st)
+            }
+        }
+
+        v.row("header-envs", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            for i in 0..s.environments.len() {
+                let env = s.environments[i]
+                let is_active = env.id == s.active_env_id
+                let badge_st = v.style(env_badge_style(p, env.status, is_active))
+                let env_label = if compact {
+                    ui.tokens.fit(env.label, 14u64, .Right)
+                } else {
+                    "${env.label} · ${env.status.label()}"
+                }
+                v.button_styled("env-${env.id}", env_label, badge_st, .SelectEnv(env.id.clone()))
+            }
+        }
+
+        v.row("header-right", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            v.button_styled(
+                "open-palette",
+                if compact { "Ctrl+K" } else { "Search  Ctrl+K" },
+                search_btn_st,
+                .ToggleCommandPalette
+            )
+            if !active_env_is_read_only(s) {
+                v.button_styled("new-thread", "+ New", new_btn_st, .NewThread)
+            }
+            v.button_styled(
+                "toggle-theme",
+                if compact { s.theme.label() } else { "Theme: ${s.theme.label()}" },
+                theme_btn_st,
+                .ToggleTheme
+            )
+            v.button_styled("toggle-settings", "Settings", settings_btn_st, .ToggleSettings)
+            v.button_styled(
+                "toggle-inspector",
+                if layout.show_inspector { "Hide Diff" } else if compact { "Diff" } else { "Show Diff" },
+                inspector_btn_st,
+                .ToggleInspector
+            )
+        }
+    }
+}
+
+/// Left collapsible project & thread navigation rail, strictly scoped to `s.active_env_id`.
+pub fn draw_sidebar_pane(s: AppState, p: Palette, rail_w: f32, mut v: ui.View<Msg>) {
+    let rail_st = v.style(sidebar_bg(p).with_pad(ui.Insets.xy(10.0, 10.0)))
+    let section_st = v.style(text_style(p.text_faint, FONT_2XS, ui.FACE_SEMIBOLD))
+    let proj_title_st = v.style(text_style(p.text_muted, FONT_XS, ui.FACE_SEMIBOLD))
+    let proj_branch_st = v.style(text_mono_style(p.text_faint, FONT_2XS))
+    let row_title_st = v.style(text_medium_style(p, FONT_SM))
+    let row_title_muted_st = v.style(text_primary_style(p, FONT_SM))
+    let row_meta_st = v.style(text_muted_style(p, FONT_2XS))
+    let add_stat_st = v.style(text_mono_style(p.diff_add, FONT_2XS))
+    let del_stat_st = v.style(text_mono_style(p.diff_del, FONT_2XS))
+    let filter_field_st = v.style(field_box_style(p))
+    let footer_card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar_control_bg)
+        border_w: BORDER_HAIRLINE_PT
+        border: .Some(p.border_subtle)
+        radius: RADIUS_MD_PT
+        pad: ui.Insets.xy(9.0, 7.0)
+    })
+
+    let narrow_rail = rail_w < 232.0
+    let title_cols = if narrow_rail { 21u64 } else { 28u64 }
+    let branch_cols = if narrow_rail { 10u64 } else { 15u64 }
+    let url_cols = if narrow_rail { 23u64 } else { 32u64 }
+    let row_gap = if s.settings.compact_density { 3.0 } else { 6.0 }
+    let env_threads = active_thread_count_for_env(s, s.active_env_id)
+
+    v.col("sidebar-pane", ui.Box { w: .Fixed(rail_w), h: .Fill, gap: 8.0, style: rail_st }) { mut v =>
+        v.field(
+            "sidebar-filter",
+            "Filter threads...",
+            s.sidebar.filter_query,
+            ui.FieldSpec { w: .Fill, h: .Fixed(30.0), font: .Some(font_ui(FONT_XS)), style: filter_field_st },
+            { move q => .UpdateSidebarFilter(move q) }
+        )
+
+        v.row("sidebar-heading-row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.text("sidebar-heading", "PROJECTS & THREADS", section_st)
+            v.space()
+            v.text("sidebar-count", "${env_threads}", row_meta_st)
+        }
+
+        v.scroll("sidebar-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            for p_ix in 0..s.projects.len() {
+                let proj = s.projects[p_ix]
+                if proj.env_id == s.active_env_id {
+                    let proj_hdr_st = v.style(ui.Style {
+                        hover_bg: .Some(ui.Color.over_srgb(p.sidebar_bg, p.text_primary, 0.04))
+                        radius: RADIUS_SM_PT
+                        pad: ui.Insets.xy(6.0, 4.0)
+                    })
+                    v.col("proj-group-${proj.id}", ui.Box { w: .Fill, gap: row_gap }) { mut v =>
+                        v.row("proj-hdr-${proj.id}", ui.Box { w: .Fill, align: .Center, gap: 6.0, style: proj_hdr_st }) { mut v =>
+                            v.on_click(.ToggleProject(proj.id.clone()))
+                            let arrow = if proj.expanded { "v" } else { ">" }
+                            v.text("arrow", arrow, row_meta_st)
+                            v.text("name", ui.tokens.fit(proj.name, 14u64, .Right), proj_title_st)
+                            v.space()
+                            v.text("branch", ui.tokens.fit(proj.branch, branch_cols, .Right), proj_branch_st)
+                        }
+
+                        if proj.expanded {
+                            for t_ix in 0..s.threads.len() {
+                                let th = s.threads[t_ix]
+                                if th.env_id == s.active_env_id && th.project_id == proj.id {
+                                    let matches_filter = s.sidebar.filter_query == ""
+                                        || th.title.contains(s.sidebar.filter_query)
+                                        || th.model.contains(s.sidebar.filter_query)
+                                    if matches_filter {
+                                        let selected = th.env_id == s.selected_thread_env_id && th.id == s.selected_thread_id
+                                        let item_st = v.style(sidebar_row_style(p, selected))
+                                        let state_st = v.style(run_state_badge_style(p, th.run_state))
+                                        v.col("thread-row-${th.id}", ui.Box { w: .Fill, gap: 4.0, style: item_st }) { mut v =>
+                                            v.on_click(
+                                                .SelectScopedThread {
+                                                    env_id: th.env_id.clone()
+                                                    thread_id: th.id.clone()
+                                                }
+                                            )
+                                            v.row("top", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                                v.text(
+                                                    "title",
+                                                    ui.tokens.fit(th.title, title_cols, .Right),
+                                                    if selected || th.unread { row_title_st } else { row_title_muted_st }
+                                                )
+                                            }
+                                            v.row("meta", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                                v.text("run", th.run_state.label(), state_st)
+                                                v.text("time", th.updated_label, row_meta_st)
+                                                v.space()
+                                                if th.diff_additions > 0u64 || th.diff_deletions > 0u64 {
+                                                    v.text("adds", "+${th.diff_additions}", add_stat_st)
+                                                    v.text("dels", "-${th.diff_deletions}", del_stat_st)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if active_environment(s) is .Some(env) {
+            v.col("sidebar-env-card", ui.Box { w: .Fill, gap: 3.0, style: footer_card_st }) { mut v =>
+                v.row("env-top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.text("env-name", ui.tokens.fit(env.label, 16u64, .Right), proj_title_st)
+                    v.space()
+                    v.text("env-proto", "Proto v${env.protocol_rev}", proj_branch_st)
+                }
+                v.text("env-url", ui.tokens.fit(env.url, url_cols, .Right), row_meta_st)
+            }
+        }
+    }
+}
+
+priv fn draw_tool_call_card(tc: ToolCallCard, p: Palette, mut v: ui.View<Msg>) {
+    let outer_st = v.style(card_bg(p))
+    let title_st = v.style(text_semibold_style(p, FONT_XS))
+    let meta_st = v.style(text_muted_style(p, FONT_2XS))
+    let path_st = v.style(text_mono_style(p.text_muted, FONT_2XS))
+    let out_st = v.style(code_bg(p))
+    let badge_st = v.style(match tc.status {
+        .Succeeded => status_green(p)
+        .Running => status_blue(p)
+        .Pending => status_amber(p)
+        .Failed => status_red(p)
+    })
+    let toggle_btn_st = v.style(toolbar_button_style(p, tc.expanded))
+
+    v.col("tool-${tc.id}", ui.Box { w: .Fill, gap: 6.0, style: outer_st }) { mut v =>
+        v.row("tool-hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("status", tc.status.label(), badge_st)
+            v.text("name", tc.tool_name, title_st)
+            v.text("target", ui.tokens.fit(tc.command_or_path, 28u64, .Left), path_st)
+            v.space()
+            v.text("dur", "${tc.duration_ms}ms", meta_st)
+            v.button_styled(
+                "toggle-${tc.id}",
+                if tc.expanded { "Hide" } else { "Output" },
+                toggle_btn_st,
+                .ToggleToolCall(tc.id.clone())
+            )
+        }
+        v.text("summary", tc.summary, meta_st)
+        if tc.expanded && tc.output_preview != "" {
+            v.text("output", tc.output_preview, out_st)
+        }
+    }
+}
+
+priv fn draw_approval_card(card: ApprovalCard, writable: bool, p: Palette, mut v: ui.View<Msg>) {
+    let border_col = match card.status {
+        .Pending => p.status_amber
+        .Approved => p.status_green
+        .Declined => p.border_subtle
+    }
+    let outer_st = v.style(ui.Style {
+        bg: .Some(p.card_bg)
+        border_w: BORDER_HAIRLINE_PT
+        border: .Some(border_col)
+        radius: RADIUS_CARD_PT
+        pad: ui.Insets.all(12.0)
+    })
+    let title_st = v.style(text_semibold_style(p, FONT_SM))
+    let note_st = v.style(text_muted_style(p, FONT_XS))
+    let cmd_st = v.style(code_bg(p))
+    let status_st = v.style(match card.status {
+        .Pending => status_amber(p)
+        .Approved => status_green(p)
+        .Declined => status_red(p)
+    })
+    let approve_st = v.style(accent(p))
+    let decline_st = v.style(toolbar_button_style(p, false))
+
+    v.col("approval-${card.request_id}", ui.Box { w: .Fill, gap: 8.0, style: outer_st }) { mut v =>
+        v.row("app-hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("badge", card.status.label(), status_st)
+            v.text("tool", card.tool_name, note_st)
+            v.space()
+            v.text("req-id", card.request_id, note_st)
+        }
+        v.text("title", card.title, title_st)
+        if card.command_preview != "" {
+            v.text("cmd", card.command_preview, cmd_st)
+        }
+        if card.risk_note != "" {
+            v.text("risk", card.risk_note, note_st)
+        }
+        if (card.status is .Pending) && writable {
+            v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.button_styled(
+                    "approve-${card.request_id}",
+                    "Approve",
+                    approve_st,
+                    .DecideApproval { request_id: card.request_id.clone(), approve: true }
+                )
+                v.button_styled(
+                    "decline-${card.request_id}",
+                    "Decline",
+                    decline_st,
+                    .DecideApproval { request_id: card.request_id.clone(), approve: false }
+                )
+            }
+        }
+    }
+}
+
+/// Center main workspace pane: thread sub-header, scrollable conversation timeline, and S2Code docked composer.
+pub fn draw_center_pane(s: AppState, p: Palette, center_w: f32, mut v: ui.View<Msg>) {
+    let center_st = v.style(canvas_style(p))
+    let subhdr_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg)
+        pad: ui.Insets.xy(20.0, 10.0)
+    })
+    let border_st = v.style(border_subtle(p))
+    let title_st = v.style(text_semibold_style(p, FONT_LG))
+    let author_st = v.style(text_semibold_style(p, FONT_XS))
+    let time_st = v.style(text_faint_style(p, FONT_2XS))
+    let body_st = v.style(ui.Style {
+        color: .Some(p.text_primary)
+        font: ui.Font { size_pt: FONT_MD, face: ui.FACE_REGULAR, line_height: 20.0 }
+    })
+    let sys_st = v.style(text_muted_style(p, FONT_XS))
+    let code_block_st = v.style(code_bg(p))
+    let user_msg_st = v.style(ui.Style {
+        bg: .Some(p.message_bg)
+        border_w: BORDER_HAIRLINE_PT
+        border: .Some(p.border_subtle)
+        radius: RADIUS_CARD_PT
+        pad: ui.Insets.all(12.0)
+    })
+    let asst_msg_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg)
+        pad: ui.Insets.xy(4.0, 4.0)
+    })
+
+    let composer_wrap_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg)
+        pad: ui.Insets.xy(20.0, 12.0)
+    })
+    let composer_card_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: BORDER_HAIRLINE_PT
+        border: .Some(p.border_strong)
+        radius: RADIUS_COMPOSER_PT
+        pad: ui.Insets.all(10.0)
+    })
+    let composer_field_st = v.style(field_box_style(p))
+    let chip_btn_st = v.style(toolbar_button_style(p, false))
+    let send_btn_st = v.style(accent(p))
+    let ro_badge_st = v.style(status_blue(p))
+
+    let writable = if s.active_thread is .Some(detail) {
+        thread_is_writable(s, detail)
+    } else {
+        false
+    }
+    let read_only = active_env_is_read_only(s) || !writable
+    let heading_cols = if center_w < 580.0 { 28u64 } else if center_w < 740.0 { 42u64 } else { 58u64 }
+
+    v.col("center-pane", ui.Box { w: .Fill, h: .Fill, style: center_st }) { mut v =>
+        if s.active_thread is .Some(detail) {
+            let run_badge_st = v.style(run_state_badge_style(p, detail.run_state))
+            let model_chip_st = v.style(status_badge_style(p.text_muted, p.surface_bg))
+            v.row("thread-subheader", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: subhdr_st }) { mut v =>
+                v.text("thread-heading", ui.tokens.fit(detail.title, heading_cols, .Right), title_st)
+                v.space()
+                v.text("thread-model", detail.model, model_chip_st)
+                v.text("thread-run-state", detail.run_state.label(), run_badge_st)
+            }
+            v.rect("thread-subhdr-divider", ui.Box { w: .Fill, h: .Fixed(BORDER_HAIRLINE_PT), style: border_st })
+
+            v.scroll("timeline-scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 14.0), gap: 12.0 }) { mut v =>
+                v.col("timeline-lane", ui.Box { w: .Fill, max_w: CHAT_CONTENT_MAX_WIDTH, gap: 12.0 }) { mut v =>
+                    for i in 0..detail.entries.len() {
+                        let entry = detail.entries[i]
+                        match entry.role {
+                            .User => {
+                                v.col("entry-${entry.id}", ui.Box { w: .Fill, gap: 5.0, style: user_msg_st }) { mut v =>
+                                    v.row("hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.text("author", entry.author, author_st)
+                                        v.space()
+                                        v.text("ts", entry.timestamp, time_st)
+                                    }
+                                    v.text("body", entry.body, body_st)
+                                }
+                            }
+                            .Assistant => {
+                                v.col("entry-${entry.id}", ui.Box { w: .Fill, gap: 6.0, style: asst_msg_st }) { mut v =>
+                                    v.row("hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.text("author", entry.author, author_st)
+                                        v.space()
+                                        v.text("ts", entry.timestamp, time_st)
+                                    }
+                                    v.text("body", entry.body, body_st)
+                                    if entry.code_snippet != "" {
+                                        v.text("code", entry.code_snippet, code_block_st)
+                                    }
+                                }
+                            }
+                            .System => {
+                                v.row("entry-${entry.id}", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("sys-body", entry.body, sys_st)
+                                }
+                            }
+                            .Tool => {
+                                if entry.tool_call is .Some(tc) {
+                                    draw_tool_call_card(tc, p, mut v)
+                                }
+                            }
+                            .Approval => {
+                                if entry.approval is .Some(card) {
+                                    draw_approval_card(card, writable, p, mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            v.col("empty-thread", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+                v.text("empty-title", "Select or start a thread", title_st)
+                v.text("empty-hint", "Choose a conversation from the left sidebar or press Ctrl+N.", sys_st)
+            }
+        }
+
+        v.col("composer-dock", ui.Box { w: .Fill, style: composer_wrap_st }) { mut v =>
+            v.col("composer-card", ui.Box { w: .Fill, max_w: CHAT_CONTENT_MAX_WIDTH, gap: 8.0, style: composer_card_st }) { mut v =>
+                v.field(
+                    "composer-input",
+                    if read_only { "Read-only or unselected thread (composer disabled)" } else { "Ask Blood Rune, reference files, or queue a follow-up..." },
+                    s.composer.draft,
+                    ui.FieldSpec { w: .Fill, h: .Fixed(36.0), font: .Some(font_ui(FONT_SM)), style: composer_field_st },
+                    { move text => .UpdateComposerDraft(move text) }
+                )
+                v.row("composer-footer", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.button_styled("composer-model", "Model: ${s.composer.selected_model}", chip_btn_st, .CycleModel)
+                    v.button_styled("composer-perms", "Mode: ${s.composer.permission_mode}", chip_btn_st, .CyclePermissionMode)
+                    v.space()
+                    if active_env_is_read_only(s) {
+                        v.text("ro-guard", "Read-Only", ro_badge_st)
+                    } else if writable {
+                        v.button_styled("composer-send", "Send", send_btn_st, .SubmitComposer)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Right collapsible Diff / Files / Terminal workspace inspector pane.
+pub fn draw_inspector_pane(s: AppState, p: Palette, insp_w: f32, mut v: ui.View<Msg>) {
+    let pane_st = v.style(surface_bg(p))
+    let tab_bar_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let border_st = v.style(border_subtle(p))
+    let section_st = v.style(text_style(p.text_faint, FONT_2XS, ui.FACE_SEMIBOLD))
+    let file_path_st = v.style(text_mono_style(p.text_primary, FONT_XS))
+    let muted_mono_st = v.style(text_mono_style(p.text_muted, FONT_2XS))
+    let add_count_st = v.style(text_mono_style(p.diff_add, FONT_XS))
+    let del_count_st = v.style(text_mono_style(p.diff_del, FONT_XS))
+
+    let diff_hdr_st = v.style(ui.Style {
+        bg: .Some(p.surface_raised)
+        color: .Some(p.text_muted)
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: font_mono(FONT_2XS)
+    })
+    let diff_ctx_st = v.style(diff_context(p))
+    let diff_add_st = v.style(diff_add(p))
+    let diff_del_st = v.style(diff_del(p))
+    let term_box_st = v.style(code_bg(p))
+
+    let compact_insp = insp_w < 330.0
+    let path_cols = if compact_insp { 22u64 } else { 32u64 }
+    let code_cols = if compact_insp { 33u64 } else { 48u64 }
+    let (total_adds, total_dels) = diff_totals(s.inspector)
+
+    v.col("inspector-pane", ui.Box { w: .Fixed(insp_w), h: .Fill, style: pane_st }) { mut v =>
+        v.row("inspector-tabs", ui.Box { w: .Fill, align: .Center, gap: 5.0, style: tab_bar_st }) { mut v =>
+            let diff_tab_st = v.style(toolbar_button_style(p, s.inspector.active_tab is .Diff))
+            let files_tab_st = v.style(toolbar_button_style(p, s.inspector.active_tab is .Files))
+            let term_tab_st = v.style(toolbar_button_style(p, s.inspector.active_tab is .Terminal))
+            v.button_styled("tab-diff", "Diff (${s.inspector.files.len()})", diff_tab_st, .SelectInspectorTab(.Diff))
+            v.button_styled("tab-files", "Files", files_tab_st, .SelectInspectorTab(.Files))
+            v.button_styled("tab-terminal", if compact_insp { "Term" } else { "Terminal" }, term_tab_st, .SelectInspectorTab(.Terminal))
+            v.space()
+            v.text("tot-add", "+${total_adds}", add_count_st)
+            v.text("tot-del", "-${total_dels}", del_count_st)
+        }
+        v.rect("inspector-hdr-divider", ui.Box { w: .Fill, h: .Fixed(BORDER_HAIRLINE_PT), style: border_st })
+
+        match s.inspector.active_tab {
+            .Diff => {
+                v.scroll("inspector-diff-scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), gap: 10.0 }) { mut v =>
+                    v.text("changed-heading", "CHANGED FILES", section_st)
+                    v.col("changed-file-list", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        for f_ix in 0..s.inspector.files.len() {
+                            let df = s.inspector.files[f_ix]
+                            let chosen = f_ix == s.inspector.selected_file_ix
+                            let f_row_st = v.style(ui.Style {
+                                bg: .Some(if chosen { p.surface_raised } else { p.surface_bg })
+                                hover_bg: .Some(ui.Color.over_srgb(p.surface_bg, p.text_primary, 0.05))
+                                border_w: BORDER_HAIRLINE_PT
+                                border: .Some(if chosen { p.border_strong } else { p.border_subtle })
+                                radius: RADIUS_SM_PT
+                                pad: ui.Insets.xy(8.0, 5.0)
+                            })
+                            v.row_ix(f_ix, ui.Box { w: .Fill, align: .Center, gap: 6.0, style: f_row_st }) { mut v =>
+                                v.on_click(.SelectDiffFile(f_ix))
+                                v.text("st", df.status, muted_mono_st)
+                                v.text("path", ui.tokens.fit(df.path, path_cols, .Left), file_path_st)
+                                v.space()
+                                v.text("a", "+${df.additions}", add_count_st)
+                                v.text("d", "-${df.deletions}", del_count_st)
+                            }
+                        }
+                    }
+
+                    if s.inspector.selected_file_ix < s.inspector.files.len() {
+                        let active_file = s.inspector.files[s.inspector.selected_file_ix]
+                        let hunk_card_st = v.style(ui.Style {
+                            bg: .Some(p.code_bg)
+                            border_w: BORDER_HAIRLINE_PT
+                            border: .Some(p.border_subtle)
+                            radius: RADIUS_MD_PT
+                            clip_children: true
+                        })
+                        v.text("hunk-label", ui.tokens.fit(active_file.path, path_cols + 6u64, .Left), file_path_st)
+                        v.col("hunk-lines", ui.Box { w: .Fill, style: hunk_card_st }) { mut v =>
+                            for l_ix in 0..active_file.lines.len() {
+                                let ln = active_file.lines[l_ix]
+                                let line_st = match ln.kind {
+                                    .Header => diff_hdr_st
+                                    .Addition => diff_add_st
+                                    .Deletion => diff_del_st
+                                    .Context => diff_ctx_st
+                                }
+                                v.row_ix(l_ix, ui.Box { w: .Fill, style: line_st }) { mut v =>
+                                    v.text("line", ui.tokens.fit(ln.text, code_cols, .Right), line_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Files => {
+                v.scroll("inspector-files-scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), gap: 6.0 }) { mut v =>
+                    v.text("ws-files-heading", "WORKSPACE TREE", section_st)
+                    for ix in 0..s.inspector.workspace_files.len() {
+                        let fp = s.inspector.workspace_files[ix]
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(p.code_bg)
+                            border_w: BORDER_HAIRLINE_PT
+                            border: .Some(p.border_subtle)
+                            radius: RADIUS_SM_PT
+                            pad: ui.Insets.xy(8.0, 5.0)
+                        })
+                        v.row_ix(ix, ui.Box { w: .Fill, align: .Center, style: row_st }) { mut v =>
+                            v.text("fp", ui.tokens.fit(fp, path_cols + 6u64, .Left), file_path_st)
+                        }
+                    }
+                }
+            }
+            .Terminal => {
+                v.col("inspector-term", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), gap: 8.0 }) { mut v =>
+                    v.row("term-hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("term-title", "SESSION TERMINAL", section_st)
+                        v.space()
+                        v.text("term-cwd", ui.tokens.fit(s.inspector.terminal_cwd, 18u64, .Left), muted_mono_st)
+                    }
+                    v.col("term-output", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: term_box_st }) { mut v =>
+                        for ix in 0..s.inspector.terminal_lines.len() {
+                            v.text("tline-${ix}", ui.tokens.fit(s.inspector.terminal_lines[ix], code_cols, .Right), file_path_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bottom status bar displaying active environment connection, cursor seq, notice, model, and shortcuts.
+pub fn draw_status_bar(s: AppState, p: Palette, layout: PaneLayout, mut v: ui.View<Msg>) {
+    let compact = layout.viewport_w < 1200.0
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.statusbar_bg)
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let left_clip_st = v.style(ui.Style { clip_children: true })
+    let meta_st = v.style(text_muted_style(p, FONT_2XS))
+    let faint_st = v.style(text_faint_style(p, FONT_2XS))
+    let mono_st = v.style(text_mono_style(p.text_muted, FONT_2XS))
+
+    v.row("status-bar", ui.Box { w: .Fill, h: .Fixed(STATUS_BAR_HEIGHT), align: .Center, gap: 10.0, style: bar_st }) { mut v =>
+        v.row("status-left", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, style: left_clip_st }) { mut v =>
+            if active_environment(s) is .Some(env) {
+                let conn_col = match env.status {
+                    .Connected => p.status_green
+                    .ReadOnly => p.status_blue
+                    .Connecting | .AuthRequired | .Degraded => p.status_amber
+                    .Disconnected => p.status_red
+                }
+                let conn_st = v.style(text_style(conn_col, FONT_2XS, ui.FACE_SEMIBOLD))
+                let url_fit = ui.tokens.fit(env.url, if compact { 24u64 } else { 36u64 }, .Right)
+                v.text("conn-state", "${env.status.label()} · ${url_fit}", conn_st)
+                v.text("conn-seq", "seq #${env.cursor_seq}", mono_st)
+            }
+            v.text("status-notice", ui.tokens.fit(s.status_notice, if compact { 32u64 } else { 56u64 }, .Right), meta_st)
+        }
+
+        v.row("status-right", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("status-scale", "Scale ${s.settings.ui_scale_pct}%", faint_st)
+            v.text("status-model", s.composer.selected_model, mono_st)
+            v.text(
+                "status-keys",
+                if compact {
+                    "Ctrl+K · Ctrl+B · Ctrl+N · Ctrl+,"
+                } else {
+                    "Ctrl+K Palette · Ctrl+B Rail · Ctrl+N New · Ctrl+, Settings"
+                },
+                faint_st
+            )
+        }
+    }
+}
+
+priv fn draw_command_palette_overlay(s: AppState, p: Palette, layout: PaneLayout, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(p.scrim)
+        overlay: true
+        blocks_input: true
+    })
+    let modal_st = v.style(ui.Style {
+        bg: .Some(p.surface_overlay)
+        border_w: BORDER_HAIRLINE_PT
+        border: .Some(p.border_strong)
+        radius: RADIUS_COMPOSER_PT
+        pad: ui.Insets.all(14.0)
+    })
+    let title_st = v.style(text_semibold_style(p, FONT_SM))
+    let hint_st = v.style(text_faint_style(p, FONT_2XS))
+    let query_st = v.style(field_box_style(p))
+    let close_st = v.style(toolbar_button_style(p, false))
+    let item_txt_st = v.style(text_primary_style(p, FONT_SM))
+    let card_w = if layout.viewport_w < 580.0 { layout.viewport_w - 32.0 } else { 520.0 }
+
+    v.col("command-palette-overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 0.0, top: 72.0, right: 0.0, bottom: 0.0 }, style: scrim_st }) { mut v =>
+        bind_overlay_shortcuts(mut v)
+        v.key(.Down, ui.Mods {}, .PaletteNext)
+        v.key(.Up, ui.Mods {}, .PalettePrev)
+        v.key(.Enter, ui.Mods {}, .PaletteConfirm)
+
+        v.col("palette-card", ui.Box { w: .Fixed(card_w), gap: 10.0, style: modal_st }) { mut v =>
+            v.row("palette-hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("palette-title", "Command Palette", title_st)
+                v.space()
+                v.text("palette-esc", "Up/Down · Enter · Esc", hint_st)
+                v.button_styled("palette-close", "Close", close_st, .CloseOverlays)
+            }
+            v.field(
+                "palette-input",
+                "Type a command or thread title...",
+                s.search.query,
+                ui.FieldSpec { w: .Fill, h: .Fixed(34.0), font: .Some(font_ui(FONT_SM)), style: query_st },
+                { move q => .UpdateSearchQuery(move q) }
+            )
+            v.on_key(.Down, ui.Mods {}, .PaletteNext)
+            v.on_key(.Up, ui.Mods {}, .PalettePrev)
+            v.on_key(.Enter, ui.Mods {}, .PaletteConfirm)
+            v.on_key(.Escape, ui.Mods {}, .CloseOverlays)
+
+            v.col("palette-results", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                for ix in 0..s.search.results.len() {
+                    let row_st = v.style(sidebar_row_style(p, ix == s.search.selected_ix))
+                    v.row_ix(ix, ui.Box { w: .Fill, align: .Center, style: row_st }) { mut v =>
+                        v.on_click(.SelectSearchResult(ix))
+                        v.text("res", ui.tokens.fit(s.search.results[ix], 62u64, .Right), item_txt_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_overlay(s: AppState, p: Palette, layout: PaneLayout, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(p.scrim)
+        overlay: true
+        blocks_input: true
+    })
+    let modal_st = v.style(ui.Style {
+        bg: .Some(p.surface_overlay)
+        border_w: BORDER_HAIRLINE_PT
+        border: .Some(p.border_strong)
+        radius: RADIUS_COMPOSER_PT
+        pad: ui.Insets.all(16.0)
+    })
+    let title_st = v.style(text_semibold_style(p, FONT_MD))
+    let label_st = v.style(text_medium_style(p, FONT_SM))
+    let sub_st = v.style(text_muted_style(p, FONT_XS))
+    let close_st = v.style(toolbar_button_style(p, false))
+    let card_w = if layout.viewport_w < 540.0 { layout.viewport_w - 32.0 } else { 480.0 }
+
+    v.col("settings-overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        bind_overlay_shortcuts(mut v)
+        v.col("settings-card", ui.Box { w: .Fixed(card_w), gap: 12.0, style: modal_st }) { mut v =>
+            v.row("settings-hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("settings-title", "Workspace Settings", title_st)
+                v.space()
+                v.button_styled("settings-close", "Close", close_st, .CloseOverlays)
+            }
+
+            v.row("setting-theme", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.col("lbl", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("t", "Appearance Theme", label_st)
+                    v.text("d", "S2Code-faithful Dark and Light palettes", sub_st)
+                }
+                let dark_st = v.style(toolbar_button_style(p, s.theme is .Dark))
+                let light_st = v.style(toolbar_button_style(p, s.theme is .Light))
+                v.button_styled("set-dark", "Dark", dark_st, .SetTheme(.Dark))
+                v.button_styled("set-light", "Light", light_st, .SetTheme(.Light))
+            }
+
+            v.row("setting-scale", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.col("lbl", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("t", "HiDPI / 4K Interface Scale", label_st)
+                    v.text("d", "Crisp fractional scaling across standard and 4K displays", sub_st)
+                }
+                let s100 = v.style(toolbar_button_style(p, s.settings.ui_scale_pct == 100u64))
+                let s125 = v.style(toolbar_button_style(p, s.settings.ui_scale_pct == 125u64))
+                let s150 = v.style(toolbar_button_style(p, s.settings.ui_scale_pct == 150u64))
+                v.button_styled("scale-100", "100%", s100, .SetUiScalePct(100u64))
+                v.button_styled("scale-125", "125%", s125, .SetUiScalePct(125u64))
+                v.button_styled("scale-150", "150%", s150, .SetUiScalePct(150u64))
+            }
+
+            v.row("setting-density", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.col("lbl", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("t", "High-Density Rail Spacing", label_st)
+                    v.text("d", "Compact row padding for large multi-project trees", sub_st)
+                }
+                let dens_st = v.style(toolbar_button_style(p, s.settings.compact_density))
+                v.button_styled(
+                    "toggle-density",
+                    if s.settings.compact_density { "Compact" } else { "Comfortable" },
+                    dens_st,
+                    .ToggleCompactDensity
+                )
+            }
+
+            v.row("setting-motion", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.col("lbl", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("t", "Reduced Motion", label_st)
+                    v.text("d", "Snap pane and overlay transitions immediately", sub_st)
+                }
+                let mot_st = v.style(toolbar_button_style(p, s.settings.reduce_motion))
+                v.button_styled(
+                    "toggle-motion",
+                    if s.settings.reduce_motion { "Reduced" } else { "Standard" },
+                    mot_st,
+                    .ToggleReduceMotion
+                )
+            }
+        }
+    }
+}
+
+/// Root MVU draw function for Blood Rune desktop (`(AppState, mut ui.View<Msg>) -> ()`).
+pub fn draw_chrome(s: AppState, mut v: ui.View<Msg>) {
+    let p = palette(s.theme)
+    let vp = v.vp()
+    let layout = resolve_pane_layout(s, vp.w)
+    let root_st = v.style(canvas_style(p))
+    let divider_st = v.style(border_subtle(p))
+
+    v.stack("chrome-stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        bind_chrome_shortcuts(s, mut v)
+
+        v.col("chrome-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_header_bar(s, p, layout, mut v)
+            v.rect("header-divider", ui.Box { w: .Fill, h: .Fixed(BORDER_HAIRLINE_PT), style: divider_st })
+
+            v.row("workspace-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if layout.show_sidebar {
+                    draw_sidebar_pane(s, p, layout.sidebar_w, mut v)
+                    v.rect("sidebar-divider", ui.Box { w: .Fixed(BORDER_HAIRLINE_PT), h: .Fill, style: divider_st })
+                }
+
+                draw_center_pane(s, p, layout.center_w, mut v)
+
+                if layout.show_inspector {
+                    v.rect("inspector-divider", ui.Box { w: .Fixed(BORDER_HAIRLINE_PT), h: .Fill, style: divider_st })
+                    draw_inspector_pane(s, p, layout.inspector_w, mut v)
+                }
+            }
+
+            v.rect("status-divider", ui.Box { w: .Fill, h: .Fixed(BORDER_HAIRLINE_PT), style: divider_st })
+            draw_status_bar(s, p, layout, mut v)
+        }
+
+        if s.search.open {
+            draw_command_palette_overlay(s, p, layout, mut v)
+        }
+        if s.settings.open {
+            draw_settings_overlay(s, p, layout, mut v)
+        }
+    }
+}
