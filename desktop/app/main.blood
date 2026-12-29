@@ -1,5 +1,6 @@
 /// Native Blood 0.0.26 desktop entry point (`s2blood.desktop.main`) with CLI flag parsing
-/// (`--env <url>`, `--token <t>`, `--ro-env <url>`, `--headless-shot <path>`) and `ui.app.run`.
+/// (`--env <url>`, `--token <t>` / `S2BLOOD_TOKEN`, `--ro-env <url>`, `--headless-shot <path>`)
+/// and live Dark/Light window chrome via `ui.app.Runner`.
 namespace s2blood.desktop
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1440.0
@@ -24,7 +25,21 @@ priv fn split_eq_flag(arg: str, prefix: str) -> Option<str> {
     }
 }
 
-/// Parses desktop CLI flags cleanly without ever echoing secret `--token` values into error text.
+priv fn missing_flag_value(args: [str], next_ix: u64) -> bool {
+    next_ix >= args.len || args[next_ix] == "" || args[next_ix].starts_with("-")
+}
+
+priv fn sanitize_flag_name(arg: str) -> str {
+    try {
+        let eq_ix = arg.find("=")?
+        arg[0u64..eq_ix].clone()
+    } catch {
+        std.NotFound { .. } => arg.clone()
+    }
+}
+
+/// Parses desktop CLI flags cleanly, rejecting missing flag values (such as `--env --token ...`)
+/// and never echoing secret or positional values into error strings.
 pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
     let opts = CliOptions {}
     let i: u64 = 0u64
@@ -40,19 +55,19 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
             opts.theme_override = .Some(.Light)
             i += 1u64
         } else if arg == "--env" {
-            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+            if missing_flag_value(args, i + 1u64) {
                 return .Err("missing value for --env <url>")
             }
             opts.env_url = args[i + 1u64].clone()
             i += 2u64
         } else if split_eq_flag(arg, "--env=") is .Some(val) {
-            if val == "" {
+            if val == "" || val.starts_with("-") {
                 return .Err("missing value for --env=<url>")
             }
             opts.env_url = move val
             i += 1u64
         } else if arg == "--token" {
-            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+            if missing_flag_value(args, i + 1u64) {
                 return .Err("missing value for --token <token>")
             }
             opts.token = args[i + 1u64].clone()
@@ -64,52 +79,103 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
             opts.token = move val
             i += 1u64
         } else if arg == "--ro-env" {
-            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+            if missing_flag_value(args, i + 1u64) {
                 return .Err("missing value for --ro-env <url>")
             }
             opts.ro_env_url = args[i + 1u64].clone()
             i += 2u64
         } else if split_eq_flag(arg, "--ro-env=") is .Some(val) {
-            if val == "" {
+            if val == "" || val.starts_with("-") {
                 return .Err("missing value for --ro-env=<url>")
             }
             opts.ro_env_url = move val
             i += 1u64
         } else if arg == "--headless-shot" {
-            if i + 1u64 >= args.len || args[i + 1u64] == "" {
+            if missing_flag_value(args, i + 1u64) {
                 return .Err("missing value for --headless-shot <path>")
             }
             opts.headless_shot = args[i + 1u64].clone()
             i += 2u64
         } else if split_eq_flag(arg, "--headless-shot=") is .Some(val) {
-            if val == "" {
+            if val == "" || val.starts_with("-") {
                 return .Err("missing value for --headless-shot=<path>")
             }
             opts.headless_shot = move val
             i += 1u64
+        } else if arg.starts_with("-") {
+            let safe_flag = sanitize_flag_name(arg)
+            return .Err("unknown option: ${safe_flag}")
         } else {
-            return .Err("unknown argument: ${arg}")
+            return .Err("unexpected positional argument at index ${i}")
         }
     }
     .Ok(move opts)
 }
 
 pub fn usage_text() -> str {
-    "Usage: s2blood-desktop [--env <url>] [--token <t>] [--ro-env <url>] [--headless-shot <path>] [--dark|--light]\n"
+    "Usage: s2blood-desktop [--env <url>] [--token <t>] [--ro-env <url>] [--headless-shot <path>] [--dark|--light] (or set S2BLOOD_TOKEN)\n"
 }
 
-/// Builds initial `AppState` from parsed CLI options.
-pub fn build_initial_state(opts: CliOptions) -> AppState {
+/// Resolves effective auth token (`--token` flag takes precedence over `S2BLOOD_TOKEN`).
+pub fn resolve_cli_token(cli_token: str, env_token: Option<str>) -> str {
+    if cli_token != "" {
+        cli_token.clone()
+    } else if env_token is .Some(val) {
+        val.clone()
+    } else {
+        ""
+    }
+}
+
+/// Builds initial `AppState` from parsed CLI options and optional `S2BLOOD_TOKEN` env fallback.
+pub fn build_initial_state(opts: CliOptions, env_token: Option<str> = .None) -> AppState {
+    let effective_token = resolve_cli_token(opts.token, env_token)
     let state = configure_cli_environments(
         demo_state(),
         opts.env_url,
-        opts.token,
+        effective_token,
         opts.ro_env_url,
     )
     if opts.theme_override is .Some(mode) {
         state.theme = mode
     }
     state
+}
+
+/// Reactive `WindowSpec` syncing native Dark/Light OS window chrome, minimum window bounds,
+/// and motion preferences with `AppState`.
+pub fn desktop_window_spec(s: AppState) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: DEFAULT_WINDOW_WIDTH, h: DEFAULT_WINDOW_HEIGHT }
+            min: .Some(ui.Size { w: MIN_WINDOW_WIDTH, h: MIN_WINDOW_HEIGHT })
+        }
+        theme: s.theme.to_ui_theme()
+        motion: if s.settings.reduce_motion { .Instant } else { .Full }
+        capacity: 1024u64
+    }
+}
+
+pub fn declare_desktop_shell(s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Blood Rune", desktop_window_spec(s))
+    sh.on_change({ info => .ViewportChanged { w: info.w, h: info.h } })
+}
+
+pub fn draw_desktop_window(_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
+    draw_chrome(s, mut v)
+}
+
+/// Runs the desktop window via `ui.app.Runner` so Dark/Light theme and motion settings update live.
+pub fn run_desktop_window(move state: AppState) -> u8 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = move state
+    while r.next(mut s, declare_desktop_shell, draw_desktop_window, update) {}
+    if r.has_open_error(ui.app.MAIN) {
+        2u8
+    } else {
+        0u8
+    }
 }
 
 /// Renders the 3-pane desktop shell offscreen via `SurfaceMode.Headless` at `Retina2x` scale and
@@ -158,7 +224,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     std.sys.IoError { .. } => 1u8
                 }
             }
-            let state = build_initial_state(opts)
+            let env_token = std.sys.Env.var("S2BLOOD_TOKEN")
+            let state = build_initial_state(opts, env_token)
             provide { ui.WindowHost } {
                 if opts.headless_shot != "" {
                     let rc = render_headless_shot(state, opts.headless_shot, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
@@ -169,14 +236,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                     rc
                 } else {
-                    ui.app.run(
-                        "Blood Rune",
-                        DEFAULT_WINDOW_WIDTH,
-                        DEFAULT_WINDOW_HEIGHT,
-                        move state,
-                        draw_chrome,
-                        update,
-                    )
+                    run_desktop_window(move state)
                 }
             }
         }
