@@ -74,27 +74,49 @@ pub shareable service Jobs {
     fn names(prefix: str) -> Vec<str>;
 }
 
-pub layer Jobs.Live: Jobs needs { t3.core.Cfg, std.sys.Fs, std.sys.Process } {
-    let over: Atomic<u64> = Atomic.new<u64>(0)
-    let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
-    defer drop_queue(move queue)
-    let boxes: Vec<std.sync.Channel<std.bytes.Bytes>> = new_boxes()
-    defer drop_boxes(move boxes)
+/// The layer's captured state, kept in one `let`: Blood 0.0.26's BIR ownership lowering
+/// rejects `server.run`'s connection fork when this layer captures four separate values
+/// alongside `t3.core.Cfg`.
+priv struct State {
+    priv over: Atomic<u64>,
+    priv queue: std.sync.Channel<Job>,
+    priv boxes: Vec<std.sync.Channel<std.bytes.Bytes>>,
     // The name of each box, "" while it is free.
-    let owners: Mutex<Vec<str>> = Mutex.new(new_owners())
+    priv owners: Mutex<Vec<str>>,
+}
 
-    fn start(kind: str, arg: str) { if t3.fixture.on() { return }; let _ = queue.send(Job { kind: kind.clone(), arg: arg.clone() }) }
-    fn offer(kind: str, arg: str) -> bool { if t3.fixture.on() { return false }; queue.send(Job { kind: kind.clone(), arg: arg.clone() }) is .Ok(_) }
-    fn next() -> Option<Job> { if (try queue.recv()) is .Ok(j) { .Some(j) } else { .None } }
-    fn stop() {
-        over.store(1, .Release)
-        // Wakes every job that waits on a mailbox. The boxes stay open: a job still hears how its programs end.
-        for i in 0..boxes.len_linear() { let _ = boxes[i].send(std.bytes.Bytes.new()) }
-        queue.close()
+priv fn new_state() -> State {
+    State {
+        over: Atomic.new<u64>(0),
+        queue: std.sync.Channel.unbounded<Job>(),
+        boxes: new_boxes(),
+        owners: Mutex.new(new_owners()),
     }
-    fn stopped() -> bool { over.load(.Acquire) == 1 }
+}
+
+priv fn drop_state(move s: State) {
+    let State { over: _, queue, boxes, owners } = move s
+    let _ = Mutex.into_inner(move owners)
+    drop_boxes(move boxes)
+    drop_queue(move queue)
+}
+
+pub layer Jobs.Live: Jobs needs { t3.core.Cfg } {
+    let st: State = new_state()
+    defer drop_state(move st)
+
+    fn start(kind: str, arg: str) { if t3.fixture.on() { return }; let _ = st.queue.send(Job { kind: kind.clone(), arg: arg.clone() }) }
+    fn offer(kind: str, arg: str) -> bool { if t3.fixture.on() { return false }; st.queue.send(Job { kind: kind.clone(), arg: arg.clone() }) is .Ok(_) }
+    fn next() -> Option<Job> { if (try st.queue.recv()) is .Ok(j) { .Some(j) } else { .None } }
+    fn stop() {
+        st.over.store(1, .Release)
+        // Wakes every job that waits on a mailbox. The boxes stay open: a job still hears how its programs end.
+        for i in 0..st.boxes.len_linear() { let _ = st.boxes[i].send(std.bytes.Bytes.new()) }
+        st.queue.close()
+    }
+    fn stopped() -> bool { st.over.load(.Acquire) == 1 }
     fn open(name: str) -> bool {
-        owners.with { mut v =>
+        st.owners.with { mut v =>
             if find(v, name) is .Some(_) { return false }
             let i = find(v, "") ?? return false
             v[i] = name.clone()
@@ -102,40 +124,40 @@ pub layer Jobs.Live: Jobs needs { t3.core.Cfg, std.sys.Fs, std.sys.Process } {
         }
     }
     fn post(name: str, message: [u8]) -> bool {
-        owners.with { mut v =>
+        st.owners.with { mut v =>
             let i = find(v, name) ?? return false
             let b = std.bytes.Bytes.with_capacity(message.len)
             b.push_bytes(message)
-            let _ = boxes[i].send(move b)
+            let _ = st.boxes[i].send(move b)
             true
         }
     }
     fn take(name: str) -> std.bytes.Bytes {
-        let i = owners.with { mut v => find(v, name) } ?? return std.bytes.Bytes.new()
+        let i = st.owners.with { mut v => find(v, name) } ?? return std.bytes.Bytes.new()
         // While stopping, nobody waits for an answer that may never come.
-        if over.load(.Acquire) == 1 { return match move boxes[i].recv_timeout(2_000_000_000) { .Ok(b) => move b, .Err(_) => std.bytes.Bytes.new() } }
-        boxes[i].recv() ?? std.bytes.Bytes.new()
+        if st.over.load(.Acquire) == 1 { return match move st.boxes[i].recv_timeout(2_000_000_000) { .Ok(b) => move b, .Err(_) => std.bytes.Bytes.new() } }
+        st.boxes[i].recv() ?? std.bytes.Bytes.new()
     }
     fn try_take(name: str) -> Option<std.bytes.Bytes> {
-        let i = owners.with { mut v => find(v, name) } ?? return .None
-        match move boxes[i].try_recv() { .Ok(b) => .Some(move b), .Err(_) => .None }
+        let i = st.owners.with { mut v => find(v, name) } ?? return .None
+        match move st.boxes[i].try_recv() { .Ok(b) => .Some(move b), .Err(_) => .None }
     }
-    fn waiting(name: str) -> u64 { owners.with { mut v => boxes[find(v, name) ?? return 0].len() } }
+    fn waiting(name: str) -> u64 { st.owners.with { mut v => st.boxes[find(v, name) ?? return 0].len() } }
     fn take_for(name: str, ms: u64) -> Option<std.bytes.Bytes> {
-        let i = owners.with { mut v => find(v, name) } ?? return .None
+        let i = st.owners.with { mut v => find(v, name) } ?? return .None
         // A box used again after `stop` holds no message about it any more.
-        let most = if over.load(.Acquire) == 1 && ms > 1000 { 1000u64 } else { ms }
-        match move boxes[i].recv_timeout(most * 1_000_000) { .Ok(b) => .Some(move b), .Err(_) => .None }
+        let most = if st.over.load(.Acquire) == 1 && ms > 1000 { 1000u64 } else { ms }
+        match move st.boxes[i].recv_timeout(most * 1_000_000) { .Ok(b) => .Some(move b), .Err(_) => .None }
     }
     fn close(name: str) {
-        owners.with { mut v =>
+        st.owners.with { mut v =>
             let i = find(v, name) ?? return
-            while boxes[i].try_recv() is .Ok(_) {}
+            while st.boxes[i].try_recv() is .Ok(_) {}
             v[i] = ""
         }
     }
     fn names(prefix: str) -> Vec<str> {
-        owners.with { mut v =>
+        st.owners.with { mut v =>
             let out: Vec<str> = []
             for n in v { if n.len > 0 && n.starts_with(prefix) { out.push(n.clone()) } }
             out
