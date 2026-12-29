@@ -61,6 +61,7 @@ pub struct ToolCallCard {
 
 pub struct ApprovalCard {
     pub request_id: str
+    pub read_only: bool = false
     pub title: str
     pub detail: str
     pub scope_hint: str = ""
@@ -75,6 +76,9 @@ pub struct QuestionOption {
 
 pub struct QuestionCard {
     pub request_id: str
+    pub question_id: str = ""
+    pub read_only: bool = false
+    pub answer: str = ""
     pub prompt: str
     pub options: Vec<QuestionOption>
     pub selected: Option<u64> = .None
@@ -92,6 +96,8 @@ pub enum TimelineItem {
 
 pub struct TimelineEntry {
     pub id: str
+    /// A message or plan may also receive updates under its turn-item ID.
+    pub source_item_id: str = ""
     pub timestamp: str = ""
     pub item: TimelineItem
 }
@@ -103,6 +109,7 @@ pub enum TimelineAction {
     SwitchDiffMode { entry_index: u64, mode: DiffMode }
     RespondApproval { entry_index: u64, decision: ApprovalDecision }
     SelectAnswer { entry_index: u64, option_index: u64 }
+    EditAnswer { entry_index: u64, text: str }
     SubmitAnswer { entry_index: u64 }
     JumpToLatest
     ScrollBy { dy: f32 }
@@ -260,9 +267,9 @@ pub fn TimelineState.total_height_units(s: TimelineState) -> i64 {
 
 /// Feeds actual laid-out heights from `scene` back into `s.vlist` via `ui.VList.measured`
 /// so long expanded outputs and diffs stay accurately scrollable to their final line.
-pub fn TimelineState.reconcile_measured(mut s: TimelineState, scene: ui.Scene<TimelineAction>) -> bool {
+pub fn TimelineState.reconcile_measured<Host>(mut s: TimelineState, scene: ui.Scene<Host>, root: ui.Id = ui.key("timeline-root")) -> bool {
     if s.entries.len() == 0u64 { return false }
-    let list_id = ui.key("timeline-root").child("entries")
+    let list_id = root.child("entries")
     let .Some(node) = scene.slab.v.decl.find(list_id) else { return false }
     let changed = s.vlist.measured(scene.slab.v.decl, scene.slab.laid, node)
     if changed && s.pinned_to_bottom {
@@ -502,7 +509,7 @@ pub fn timeline_update(mut s: TimelineState, move action: TimelineAction) {
         .RespondApproval { entry_index, decision } => {
             if entry_index >= s.entries.len() { return }
             if s.entries[entry_index].item is .Approval { card } {
-                if card.decision == .Pending {
+                if !card.read_only && card.decision == .Pending {
                     let next_card = ApprovalCard { decision, ..card.clone() }
                     s.entries[entry_index].item = .Approval { card: move next_card }
                 }
@@ -511,16 +518,25 @@ pub fn timeline_update(mut s: TimelineState, move action: TimelineAction) {
         .SelectAnswer { entry_index, option_index } => {
             if entry_index >= s.entries.len() { return }
             if s.entries[entry_index].item is .Question { card } {
-                if !card.submitted && option_index < card.options.len() {
+                if !card.read_only && !card.submitted && option_index < card.options.len() {
                     let next_card = QuestionCard { selected: .Some(option_index), ..card.clone() }
                     s.entries[entry_index].item = .Question { card: move next_card }
+                }
+            }
+        }
+        .EditAnswer { entry_index, text } => {
+            if entry_index >= s.entries.len() { return }
+            if s.entries[entry_index].item is .Question { card } {
+                if !card.read_only && !card.submitted && card.options.len() == 0 {
+                    let next = QuestionCard { answer: move text, ..card.clone() }
+                    s.entries[entry_index].item = .Question { card: move next }
                 }
             }
         }
         .SubmitAnswer { entry_index } => {
             if entry_index >= s.entries.len() { return }
             if s.entries[entry_index].item is .Question { card } {
-                if !card.submitted && card.selected is .Some(_) {
+                if !card.read_only && !card.submitted && (card.selected is .Some(_) || card.answer.trim() != "") {
                     let next_card = QuestionCard { submitted: true, ..card.clone() }
                     s.entries[entry_index].item = .Question { card: move next_card }
                 }
@@ -834,7 +850,7 @@ priv fn render_approval_card(
                 v.text("txt", card.detail, mono_st)
             }
         }
-        if card.decision == .Pending {
+        if !card.read_only && card.decision == .Pending {
             v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.row("accept", ui.Box { w: .Hug, h: .Hug, style: accept_st, align: .Center }) { mut v =>
                     v.on_click(.RespondApproval { entry_index, decision: .Accepted })
@@ -916,7 +932,7 @@ priv fn render_question_card(
                     align: .Center
                     style: if is_sel { opt_sel_st } else { opt_idle_st }
                 }) { mut v =>
-                    if !card.submitted {
+                    if !card.read_only && !card.submitted {
                         v.on_click(.SelectAnswer { entry_index, option_index: oi })
                     }
                     v.text("mark", if is_sel { "●" } else { "○" }, eyebrow_st)
@@ -929,7 +945,12 @@ priv fn render_question_card(
                 }
             }
         }
-        if !card.submitted && card.selected is .Some(_) {
+        if !card.read_only && !card.submitted && card.options.len() == 0 {
+            v.field("answer", "Your answer", card.answer, ui.FieldSpec { h: .Fixed(32.0), style: opt_idle_st }) { move text =>
+                TimelineAction.EditAnswer { entry_index, text: move text }
+            }
+        }
+        if !card.read_only && !card.submitted && (card.selected is .Some(_) || card.answer.trim() != "") {
             v.row("footer", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
                 v.row("submit", ui.Box { w: .Hug, h: .Hug, style: submit_st, align: .Center }) { mut v =>
                     v.on_click(.SubmitAnswer { entry_index })

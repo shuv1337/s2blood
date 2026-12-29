@@ -1,0 +1,586 @@
+namespace s2blood.desktop
+
+struct Server {
+    slot: u64
+    view: s2blood.views.Environment
+    shell: LiveShell = LiveShell {}
+    providers: Vec<s2blood.views.composer.Provider> = []
+    drafts: Map<str, str> = Map.new<str, str>()
+}
+
+@derive(Eq)
+struct Target { slot: u64 = 0, id: str = "" }
+
+struct Live {
+    desk: s2blood.views.workbench.Workbench
+    servers: Vec<Server> = []
+    next: u64 = 1
+    projects: Vec<Target> = []
+    threads: Vec<Target> = []
+    project: Target = Target {}
+    opened: Target = Target {}
+    draft: Target = Target {}
+    choice: ModelChoice = ModelChoice {}
+    creating: u64 = 0
+    active: str = ""
+    timeline: s2blood.render.TimelineState
+    diff: s2blood.render.DiffDocument
+    mode: s2blood.render.DiffMode = .Unified
+    collapsed: Vec<bool> = []
+    pending: Vec<Job> = []
+    status: str = ""
+    copy: str = ""
+}
+
+enum LiveMsg {
+    View(s2blood.views.workbench.Msg)
+    Timeline(s2blood.render.TimelineAction)
+    Resize(f32)
+    ToggleFile(u64)
+    Mode(s2blood.render.DiffMode)
+    NextProject
+}
+
+fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
+    let desk = s2blood.views.workbench.Workbench.new([], [], [], now)
+    desk.set_height(DEFAULT_WINDOW_HEIGHT)
+    desk.set_theme(theme)
+    desk.composer.set_providers([])
+    Live { desk, timeline: s2blood.render.TimelineState.new(theme, 600.0), diff: s2blood.render.parse_git_diff("") }
+}
+
+fn Live.index(s: Live, slot: u64) -> Option<u64> {
+    for i in 0..s.servers.len() { if s.servers[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+fn Live.writable(s: Live, slot: u64) -> bool {
+    let i = s.index(slot) ?? return false
+    !s.servers[i].view.read_only && s.servers[i].view.link is .Online
+}
+
+fn Live.destination(s: Live) -> u64 { if s.opened.slot != 0 { s.opened.slot } else { s.project.slot } }
+
+// Keep unsent text with its environment and thread. The empty ID denotes
+// that environment's new-thread draft.
+fn Live.switch_draft(mut s: Live) {
+    let next = Target { slot: s.destination(), id: s.opened.id.clone() }
+    if s.draft == next { return }
+    if s.index(s.draft.slot) is .Some(i) {
+        let text = s.desk.composer.text()
+        if text != "" { s.servers[i].drafts.insert(s.draft.id.clone(), move text) }
+    }
+    let saved = ""
+    if s.index(next.slot) is .Some(i) { saved = s.servers[i].drafts.remove(next.id) ?? "" }
+    s.desk.composer.set_text(saved)
+    s.draft = move next
+}
+
+fn Live.catalog(mut s: Live) {
+    s.switch_draft()
+    if s.index(s.destination()) is .Some(i) { s.desk.composer.set_providers(s.servers[i].providers.clone()) }
+    else { s.desk.composer.set_providers([]) }
+    s.desk.composer.choose(s.choice.provider, s.choice.model, s.choice.effort)
+}
+
+fn Live.choose_project(mut s: Live, start: u64) {
+    s.project = Target {}
+    for n in 0..s.projects.len() {
+        let j = (start + n) % s.projects.len()
+        let i = s.desk.sidebar.projects()[j].environment
+        if s.desk.sidebar.environment() is .Some(filter) && i != filter { continue }
+        if s.writable(s.projects[j].slot) { s.project = s.projects[j].clone(); break }
+    }
+    if s.opened.slot == 0 { s.catalog() }
+}
+
+fn Live.reset_thread(mut s: Live) {
+    s.opened = Target {}
+    s.choice = ModelChoice {}
+    s.active = ""
+    s.creating = 0
+    s.timeline = s2blood.render.TimelineState.new(s.desk.theme(), s.timeline.viewport_h)
+    s.diff = s2blood.render.parse_git_diff("")
+    s.collapsed.clear()
+    s.desk.sidebar.select(.None)
+    s.desk.composer.workspace = s2blood.views.composer.Workspace {}
+    s.desk.composer.turn = .Idle
+    s.desk.composer.queued = 0
+    s.desk.sync_composer()
+}
+
+fn Live.select_thread(mut s: Live, i: u64) {
+    if i >= s.threads.len() { return }
+    s.reset_thread()
+    s.opened = s.threads[i].clone()
+    s.desk.composer.workspace.thread_modes = "Loading settings…"
+    s.desk.sidebar.select(.Some(i))
+    s.desk.sync_composer()
+    s.catalog()
+    s.desk.composer.turn = if s.desk.sidebar.threads()[i].run is .Running | .Waiting { .Running } else { .Idle }
+    s.status = "Opening thread…"
+    s.pending.push(.Open { slot: s.opened.slot, thread: s.opened.id.clone() })
+}
+
+/// Rebuild all three indices together; server thread IDs only have meaning
+/// within their own connection. Keep the selection across reorders.
+fn Live.reindex(mut s: Live) {
+    let envs: Vec<s2blood.views.Environment> = []
+    let projects: Vec<s2blood.views.sidebar.Project> = []
+    let threads: Vec<s2blood.views.sidebar.Thread> = []
+    let selected: Option<u64> = .None
+    s.projects.clear()
+    s.threads.clear()
+    for i in 0..s.servers.len() {
+        let server: view Server = s.servers[i]
+        envs.push(server.view.clone())
+        let by_id = Map.new<str, u64>()
+        for p in server.shell.projects {
+            by_id.insert(p.id.clone(), projects.len())
+            projects.push(s2blood.views.sidebar.Project { name: p.name.clone(), environment: i })
+            s.projects.push(Target { slot: server.slot, id: p.id.clone() })
+        }
+        for t in server.shell.rows {
+            let p = by_id.lookup(t.project) ?? continue
+            let target = Target { slot: server.slot, id: t.id.clone() }
+            if target == s.opened { selected = .Some(threads.len()) }
+            threads.push(s2blood.views.sidebar.Thread { project: p, ..t.view.clone() })
+            s.threads.push(move target)
+        }
+    }
+    s.desk.set_data(move envs, move projects, move threads)
+    s.desk.sidebar.select(selected)
+    if selected is .None && s.opened.slot != 0 && s.creating == 0 {
+        s.reset_thread()
+        s.catalog()
+        s.pending.push(.Clear)
+    }
+    s.desk.sync_composer()
+    if !s.projects.contains(s.project) || !s.writable(s.project.slot) { s.choose_project(0) }
+    if s.creating != 0 && selected is .Some(j) { s.select_thread(j) }
+}
+
+fn Live.add(mut s: Live, move spec: Connection) {
+    if !spec.url.starts_with("http://") || spec.url.contains("@") || spec.url.contains("?") || spec.url.contains("#") {
+        s.desk.settings.failed("Use a local HTTP address without credentials.")
+        return
+    }
+    let slot = s.next
+    s.next += 1
+    let env = s2blood.views.Environment { name: spec.label.clone(), url: spec.url.clone(), link: .Reconnecting, read_only: spec.read_only }
+    s.servers.push(Server { slot, view: env.clone() })
+    s.desk.added(move env)
+    s.pending.push(.Add { slot, spec: move spec })
+    s.status = "Connecting…"
+}
+
+fn Live.forget(mut s: Live, i: u64) {
+    if i >= s.servers.len() { return }
+    let slot = s.servers[i].slot
+    if s.desk.sidebar.environment() is .Some(filter) && filter >= i {
+        let _ = s2blood.views.sidebar.update(mut s.desk.sidebar, .PickEnvironment { environment: filter })
+    }
+    let closing = s.opened.slot == slot || s.creating == slot
+    if closing { s.reset_thread() }
+    let _ = try s.servers.remove(i)
+    s.reindex()
+    if closing { s.catalog() }
+}
+
+fn Live.set_run(mut s: Live, state: s2blood.views.sidebar.Run, active: str) {
+    s.desk.composer.turn = if state is .Running | .Waiting { .Running } else { .Idle }
+    s.active = active.clone()
+    if s.desk.composer.turn is .Idle { s.active = ""; s.desk.composer.queued = 0 }
+}
+
+fn lock_card(mut entry: s2blood.render.TimelineEntry) {
+    match entry.item {
+        .Question { card } => entry.item = .Question { card: s2blood.render.QuestionCard { read_only: true, ..card.clone() } }
+        .Approval { card } => entry.item = .Approval { card: s2blood.render.ApprovalCard { read_only: true, ..card.clone() } }
+        _ => {}
+    }
+}
+
+fn Live.entry(mut s: Live, move e: s2blood.render.TimelineEntry) {
+    if !s.writable(s.opened.slot) { lock_card(mut e) }
+    for j in 0..s.timeline.entries.len() {
+        if s.timeline.entries[j].id != e.id { continue }
+        if e.source_item_id != "" { s.timeline.entries[j].source_item_id = move e.source_item_id }
+        let _ = s.timeline.set_item(j, move e.item)
+        return
+    }
+    s.timeline.push_entry(move e)
+}
+
+// Protocol 2 offsets count UTF-16 code units, including two for a non-BMP scalar.
+fn text_units(text: str) -> u64 {
+    let units: u64 = 0
+    for b in std.bytes.of_str(text) { if b & 192 != 128 { units += if b >= 240 { 2 } else { 1 } } }
+    units
+}
+
+fn Live.receive(mut s: Live, move n: Notice) {
+    let i = s.index(n.slot) ?? return
+    if n.change is .Created {
+        if s.creating == n.slot {
+            s.opened = Target { slot: n.slot, id: n.thread.clone() }
+            s.reindex()
+        }
+        return
+    }
+    if n.thread != "" && (s.opened.slot != n.slot || s.opened.id != n.thread) { return }
+    match move n.change {
+        .Online => {
+            s.servers[i].view.link = .Online
+            s.desk.set_link(i, .Online)
+            s.status = ""
+            if s.project.slot == 0 { s.choose_project(0) }
+            if s.opened.slot == n.slot { s.pending.push(.Open { slot: n.slot, thread: s.opened.id.clone() }) }
+        }
+        .Offline => {
+            s.servers[i].view.link = .Offline
+            s.desk.set_link(i, .Offline)
+            s.status = "Disconnected. Reconnect in Settings."
+            if s.creating == n.slot { s.creating = 0 }
+        }
+        .Failed => {
+            s.forget(i)
+            s.status = "Connection failed. Check the HTTP address and credentials."
+            s.desk.settings.failed(s.status)
+            if s.servers.len() == 0 { s.desk.page = .Settings }
+        }
+        .Error => {
+            s.status = "Request failed. Check the connection and permissions."
+            if s.creating == n.slot { s.creating = 0 }
+            s.reindex()
+        }
+        .Models(providers) => {
+            s.servers[i].providers = move providers
+            if n.slot == s.destination() { s.catalog() }
+        }
+        .Shell(data) => {
+            s.servers[i].shell = move data
+            s.reindex()
+        }
+        .Row(row) => {
+            if n.slot == s.opened.slot && row.id == s.opened.id { s.set_run(row.view.run, row.active) }
+            for j in 0..s.servers[i].shell.rows.len() {
+                if s.servers[i].shell.rows[j].id != row.id { continue }
+                // Streaming status updates need no new search index.
+                let old: view LiveRow = s.servers[i].shell.rows[j]
+                if old.project == row.project && old.view.title == row.view.title && old.view.archived == row.view.archived {
+                    for k in 0..s.threads.len() {
+                        if s.threads[k].slot != n.slot || s.threads[k].id != row.id { continue }
+                        let p = s.desk.sidebar.threads()[k].project
+                        s.desk.sidebar.set_thread(k, s2blood.views.sidebar.Thread { project: p, ..row.view.clone() })
+                        s.servers[i].shell.rows[j] = move row
+                        return
+                    }
+                }
+                s.servers[i].shell.rows[j] = move row
+                s.reindex()
+                return
+            }
+            s.servers[i].shell.rows.push(move row)
+            s.reindex()
+        }
+        .Deleted(id) => {
+            for j in 0..s.servers[i].shell.rows.len() {
+                if s.servers[i].shell.rows[j].id == id {
+                    let _ = try s.servers[i].shell.rows.remove(j)
+                    s.reindex()
+                    break
+                }
+            }
+        }
+        .Snapshot(data) => {
+            s.status = ""
+            let entries = move data.entries
+            if s.servers[i].view.read_only { for j in 0..entries.len() { lock_card(mut entries[j]) } }
+            s.timeline = s2blood.render.TimelineState.from_entries(move entries, s.desk.theme(), s.timeline.viewport_h)
+            s.choice = move data.choice
+            s.desk.composer.choose(s.choice.provider, s.choice.model, s.choice.effort)
+            s.desk.composer.workspace = move data.workspace
+            s.set_run(if data.active != "" { .Running } else { .Idle }, data.active)
+        }
+        .Entry(entry) => s.entry(move entry)
+        .Delta { id, offset, chunk, done } => {
+            if id == "" { return }
+            for j in 0..s.timeline.entries.len() {
+                let entry: view s2blood.render.TimelineEntry = s.timeline.entries[j]
+                if entry.id != id && entry.source_item_id != id { continue }
+                // A message and its mirrored turn item can arrive separately.
+                let length = match entry.item {
+                    .AssistantMessage { text, .. } => text_units(text)
+                    .ThinkingBlock { body, .. } => text_units(body)
+                    _ => return
+                }
+                if offset != std.u64.MAX && offset != length { return }
+                let _ = s.timeline.append_streaming_delta(j, chunk)
+                if done { let _ = s.timeline.finish_streaming(j) }
+                break
+            }
+        }
+        .Run { id, status } => s.set_run(status, id)
+        .Diff(doc) => { s.diff = move doc; s.collapsed.clear() }
+        .Created => {}
+    }
+}
+
+fn Live.write(mut s: Live, target: Target, move mutation: Mutation) {
+    if !s.writable(target.slot) { s.status = "A connected writable environment is required."; return }
+    s.pending.push(.Write { slot: target.slot, thread: target.id.clone(), mutation: move mutation })
+}
+
+fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.composer.Submission, queue: bool, interrupt: bool) {
+    let target = if thread is .Some(t) { s.threads[t].clone() } else { Target { slot: s.project.slot } }
+    if !s.writable(target.slot) || s.creating != 0 || (interrupt && s.active == "") {
+        s.desk.composer.set_text(submission.text)
+        s.status = "Choose a connected project or wait for the current request."
+        return
+    }
+    if target.id == "" { s.creating = target.slot; s.status = "Creating thread…" }
+    s.write(target, .Send { submission: move submission, project: s.project.id.clone(), queue,
+        interrupt: if interrupt { s.active.clone() } else { "" } })
+}
+
+fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
+    match move request {
+        .Open { thread } => s.select_thread(thread)
+        .NewThread { project } => {
+            s.reset_thread()
+            s.pending.push(.Clear)
+            if project is .Some(j) && j < s.projects.len() {
+                s.project = s.projects[j].clone()
+                s.catalog()
+            } else { s.choose_project(0) }
+            s.status = ""
+        }
+        .Pair { address, code } => s.add(Connection { label: address.clone(), url: address, read_only: false, code })
+        .AddReadOnly { address, token } => s.add(Connection { label: address.clone(), url: address, read_only: true, bearer: token })
+        .Remove { environment } => {
+            s.pending.push(.Remove(s.servers[environment].slot))
+            s.forget(environment)
+        }
+        .Reconnect { environment } => {
+            s.servers[environment].view.link = .Reconnecting
+            s.pending.push(.Reconnect(s.servers[environment].slot))
+        }
+        .Send { thread, submission } => s.submit(thread, move submission, false, false)
+        .Queue { thread, submission } => s.submit(thread, move submission, true, false)
+        .Interrupt { thread, submission } => s.submit(thread, move submission, false, true)
+        .Stop { thread } => { if thread is .Some(j) { let t = s.threads[j].clone(); s.write(t, .Stop) } }
+        .Settle { thread, settled } => { let t = s.threads[thread].clone(); s.write(t, .Settle(settled)) }
+        .Pin { thread, pinned } => { let t = s.threads[thread].clone(); s.write(t, .Pin(pinned)) }
+        .Archive { thread } => {
+            let t = s.threads[thread].clone()
+            // The sidebar optimistically hides the row before emitting its intent.
+            if !s.writable(t.slot) { s.reindex(); return }
+            s.write(t, .Archive)
+            if s.opened == t { s.reset_thread(); s.pending.push(.Clear); s.catalog() }
+        }
+        .Attach | .Branch => s.status = "File attachment and branch changes are unavailable."
+    }
+}
+
+fn Live.respond(mut s: Live, j: u64, decision: Option<s2blood.render.ApprovalDecision>) {
+    if j >= s.timeline.entries.len() || !s.writable(s.opened.slot) { return }
+    let target = s.opened.clone()
+    match s.timeline.entries[j].item {
+        .Approval { card } => {
+            if card.decision != .Pending { return }
+            let choice = decision ?? return
+            let answer = match choice {
+                .Accepted => "accept"
+                .AcceptedSession => "acceptForSession"
+                .Declined => "decline"
+                .Pending => return
+            }
+            let id = card.request_id.clone()
+            s.write(target, .Respond { id, response: .Decision(answer) })
+        }
+        .Question { card } => {
+            if card.submitted || card.question_id == "" { return }
+            let answers = std.json.object()
+            for entry in s.timeline.entries {
+                if entry.item is .Question { card: q } && q.request_id == card.request_id {
+                    let value = if q.selected is .Some(k) && k < q.options.len() { q.options[k].id.clone() } else { q.answer.clone() }
+                    if value.trim() == "" { s.status = "Answer each question before confirming."; return }
+                    answers.push(q.question_id, .Str { value })
+                }
+            }
+            let id = card.request_id.clone()
+            s.write(target, .Respond { id, response: .Answers(answers.finish()) })
+        }
+        _ => {}
+    }
+}
+
+fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
+    match move msg {
+        .View(m) => {
+            let before = s.desk.sidebar.environment()
+            s2blood.views.workbench.update(mut s.desk, move m, mut cmds)
+            if s.desk.sidebar.environment() != before { s.choose_project(0) }
+            let requests = s.desk.take_requests()
+            for req in move requests { s.request(move req) }
+            s.timeline.theme = s.desk.theme()
+        }
+        .Timeline(a) => {
+            if a is .RespondApproval { entry_index, decision } { s.respond(entry_index, .Some(decision)); return }
+            if a is .SubmitAnswer { entry_index } { s.respond(entry_index, .None); return }
+            if a is .SelectAnswer { .. } | .EditAnswer { .. } && !s.writable(s.opened.slot) { return }
+            if a is .CopyCode { code, .. } { s.copy = code.clone() }
+            s2blood.render.timeline_update(mut s.timeline, move a)
+        }
+        .Resize(h) => s.desk.set_height(h)
+        .ToggleFile(j) => {
+            while s.collapsed.len() <= j { s.collapsed.push(false) }
+            s.collapsed[j] = !s.collapsed[j]
+        }
+        .Mode(mode) => s.mode = mode
+        .NextProject => {
+            for j in 0..s.projects.len() { if s.projects[j] == s.project { s.choose_project(j+1); break } }
+        }
+    }
+}
+
+fn command_msg(command: s2blood.views.search.Command) -> LiveMsg { .View(.Run { command }) }
+fn sidebar_msg(move msg: s2blood.views.sidebar.Msg) -> LiveMsg { .View(.Sidebar { msg: move msg }) }
+fn composer_msg(move msg: s2blood.views.composer.Msg) -> LiveMsg { .View(.Composer { msg: move msg }) }
+fn settings_msg(move msg: s2blood.views.settings.Msg) -> LiveMsg { .View(.Settings { msg: move msg }) }
+fn search_msg(move msg: s2blood.views.search.Msg) -> LiveMsg { .View(.Search { msg: move msg }) }
+fn timeline_msg(move msg: s2blood.render.TimelineAction) -> LiveMsg { .Timeline(move msg) }
+
+fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
+    let title = s2blood.views.ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+    let quiet = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+    v.row("bar", ui.Box { pad: ui.Insets.xy(12.0, 8.0), align: .Center, gap: 6.0 }) { mut v =>
+        s2blood.views.button(mut v, "sidebar", "Threads", .Quiet, true, p, command_msg(.ToggleSidebar))
+        if s.desk.sidebar.selected() is .Some(i) {
+            // Reserve the three header buttons, gaps, padding and optional RO badge.
+            let room = width - (if s.desk.composer.is_read_only() { 290.0 } else { 252.0 })
+            let label = s2blood.views.fit_title(mut v, s.desk.sidebar.threads()[i].title, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), room)
+            v.text_box("title", label, .Fill, .Fixed(18.0), title)
+            if s.desk.composer.is_read_only() { s2blood.views.read_only_chip(mut v, "ro", p) }
+        } else {
+            v.text_box("title", "New thread", .Fill, .Fixed(18.0), title)
+            for j in 0..s.projects.len() {
+                if s.projects[j] != s.project { continue }
+                let pr = s.desk.sidebar.projects()[j]
+                let name = "${s.servers[pr.environment].view.name} · ${pr.name}"
+                let label = s2blood.views.fit_title(mut v, name, ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM), width - 340.0)
+                s2blood.views.button(mut v, "project", label, .Outline, true, p, .NextProject)
+                break
+            }
+        }
+        if s.opened.slot != 0 { s2blood.views.button(mut v, "diff", "Diff", .Quiet, true, p, command_msg(.ToggleInspector)) }
+        s2blood.views.button(mut v, "settings", "Settings", .Quiet, true, p, command_msg(.Settings))
+    }
+    s2blood.views.rule(mut v, "rule", p.border)
+    if s.status != "" { v.text_box("status", s.status, .Fill, .Fixed(22.0), quiet) }
+    v.scope("timeline", timeline_msg) { mut v => s2blood.render.draw_timeline(s.timeline, mut v) }
+    v.row("dock", ui.Box { pad: ui.Insets.xy(16.0, 12.0), justify: .Center }) { mut v =>
+        v.col("composer", ui.Box { max_w: 860.0 }) { mut v =>
+            v.scope("composer", composer_msg) { mut v => s2blood.views.composer.draw(s.desk.composer, mut v, width < 620.0) }
+        }
+    }
+}
+
+fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
+    let p = s2blood.views.Colors.of(s.desk.theme())
+    let show_diff = s.desk.inspector_open && s.desk.page is .Thread && s.opened.slot != 0
+    let inspector_width: f32 = if v.vp().w < 1120.0 { 300.0 } else { 380.0 }
+    let width = v.vp().w - (if s.desk.sidebar_open { s.desk.sidebar.width } else { 0.0 }) - (if show_diff { inspector_width } else { 0.0 })
+    let bg = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("workbench", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, command_msg(.NewThread))
+        v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, command_msg(.ToggleSidebar))
+        v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, command_msg(.SwitchEnvironment))
+        v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, command_msg(.ToggleInspector))
+        v.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, command_msg(.ToggleTheme))
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, command_msg(.Settings))
+        v.row("frame", ui.Box.fill()) { mut v =>
+            if s.desk.sidebar_open {
+                v.scope("sidebar", sidebar_msg) { mut v => s2blood.views.sidebar.draw(s.desk.sidebar, mut v) }
+            }
+            v.col("main", ui.Box.fill()) { mut v =>
+                if s.desk.page is .Settings {
+                    let note = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+                    v.text_box("transport", "Use HTTP over loopback or a protected tunnel. Credentials are visible while typing.", .Fill, .Fixed(24.0), note)
+                    v.scope("settings", settings_msg) { mut v => s2blood.views.settings.draw(s.desk.settings, mut v) }
+                } else { draw_conversation(s, mut v, p, width) }
+            }
+            if show_diff {
+                v.scroll("diff", ui.Box { w: .Fixed(inspector_width), h: .Fill, pad: ui.Insets.all(10.0), gap: 8.0 }) { mut v =>
+                    s2blood.views.caption(mut v, "label", "TURN DIFF", p)
+                    if s.diff.files.len() == 0 {
+                        let ink = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+                        v.text("empty", if s.desk.composer.is_read_only() { "Unavailable in read-only mode." } else { "No changes to show." }, ink)
+                    } else {
+                        s2blood.render.render_diff_document(mut v, "files", s.diff, s.mode, s.collapsed,
+                            s2blood.render.RenderPalette.for_theme(s.desk.theme()),
+                            { j => .Some(LiveMsg.ToggleFile(j)) }, { mode => .Some(LiveMsg.Mode(mode)) })
+                    }
+                }
+            }
+        }
+        v.scope("search", search_msg) { mut v => s2blood.views.search.draw(s.desk.search, mut v) }
+    }
+}
+
+fn live_shell(s: Live, mut sh: ui.app.Shell<ui.app.Main, LiveMsg>) {
+    sh.window_with(ui.app.MAIN, "Blood Rune", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: DEFAULT_WINDOW_WIDTH, h: DEFAULT_WINDOW_HEIGHT }
+            min: .Some(ui.Size { w: MIN_WINDOW_WIDTH, h: MIN_WINDOW_HEIGHT })
+        }
+        theme: s.desk.theme()
+        capacity: 4096
+    })
+    sh.on_change({ info => .Resize(info.h) })
+}
+
+fn live_draw(_id: ui.app.Main, s: Live, mut v: ui.View<LiveMsg>) { draw_live(s, mut v) }
+
+fn measure_live(mut s: Live, scene: ui.Scene<LiveMsg>) -> bool {
+    let root = ui.key("workbench").child("frame").child("main").child("timeline").child("timeline-root")
+    let index = scene.slab.v.decl.find(root) ?? return false
+    let h = scene.slab.laid.target[index].h
+    let resized = h > 0.0 && h != s.timeline.viewport_h
+    if resized { s.timeline.set_viewport(h) }
+    s.timeline.reconcile_measured(scene, root) || resized
+}
+
+fn flush_jobs(mut s: Live, jobs: std.sync.Channel<Job>) {
+    let queue = std.mem.take(mut s.pending)
+    for j in move queue { let _ = jobs.send(move j) }
+}
+
+fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+    let runner = ui.app.Runner.open<ui.app.Main, LiveMsg>()
+    defer runner.close()
+    runner.set_idle_wait_ms(24)
+    let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    if all.len() == 0 { s.desk.page = .Settings }
+    for spec in move all { s.add(move spec) }
+    flush_jobs(mut s, jobs)
+    while runner.next(mut s, live_shell, live_draw, update_live) {
+        let dirty = false
+        if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+            if move runner.take_slot(ix) is .Some(win) {
+                dirty = measure_live(mut s, win.session.scene)
+                if s.copy != "" { let _ = win.sh.clipboard_write(s.copy); s.copy = "" }
+                runner.restore_slot(ix, move win)
+            }
+        }
+        for _ in 0..64 {
+            let .Ok(n) = out.try_recv() else { break }
+            s.receive(move n)
+            dirty = true
+        }
+        flush_jobs(mut s, jobs)
+        if dirty { runner.invalidate_all(); runner.wake_now() }
+    }
+    if runner.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
+}

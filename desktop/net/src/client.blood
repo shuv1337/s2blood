@@ -40,6 +40,18 @@ pub fn Manager.lookup(m: Manager, env: str) -> Option<u64> {
     .None
 }
 
+/// Close and forget an environment, including its credential. Indices after
+/// this slot shift; resolve them again with lookup before the next operation.
+pub fn Manager.remove(mut m: Manager, env: str) needs { Wire } {
+    let old = std.mem.replace(mut m.clients, Vec.new_linear<Client>())
+    std.Vec.drain_with(move old) { move c =>
+        if c.router.env == env {
+            let Client { socket, .. } = move c
+            std.Vec.drain_with(move socket) { move s => s.close() }
+        } else { m.clients.push_linear(move c) }
+    }
+}
+
 priv fn component(text: str) -> str {
     let s = ""
     std.enc.push_percent(mut s, text, .Component)
@@ -209,7 +221,7 @@ pub fn Client.subscribe_shell(mut c: Client) -> Key needs { Wire } fails { Error
 }
 
 pub fn Client.subscribe_thread(mut c: Client, thread: str) -> Key needs { Wire } fails { Error } {
-    c.call("orchestration.subscribeThread", "{\"threadId\":${q(thread)}}", true)?
+    c.call("orchestration.subscribeThread", "{\"threadId\":${q(thread)},\"acceptTextDeltas\":true}", true)?
 }
 
 pub fn Client.search_threads(mut c: Client, query: str, limit: u64 = 50) -> Key needs { Wire } fails { Error } {
@@ -236,9 +248,11 @@ pub fn Client.create_thread(mut c: Client, command: str, thread: str, project: s
     dispatch(mut c, command, thread, "thread.create", "$AUTHOR,\"projectId\":${q(project)},\"title\":${q(title)},\"modelSelection\":$selection,\"runtimeMode\":${q(runtime)},\"interactionMode\":${q(interaction)},\"branch\":null,\"worktreePath\":null")?
 }
 
-pub fn Client.dispatch_message(mut c: Client, command: str, thread: str, message: str, text: str, queue: bool = false) -> Key needs { Wire } fails { Error } {
+pub fn Client.dispatch_message(mut c: Client, command: str, thread: str, message: str, text: str, queue: bool = false, instance: str = "", model: str = "", effort: str = "", effort_id: str = "reasoningEffort") -> Key needs { Wire } fails { Error } {
     let mode = if queue { "queue_after_active" } else { "start_immediately" }
-    dispatch(mut c, command, thread, "message.dispatch", "$AUTHOR,\"messageId\":${q(message)},\"text\":${q(text)},\"attachments\":[],\"dispatchMode\":{\"type\":\"$mode\"}")?
+    let options = if effort == "" { "" } else { ",\"options\":[{\"id\":${q(effort_id)},\"value\":${q(effort)}}]" }
+    let selection = if instance == "" { "" } else { ",\"modelSelection\":{\"instanceId\":${q(instance)},\"model\":${q(model)}$options}" }
+    dispatch(mut c, command, thread, "message.dispatch", "$AUTHOR,\"messageId\":${q(message)},\"text\":${q(text)},\"attachments\":[],\"dispatchMode\":{\"type\":\"$mode\"}$selection")?
 }
 
 pub fn Client.stop_thread(mut c: Client, command: str, thread: str) -> Key needs { Wire } fails { Error } {
