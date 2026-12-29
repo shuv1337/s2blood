@@ -158,9 +158,11 @@ priv fn o2_reconnect(mut s: O2) needs { t3.World } {
     std.sys.Stdio.eprintln("Lost the OpenCode event stream; reconnecting.")
     o2_phase(mut s, "connecting")
     let found = false
+    let saved_mcp: Vec<(u64, str)> = []
+    let server_exited = false
     for n in 0..5 {
         if n > 0 { std.sys.Clock.sleep(std.time.millis(2000)) }
-        let r: Result<(), No> = try o2_again(mut s)
+        let r: Result<(), No> = try o2_again(mut s, mut saved_mcp, mut server_exited)
         if s.over { return }
         match r { .Ok(_) => { found = true; break }, .Err(e) => std.sys.Stdio.eprintln("Could not reconnect to OpenCode: ${peek(e.cause, "detail")}") }
     }
@@ -185,7 +187,7 @@ priv fn o2_reconnect_mcp(mut s: O2, saved: Vec<(u64, str)>) needs { t3.World } {
     if restored && !o2_newer(s, "2.2.6") { std.sys.Clock.sleep(std.time.millis(250)) }
 }
 
-priv fn o2_again(mut s: O2) needs { t3.World } fails { No } {
+priv fn o2_again(mut s: O2, mut saved_mcp: Vec<(u64, str)>, mut server_exited: bool) needs { t3.World } fails { No } {
     if t3.jobs.Jobs.stopped() { s.over = true; fail o2_no(s, "The OpenCode session is closed.") }
     if s.external { s.server.up = true } else if s.server.up {
         // The stream of a server that died ends before its exit is told.
@@ -197,12 +199,12 @@ priv fn o2_again(mut s: O2) needs { t3.World } fails { No } {
             m = t3.jobs.Jobs.try_take(s.box)
         }
     }
-    let server_exited = !s.external && s.exited
+    if !s.external && s.exited { server_exited = true }
     o2_connect(mut s)?
     s.json = with(s.json, [("capabilities", with(raw(s.json, "capabilities"), [("turns", with(raw(raw(s.json, "capabilities"), "turns"), [("supportsNativeGoals", yes(o2_goals(s)))]))]))])
-    let saved_mcp = o2_take_mcp(mut s)
+    o2_remember_mcp(mut saved_mcp, o2_take_mcp(mut s))
     for i in 0..s.threads.len() { s.threads[i].fresh = false; for n in 0..s.threads[i].outside.len() { s.threads[i].outside[n].2 = false } }
-    o2_reconnect_mcp(mut s, saved_mcp)
+    o2_reconnect_mcp(mut s, saved_mcp.clone())
     if o2_goals(s) { for i in 0..s.threads.len() { let _ = o2_read_goal(mut s, i) } }
     for i in 0..s.threads.len() { o2_recover_shells(mut s, i, true, server_exited) }
     o2_reconcile(mut s)?
@@ -617,10 +619,9 @@ priv fn o2_prepare(mut s: O2, i: u64, input: str, variant: str) needs { t3.World
     let policy = or_null(raw(input, "runtimePolicy"))
     let mcp = mcp_of(thread)
     let dir = o2_dir(s, policy)
-    let wanted = if mcp.len == 0 { "" } else {
-        let addresses = o2_local_addresses()
-        o2_t3_registration(s.server.url, addresses, mcp, thread, dir)
-    }
+    let addresses: Vec<str> = if mcp.len > 0 { o2_local_addresses() } else { [] }
+    let reachable = mcp.len > 0 && o2_reaches_local_mcp(s.server.url, addresses)
+    let wanted = if reachable { o2_t3_registration(s.server.url, addresses, mcp, thread, dir) } else { "" }
     if s.threads[i].mcp.len > 0 && s.threads[i].mcp != wanted { let _ = o2_drop_mcp(s, peek(s.threads[i].mcp, "name"), peek(s.threads[i].mcp, "directory")); s.threads[i].mcp = "" }
     let there = false
     let settle = false
@@ -629,7 +630,7 @@ priv fn o2_prepare(mut s: O2, i: u64, input: str, variant: str) needs { t3.World
         there = o2_add_mcp(s, o2_mcp_name(thread), dir, o2_mcp_config(wanted))
         if there { s.threads[i].mcp = wanted; settle = fresh }
     }
-    let servers = rows(raw(mcp, "tools"), "servers")
+    let servers = o2_user_servers(mcp, reachable)
     let names: Vec<str> = []
     for v in servers { names.push("${o2_user_prefix(thread)}-${peek(v, "name")}") }
     let kept: Vec<(str, str)> = []

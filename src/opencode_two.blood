@@ -148,10 +148,10 @@ priv fn o2_reaches_local_mcp(server_url: str, addresses: Vec<str>) -> bool {
     false
 }
 
-/// This host's addresses: interfaces plus the hostname's resolved records.
+/// This host's addresses: up interfaces plus the hostname's resolved records.
 priv fn o2_local_addresses() -> Vec<str> needs { t3.World } {
     let out: Vec<str> = []
-    for i in t3.environment.near() { for a in i.addresses { out.push(a.clone()) } }
+    for i in t3.environment.near() { if i.name.len == 0 { continue }; for a in i.addresses { out.push(a.clone()) } }
     let name = t3.pressure.hostname().trim().clone()
     if name.len > 0 { for a in std.sys.Dns.resolve(name) catch { _ => [] } { out.push(a.clone()) } }
     out
@@ -169,6 +169,28 @@ priv fn o2_t3_registration(server_url: str, addresses: Vec<str>, mcp: str, threa
 /// The remote server config for a T3 registration.
 priv fn o2_mcp_config(registration: str) -> str {
     ob([("type", "\"remote\""), ("url", raw(registration, "url")), ("headers", ob([("Authorization", raw(registration, "credential"))])), ("oauth", "false")])
+}
+
+/// The user's MCP servers OpenCode may register: gateway-routed servers are local to T3 and hidden from unreachable hosts.
+priv fn o2_user_servers(mcp: str, reachable: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if mcp.len == 0 { return out }
+    let endpoint = peek(mcp, "endpoint")
+    for v in rows(raw(mcp, "tools"), "servers") {
+        let t = raw(v, "transport")
+        if !reachable && endpoint.len > 0 && peek(t, "type") != "stdio" && peek(t, "url").starts_with("$endpoint/up/") { continue }
+        out.push(v.clone())
+    }
+    out
+}
+
+/// Adds newly taken active registrations to the reconnect carry without duplicating saved ones.
+priv fn o2_remember_mcp(mut saved: Vec<(u64, str)>, fresh: Vec<(u64, str)>) {
+    for (i, reg) in fresh {
+        let known = false
+        for k in 0..saved.len() { if saved[k].0 == i && saved[k].1 == reg { known = true } }
+        if !known { let ii = i; let rr = reg.clone(); saved.push((ii, rr)) }
+    }
 }
 
 /// A registration with only the fields a fresh connection needs; "" when it can no longer be restored.

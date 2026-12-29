@@ -55,10 +55,16 @@ pub fn of_item(i: t3.V) -> t3.V {
 }
 priv fn of_task(t: t3.V) -> t3.V {
     let id = t.str("taskId")
-    if t.has("parentTaskId") { return work("subagent", with_id(t.str("description"), "background task", " (subagent ${t.str("parentTaskId")})"), t.str("parentTaskId"), false) }
-    let kind = match t.str("kind") { "command" => "shell", "subagent" => "subagent", "monitor" => "monitor", _ => "task" }
-    let d = compact(t.str("description"), 160)
-    work(kind, compact(if d.len > 0 { "$d (id $id)" } else { id.clone() }, 160), id, t.bool("awaited"))
+    let owner = if t.has("runId") { t.str("runId") } else { "" }
+    let w = if t.has("parentTaskId") {
+        work("subagent", with_id(t.str("description"), "background task", " (subagent ${t.str("parentTaskId")})"), t.str("parentTaskId"), false)
+    } else {
+        let kind = match t.str("kind") { "command" => "shell", "subagent" => "subagent", "monitor" => "monitor", _ => "task" }
+        let d = compact(t.str("description"), 160)
+        work(kind, compact(if d.len > 0 { "$d (id $id)" } else { id.clone() }, 160), id, t.bool("awaited"))
+    }
+    if owner.len > 0 { w.sets("runId", owner) }
+    w
 }
 /// A shell or a watch wakes an agent only when it said it waits for it; most are dev servers.
 priv fn awaited(w: t3.V) -> bool { w.bool("awaited") || (w.str("kind") != "shell" && w.str("kind") != "monitor") }
@@ -116,15 +122,25 @@ priv fn carrier(thread: str, home: str) -> t3.V needs { t3.World } fails { t3.sq
     }
     last
 }
-/// Notes lost work on its run, and wakes the agent when it waited for some of it. `true` when it does.
-priv fn record(mut p: t3.orch.Plan, home: str, list: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
-    let r = carrier(p.thread, home)?
+/// The started run of this provider thread an emitted lost-work `runId` names, `null` when none.
+priv fn run_of(runs: Vec<t3.V>, id: str, home: str) -> t3.V {
+    for r in runs {
+        if r.str("id") == id && r.str("providerThreadId") == home && r.str("status") != "queued" && r.str("status") != "rolled_back" && (r.has("startedAt") || r.has("restartContinuationOfRunId")) { return r.clone() }
+    }
+    t3.js_null()
+}
+priv fn record_on(mut p: t3.orch.Plan, r: t3.V, list: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
     if r.is_null() || list.len() == 0 { return t3.js_null() }
     let v = t3.js("{}")
     v.set("runId", r.get("id"))
     v.set("restartCancelledBackgroundWork", merged(r.get("restartCancelledBackgroundWork"), list))
     p.emit("run.background-work-cancelled", v, r.str("id"), "", "", r.str("providerInstanceId"))
-    r
+    r.clone()
+}
+/// Notes lost work on its run, and wakes the agent when it waited for some of it.
+priv fn record(mut p: t3.orch.Plan, home: str, list: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = carrier(p.thread, home)?
+    record_on(mut p, r, list)?
 }
 priv fn go_on(mut p: t3.orch.Plan, r: t3.V, list: t3.V) {
     let s = r.str("status")
@@ -139,10 +155,25 @@ pub fn gone(thread: str, home: str, tasks: t3.V) needs { t3.World } fails { t3.s
     let held = t3.orch.hold([thread.clone()])
     defer t3.orch.release(held)
     let p = t3.orch.system(thread)
-    let list = t3.js("[]")
-    for i in 0..tasks.len() { list.push(of_task(tasks.item(i))) }
-    let r = record(mut p, home, list)?
-    if !r.is_null() { go_on(mut p, r, list) }
+    let runs = t3.orch.all("runs", thread)?
+    let owners: Vec<str> = []
+    for i in 0..tasks.len() { let owner = tasks.item(i).str("runId"); if owner.len > 0 && !owners.contains(owner) { owners.push(owner) } }
+    for owner in owners {
+        let list = t3.js("[]")
+        for i in 0..tasks.len() { let t = tasks.item(i); if t.str("runId") == owner { list.push(of_task(t)) } }
+        let r = run_of(runs.clone(), owner.clone(), home.clone())
+        let r = if r.is_null() { carrier(thread, home)? } else { r }
+        if !r.is_null() && list.len() > 0 {
+            let _ = record_on(mut p, r.clone(), list.clone())?
+            go_on(mut p, r, list)
+        }
+    }
+    let rest = t3.js("[]")
+    for i in 0..tasks.len() { let t = tasks.item(i); if t.str("runId").len == 0 { rest.push(of_task(t)) } }
+    if rest.len() > 0 {
+        let r = record(mut p, home, rest)?
+        if !r.is_null() { go_on(mut p, r, rest) }
+    }
     p.settle()?
 }
 
@@ -642,4 +673,8 @@ test "recover: a note names what was lost once" {
     let l = merged(a, a)
     assert l.len() == 1 && !any_awaited(l)
     assert note(l, true).ends_with("wait for its result:\n- shell: npm run dev (id t1)")
+    let owned = of_task(t3.js(r#"{"taskId":"t2","kind":"command","description":"sleep","awaited":true,"runId":"run-1"}"#))
+    assert owned.str("runId") == "run-1" && owned.bool("awaited")
+    let runs: Vec<t3.V> = [t3.js(r#"{"id":"run-1","providerThreadId":"home","status":"completed","startedAt":"t"}"#), t3.js(r#"{"id":"run-2","providerThreadId":"home","status":"completed","startedAt":"t"}"#)]
+    assert run_of(runs, "run-1", "home").str("id") == "run-1" && run_of(runs, "nope", "home").is_null()
 }
