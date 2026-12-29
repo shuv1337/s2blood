@@ -374,6 +374,8 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
         .Pin { thread, pinned } => { let t = s.threads[thread].clone(); s.write(t, .Pin(pinned)) }
         .Archive { thread } => {
             let t = s.threads[thread].clone()
+            // The sidebar optimistically hides the row before emitting its intent.
+            if !s.writable(t.slot) { s.reindex(); return }
             s.write(t, .Archive)
             if s.opened == t { s.reset_thread(); s.pending.push(.Clear); s.catalog() }
         }
@@ -450,24 +452,29 @@ fn settings_msg(move msg: s2blood.views.settings.Msg) -> LiveMsg { .View(.Settin
 fn search_msg(move msg: s2blood.views.search.Msg) -> LiveMsg { .View(.Search { msg: move msg }) }
 fn timeline_msg(move msg: s2blood.render.TimelineAction) -> LiveMsg { .Timeline(move msg) }
 
-fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors) {
+fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
     let title = s2blood.views.ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
     let quiet = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
     v.row("bar", ui.Box { pad: ui.Insets.xy(12.0, 8.0), align: .Center, gap: 6.0 }) { mut v =>
         s2blood.views.button(mut v, "sidebar", "Threads", .Quiet, true, p, command_msg(.ToggleSidebar))
         if s.desk.sidebar.selected() is .Some(i) {
-            v.text_box("title", s.desk.sidebar.threads()[i].title, .Fill, .Fixed(18.0), title)
+            // Reserve the three header buttons, gaps, padding and optional RO badge.
+            let room = width - (if s.desk.composer.is_read_only() { 290.0 } else { 252.0 })
+            let label = s2blood.views.fit_title(mut v, s.desk.sidebar.threads()[i].title, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), room)
+            v.text_box("title", label, .Fill, .Fixed(18.0), title)
             if s.desk.composer.is_read_only() { s2blood.views.read_only_chip(mut v, "ro", p) }
         } else {
             v.text_box("title", "New thread", .Fill, .Fixed(18.0), title)
             for j in 0..s.projects.len() {
                 if s.projects[j] != s.project { continue }
                 let pr = s.desk.sidebar.projects()[j]
-                s2blood.views.button(mut v, "project", "${s.servers[pr.environment].view.name} · ${pr.name}", .Outline, true, p, .NextProject)
+                let name = "${s.servers[pr.environment].view.name} · ${pr.name}"
+                let label = s2blood.views.fit_title(mut v, name, ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM), width - 340.0)
+                s2blood.views.button(mut v, "project", label, .Outline, true, p, .NextProject)
                 break
             }
         }
-        s2blood.views.button(mut v, "diff", "Diff", .Quiet, true, p, command_msg(.ToggleInspector))
+        if s.opened.slot != 0 { s2blood.views.button(mut v, "diff", "Diff", .Quiet, true, p, command_msg(.ToggleInspector)) }
         s2blood.views.button(mut v, "settings", "Settings", .Quiet, true, p, command_msg(.Settings))
     }
     s2blood.views.rule(mut v, "rule", p.border)
@@ -475,13 +482,16 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors) 
     v.scope("timeline", timeline_msg) { mut v => s2blood.render.draw_timeline(s.timeline, mut v) }
     v.row("dock", ui.Box { pad: ui.Insets.xy(16.0, 12.0), justify: .Center }) { mut v =>
         v.col("composer", ui.Box { max_w: 860.0 }) { mut v =>
-            v.scope("composer", composer_msg) { mut v => s2blood.views.composer.draw(s.desk.composer, mut v) }
+            v.scope("composer", composer_msg) { mut v => s2blood.views.composer.draw(s.desk.composer, mut v, width < 620.0) }
         }
     }
 }
 
 fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
     let p = s2blood.views.Colors.of(s.desk.theme())
+    let show_diff = s.desk.inspector_open && s.desk.page is .Thread && s.opened.slot != 0
+    let inspector_width: f32 = if v.vp().w < 1120.0 { 300.0 } else { 380.0 }
+    let width = v.vp().w - (if s.desk.sidebar_open { s.desk.sidebar.width } else { 0.0 }) - (if show_diff { inspector_width } else { 0.0 })
     let bg = v.style(ui.Style { bg: .Some(p.bg) })
     v.stack("workbench", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, command_msg(.NewThread))
@@ -499,10 +509,10 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
                     let note = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
                     v.text_box("transport", "Use HTTP over loopback or a protected tunnel. Credentials are visible while typing.", .Fill, .Fixed(24.0), note)
                     v.scope("settings", settings_msg) { mut v => s2blood.views.settings.draw(s.desk.settings, mut v) }
-                } else { draw_conversation(s, mut v, p) }
+                } else { draw_conversation(s, mut v, p, width) }
             }
-            if s.desk.inspector_open && s.desk.page is .Thread {
-                v.scroll("diff", ui.Box { w: .Fixed(380.0), h: .Fill, pad: ui.Insets.all(10.0), gap: 8.0 }) { mut v =>
+            if show_diff {
+                v.scroll("diff", ui.Box { w: .Fixed(inspector_width), h: .Fill, pad: ui.Insets.all(10.0), gap: 8.0 }) { mut v =>
                     s2blood.views.caption(mut v, "label", "TURN DIFF", p)
                     if s.diff.files.len() == 0 {
                         let ink = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)

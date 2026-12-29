@@ -131,7 +131,7 @@ fn receipt() -> str needs { std.sys.Random } fails { s2blood.net.Error } {
 }
 
 fn send_text(mut c: s2blood.net.Client, thread: str, s: s2blood.views.composer.Submission, queue: bool) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
-    let _ = c.dispatch_message(receipt()?, thread, receipt()?, s.text, queue, s.provider, s.model, s.effort)?
+    let _ = c.dispatch_message(receipt()?, thread, receipt()?, s.text, queue, s.provider, s.model, s.effort, s.effort_id)?
 }
 
 /// This gate belongs to the worker. An injected UI request cannot bypass
@@ -172,6 +172,7 @@ fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out
                 // Runtime request metadata has no prompt. The accompanying
                 // turn item contains both the choices and the final status.
                 "turn-item.updated" | "message.updated" | "plan.updated" => {
+                    if string_at(e, "type") == "plan.updated" && string_at(p, "kind") != "proposed_plan" { return }
                     let fallback = match string_at(e, "type") { "message.updated" => "message", "plan.updated" => "proposed_plan", _ => "" }
                     let entries = timeline_records(p, fallback)
                     for entry in move entries { notify(out, r, .Entry(move entry), true) }
@@ -207,7 +208,12 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
         while v.next_elem()? is .Some(value) {
             if r.shell == key {
                 match string_at(value, "kind") {
-                    "snapshot" => notify(out, r, .Shell(shell_data(value.field("snapshot")?)?))
+                    "snapshot" => {
+                        // Repository identity resolution sends only the affected
+                        // projects and an empty thread list, never a new shell.
+                        if (try value.field("resolvedRepositoryIdentityRoots")) is .Ok(_) { continue }
+                        notify(out, r, .Shell(shell_data(value.field("snapshot")?)?))
+                    }
                     "thread.updated" => notify(out, r, .Row(shell_row(value.field("thread")?)?))
                     "thread.removed" => notify(out, r, .Deleted(string_at(value, "threadId")))
                     "project.updated" | "project.removed" | "snapshot-required" => load_shell(c, r, out)?

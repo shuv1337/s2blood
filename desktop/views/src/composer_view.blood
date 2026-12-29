@@ -18,6 +18,7 @@ pub struct Model {
     pub id: str
     pub name: str
     pub efforts: Vec<str> = []
+    pub effort_id: str = "reasoningEffort"
 }
 
 /// An agent provider, such as `codex` or `claudeAgent`.
@@ -104,6 +105,7 @@ pub struct Submission {
     pub provider: str
     pub model: str
     pub effort: str
+    pub effort_id: str = "reasoningEffort"
     pub runtime: Runtime
     pub interaction: Interaction
 }
@@ -540,6 +542,7 @@ priv fn Composer.submit(mut c: Composer) -> Submission {
         provider: match c.provider() { .Some(p) => p.id.clone(), .None => "" }
         model: match c.model() { .Some(m) => m.id.clone(), .None => "" }
         effort: c.effort().to_owned()
+        effort_id: match c.model() { .Some(m) => m.effort_id.clone(), .None => "" }
         runtime: c.runtime
         interaction: c.interaction
     }
@@ -835,24 +838,34 @@ priv fn branch(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     v.describe_label(if c.workspace.worktree.is_empty() { "Branch ${c.workspace.branch}" } else { "Branch ${c.workspace.branch}, worktree ${c.workspace.worktree}" })
 }
 
-priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+priv fn model_choice(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let id = v.scope_id().child("choice")
+    let choice = v.style(ui.Style {
+        font: ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM), text_trim: .Cap, pad: ui.Insets.xy(8.0, 0.0), radius: 6.0
+        bg: .Some(if c.picking { p.selected } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed)
+        color: .Some(if c.read_only { p.faint } else { p.text }), focus_for: id
+    })
+    if c.read_only {
+        v.text_box("choice", c.choice_label(), .Hug, .Fixed(s2blood.views.ROW_H), choice)
+        v.describe(ui.DISABLED, "")
+    } else {
+        v.button_box("choice", c.choice_label(), .Hug, .Fixed(s2blood.views.ROW_H), choice, Msg.TogglePicker)
+        v.describe(if c.picking { ui.EXPANDED } else { 0u8 }, "")
+    }
+    branch(c, mut v, p)
+}
+
+priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: bool) {
     let acts = c.actions()
     let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } })
-    v.row("bar", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
-        let id = v.scope_id().child("choice")
-        let choice = v.style(ui.Style {
-            font: ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM), text_trim: .Cap, pad: ui.Insets.xy(8.0, 0.0), radius: 6.0
-            bg: .Some(if c.picking { p.selected } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed)
-            color: .Some(if c.read_only { p.faint } else { p.text }), focus_for: id
-        })
-        if c.read_only {
-            v.text_box("choice", c.choice_label(), .Hug, .Fixed(s2blood.views.ROW_H), choice)
-            v.describe(ui.DISABLED, "")
-        } else {
-            v.button_box("choice", c.choice_label(), .Hug, .Fixed(s2blood.views.ROW_H), choice, Msg.TogglePicker)
-            v.describe(if c.picking { ui.EXPANDED } else { 0u8 }, "")
+    let separate = compact && (c.read_only || c.turn is .Running || c.workspace.branch != "")
+    if separate {
+        v.row("model", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
+            model_choice(c, mut v, p)
         }
-        branch(c, mut v, p)
+    }
+    v.row("bar", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
+        if !separate { model_choice(c, mut v, p) }
         v.spacer("gap", .Fill, .Fixed(1.0))
         if c.read_only {
             s2blood.views.read_only_chip(mut v, "ro", p)
@@ -883,7 +896,7 @@ priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 priv fn pick_runtime(i: u64) -> Msg { Msg.SetRuntime { runtime: if i == 0 { .ApprovalRequired } else { .FullAccess } } }
 priv fn pick_interaction(i: u64) -> Msg { Msg.SetInteraction { interaction: if i == 0 { .Default } else { .Plan } } }
 
-priv fn modes(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+priv fn modes(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: bool) {
     let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 12.0 } })
     v.row("modes", ui.Box { style: pad, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
         if c.workspace.thread_modes != "" {
@@ -894,7 +907,7 @@ priv fn modes(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             s2blood.views.segments(mut v, "interaction", ["Default", "Plan"], if c.interaction is Interaction.Default { 0 } else { 1 }, !c.read_only, p, pick_interaction)
         }
         v.spacer("gap", .Fill, .Fixed(1.0))
-        if !c.read_only {
+        if !c.read_only && !compact {
             let hint = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
             s2blood.views.keycap(mut v, "enter", "Enter", p)
             v.text("enter-does", if c.turn is Turn.Running { "queue" } else { "send" }, hint)
@@ -910,7 +923,7 @@ pub fn line_id(root: ui.Id) -> ui.Id { root.child("composer").child("text").chil
 
 /// Declares the composer card: the picker and mention menu when open, attachment chips, the
 /// text, then the action bar and the mode row.
-pub fn draw(c: Composer, mut v: ui.View<Msg>) {
+pub fn draw(c: Composer, mut v: ui.View<Msg>, compact: bool = false) {
     let p = s2blood.views.Colors.of(c.theme)
     let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 10.0, clip_children: true })
     v.col("composer", ui.Box { style: card }) { mut v =>
@@ -918,8 +931,8 @@ pub fn draw(c: Composer, mut v: ui.View<Msg>) {
         if !c.suggestions.is_empty() && !c.read_only { mentions(c, mut v, p) }
         if !c.attachments.is_empty() { chips(c, mut v, p) }
         editor(c, mut v, p)
-        bar(c, mut v, p)
+        bar(c, mut v, p, compact)
         s2blood.views.rule(mut v, "rule", p.border)
-        modes(c, mut v, p)
+        modes(c, mut v, p, compact)
     }
 }

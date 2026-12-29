@@ -2,6 +2,116 @@
 /// real loopback HTTP and masked WebSocket frames. No external server.
 namespace s2blood.desktop
 
+priv fn live_fixture(theme: ui.tokens.Theme, ro: bool) -> Live fails { std.json.Bad } {
+    let s = Live.new(theme, 0)
+    s.add(Connection { url: "http://localhost", label: "Example", read_only: ro })
+    s.receive(Notice { slot: 1, change: .Online })
+    let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Sample project"}],"threads":[{"id":"t","projectId":"p","title":"Check streaming conversation updates","status":"completed"}]}"#))?
+    s.receive(Notice { slot: 1, change: .Shell(move shell) })
+    let models = catalog_from(std.json.Cursor.new(r#"{"providers":[{"instanceId":"local","displayName":"Local","models":[{"slug":"sample","name":"Sample model"}]}]}"#))?
+    s.receive(Notice { slot: 1, change: .Models(move models) })
+    s.select_thread(0)
+    let data = transcript(std.json.Cursor.new(r#"{"projection":{"thread":{"runtimeMode":"approval-required","interactionMode":"default"},"turnItems":[{"id":"u","type":"user_message","text":"Check the changes."},{"id":"a","type":"assistant_message","text":"Ready for review."},{"id":"tool","type":"command_execution","input":"echo sample","status":"completed"},{"id":"approval","type":"approval_request","prompt":"Run this command?","status":"waiting"}]}}"#))?
+    s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+    s.pending.clear()
+    move s
+}
+
+test "offline archive preserves the selected thread, timeline and sidebar row" {
+    let s = live_fixture(.Light, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    s.receive(Notice { slot: 1, change: .Offline })
+    update_live(mut s, sidebar_msg(.Archive { thread: 0 }), mut cmds)
+    assert s.pending.len() == 0 && s.opened.id == "t" && s.timeline.entries.len() == 4
+    assert s.desk.sidebar.selected() == .Some(0) && !s.desk.sidebar.threads()[0].archived
+}
+
+test "provider effort descriptors survive catalog, thread selection and submission" {
+    for id in ["reasoningEffort", "effort", "variant"] {
+        let s = live_fixture(.Dark, false)?
+        let models = catalog_from(std.json.Cursor.new("{\"providers\":[{\"instanceId\":\"local\",\"models\":[{\"slug\":\"sample\",\"capabilities\":{\"optionDescriptors\":[{\"id\":\"$id\",\"options\":[{\"id\":\"low\"},{\"id\":\"high\"}]}]}}]}]}"))?
+        s.receive(Notice { slot: 1, change: .Models(move models) })
+        let data = transcript(std.json.Cursor.new("{\"thread\":{\"modelSelection\":{\"instanceId\":\"local\",\"model\":\"sample\",\"options\":[{\"id\":\"$id\",\"value\":\"high\"}]}}}"))?
+        assert data.choice.effort == "high"
+        s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+        assert s.desk.composer.effort() == "high"
+        s.desk.composer.set_text("Hello")
+        let cmds = ui.Cmds.new<LiveMsg>()
+        update_live(mut s, composer_msg(.Send), mut cmds)
+        assert s.pending[0] is .Write { mutation: .Send { submission, .. }, .. } && submission.effort_id == id && submission.effort == "high"
+    }
+}
+
+priv fn lint_live(mut s: Live, w: f32, h: f32, label: str) -> u64 needs { ui.WindowHost } {
+    let theme = s.desk.theme()
+    s.desk.set_height(h)
+    let sh = ui.Window.headless(theme)
+    defer sh.close()
+    let scene = ui.Scene.open<LiveMsg>(4096, w, h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    for _ in 0..3 {
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        if !measure_live(mut s, scene) { break }
+    }
+    if s.desk.inspector_open && s.desk.page is .Thread && s.opened.slot != 0 {
+        let diff = scene.rect_of(ui.key("workbench").child("frame").child("diff"))
+        assert diff is .Some(r) && r.w == (if w < 1120.0 { 300.0 } else { 380.0 })
+    }
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+        theme, viewport: ui.Rect.new(0.0, 0.0, w, h), check_viewport_read: true, check_text_below_6pt: true
+    })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+    let count: u64 = 0
+    for f in findings {
+        // The virtualized sidebar and timeline read their viewport to choose visible rows.
+        if f.rule is .ViewportRead { continue }
+        let mode = if theme is .Dark { "dark" } else { "light" }
+        let _ = dbg("$mode $label ${w}x${h}: ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} (${f.measured} vs ${f.limit})")
+        count += 1
+    }
+    count
+}
+
+test "draw_live layout and AA contrast across live views, themes and window sizes" {
+    provide { ui.WindowHost } {
+        let failures: u64 = 0
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            for (w, h) in [(1440.0f32, 900.0f32), (1024.0f32, 768.0f32), (960.0f32, 640.0f32)] {
+                let empty = Live.new(theme, 0)
+                failures += lint_live(mut empty, w, h, "empty")
+                let ro = live_fixture(theme, true)?
+                failures += lint_live(mut ro, w, h, "read-only")
+                ro.desk.inspector_open = true
+                failures += lint_live(mut ro, w, h, "read-only inspector")
+                ro.desk.page = .Settings
+                failures += lint_live(mut ro, w, h, "read-only settings")
+                let s = live_fixture(theme, false)?
+                failures += lint_live(mut s, w, h, "thread")
+                s.desk.inspector_open = true
+                s.diff = s2blood.render.parse_git_diff("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n")
+                failures += lint_live(mut s, w, h, "diff")
+                s.set_run(.Running, "run")
+                s.desk.composer.set_text("Send an update")
+                failures += lint_live(mut s, w, h, "running with diff")
+                s.desk.inspector_open = false
+                let cmds = ui.Cmds.new<LiveMsg>()
+                update_live(mut s, search_msg(.Toggle), mut cmds)
+                assert s.desk.search.is_open()
+                failures += lint_live(mut s, w, h, "palette")
+                update_live(mut s, search_msg(.Toggle), mut cmds)
+                s.desk.page = .Settings
+                failures += lint_live(mut s, w, h, "settings")
+                update_live(mut s, command_msg(.NewThread), mut cmds)
+                s.desk.inspector_open = true
+                failures += lint_live(mut s, w, h, "new thread with inspector")
+            }
+        }
+        assert failures == 0
+    }
+}
+
 test "config resolves each credential independently and rejects malformed access flags" {
     provide { std.sys.Host } {
         let file = "test-credential-${receipt()?}"
@@ -146,8 +256,11 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         frame_out(ws, r#"{"_tag":"Exit","requestId":"4","exit":{"_tag":"Success","value":{"diff":"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"}}}"#)?
         let message = frame_in(ws)?
         assert message.contains("message.dispatch") && message.contains("Hello") && message.contains("reasoningEffort")
-        frame_out(ws, r#"{"_tag":"Chunk","requestId":"2","values":[{"kind":"thread.updated","thread":{"id":"t","projectId":"p","title":"Shared ID","status":"running","activeRunId":"next"}}]}"#)?
+        // Ignore the identity-only snapshot, then process the next row in the same batch.
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"2","values":[{"kind":"snapshot","snapshot":{"projects":[{"id":"p","title":"Partial"}],"threads":[]},"resolvedRepositoryIdentityRoots":["example"]},{"kind":"thread.updated","thread":{"id":"t","projectId":"p","title":"Shared ID","status":"running","activeRunId":"next"}}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(2)
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"plan.updated","payload":{"kind":"todo_list","id":"todo"}}}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(3)
         frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"message.updated","payload":{"role":"assistant","id":"a","text":"Hi","streaming":true}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"assistant_message","id":"mirror-a","messageId":"a","text":"Hi","streaming":true}}},{"kind":"text-delta","id":"a","target":"message","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" there","offset":5,"done":true}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(3)
         frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"running"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"completed","output":"sample"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"item","type":"approval_request","requestId":"approval","prompt":"Review command","status":"waiting"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"questions","type":"user_input_request","requestId":"ask","status":"waiting","questions":[{"id":"q","question":"Which?","options":[{"label":"First","value":"first"}]},{"id":"note","question":"Why?"}]}}}]}"#)?
@@ -163,7 +276,7 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$key\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
         let resumed = frame_in(ws)?
         assert resumed.contains("message.dispatch") && resumed.contains("Instead")
-        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"run.created","payload":{"id":"replacement","status":"running"}}}]}"#)?
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"3","values":[{"kind":"event","event":{"type":"plan.updated","payload":{"kind":"proposed_plan","id":"plan","markdown":"Proposed changes"}}},{"kind":"event","event":{"type":"run.created","payload":{"id":"replacement","status":"running"}}}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(3)
         assert frame_in(ws)?.contains("thread.stop")
         assert frame_in(ws)?.contains("thread.pin")
@@ -252,6 +365,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.timeline.entries.len() == 2 && x.timeline.entries[1].item is .AssistantMessage { streaming: false, .. } })
             assert s.timeline.entries[1].item is .AssistantMessage { text: "Hi 👋 there", .. }
+            assert s.opened.id == "t" && s.threads.len() == 2 && s.desk.sidebar.projects()[0].name == "Example"
             assert s.desk.sidebar.threads()[0].run is .Running
             let sh = ui.Window.headless(.Dark)
             defer sh.close()
@@ -272,6 +386,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, composer_msg(.Interrupt), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.active == "replacement" })
+            assert s.timeline.entries.len() == 7 && s.timeline.entries[6].item is .ThinkingBlock { body: "Proposed changes", .. }
             update_live(mut s, composer_msg(.Stop), mut cmds)
             update_live(mut s, sidebar_msg(.Pin { thread: 0 }), mut cmds)
             update_live(mut s, sidebar_msg(.Settle { thread: 0 }), mut cmds)
