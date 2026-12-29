@@ -359,7 +359,7 @@ pub fn put_back(targets: Vec<Target>, scopes: Vec<(str, str)>) needs { t3.World 
         if there is .Ok(yes) { if !yes { fail refused(t, "Checkpoint ref is unavailable.") } }
     }
     let inner = nested(scopes)
-    let taken: Vec<(str, str, Vec<str>, Vec<(str, str)>)> = []
+    let taken: Vec<(str, str, Vec<str>, Vec<(str, str)>, bool)> = []
     let bad: Option<t3.git.Failed> = .None
     for t in targets {
         let skip = inner.lookup(t.scope) ?? []
@@ -367,24 +367,40 @@ pub fn put_back(targets: Vec<Target>, scopes: Vec<(str, str)>) needs { t3.World 
         let safe = t3.checkpoints.ref(t.scope, 0).replace("/ordinal/0", "/pre-rewind")
         let key = hold(t.cwd)
         let saved_idx: Vec<(str, str)> = []
-        let r: Result<(), t3.git.Failed> = try swap(t, safe, skip, mut saved_idx)
+        let kept = false
+        let r: Result<(), t3.git.Failed> = try swap(t, safe, skip, mut saved_idx, mut kept)
         t3.git.unlock(key)
-        taken.push((t.cwd.clone(), safe, skip.clone(), saved_idx))
+        taken.push((t.cwd.clone(), safe, skip.clone(), saved_idx, kept))
         if r is .Err(e) {
             bad = .Some(if e.tag == "VcsCheckpointLinkRemovalError" { e.clone() } else { refused(t, e.detail) })
             break
         }
     }
+    let rollback_err: Option<t3.git.Failed> = .None
     let i = taken.len()
     while i > 0 {
         i -= 1
-        let (cwd, safe, skip, saved_idx) = taken[i]
+        let (cwd, safe, skip, saved_idx, kept) = taken[i]
         let key = hold(cwd)
+        if kept {
+            // Never roll back from or drop a retained pre-rewind ref from an earlier failed attempt.
+            t3.checkpoints.drop_saved_indexes(saved_idx)
+            t3.git.unlock(key)
+            continue
+        }
         let fine = true
         if bad is .Some(_) {
             let r: Option<bool> = try t3.checkpoints.restore(cwd, safe, skip)
             fine = r ?? false
-            if fine { t3.checkpoints.restore_indexes(saved_idx) } else { t3.checkpoints.drop_saved_indexes(saved_idx) }
+            if fine {
+                let ri: Result<(), t3.git.Failed> = try t3.checkpoints.restore_indexes(saved_idx)
+                if ri is .Err(e) {
+                    fine = false
+                    if rollback_err is .None { rollback_err = .Some(e.clone()) }
+                }
+            } else {
+                t3.checkpoints.drop_saved_indexes(saved_idx)
+            }
         } else {
             t3.checkpoints.drop_saved_indexes(saved_idx)
         }
@@ -392,14 +408,15 @@ pub fn put_back(targets: Vec<Target>, scopes: Vec<(str, str)>) needs { t3.World 
         t3.git.unlock(key)
     }
     if bad is .Some(e) { fail e.clone() }
+    if rollback_err is .Some(e) { fail e.clone() }
 }
 
-priv fn swap(t: Target, safe: str, skip: Vec<str>, mut saved_idx: Vec<(str, str)>) needs { t3.World } fails { t3.git.Failed } {
+priv fn swap(t: Target, safe: str, skip: Vec<str>, mut saved_idx: Vec<(str, str)>, mut kept: bool) needs { t3.World } fails { t3.git.Failed } {
     // Next to a kept pre-rewind snapshot, the index and tree may be what an earlier failed attempt left.
-    let kept = t3.checkpoints.has(t.cwd, safe)?
+    kept = t3.checkpoints.has(t.cwd, safe)?
     let prepared: Option<t3.checkpoints.PreparedRestore> = .None
     if !kept {
-        saved_idx = t3.checkpoints.save_indexes(t.cwd)
+        saved_idx = t3.checkpoints.save_indexes(t.cwd)?
         let _ = t3.checkpoints.capture(t3.checkpoints.Shot { cwd: t.cwd.clone(), ref: safe.clone(), exclude: skip.clone() })?
         prepared = t3.checkpoints.prepare_restore(t.cwd, t.ref, skip.clone())
     }

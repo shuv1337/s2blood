@@ -215,6 +215,39 @@ fn prepared_restore_and_links() needs { t3.World } fails { Wrong } {
     if !restored_n { fail Wrong { what: "nested restore returned false" } }
     same("nested app restored", sh(nested_ws, "cat app.txt")?, "app1")?
     same("parent-ignored staged file preserved", sh(nested_ws, "cat secret.local")?, "precious")?
+
+    // 7. Top-level workspace (prefix == "") checkpoint-time .gitignore protection (including .git-credentials)
+    let top_ws = "${base()}/top_ign_repo"
+    let _ = sh(base(), "mkdir -p $top_ws; git init -q -b main $top_ws; printf '.git-credentials\\n' > $top_ws/.gitignore; echo top1 > $top_ws/app.txt; git -C $top_ws add -A; git -C $top_ws commit -qm init")?
+    let st = t3.turn_files.Scope { id: t3.checkpoints.scope_id("t-top-ign", "root"), thread: "t-top-ign", cwd: top_ws.clone() }
+    let _ = try t3.turn_files.before(st, 0, -1)
+    let top_ref = t3.checkpoints.ref(st.id, 0)
+    let _ = sh(base(), ": > $top_ws/.gitignore; echo creds > $top_ws/.git-credentials; git -C $top_ws add .git-credentials; echo top2 > $top_ws/app.txt")?
+    let restored_top = t3.checkpoints.restore(top_ws, top_ref, []) catch { e => fail Wrong { what: "top restore failed: ${e.detail}" } }
+    if !restored_top { fail Wrong { what: "top restore returned false" } }
+    same("top app restored", sh(top_ws, "cat app.txt")?, "top1")?
+    same("top checkpoint-ignored .git-credentials preserved", sh(top_ws, "cat .git-credentials")?, "creds")?
+
+    // 8. Retained pre-rewind ref is NOT used as rollback source or dropped on retry failure
+    let rt1 = "${base()}/rt1"
+    let _ = sh(base(), "mkdir -p $rt1; git init -q -b main $rt1; echo base > $rt1/a.txt; git -C $rt1 add -A; git -C $rt1 commit -qm init")?
+    let sr = t3.turn_files.Scope { id: t3.checkpoints.scope_id("t-retry", "rt1"), thread: "t-retry", cwd: rt1.clone() }
+    let _ = try t3.turn_files.before(sr, 0, -1)
+    let rt_safe = t3.checkpoints.ref(sr.id, 0).replace("/ordinal/0", "/pre-rewind")
+    // Seed a retained pre-rewind ref with old content "old-pre".
+    let _ = sh(base(), "echo old-pre > $rt1/a.txt")?
+    let _ = try t3.checkpoints.capture(t3.checkpoints.Shot { cwd: rt1.clone(), ref: rt_safe.clone() })
+    // Change working tree to "cur-state" and force a failure in a second target.
+    let _ = sh(base(), "echo cur-state > $rt1/a.txt; rm -rf $w2/ro/sub; ln -s $outside $w2/ro/sub; chmod 0555 $w2/ro")?
+    let tr1 = t3.turn_files.Target { scope: sr.id.clone(), cwd: rt1.clone(), ordinal: 0, ref: t3.checkpoints.ref(sr.id, 0), status: "ready" }
+    let tr2 = t3.turn_files.Target { scope: s2.id.clone(), cwd: w2.clone(), ordinal: 0, ref: t3.checkpoints.ref(s2.id, 0), status: "ready" }
+    let rres: Result<(), t3.git.Failed> = try t3.turn_files.put_back([tr1, tr2], [(sr.id.clone(), rt1.clone()), (s2.id.clone(), w2.clone())])
+    let _ = sh(base(), "chmod 0755 $w2/ro")?
+    if rres is .Ok(_) { fail Wrong { what: "expected retry failure" } }
+    // rt1 must NOT have been rolled back to the retained "old-pre" ref, and rt_safe must still exist.
+    same("rt1 not rolled back from retained pre-rewind", sh(rt1, "cat a.txt")?, "base")?
+    let has_safe = (try t3.checkpoints.has(rt1, rt_safe)).ok() ?? false
+    if !has_safe { fail Wrong { what: "retained pre-rewind ref was dropped on retry" } }
 }
 
 test "prepared restore handles folder links, typed failure, and rollback" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("prepared_restore_and_links") } }

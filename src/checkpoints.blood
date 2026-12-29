@@ -712,7 +712,7 @@ priv fn parent_inside(root: str, candidate: str) -> bool needs { t3.World } {
 priv fn is_git_meta_path(line: str) -> bool {
     let clean = if line.starts_with("\"") { t3.file_list.unquote(line) } else { line.clone() }
     let name = std.text.ascii_lower_str(std.path.file_name(clean) ?? clean)
-    name.starts_with(".git")
+    name == ".gitignore" || name == ".gitattributes" || name == ".gitmodules"
 }
 
 /// `folders` and every folder above them, below `cwd` only, outermost first.
@@ -854,45 +854,70 @@ pub fn remove_targeted(cwd: str, top_level: str, to_delete: Vec<str>, clean_dirs
 // ---- Preserving preexisting Git staging across rollback
 
 /// Saves the Git index (and populated submodules' indexes) before a rewind.
-/// Returns a list of `(cwd, saved_index_path)` pairs for `restore_index` / `drop_saved_indexes`.
-pub fn save_indexes(cwd: str) -> Vec<(str, str)> needs { t3.World } {
+/// Returns a list of `(cwd, saved_index_path)` pairs for `restore_indexes` / `drop_saved_indexes`.
+/// Fails with `t3.git.Failed` if an existing index cannot be saved.
+pub fn save_indexes(cwd: str) -> Vec<(str, str)> needs { t3.World } fails { t3.git.Failed } {
+    let op = "GitVcsDriver.checkpoints.saveIndex"
     let out: Vec<(str, str)> = []
     for sub in submodules(cwd) {
-        for item in save_indexes(sub) { out.push(item.clone()) }
+        let sub_saved = save_indexes(sub) catch { e => { drop_saved_indexes(out); fail e } }
+        for item in sub_saved { out.push(item.clone()) }
     }
     let idx = t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
     if idx.len == 0 || !(std.sys.Fs.exists(idx) ?? false) { return out }
     let dir = std.path.join(path_dir_name(idx), "t3-index-${t3.core.uuid()}")
-    if (try std.sys.Fs.create_dir_mode(dir, 0o700)).ok() is .None { return out }
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)).ok() is .None {
+        drop_saved_indexes(out)
+        fail t3.git.Failed { tag: "VcsCheckpointStorageError", op, cwd: cwd.clone(), detail: "Could not create temp directory to save the Git index." }
+    }
     let copy = std.path.join(dir, "index")
-    let r: Option<()> = (try t3.git.copy_index("GitVcsDriver.checkpoints.saveIndex", cwd, copy)).ok()
-    if r is .None {
+    let r: Result<(), t3.git.Failed> = try t3.git.copy_index(op, cwd, copy)
+    if r is .Err(e) {
         let _ = try std.sys.Fs.remove_tree(dir)
-        return out
+        drop_saved_indexes(out)
+        fail e
     }
     out.push((cwd.clone(), copy))
     out
 }
 
-/// Restores a previously saved Git index atomically while holding `<index>.lock`, then deletes its temp dir.
-pub fn restore_indexes(saved: Vec<(str, str)>) needs { t3.World } {
+/// Restores previously saved Git indexes atomically while holding `<index>.lock`, then deletes temp dirs.
+/// Fails with `t3.git.Failed` if any saved index cannot be restored.
+pub fn restore_indexes(saved: Vec<(str, str)>) needs { t3.World } fails { t3.git.Failed } {
+    let op = "GitVcsDriver.checkpoints.restoreIndex"
+    let first_err: Option<t3.git.Failed> = .None
     for (cwd, copy) in saved {
         let idx = t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
         let dir = path_dir_name(copy)
-        if idx.len > 0 && (std.sys.Fs.exists(copy) ?? false) {
-            let lock = "$idx.lock"
-            let fd: Option<std.os.Fd> = (try std.sys.Fs.open(lock, .CreateNew)).ok()
-            match move fd {
-                .Some(f) => {
-                    std.sys.Fs.close_quiet(move f)
-                    let _ = try std.sys.Fs.rename(copy, idx)
-                    let _ = try std.sys.Fs.remove(lock)
+        if idx.len == 0 || !(std.sys.Fs.exists(copy) ?? false) {
+            if first_err is .None {
+                first_err = .Some(t3.git.Failed { tag: "VcsCheckpointStorageError", op: op.clone(), cwd: cwd.clone(), detail: "Saved Git index copy is missing." })
+            }
+            let _ = try std.sys.Fs.remove_tree(dir)
+            continue
+        }
+        let lock = "$idx.lock"
+        let fd: Option<std.os.Fd> = (try std.sys.Fs.open(lock, .CreateNew)).ok()
+        match move fd {
+            .Some(f) => {
+                std.sys.Fs.close_quiet(move f)
+                let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(copy, idx)
+                let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(lock)
+                if rn is .Err(_) && first_err is .None {
+                    first_err = .Some(t3.git.Failed { tag: "VcsCheckpointStorageError", op: op.clone(), cwd: cwd.clone(), detail: "Could not restore the saved Git index." })
+                } else if rm is .Err(_) && first_err is .None {
+                    first_err = .Some(t3.git.Failed { tag: "VcsCheckpointStorageError", op: op.clone(), cwd: cwd.clone(), detail: "Could not release the Git index lock after rollback." })
                 }
-                .None => {}
+            }
+            .None => {
+                if first_err is .None {
+                    first_err = .Some(t3.git.Failed { tag: "VcsCheckpointStorageError", op: op.clone(), cwd: cwd.clone(), detail: "Could not acquire the Git index lock to restore staging." })
+                }
             }
         }
         let _ = try std.sys.Fs.remove_tree(dir)
     }
+    if first_err is .Some(e) { fail e }
 }
 
 /// Deletes saved index copies without applying them.
@@ -946,7 +971,7 @@ priv fn list_ignored_at_checkpoint(op: str, cwd: str, commit: str, exclude: Vec<
         let ca = flat(["-c", "core.sparseCheckout=false", "checkout-index", "--all", "--prefix=$wt/"])
         let _ = t3.git.run(op, top, ca, t3.git.Options { env: env.clone() })?
         let paths = list_ignored_index_paths(op, cwd, [], wt)?
-        if prefix.len > 0 && paths.len() > 0 {
+        if paths.len() > 0 {
             let td = t3.git.run(op, cwd, ["-c", "core.quotePath=true", "ls-tree", "-dr", "--name-only", "--full-name", commit.clone(), "--", "."], t3.git.Options { max: 64_000_000 })?
             for line in std.text.split(t3.git.text(td), "\n") {
                 if line.len > 0 { let _ = paths.remove(line) }
@@ -1159,7 +1184,7 @@ pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str,
             if p.clean_dry_run_dirs is .Some(clean_dirs) {
                 if plan_targeted_restore(diff_out, p.rewrite_paths.clone(), p.prefix, p.ignore_case, clean_dirs.clone()) is .Some(plan) {
                     let del_ckpt_ignored = false
-                    if p.prefix.len > 0 && plan.to_delete.len() > 0 {
+                    if plan.to_delete.len() > 0 {
                         checkpoint_ignores = list_ignored_at_checkpoint(op, cwd, commit, exclude, top_for_ignore, prefix_for_ignore)?
                         checkpoint_ignores_loaded = true
                         if checkpoint_ignores is .Some((paths, _)) { if paths.len() > 0 { del_ckpt_ignored = true } }
@@ -1198,7 +1223,7 @@ pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str,
             checkpoint_ignores_loaded = true
         }
         let ckpt_paths = match checkpoint_ignores { .Some((paths, _)) => paths.clone(), .None => Set.new<str>() }
-        if checkpoint_ignores is .Some((_, pfx)) { if pfx.len > 0 { nested_ignored = .Some(ckpt_paths.clone()) } }
+        if checkpoint_ignores is .Some(_) { nested_ignored = .Some(ckpt_paths.clone()) }
         let added_full = t3.git.run(op, cwd, added_args, t3.git.Options { max: 64_000_000 })?
         for line in std.text.split(t3.git.text(added_full), "\n") {
             if line.len == 0 { continue }
