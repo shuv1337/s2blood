@@ -458,19 +458,20 @@ pub fn known(cwd: str) needs { t3.World } fails { Refused } {
 pub fn is_known(real: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
     let own = managed()
     for m in own { if grants(m, true, real) { return true } }
-    let db = t3.store.Store.reader()
-    defer t3.store.Store.release(db)
-    let roots = column(db, "select workspace_root from projection_projects where deleted_at is null")?
-    for r in roots { if grants(r, true, real) { return true } }
-    for r in column(db, "select json_extract(f.value, '$.path') from projection_projects p, json_each(p.tracked_folders_json) f where p.deleted_at is null and json_extract(f.value, '$.path') is not null")? {
-        if grants(r, true, real) { return true }
-    }
-    let st = db.prepare("select distinct json_extract(t.payload_json, '$.worktreePath'), coalesce(p.workspace_root, '') from orchestration_v2_projection_threads t left join projection_projects p on p.project_id = t.project_id and p.deleted_at is null where t.deleted_at is null and json_valid(t.payload_json) and json_extract(t.payload_json, '$.worktreePath') is not null")?
+    let roots: Vec<str> = []
+    let tracked: Vec<str> = []
     let trees: Vec<(str, str)> = []
     {
+        let db = t3.store.Store.reader()
+        defer t3.store.Store.release(db)
+        roots = column(db, "select workspace_root from projection_projects where deleted_at is null")?
+        tracked = column(db, "select json_extract(f.value, '$.path') from projection_projects p, json_each(p.tracked_folders_json) f where p.deleted_at is null and json_extract(f.value, '$.path') is not null")?
+        let st = db.prepare("select distinct json_extract(t.payload_json, '$.worktreePath'), coalesce(p.workspace_root, '') from orchestration_v2_projection_threads t left join projection_projects p on p.project_id = t.project_id and p.deleted_at is null where t.deleted_at is null and json_valid(t.payload_json) and json_extract(t.payload_json, '$.worktreePath') is not null")?
         defer st.finish()
         while st.step()? { trees.push((st.text(0), st.text(1))) }
     }
+    for r in roots { if grants(r, true, real) { return true } }
+    for r in tracked { if grants(r, true, real) { return true } }
     for (tree, project) in trees {
         if !tree.starts_with("/") || !grants(tree, false, real) { continue }
         for m in own { if t3.paths.inside(m, t3.paths.resolve("/", tree)) is .Some(_) { return true } }

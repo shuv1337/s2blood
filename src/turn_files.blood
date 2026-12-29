@@ -496,33 +496,35 @@ priv fn broken(e: t3.git.Failed) -> Lost { Lost { name: e.tag.clone(), text: t3.
 
 // Writes the diff into the open object `b`; `.Some` says why there is none.
 priv fn turn(thread: str, from: i64, to: i64, space: bool, mut b: std.bytes.Bytes) -> Option<Lost> needs { t3.World } fails { t3.sqlite.SqlError } {
-    let db = t3.store.Store.reader()
-    defer t3.store.Store.release(db)
     let who = [t3.sqlite.Val.Text(thread.clone())]
-    if t3.store.int(db, "select count(*) from orchestration_v2_projection_threads where thread_id = ?", who)? == 0 {
-        let inner = "{\"name\":\"OrchestratorProjectionError\",\"message\":${std.json.encode("Failed to load orchestration projection for thread $thread.")},\"cause\":{\"name\":\"ProjectionStoreThreadNotFoundError\",\"message\":${std.json.encode("No orchestration projection exists for thread $thread.")}}}"
-        return .Some(Lost { name: "CheckpointThreadNotFoundError", text: "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '$thread' not found.", inner })
-    }
     let ended: Set<str> = Set.new<str>()
     let places: Vec<Place> = []
     let points: Vec<Point> = []
     {
-        let st = db.prepare("select run_id from orchestration_v2_projection_runs where thread_id = ? and status in ('completed','interrupted','cancelled','failed')")?
-        defer st.finish()
-        st.bind_all(who)?
-        while st.step()? { let _ = ended.insert(st.text(0)) }
-    }
-    {
-        let st = db.prepare("select scope_id, kind, coalesce(json_extract(payload_json,'$.cwd'),''), coalesce(json_extract(payload_json,'$.label'),''), coalesce(json_extract(payload_json,'$.repositoryPath'),'') from orchestration_v2_projection_checkpoint_scopes where thread_id = ? order by ordinal_within_parent, scope_id")?
-        defer st.finish()
-        st.bind_all(who)?
-        while st.step()? { places.push(Place { id: st.text(0), kind: st.text(1), cwd: st.text(2), label: st.text(3), repository: st.text(4) }) }
-    }
-    {
-        let st = db.prepare("select scope_id, coalesce(run_id,''), ordinal_within_scope, coalesce(app_run_ordinal,-1), status, coalesce(json_extract(payload_json,'$.ref'),'') from orchestration_v2_projection_checkpoints where thread_id = ? order by scope_id, ordinal_within_scope")?
-        defer st.finish()
-        st.bind_all(who)?
-        while st.step()? { points.push(Point { scope: st.text(0), run: st.text(1), within: st.i64(2), app: st.i64(3), status: st.text(4), ref: st.text(5) }) }
+        let db = t3.store.Store.reader()
+        defer t3.store.Store.release(db)
+        if t3.store.int(db, "select count(*) from orchestration_v2_projection_threads where thread_id = ?", who)? == 0 {
+            let inner = "{\"name\":\"OrchestratorProjectionError\",\"message\":${std.json.encode("Failed to load orchestration projection for thread $thread.")},\"cause\":{\"name\":\"ProjectionStoreThreadNotFoundError\",\"message\":${std.json.encode("No orchestration projection exists for thread $thread.")}}}"
+            return .Some(Lost { name: "CheckpointThreadNotFoundError", text: "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '$thread' not found.", inner })
+        }
+        {
+            let st = db.prepare("select run_id from orchestration_v2_projection_runs where thread_id = ? and status in ('completed','interrupted','cancelled','failed')")?
+            defer st.finish()
+            st.bind_all(who)?
+            while st.step()? { let _ = ended.insert(st.text(0)) }
+        }
+        {
+            let st = db.prepare("select scope_id, kind, coalesce(json_extract(payload_json,'$.cwd'),''), coalesce(json_extract(payload_json,'$.label'),''), coalesce(json_extract(payload_json,'$.repositoryPath'),'') from orchestration_v2_projection_checkpoint_scopes where thread_id = ? order by ordinal_within_parent, scope_id")?
+            defer st.finish()
+            st.bind_all(who)?
+            while st.step()? { places.push(Place { id: st.text(0), kind: st.text(1), cwd: st.text(2), label: st.text(3), repository: st.text(4) }) }
+        }
+        {
+            let st = db.prepare("select scope_id, coalesce(run_id,''), ordinal_within_scope, coalesce(app_run_ordinal,-1), status, coalesce(json_extract(payload_json,'$.ref'),'') from orchestration_v2_projection_checkpoints where thread_id = ? order by scope_id, ordinal_within_scope")?
+            defer st.finish()
+            st.bind_all(who)?
+            while st.step()? { points.push(Point { scope: st.text(0), run: st.text(1), within: st.i64(2), app: st.i64(3), status: st.text(4), ref: st.text(5) }) }
+        }
     }
     // A folder that is no repository has "missing" checkpoints; its runs still count.
     let top: i64 = 0

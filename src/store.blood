@@ -54,7 +54,7 @@ pub fn Connections.close(c: Connections) needs { t3.sqlite.Lib } {
     c.writer.close()
 }
 
-pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib, t3.jobs.Jobs } {
+pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib, std.sys.Fs } {
     // Holds one token while nobody writes.
     let gate: std.sync.Channel<u8> = new_gate()
     defer drop_gate(move gate)
@@ -67,16 +67,25 @@ pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib, t3.jobs.Jobs 
     // given out: it shows every change made before this call.
     fn readonly() -> bool { c.readonly }
     fn reader() -> t3.sqlite.Db {
-        loop {
-            // A waiter leaves promptly when the server stops rather than holding a task forever.
-            if t3.jobs.Jobs.stopped() { return t3.sqlite.Db.fresh_readonly(c.path.clone()) }
-            match move readers.recv_timeout(50_000_000) {
-                .Ok(db) => return db
-                .Err(_) => {}
-            }
+        // Always take a pooled reader first, even while stopping; never open an overflow when one is idle.
+        match move readers.recv_timeout(50_000_000) {
+            .Ok(db) => return db
+            .Err(_) => {}
         }
+        // The pool stayed empty: give this owner a bounded overflow connection. Fixture/read-only
+        // stores must use SQLite's immutable URI so opening the overflow has no filesystem side effects.
+        if c.readonly || t3.fixture.readonly() {
+            return t3.sqlite.Db.immutable(c.path.clone()) catch { t3.sqlite.SqlError { .. } => t3.sqlite.Db.fresh_readonly(c.path.clone()) }
+        }
+        t3.sqlite.Db.fresh_readonly(c.path.clone())
     }
-    fn release(db: t3.sqlite.Db) { let _ = readers.send(db) }
+    fn release(db: t3.sqlite.Db) {
+        let raw = t3.sqlite.Db.handle(db)
+        for pooled in c.readers {
+            if t3.sqlite.Db.handle(pooled) == raw { let _ = readers.send(db); return }
+        }
+        db.close()
+    }
     fn lock() { let _ = try gate.recv() }
     fn unlock() { let _ = gate.send(1) }
 }
