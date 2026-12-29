@@ -335,15 +335,9 @@ test "headless streaming assistant message renders live cursor, unclosed code fe
     assert state.copied_key == "a1:1"
     assert std.text.contains(state.last_copied_code, "pub fn double")
 
-    // Append closing delta and complete stream
+    // Append closing delta and complete stream via finish_streaming helper
     assert state.append_streaming_delta(1u64, "\n}\n```\nReady to test.")
-    if state.entries[1u64].item is .AssistantMessage { text, model_label, .. } {
-        state.entries[1u64].item = .AssistantMessage {
-            text: text.clone()
-            streaming: false
-            model_label: model_label.clone()
-        }
-    }
+    assert state.finish_streaming(1u64)
     scene.invalidate()
     let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
     assert scene.rect_of(cursor_id) is .None
@@ -472,6 +466,12 @@ test "headless thinking accordion and all four tool-call cards expand, collapse,
     let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
     let file0_hunk0 = ui.key("timeline-root").child("entries").child("entry-tc-edit").child("tool").child("body").child("diff").child("file-0").child("hunk-0")
     assert scene.rect_of(file0_hunk0) is .None
+
+    // MCP args copy button key matches copied_key ("tc-mcp:mcp-args:0")
+    let mcp_copy = ui.key("timeline-root").child("entries").child("entry-tc-mcp").child("tool").child("body").child("args").child("hdr").child("copy")
+    scene.input_with(mut state, .Activate { id: mcp_copy }, draw_timeline, timeline_on)
+    assert state.copied_key == "tc-mcp:mcp-args:0"
+    assert std.text.contains(state.last_copied_code, "\"repo\":\"s2blood\"")
 }
 
 test "headless interactive approval and question cards handle all user decisions" {
@@ -711,4 +711,127 @@ test "utf-8 multibyte text, bash variables, and renamed/deleted/bare diffs parse
     assert doc.files[1u64].status == .Deleted
     assert doc.files[1u64].removed == 2u64
     assert doc.total_added == 1u64 && doc.total_removed == 3u64
+}
+
+test "malformed diff with huge hunk numbers never overflows" {
+    let b = std.text.Builder.new()
+    b.push_line("diff --git a/huge.txt b/huge.txt")
+    b.push_line("--- a/huge.txt")
+    b.push_line("+++ b/huge.txt")
+    b.push_line("@@ -99999999999999999999,1 +18446744073709551615,2 @@")
+    b.push_line("-old huge line")
+    b.push_line("+new huge line 1")
+    b.push_line("+new huge line 2")
+    b.push_line(" trailing context")
+    let doc = parse_git_diff(b.finish())
+    assert doc.files.len() == 1u64
+    assert doc.total_added == 2u64
+    assert doc.total_removed == 1u64
+    let h = doc.files[0u64].hunks[0u64]
+    assert h.old_start == 999_999_999_999u64
+    assert h.new_start == 999_999_999_999u64
+    assert h.lines.len() == 4u64
+    assert h.lines[0u64].old_line == .Some(999_999_999_999u64)
+    assert h.lines[2u64].new_line == .Some(1_000_000_000_000u64)
+}
+
+test "headless wheel input scrolls virtualized timeline and toggles jump pill" {
+    let entries = Vec<TimelineEntry>.new()
+    for i in 0u64..40u64 {
+        entries.push(TimelineEntry {
+            id: "w-${i}"
+            item: .AssistantMessage { text: "Wheel scroll row #${i} with steady content." }
+        })
+    }
+    let state = TimelineState.from_entries(move entries, .Dark, 480.0)
+    let scene = ui.Scene.open<TimelineAction>(4096u64, 800.0, 480.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    let start_off = state.vlist.offset()
+    assert start_off > 0i64
+    assert state.is_at_bottom()
+
+    // Synthetic wheel scroll upward (negative dy) moves offset up and unpins bottom
+    scene.input_with(mut state, .Wheel { x: 240.0, y: 240.0, dy: -200.0 }, draw_timeline, timeline_on)
+    let after_up = state.vlist.offset()
+    assert after_up < start_off
+    assert !state.is_at_bottom()
+
+    // Synthetic wheel scroll downward moves offset back down
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    scene.input_with(mut state, .Wheel { x: 240.0, y: 240.0, dy: 240.0 }, draw_timeline, timeline_on)
+    assert state.vlist.offset() >= start_off
+    assert state.is_at_bottom()
+}
+
+test "headless 300-line stdout card reconciles measured height and reaches final line" {
+    let out = std.text.Builder.new()
+    for i in 0u64..300u64 {
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str("stdout-line-${i}: verified output row")
+    }
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "cmd300"
+        item: .ToolCall {
+            call: ToolCallCard {
+                title: "Long command output"
+                status: .Succeeded
+                expanded: true
+                kind: .CommandExecution {
+                    command: "seq 1 300"
+                    cwd: "desktop/render"
+                    exit_code: .Some(0i32)
+                    stdout: out.finish()
+                    stderr: ""
+                }
+            }
+        }
+    })
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    let scene = ui.Scene.open<TimelineAction>(4096u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+
+    // Initial render + reconcile actual laid-out heights into VList
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let _ = state.reconcile_measured(scene)
+    state.scroll_to_bottom()
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    // Total height must reflect all 300 lines (well above 3000pt) and final line o-299 must be reachable in viewport
+    assert state.total_height_units() > ui.engine.units(3000.0)
+    let last_line_id = ui.key("timeline-root").child("entries").child("entry-cmd300").child("tool").child("body").child("stdout").child("o-299")
+    let .Some(r) = scene.rect_of(last_line_id) else { assert false; return }
+    assert r.h > 0.0
+    assert r.y >= 0.0 && r.y < 640.0
+}
+
+test "headless 400pt viewport wraps multi-line inline-formatted paragraph in one flowing column" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "wrap1"
+        item: .AssistantMessage {
+            text: "This is a deliberately long multi-line paragraph containing **bold emphasis**, `inline_code_identifier`, *italic phrasing*, and a [reference link](https://example.com/spec) so that at a narrow 400pt width it must wrap naturally as a single full-width column rather than splitting into narrow side-by-side columns."
+        }
+    })
+    let state = TimelineState.from_entries(move entries, .Dark, 480.0)
+    let scene = ui.Scene.open<TimelineAction>(1024u64, 400.0, 480.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    let para_id = ui.key("timeline-root").child("entries").child("entry-wrap1").child("assistant").child("md").child("p-0")
+    let .Some(r) = scene.rect_of(para_id) else { assert false; return }
+    // Single full-width flowing column inside 400pt viewport (16pt list pad + 4pt card pad each side => ~360pt)
+    assert r.w > 300.0 && r.w <= 400.0
+    // Wrapped across multiple lines (single line is ~19pt; 300+ chars at 360pt wraps to >= 4 lines)
+    assert r.h > 60.0
 }

@@ -133,12 +133,15 @@ priv fn count_text_lines(s: str) -> u64 {
     lines
 }
 
-/// Estimates an entry's vertical height in points for `ui.VList` Fenwick-tree virtualization.
+/// Estimates an entry's vertical height in points for `ui.VList` Fenwick-tree virtualization
+/// (including the 10pt per-row bottom spacing). Long expanded payloads are never arbitrarily capped
+/// so all lines remain reachable, and `TimelineState.reconcile_measured` refines rows to exact laid-out heights.
 pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
-    match entry.item {
+    let row_gap: f32 = 10.0
+    let body_h: f32 = match entry.item {
         .UserMessage { text } => {
             let lines = count_text_lines(text).to_f32()
-            std.num.max<f32>(56.0, 38.0 + lines * 19.0)
+            std.num.max<f32>(56.0, 38.0 + lines * 20.0)
         }
         .AssistantMessage { text, streaming, model_label } => {
             let _ = model_label
@@ -151,40 +154,38 @@ pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
             let _ = duration_ms
             let _ = streaming
             if !expanded { 38.0 }
-            else { 48.0 + count_text_lines(body).to_f32() * 18.0 }
+            else { 48.0 + count_text_lines(body).to_f32() * 19.0 }
         }
         .ToolCall { call } => {
-            if !call.expanded { return 42.0 }
-            match call.kind {
-                .CommandExecution { command, cwd, exit_code, stdout, stderr } => {
-                    let _ = command
-                    let _ = cwd
-                    let _ = exit_code
-                    let out_lines = count_text_lines(stdout) + if stderr.len() > 0u64 { count_text_lines(stderr) } else { 0u64 }
-                    let capped = if out_lines > 28u64 { 28u64 } else { out_lines }
-                    72.0 + capped.to_f32() * 16.5
-                }
-                .FileEdit { path, diff_raw, diff_mode, collapsed_files } => {
-                    let _ = path
-                    let _ = diff_mode
-                    let _ = collapsed_files
-                    let d_lines = count_text_lines(diff_raw)
-                    let capped = if d_lines > 36u64 { 36u64 } else { d_lines }
-                    84.0 + capped.to_f32() * 18.0
-                }
-                .McpTool { server, tool, args_json, result_text } => {
-                    let _ = server
-                    let _ = tool
-                    let lines = count_text_lines(args_json) + count_text_lines(result_text)
-                    let capped = if lines > 24u64 { 24u64 } else { lines }
-                    76.0 + capped.to_f32() * 16.5
-                }
-                .Subagent { role, agent_id, prompt, output } => {
-                    let _ = role
-                    let _ = agent_id
-                    let lines = count_text_lines(prompt) + count_text_lines(output)
-                    let capped = if lines > 24u64 { 24u64 } else { lines }
-                    78.0 + capped.to_f32() * 18.0
+            if !call.expanded { 42.0 }
+            else {
+                match call.kind {
+                    .CommandExecution { command, cwd, exit_code, stdout, stderr } => {
+                        let _ = command
+                        let _ = cwd
+                        let _ = exit_code
+                        let out_lines = count_text_lines(stdout) + if stderr.len() > 0u64 { count_text_lines(stderr) + 1u64 } else { 0u64 }
+                        76.0 + out_lines.to_f32() * 18.0
+                    }
+                    .FileEdit { path, diff_raw, diff_mode, collapsed_files } => {
+                        let _ = path
+                        let _ = diff_mode
+                        let _ = collapsed_files
+                        let d_lines = count_text_lines(diff_raw)
+                        92.0 + d_lines.to_f32() * 19.0
+                    }
+                    .McpTool { server, tool, args_json, result_text } => {
+                        let _ = server
+                        let _ = tool
+                        let lines = count_text_lines(args_json) + count_text_lines(result_text)
+                        84.0 + lines.to_f32() * 18.0
+                    }
+                    .Subagent { role, agent_id, prompt, output } => {
+                        let _ = role
+                        let _ = agent_id
+                        let lines = count_text_lines(prompt) + count_text_lines(output)
+                        82.0 + lines.to_f32() * 19.0
+                    }
                 }
             }
         }
@@ -197,6 +198,7 @@ pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
             86.0 + opt_h
         }
     }
+    body_h + row_gap
 }
 
 pub struct TimelineState {
@@ -253,11 +255,55 @@ pub fn TimelineState.from_entries(move entries: Vec<TimelineEntry>, theme: ui.to
 }
 
 pub fn TimelineState.total_height_units(s: TimelineState) -> i64 {
-    let sum = 0i64
-    for e in s.entries {
-        sum = sum.saturating_add(ui.engine.height_units(estimate_entry_height(e)))
+    s.vlist.rows.total()
+}
+
+/// Feeds actual laid-out heights from `scene` back into `s.vlist` via `ui.VList.measured`
+/// so long expanded outputs and diffs stay accurately scrollable to their final line.
+pub fn TimelineState.reconcile_measured(mut s: TimelineState, scene: ui.Scene<TimelineAction>) -> bool {
+    if s.entries.len() == 0u64 { return false }
+    let list_id = ui.key("timeline-root").child("entries")
+    let .Some(node) = scene.slab.v.decl.find(list_id) else { return false }
+    let changed = s.vlist.measured(scene.slab.v.decl, scene.slab.laid, node)
+    if changed && s.pinned_to_bottom {
+        s.scroll_to_bottom()
     }
-    sum
+    changed
+}
+
+/// Replaces `entry_index`'s item, resizes its `VList` row height, and keeps bottom pinned if active.
+pub fn TimelineState.set_item(mut s: TimelineState, entry_index: u64, move item: TimelineItem) -> bool {
+    if entry_index >= s.entries.len() { return false }
+    s.entries[entry_index].item = move item
+    let _ = s.vlist.resize(entry_index, estimate_entry_height(s.entries[entry_index]))
+    if s.pinned_to_bottom {
+        s.scroll_to_bottom()
+    }
+    true
+}
+
+/// Marks a streaming `AssistantMessage` or `ThinkingBlock` finished and refreshes its `VList` height.
+pub fn TimelineState.finish_streaming(mut s: TimelineState, entry_index: u64) -> bool {
+    if entry_index >= s.entries.len() { return false }
+    match s.entries[entry_index].item {
+        .AssistantMessage { text, model_label, .. } => {
+            s.set_item(entry_index, .AssistantMessage {
+                text: text.clone()
+                streaming: false
+                model_label: model_label.clone()
+            })
+        }
+        .ThinkingBlock { summary, body, duration_ms, expanded, .. } => {
+            s.set_item(entry_index, .ThinkingBlock {
+                summary: summary.clone()
+                body: body.clone()
+                duration_ms
+                expanded
+                streaming: false
+            })
+        }
+        _ => false
+    }
 }
 
 pub fn TimelineState.max_scroll_units(s: TimelineState) -> i64 {
@@ -662,7 +708,7 @@ priv fn render_tool_call(
                             v.text("srv", "${server}.${tool}", title_st)
                         }
                         if args_json.len() > 0u64 {
-                            let is_copied = copied_key == "${entry_id}:mcp-args"
+                            let is_copied = copied_key == "${entry_id}:mcp-args:0"
                             render_code_block(
                                 mut v,
                                 "args",
@@ -940,7 +986,11 @@ priv fn render_timeline_entry(
     let eid = entry.id.clone()
     let cb = copied_block_for(copied_key, eid)
 
-    v.col("entry-${entry.id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+    v.col("entry-${entry.id}", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 }
+    }) { mut v =>
         match entry.item {
             .UserMessage { text } => {
                 v.col("user", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: user_card_st }) { mut v =>
@@ -1061,11 +1111,21 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
             let first_clamped = if at.first > end_clamped { end_clamped } else { at.first }
             let safe_at = ui.ListAt { first: first_clamped, end: end_clamped, ..at }
 
-            v.list("entries", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0) }, safe_at) { mut v =>
+            v.list("entries", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 14.0) }, safe_at) { mut v =>
                 for idx in first_clamped..end_clamped {
                     render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, p)
                 }
             }
+            v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
+                .Wheel { dy, .. } => {
+                    if std.f32.is_finite(dy) && dy != 0.0 {
+                        ui.Reply.Send(TimelineAction.ScrollBy { dy })
+                    } else {
+                        ui.Reply.Pass
+                    }
+                }
+                _ => ui.Reply.Pass
+            })
 
             if !s.is_at_bottom() {
                 let overlay_wrap_st = v.style(ui.Style {

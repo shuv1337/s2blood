@@ -154,8 +154,13 @@ priv fn parse_u64_prefix(s: str, from: u64) -> (u64, u64) {
     let n = s.len()
     let i = from
     let val = 0u64
+    let cap: u64 = 999_999_999_999u64
     while i < n && std.text.is_ascii_digit(diff_byte(s, i)) {
-        val = val * 10u64 + (diff_byte(s, i) - 48u8).to_u64()
+        let d = (diff_byte(s, i) - 48u8).to_u64()
+        if val < cap {
+            let next = val * 10u64 + d
+            val = if next > cap { cap } else { next }
+        }
         i += 1u64
     }
     (val, i)
@@ -261,8 +266,8 @@ pub fn parse_git_diff(raw: str) -> DiffDocument {
             if has_file {
                 let done_f = std.mem.replace(mut cur_file, make_empty_file("", ""))
                 finalize_file_display(mut done_f)
-                total_added += done_f.added
-                total_removed += done_f.removed
+                total_added = total_added.saturating_add(done_f.added)
+                total_removed = total_removed.saturating_add(done_f.removed)
                 files.push(move done_f)
             }
             let (a_path, b_path) = parse_git_header_paths(line)
@@ -366,29 +371,29 @@ pub fn parse_git_diff(raw: str) -> DiffDocument {
                 })
             } else if line.len() > 0u64 && diff_byte(line, 0u64) == 43u8 {
                 let ln = new_ln
-                new_ln += 1u64
+                new_ln = new_ln.saturating_add(1u64)
                 cur_hunk.lines.push(DiffLine {
                     kind: .Added
                     old_line: .None
                     new_line: .Some(ln)
                     text: line[1u64..line.len()].clone()
                 })
-                if has_file { cur_file.added += 1u64 }
+                if has_file { cur_file.added = cur_file.added.saturating_add(1u64) }
             } else if line.len() > 0u64 && diff_byte(line, 0u64) == 45u8 {
                 let ln = old_ln
-                old_ln += 1u64
+                old_ln = old_ln.saturating_add(1u64)
                 cur_hunk.lines.push(DiffLine {
                     kind: .Removed
                     old_line: .Some(ln)
                     new_line: .None
                     text: line[1u64..line.len()].clone()
                 })
-                if has_file { cur_file.removed += 1u64 }
+                if has_file { cur_file.removed = cur_file.removed.saturating_add(1u64) }
             } else if line.len() > 0u64 && diff_byte(line, 0u64) == 32u8 {
                 let o = old_ln
                 let nw = new_ln
-                old_ln += 1u64
-                new_ln += 1u64
+                old_ln = old_ln.saturating_add(1u64)
+                new_ln = new_ln.saturating_add(1u64)
                 cur_hunk.lines.push(DiffLine {
                     kind: .Context
                     old_line: .Some(o)
@@ -398,8 +403,8 @@ pub fn parse_git_diff(raw: str) -> DiffDocument {
             } else if line.len() == 0u64 {
                 let o = old_ln
                 let nw = new_ln
-                old_ln += 1u64
-                new_ln += 1u64
+                old_ln = old_ln.saturating_add(1u64)
+                new_ln = new_ln.saturating_add(1u64)
                 cur_hunk.lines.push(DiffLine {
                     kind: .Context
                     old_line: .Some(o)
@@ -415,8 +420,8 @@ pub fn parse_git_diff(raw: str) -> DiffDocument {
     }
     if has_file {
         finalize_file_display(mut cur_file)
-        total_added += cur_file.added
-        total_removed += cur_file.removed
+        total_added = total_added.saturating_add(cur_file.added)
+        total_removed = total_removed.saturating_add(cur_file.removed)
         files.push(move cur_file)
     }
 

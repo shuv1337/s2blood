@@ -1157,7 +1157,35 @@ priv fn spans_to_plain(spans: Vec<InlineSpan>) -> str {
     b.finish()
 }
 
-/// Renders a list of parsed inline Markdown spans inside a horizontal row.
+/// Formats inline spans into a single flowing text string so multi-line paragraphs wrap
+/// naturally in one column without splitting into side-by-side boxes.
+pub fn format_inline_flowing(spans: Vec<InlineSpan>) -> str {
+    let b = std.text.Builder.new()
+    for sp in spans {
+        match sp.kind {
+            .Code => {
+                b.push_byte(96u8)
+                b.push_str(sp.text)
+                b.push_byte(96u8)
+            }
+            .Strike => {
+                b.push_str("~")
+                b.push_str(sp.text)
+                b.push_str("~")
+            }
+            .Link => {
+                b.push_str(sp.text)
+            }
+            .Plain | .Bold | .Italic | .BoldItalic => {
+                b.push_str(sp.text)
+            }
+        }
+    }
+    b.finish()
+}
+
+/// Renders parsed inline Markdown spans as a single flowing full-width text block so
+/// multi-line paragraphs, list items, and blockquotes wrap naturally in one column.
 pub fn render_inline_spans<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -1167,48 +1195,41 @@ pub fn render_inline_spans<Msg>(
     base_face: u8,
     base_color: ui.Color
 ) {
-    let plain_st = v.style(ui.Style { color: .Some(base_color), font: ui.Font.sized(size_pt, base_face) })
-    let bold_st = v.style(ui.Style { color: .Some(base_color), font: ui.Font.sized(size_pt, ui.FACE_SEMIBOLD) })
-    let italic_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(size_pt, ui.FACE_LIGHT) })
-    let strike_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(size_pt, base_face) })
-    let link_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(size_pt, ui.FACE_MEDIUM) })
-    let code_chip_st = v.style(ui.Style {
-        bg: .Some(p.surface_alt_bg)
-        border_w: 1.0
-        border: .Some(p.border)
-        radius: 4.0
-        pad: ui.Insets.xy(5.0, 1.0)
-    })
-    let code_txt_st = v.style(ui.Style {
-        color: .Some(p.syn_type)
-        font: ui.Font.sized(size_pt - 1.0, ui.FACE_MONO)
-    })
-
     if spans.len() == 0u64 {
         return
     }
-    if spans.len() == 1u64 && spans[0u64].kind == .Plain {
-        v.text(key, spans[0u64].text, plain_st)
+    let lh: f32 = size_pt * 1.42
+    let base_font = ui.Font { line_height: lh, ..ui.Font.sized(size_pt, base_face) }
+
+    if spans.len() == 1u64 {
+        let sp = spans[0u64]
+        let st = match sp.kind {
+            .Plain => v.style(ui.Style { color: .Some(base_color), font: base_font })
+            .Bold | .BoldItalic => v.style(ui.Style {
+                color: .Some(base_color)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_SEMIBOLD) }
+            })
+            .Italic => v.style(ui.Style {
+                color: .Some(p.text_muted)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_LIGHT) }
+            })
+            .Strike => v.style(ui.Style { color: .Some(p.text_faint), font: base_font })
+            .Link => v.style(ui.Style {
+                color: .Some(p.accent)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_MEDIUM) }
+            })
+            .Code => v.style(ui.Style {
+                color: .Some(p.syn_type)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt - 1.0, ui.FACE_MONO) }
+            })
+        }
+        v.text_box(key, sp.text, .Fill, .Hug, st)
         return
     }
 
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-        for idx in 0u64..spans.len() {
-            let sp = spans[idx]
-            match sp.kind {
-                .Plain => v.text("s-${idx}", sp.text, plain_st)
-                .Bold | .BoldItalic => v.text("s-${idx}", sp.text, bold_st)
-                .Italic => v.text("s-${idx}", sp.text, italic_st)
-                .Strike => v.text("s-${idx}", sp.text, strike_st)
-                .Link => v.text("s-${idx}", sp.text, link_st)
-                .Code => {
-                    v.row("c-${idx}", ui.Box { w: .Hug, h: .Hug, style: code_chip_st, align: .Center }) { mut v =>
-                        v.text("t", sp.text, code_txt_st)
-                    }
-                }
-            }
-        }
-    }
+    let plain_st = v.style(ui.Style { color: .Some(base_color), font: base_font })
+    let flowing = format_inline_flowing(spans)
+    v.text_box(key, flowing, .Fill, .Hug, plain_st)
 }
 
 /// Renders a syntax-highlighted code block with header bar, language tag, optional streaming badge,
