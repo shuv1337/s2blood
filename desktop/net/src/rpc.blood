@@ -1,0 +1,107 @@
+/// Effect RPC uses decimal string IDs. Keep large payloads as validated JSON
+/// so consumers can read only the fields they need via std.json.Cursor.
+namespace s2blood.net
+
+@derive(Eq, Show)
+pub struct Key { env: str, gen: u64, id: u64 }
+
+pub enum Kind { Chunk, Success, Failure, Defect, Pong }
+
+/// `json` is the values array, success value, cause array, defect or null.
+/// Defect and Pong are connection-wide (id zero).
+pub struct Event { key: Key, kind: Kind, json: str }
+
+fn document(text: str) -> std.json.Cursor from { text } fails { Error } {
+    let c = std.json.Cursor.new(text)
+    c.skip_value() catch { _ => fail .Protocol }
+    if !c.at_end() { fail .Protocol }
+    std.json.Cursor.new(text)
+}
+
+pub fn request(id: u64, tag: str, payload: str) -> str fails { Error } {
+    let _ = document(payload)?
+    "{\"_tag\":\"Request\",\"id\":\"$id\",\"tag\":${std.json.encode(tag)},\"payload\":$payload,\"headers\":[]}"
+}
+
+pub fn ack(id: u64) -> str { "{\"_tag\":\"Ack\",\"requestId\":\"$id\"}" }
+pub fn interrupt(id: u64) -> str { "{\"_tag\":\"Interrupt\",\"requestId\":\"$id\",\"interruptors\":[]}" }
+pub fn ping() -> str { "{\"_tag\":\"Ping\"}" }
+pub fn eof() -> str { "{\"_tag\":\"Eof\"}" }
+
+priv fn raw(c: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.field(field)?.raw()?)
+}
+
+priv fn message(c: std.json.Cursor, env: str, gen: u64) -> Event fails { Error, std.json.Bad } {
+    let tag = c.field("_tag")?.as_str()?
+    let key = Key { env: env.clone(), gen, id: 0 }
+    if tag == "Pong" { return Event { key, kind: .Pong, json: "null" } }
+    if tag == "Defect" { return Event { key, kind: .Defect, json: raw(c, "defect")? } }
+    let id = c.field("requestId")?.as_str()?
+    key.id = std.num.parse_u64(id) ?? fail Error.Protocol
+    if key.id == 0 || id != "${key.id}" { fail .Protocol }
+    if tag == "Chunk" {
+        if !(c.field("values")?.kind()? is .Array) { fail .Protocol }
+        return Event { key, kind: .Chunk, json: raw(c, "values")? }
+    }
+    if tag != "Exit" { fail .Protocol }
+    let exit = c.field("exit")?
+    match exit.field("_tag")?.as_str()? {
+        "Success" => Event { key, kind: .Success, json: raw(exit, "value")? }
+        "Failure" => {
+            if !(exit.field("cause")?.kind()? is .Array) { fail .Protocol }
+            Event { key, kind: .Failure, json: raw(exit, "cause")? }
+        }
+        _ => fail .Protocol
+    }
+}
+
+/// Capture env/gen from the receiving socket, never from the selected UI tab.
+pub fn decode(text: str, env: str, gen: u64) -> Vec<Event> fails { Error } {
+    let doc = document(text)?
+    let events: Vec<Event> = []
+    try {
+        if doc.kind()? is .Array {
+            while doc.next_elem()? is .Some(item) { events.push(message(item, env, gen)?) }
+        } else { events.push(message(doc, env, gen)?) }
+    } catch { std.json.Bad { .. } => fail .Protocol, _ => ? }
+    events
+}
+
+/// Only IDs and subscription flags are retained. No command or credentials
+/// survive here to replay when the transport is replaced.
+struct Pending { id: u64, stream: bool }
+struct Router {
+    env: str,
+    gen: u64 = 0,
+    next: u64 = 1,
+    pending: Vec<Pending>,
+}
+
+fn Router.reset(mut r: Router) {
+    r.gen += 1
+    r.next = 1
+    r.pending.clear()
+}
+
+fn Router.register(mut r: Router, stream: bool) -> Key {
+    let id = r.next
+    r.next += 1
+    r.pending.push(Pending { id, stream })
+    Key { env: r.env.clone(), gen: r.gen, id }
+}
+
+fn Router.find(r: Router, key: Key) -> Option<u64> {
+    if key.env != r.env || key.gen != r.gen { return .None }
+    for i in 0..r.pending.len() { if r.pending[i].id == key.id { return .Some(i) } }
+    .None
+}
+
+fn Router.route(mut r: Router, event: Event) -> bool {
+    if event.key.env != r.env || event.key.gen != r.gen { return false }
+    if event.kind is .Defect | .Pong { return true }
+    let i = r.find(event.key) ?? return false
+    if event.kind is .Chunk { return r.pending[i].stream }
+    let _ = r.pending.swap_remove(i) ?? return false
+    true
+}
