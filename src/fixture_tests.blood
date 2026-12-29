@@ -55,6 +55,66 @@ test "the fixture switch is parsed only from the exact value 1" {
     }
 }
 
+test "fixture local_job allowlist admits only the pure-read stream workers" {
+    for kind in ["shell.live", "threads.live", "output.live"] { assert local_job(kind) }
+    for kind in ["shell.repo", "runs.effects", "runs.refresh", "scheduled-tasks.run", "scheduled-tasks.hooks", "config.discover", "config.logs", "opencode.leftovers", "providers.check", "vcs.poll", "peers:relay", "terminal:shells", "tasks.cleanup"] {
+        assert !local_job(kind)
+    }
+    assert !local_job("") && !local_job("shell.live.extra") && !local_job("threads.live ") && !local_job("SHELL.LIVE")
+}
+
+test "T3B_FIXTURE_READONLY=1 Jobs honors local_job for start and offer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ro = t3.core.Config { base: "", state: "", client: "", cwd: "/", home: "/", environment_id: "fixture", label: "Fixture", machine: "linux", started: t3.core.now_iso(), env: [], readonly: true }
+        provide { t3.core.Cfg.Live(ro), t3.jobs.Jobs.Live } {
+            assert t3.fixture.on()
+            t3.jobs.Jobs.start("shell.repo", "")
+            t3.jobs.Jobs.start("runs.effects", "")
+            t3.jobs.Jobs.start("scheduled-tasks.run", "")
+            assert !t3.jobs.Jobs.offer("config.discover", "")
+            assert !t3.jobs.Jobs.offer("providers.check", "")
+            assert t3.jobs.Jobs.offer("shell.live", "")
+            assert t3.jobs.Jobs.offer("threads.live", "")
+            assert t3.jobs.Jobs.offer("output.live", "")
+            t3.jobs.Jobs.stop()
+            let kinds: Vec<str> = []
+            while t3.jobs.Jobs.next() is .Some(j) { kinds.push(j.kind) }
+            assert kinds.len() == 3 && kinds[0] == "shell.live" && kinds[1] == "threads.live" && kinds[2] == "output.live"
+        }
+    }
+}
+
+test "T3B_FIXTURE_READONLY=1 app.background runs only local_job workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let ro = t3.core.Config { base: "", state: "", client: "", cwd: "/", home: "/", environment_id: "fixture", label: "Fixture", machine: "linux", started: t3.core.now_iso(), env: [], readonly: true }
+        let conns = t3.store.Connections.open(":memory:", true)?
+        defer conns.close()
+        provide {
+            t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(ro), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live, t3.trust.Roots,
+        } {
+            assert t3.fixture.on()
+            scope {
+                let work = fork { t3.app.background("shell.live", "") }
+                let opened = false
+                for _ in 0..200 {
+                    for n in t3.jobs.Jobs.names("shell") { if n == "shell" { opened = true } }
+                    if opened { break }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                assert opened
+                let _ = t3.jobs.Jobs.post("shell", [])
+                std.tasks.Task.join_ok(move work)
+            }
+            assert t3.jobs.Jobs.names("shell").len() == 0
+            // Writer, probe, recovery and task jobs stay refused before any module runs.
+            t3.app.background("runs.effects", "")
+            t3.app.background("shell.repo", "/")
+            t3.app.background("scheduled-tasks.run", "{}")
+            assert t3.jobs.Jobs.names("").len() == 0
+        }
+    }
+}
+
 test "T3B_FIXTURE_READONLY=1 env set permits :memory: CLI reads and keeps fixture guards" {
     provide { std.sys.Host, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         provide { std.sys.Env.Test } {
