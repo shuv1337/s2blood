@@ -1,0 +1,383 @@
+/// Settings: the theme, the paired environments, adding one, and the shortcut reference.
+///
+/// An environment is added two ways: a pairing code from the server, which grants what the
+/// server allows, or a read-only bearer token, which can only look. The form checks what was
+/// typed, hands the address and the secret to the host in an `Intent`, and forgets the secret
+/// at once; the host answers with `Settings.added` or `Settings.failed`.
+///
+/// Embed it with `v.scope("settings", wrap) { mut v => s2blood.views.settings.draw(s, mut v) }`.
+namespace s2blood.views.settings
+
+/// How a new environment is added.
+@derive(Copy, Eq, Show)
+pub enum Access { Pairing, ReadOnly }
+
+/// What is wrong with the form, if anything.
+@derive(Copy, Eq, Show)
+pub enum Problem { None, Address, Code, Token, Known }
+
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        Problem.None => ""
+        Problem.Address => "Enter the server's address, starting with https:// or http://."
+        Problem.Code => "Enter the pairing code the server shows: letters, digits and dashes."
+        Problem.Token => "Enter the read-only token: at least 16 characters, no spaces."
+        Problem.Known => "That environment is already connected."
+    }
+}
+
+/// A connected environment, with a line about it such as `21.5G · 74 projects · 11,568 threads`.
+pub struct Card {
+    pub environment: s2blood.views.Environment
+    pub detail: str = ""
+    /// Removal was asked for. The card keeps its place, so the indices of the others do not
+    /// shift, until the host drops it with `Settings.removed` or `Settings.set_environments`.
+    pub removing: bool = false
+}
+
+/// A row of the shortcut reference.
+pub struct Shortcut {
+    pub keys: str
+    pub does: str
+}
+
+/// The shortcuts the views answer to. `Ctrl` is Cmd on a Mac.
+pub fn shortcuts() -> Vec<Shortcut> {
+    let out: Vec<Shortcut> = [
+        Shortcut { keys: "Ctrl K", does: "Search threads and commands" },
+        Shortcut { keys: "Enter", does: "Send, or queue while a turn runs" },
+        Shortcut { keys: "Shift Enter", does: "New line in the composer" },
+        Shortcut { keys: "Ctrl Enter", does: "Interrupt the turn and send now" },
+        Shortcut { keys: "@", does: "Mention a file" },
+        Shortcut { keys: "Esc", does: "Close the palette or a picker" },
+    ]
+    for c in s2blood.views.search.COMMANDS {
+        out.push(Shortcut { keys: c.keys(), does: c.title() })
+    }
+    out
+}
+
+pub enum Msg {
+    SetTheme { theme: ui.tokens.Theme }
+    SetAccess { access: Access }
+    EditAddress { change: ui.FieldChange }
+    EditSecret { change: ui.FieldChange }
+    Submit
+    Reconnect { environment: u64 }
+    Remove { environment: u64 }
+    Close
+}
+
+/// What the host should now do. `Pair` and `AddReadOnly` carry a secret: use it, do not log it.
+pub enum Intent {
+    None
+    Theme { theme: ui.tokens.Theme }
+    Pair { address: str, code: str }
+    AddReadOnly { address: str, token: str }
+    Reconnect { environment: u64 }
+    Remove { environment: u64 }
+    Close
+}
+
+pub struct Settings {
+    pub theme: ui.tokens.Theme = .Dark
+    priv environments: Vec<Card> = []
+    priv access: Access = .Pairing
+    priv address: ui.TextField = ui.TextField {}
+    priv secret: ui.TextField = ui.TextField {}
+    priv problem: Problem = .None
+    /// What the host said went wrong, such as `Pairing code expired`.
+    priv failure: str = ""
+    /// A request is out; the form waits for `added` or `failed`.
+    priv waiting: bool = false
+}
+
+pub fn Settings.new(move environments: Vec<Card>) -> Settings { Settings { environments: move environments } }
+
+pub fn Settings.environments(s: Settings) -> [Card] { s.environments }
+pub fn Settings.set_environments(mut s: Settings, move environments: Vec<Card>) { s.environments = move environments }
+pub fn Settings.access(s: Settings) -> Access { s.access }
+pub fn Settings.problem(s: Settings) -> Problem { s.problem }
+pub fn Settings.failure(s: Settings) -> view str { s.failure }
+pub fn Settings.is_waiting(s: Settings) -> bool { s.waiting }
+pub fn Settings.address(s: Settings) -> view str { s.address.value }
+
+/// Fills the form, as typing would.
+pub fn Settings.fill(mut s: Settings, address: str, secret: str) {
+    s.address.set(address)
+    s.secret.set(secret)
+}
+
+/// Drops a code or token that was typed but not sent. The page does it on Close; a host that
+/// leaves the page some other way calls it too.
+pub fn Settings.forget_secret(mut s: Settings) {
+    s.secret.set("")
+    s.problem = .None
+}
+
+/// The host connected the environment the form asked for.
+pub fn Settings.added(mut s: Settings, move card: Card) {
+    s.environments.push(move card)
+    s.address.set("")
+    s.waiting = false
+    s.failure = ""
+}
+
+/// The host removed the environment: its card goes, and the ones after it move up one. Call it
+/// only when the host's own list has dropped the same index.
+pub fn Settings.removed(mut s: Settings, environment: u64) {
+    if environment < s.environments.len() { let _ = try s.environments.remove(environment) }
+}
+
+/// Changes one environment's connection state.
+pub fn Settings.set_link(mut s: Settings, environment: u64, link: s2blood.views.Link) {
+    if environment < s.environments.len() { s.environments[environment].environment.link = link }
+}
+
+/// The host could not connect. `reason` is shown under the form; the address stays to be fixed.
+pub fn Settings.failed(mut s: Settings, reason: str) {
+    s.waiting = false
+    s.failure = reason.clone()
+}
+
+/// The address without spaces around it or a slash at its end, for comparing two of them.
+pub fn normal_address(address: str) -> str {
+    let a = address.trim()
+    while a.ends_with("/") { a = a[0..a.len() - 1].clone() }
+    a
+}
+
+/// A server address: http or https, then a host with no spaces.
+pub fn is_address(address: str) -> bool {
+    let a = normal_address(address)
+    let rest = if a.starts_with("https://") { a[8..a.len()].clone() }
+        else if a.starts_with("http://") { a[7..a.len()].clone() }
+        else { return false }
+    let b: [u8] = rest
+    if b.len == 0 || b[0] == 47u8 || b[0] == 58u8 { return false }
+    for i in 0..b.len { if b[i] <= 32u8 { return false } }
+    true
+}
+
+/// A pairing code: 4 to 64 letters, digits and dashes.
+pub fn is_code(code: str) -> bool {
+    let b: [u8] = code.trim()
+    if b.len < 4 || b.len > 64 { return false }
+    for i in 0..b.len {
+        let c = s2blood.views.fold(b[i])
+        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8) { return false }
+    }
+    true
+}
+
+/// A bearer token: 16 or more visible ASCII characters.
+pub fn is_token(token: str) -> bool {
+    let b: [u8] = token.trim()
+    if b.len < 16 { return false }
+    for i in 0..b.len { if b[i] <= 32u8 || b[i] >= 127u8 { return false } }
+    true
+}
+
+/// What stops the form from being sent as it stands.
+pub fn Settings.check(s: Settings) -> Problem {
+    if !is_address(s.address.value) { return .Address }
+    let address = normal_address(s.address.value)
+    for c in s.environments {
+        if normal_address(c.environment.url) == address { return .Known }
+    }
+    match s.access {
+        Access.Pairing => if is_code(s.secret.value) { .None } else { .Code }
+        Access.ReadOnly => if is_token(s.secret.value) { .None } else { .Token }
+    }
+}
+
+pub fn update(mut s: Settings, move msg: Msg) -> Intent {
+    match move msg {
+        Msg.SetTheme { theme } => {
+            s.theme = theme
+            Intent.Theme { theme }
+        }
+        Msg.SetAccess { access } => {
+            if !(s.access == access) {
+                s.access = access
+                s.secret.set("")
+                s.problem = .None
+                s.failure = ""
+            }
+            Intent.None
+        }
+        Msg.EditAddress { change } => {
+            let _ = s.address.apply_change(change)
+            s.problem = .None
+            s.failure = ""
+            Intent.None
+        }
+        Msg.EditSecret { change } => {
+            let _ = s.secret.apply_change(change)
+            s.problem = .None
+            s.failure = ""
+            Intent.None
+        }
+        Msg.Submit => {
+            if s.waiting { return Intent.None }
+            s.problem = s.check()
+            s.failure = ""
+            if !(s.problem is Problem.None) { return Intent.None }
+            let address = normal_address(s.address.value)
+            let secret = s.secret.value.trim()
+            // The secret leaves with the intent; the form keeps no copy.
+            s.secret.set("")
+            s.waiting = true
+            match s.access {
+                Access.Pairing => Intent.Pair { address, code: move secret }
+                Access.ReadOnly => Intent.AddReadOnly { address, token: move secret }
+            }
+        }
+        Msg.Reconnect { environment } => {
+            if environment >= s.environments.len() || s.environments[environment].removing { return Intent.None }
+            if s.environments[environment].environment.link is s2blood.views.Link.Online { return Intent.None }
+            s.environments[environment].environment.link = .Reconnecting
+            Intent.Reconnect { environment }
+        }
+        Msg.Remove { environment } => {
+            if environment >= s.environments.len() || s.environments[environment].removing { return Intent.None }
+            // The card stays where it is. Dropping it here would shift every later index away
+            // from the host's list, and the next Reconnect or Remove would hit the wrong one.
+            s.environments[environment].removing = true
+            Intent.Remove { environment }
+        }
+        Msg.Close => {
+            s.forget_secret()
+            Intent.Close
+        }
+    }
+}
+
+priv fn section(mut v: ui.View<Msg>, key: str, title: str, p: s2blood.views.Colors, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        s2blood.views.caption(mut v, "title", title, p)
+        let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(12.0) })
+        v.col("card", ui.Box { style: card, gap: 10.0 }) { mut v => body(mut v) }
+    }
+}
+
+priv fn pick_theme(i: u64) -> Msg { Msg.SetTheme { theme: if i == 0 { .Dark } else { .Light } } }
+priv fn pick_access(i: u64) -> Msg { Msg.SetAccess { access: if i == 0 { .Pairing } else { .ReadOnly } } }
+
+priv fn connected(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let name = s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text)
+    let url = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted)
+    let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+    if s.environments.is_empty() {
+        v.text("none", "No environment is connected yet. Add one below.", note)
+    }
+    for i in 0..s.environments.len() {
+        let c = s.environments[i]
+        let e = c.environment
+        if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
+        v.row_at("environment", i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            s2blood.views.dot(mut v, "link", 8.0, p.link(e.link))
+            v.col("about", ui.Box { gap: 3.0 }) { mut v =>
+                v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("name", e.name, name)
+                    let tone = if c.removing { p.faint } else { p.link(e.link) }
+                    s2blood.views.chip(mut v, "state", if c.removing { "Removing" } else { e.link.label() }, tone, tone.with_alpha(0.14))
+                    if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
+                }
+                if !e.url.is_empty() { v.text("url", e.url, url) }
+                if !c.detail.is_empty() { v.text("detail", c.detail, note) }
+            }
+            if !(e.link is s2blood.views.Link.Online) {
+                s2blood.views.button(mut v, "reconnect", "Reconnect", .Outline, e.link is s2blood.views.Link.Offline && !c.removing, p, Msg.Reconnect { environment: i })
+            }
+            s2blood.views.button(mut v, "remove", "Remove", .Quiet, !c.removing, p, Msg.Remove { environment: i })
+        }
+    }
+}
+
+priv fn input(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, mono: bool, p: s2blood.views.Colors, send: |move ui.FieldChange| -> Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR })
+        pad: ui.Insets.xy(10.0, 4.0), radius: 6.0, bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0
+        color: .Some(if f.value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.accent), focus_for: id
+    })
+    v.text_field(key, hint, f, ui.FieldSpec { h: .Fixed(32.0), style: st }) { move change => send(move change) }
+    v.on_key(.Enter, ui.Mods {}, Msg.Submit)
+}
+
+priv fn add(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let label = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_MEDIUM, p.muted)
+    let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+    let pairing = s.access is Access.Pairing
+    s2blood.views.segments(mut v, "access", ["Pairing code", "Read-only token"], if pairing { 0 } else { 1 }, !s.waiting, p, pick_access)
+    v.text("about", if pairing {
+        "Pair with a code from the server. You can read and change what the server allows."
+    } else {
+        "Connect with a read-only bearer token. Threads can be read; nothing can be sent or changed."
+    }, note)
+    v.col("address", ui.Box { gap: 4.0 }) { mut v =>
+        v.text("label", "Server address", label)
+        input(mut v, "field", "https://server.example", s.address, true, p) { move change => Msg.EditAddress { change: move change } }
+    }
+    v.col("secret", ui.Box { gap: 4.0 }) { mut v =>
+        v.text("label", if pairing { "Pairing code" } else { "Read-only token" }, label)
+        input(mut v, "field", if pairing { "ABCD-1234" } else { "Bearer token" }, s.secret, true, p) { move change => Msg.EditSecret { change: move change } }
+    }
+    v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        let title = if s.waiting { "Connecting" } else if pairing { "Pair environment" } else { "Add read-only" }
+        s2blood.views.button(mut v, "go", title, .Accent, !s.waiting, p, Msg.Submit)
+        let wrong = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.danger)
+        if !(s.problem is Problem.None) {
+            v.text("problem", s.problem.text(), wrong)
+            v.describe_live_polite()
+        } else if !s.failure.is_empty() {
+            v.text("problem", s.failure, wrong)
+            v.describe_live_polite()
+        }
+    }
+}
+
+priv fn reference(mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let does = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.muted)
+    let keys = shortcuts()
+    for i in 0..keys.len() {
+        v.row_at("shortcut", i, ui.Box { h: .Fixed(22.0), gap: 10.0, align: .Center }) { mut v =>
+            v.row("keys", ui.Box { w: .Fixed(120.0), align: .Center }) { mut v =>
+                s2blood.views.keycap(mut v, "cap", keys[i].keys, p)
+            }
+            v.text("does", keys[i].does, does)
+        }
+    }
+}
+
+/// Declares the settings page: a scrolling column of cards.
+pub fn draw(s: Settings, mut v: ui.View<Msg>) {
+    let p = s2blood.views.Colors.of(s.theme)
+    let page = v.style(ui.Style { bg: .Some(p.bg) })
+    v.col("settings", ui.Box { style: page, h: .Fill }) { mut v =>
+        let head = v.style(ui.Style { pad: ui.Insets { left: 20.0, right: 12.0 } })
+        v.row("head", ui.Box { style: head, h: .Fixed(44.0), align: .Center }) { mut v =>
+            let title = s2blood.views.ink(mut v, 15.0, ui.FACE_SEMIBOLD, p.text)
+            v.text("title", "Settings", title)
+            v.describe_heading()
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            s2blood.views.icon_button(mut v, "close", "Close settings", "xmark", 26.0, p, Msg.Close)
+        }
+        s2blood.views.rule(mut v, "rule", p.border)
+        let body = v.style(ui.Style { pad: ui.Insets { left: 20.0, right: 20.0, top: 16.0, bottom: 24.0 } })
+        v.scroll("body", ui.Box { style: body, h: .Fill, gap: 18.0, max_w: 720.0 }) { mut v =>
+            section(mut v, "appearance", "APPEARANCE", p) { mut v =>
+                v.row("theme", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    let label = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.text)
+                    v.text("label", "Theme", label)
+                    v.spacer("gap", .Fill, .Fixed(1.0))
+                    s2blood.views.segments(mut v, "pick", ["Dark", "Light"], if s.theme is ui.tokens.Theme.Dark { 0 } else { 1 }, true, p, pick_theme)
+                }
+            }
+            section(mut v, "environments", "ENVIRONMENTS", p) { mut v => connected(s, mut v, p) }
+            section(mut v, "add", "ADD ENVIRONMENT", p) { mut v => add(s, mut v, p) }
+            section(mut v, "shortcuts", "KEYBOARD SHORTCUTS", p) { mut v => reference(mut v, p) }
+        }
+    }
+}
