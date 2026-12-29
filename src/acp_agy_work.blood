@@ -102,14 +102,27 @@ priv fn google_executed(s: Session, native: str) -> str needs { t3.World } {
     google_model(text, true)
 }
 
-/// Whether the agent is about to speak again: a message that wakes it waits, or was read and not answered yet.
-priv fn google_wakes(s: Session, native: str) -> bool needs { t3.World } {
+/// Whether the agent still owes a reply: to an unread high-priority wake no older than `since`,
+/// to a tool result followed by compaction, or to a dequeued non-low system message.
+priv fn google_pending_reply(profile: str, native: str, since: i64) -> bool needs { t3.World } {
     if !plain_id(native) { return false }
-    if waking(s.g.profile, native) == .Some(true) { return true }
-    let last = last_step(s.g.profile, native) ?? return false
-    if peek(last, "type") != "SYSTEM_MESSAGE" { return false }
+    // agy can leave a wake unread for good; one predating the latest prompt owes no reply.
+    if waking_since(profile, native, since) == .Some(true) { return true }
+    let (last, compacted) = last_step_checked(profile, native, true) ?? return false
+    let kind = peek(last, "type")
+    if compacted && !own_step(kind) {
+        let status = std.text.ascii_upper_str(peek(last, "status").trim())
+        return status == "DONE" || status == "ERROR" || at_it(last)
+    }
+    if kind != "SYSTEM_MESSAGE" { return false }
     let said = peek(last, "content")
     !is_string(peek_raw(last, "content")) || said.contains("priority=MESSAGE_PRIORITY_HIGH") || !said.contains("priority=MESSAGE_PRIORITY_LOW")
+}
+
+/// Whether the agent is about to speak again: a message that wakes it waits, or was read and not answered yet.
+priv fn google_wakes(s: Session, native: str) -> bool needs { t3.World } {
+    let since = if s.t.prompt_sent_at > 0 { s.t.prompt_sent_at } else { -LATE }
+    google_pending_reply(s.g.profile, native, since)
 }
 
 /// The JSON files of a folder without their ending, and without the receipts.

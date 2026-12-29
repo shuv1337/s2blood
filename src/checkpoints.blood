@@ -7,7 +7,10 @@ pub const PREFIX: str = "refs/t3/orchestration-v2/checkpoints"
 pub const DIFF_MAX: u64 = 10_000_000
 priv const MOVES: u64 = 512
 priv const TRAILER: str = "T3-Head-Moved-At"
+priv const CAPTURED_AT_TRAILER: str = "T3-Captured-At"
 priv const OP: str = "GitVcsDriver.checkpoints.captureCheckpoint"
+priv const TARGETED_RESTORE_MAX_OUTPUT_BYTES: u64 = 1_048_576
+priv const TARGETED_RESTORE_MAX_PATHS: u64 = 512
 
 // ---- Names
 
@@ -141,7 +144,24 @@ priv fn mark(list: Vec<Move>, head: str) -> str {
     "${list[0].at} $n"
 }
 
-priv fn message(ref: str, at: str) -> str { if at.len == 0 { "t3 checkpoint ref=$ref" } else { "t3 checkpoint ref=$ref\n\n$TRAILER: $at" } }
+priv fn message(ref: str, at: str, captured_at_ms: i64 = 0) -> str {
+    let out = "t3 checkpoint ref=$ref"
+    if captured_at_ms > 0 { out.push("\n\n$CAPTURED_AT_TRAILER: $captured_at_ms") }
+    if at.len > 0 { out.push(if captured_at_ms > 0 { "\n$TRAILER: $at" } else { "\n\n$TRAILER: $at" }) }
+    out
+}
+
+priv fn ref_tree_key(cwd: str, ref: str) -> str { "vcs:ref-tree:$cwd:$ref" }
+priv fn remember_ref_tree(cwd: str, ref: str, tree: str) needs { t3.World } {
+    if tree.len > 0 { t3.memory.Memory.put(ref_tree_key(cwd, ref), std.bytes.of_str(tree)) }
+}
+priv fn recalled_ref_tree(cwd: str, ref: str) -> str needs { t3.World } {
+    if ref.len == 0 { return "" }
+    if t3.memory.Memory.get(ref_tree_key(cwd, ref)) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+}
+priv fn forget_ref_tree(cwd: str, ref: str) needs { t3.World } {
+    let _ = t3.memory.Memory.remove(ref_tree_key(cwd, ref))
+}
 
 priv fn identity() -> Vec<(str, str)> {
     [
@@ -276,9 +296,10 @@ priv fn take(s: Shot, own: str, prefix: str, head: str, index: str, mut marks: M
     // HEAD is the first parent, so that later reads see how it moved between snapshots.
     if head.len > 0 { also(mut a, ["-p", head.clone()]) }
     if turn.commit.len > 0 { also(mut a, ["-p", turn.commit.clone()]) }
-    also(mut a, ["-m", message(s.ref, at)])
+    also(mut a, ["-m", message(s.ref, at, t3.core.now_ms())])
     let commit = t3.git.text(steady(s.cwd, a, opt)?).trim()
     let _ = steady(s.cwd, safe(["update-ref", s.ref.clone(), commit.clone()]), t3.git.Options {})?
+    remember_ref_tree(s.cwd, s.ref, tree)
     if was.commit.len == 0 { return .None }
     let own_start = turn.commit.len > 0
     .Some(Range {
@@ -480,6 +501,7 @@ pub fn capture_head(cwd: str, ref: str, head: str, seen: i64) needs { t3.World }
     env.push(("GIT_COMMITTER_DATE", "@$seen +0000"))
     let c = steady(cwd, safe(["commit-tree", "$head^{tree}", "-p", head.clone(), "-m", message(ref, mark(log, head))]), t3.git.Options { env })?
     let _ = steady(cwd, safe(["update-ref", ref.clone(), t3.git.text(c).trim()]), t3.git.Options {})?
+    forget_ref_tree(cwd, ref)
 }
 
 /// Makes `to` the same snapshot as `from`, unless it exists. `false` when `from` is missing or the
@@ -489,6 +511,7 @@ pub fn copy(cwd: str, from: str, to: str) -> bool needs { t3.World } fails { t3.
     if commit.len == 0 || submodules(cwd).len() > 0 { return false }
     let r: Result<t3.git.Out, t3.git.Failed> = try steady(cwd, safe(["update-ref", to.clone(), commit, ""]), t3.git.Options {})
     if r is .Err(e) { if !has(cwd, to)? { fail e } }
+    forget_ref_tree(cwd, to)
     true
 }
 
@@ -496,7 +519,7 @@ pub fn copy(cwd: str, from: str, to: str) -> bool needs { t3.World } fails { t3.
 pub fn drop(cwd: str, refs: Vec<str>) needs { t3.World } {
     if refs.len() == 0 { return }
     let list = ""
-    for r in refs { list.push("delete $r\0\0") }
+    for r in refs { list.push("delete $r\0\0"); forget_ref_tree(cwd, r) }
     let op = "GitVcsDriver.checkpoints.deleteCheckpointRefs"
     let r: Option<t3.git.Out> = try t3.git.run(op, cwd, ["update-ref", "--stdin", "-z"], t3.git.Options { stdin: list })
     // One locked ref must not keep the others.
@@ -506,15 +529,438 @@ pub fn drop(cwd: str, refs: Vec<str>) needs { t3.World } {
 
 // ---- Putting a snapshot back
 
-/// Makes the files of `cwd` what they were in the snapshot, removing newer ones, and unstages
-/// everything. `false` when the snapshot is gone. `exclude` is left alone.
-pub fn restore(cwd: str, ref: str, exclude: Vec<str>) -> bool needs { t3.World } fails { t3.git.Failed } {
+pub struct PreparedRestore {
+    cwd: str,
+    ref: str,
+    exclude_key: str,
+    top_level: str,
+    prefix: str,
+    target_commit: str,
+    target_tree: str,
+    sparse: bool,
+    ignore_case: bool,
+    ignore_rules_in_workspace: bool,
+    index_lock_path: str,
+    clean_dry_run_dirs: Option<Vec<str>>,
+    rewrite_paths: Vec<str>,
+}
+
+pub struct TargetedPlan {
+    to_delete: Vec<str>,
+    to_restore: Vec<str>,
+}
+
+priv fn git_bool(raw: str) -> bool {
+    let v = std.text.ascii_lower_str(raw.trim())
+    v == "true" || v == "yes" || v == "on" || v == "1"
+}
+
+priv fn last_config_value(stdout: str, key: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(key)
+    let found: Option<str> = .None
+    for entry in std.text.split(stdout, "\0") {
+        if entry.len == 0 { continue }
+        let nl = entry.find("\n") ?? continue
+        if std.text.ascii_lower_str(entry[0..t3.cut.at(entry, nl)].clone()) == target {
+            found = .Some(entry[t3.cut.at(entry, nl + 1)..entry.len].clone())
+        }
+    }
+    found
+}
+
+priv fn ignore_or_attrs(p: str) -> bool {
+    let l = std.text.ascii_lower_str(p)
+    l == ".gitignore" || l == ".gitattributes" || l.ends_with("/.gitignore") || l.ends_with("/.gitattributes")
+}
+
+priv fn ancestors_of(paths: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new<str>()
+    for p in paths {
+        let cur = p.clone()
+        loop {
+            let cut = cur.rfind("/") ?? break
+            if cut == 0 { break }
+            cur = cur[0..t3.cut.at(cur, cut)].clone()
+            if !out.insert(cur.clone()) { break }
+        }
+    }
+    out
+}
+
+priv fn has_case_collision(paths: Vec<str>) -> bool {
+    let seen: Map<str, str> = Map.new<str, str>()
+    let all = paths.clone()
+    for a in ancestors_of(paths).items_view() { all.push(a.clone()) }
+    for p in all {
+        let folded = std.text.ascii_lower_str(p)
+        if seen.lookup(folded) is .Some(prev) { if prev != p { return true } } else { seen.insert(folded, p.clone()) }
+    }
+    false
+}
+
+/// The untracked directories `git clean -dn` lists, relative to the folder it ran in.
+/// `None` when only a real `git clean` gets the result right.
+pub fn parse_clean_dry_run_dirs(stdout: str) -> Option<Vec<str>> {
+    let dirs: Vec<str> = []
+    for line in std.text.split(stdout, "\n") {
+        if line.len == 0 || line.starts_with("Would skip repository ") { continue }
+        if !line.starts_with("Would remove ") { return .None }
+        let raw = line[t3.cut.at(line, 13)..line.len].clone()
+        let decoded = if raw.starts_with("\"") { t3.file_list.unquote(raw) } else { raw }
+        if decoded.contains("\u{fffd}") || ignore_or_attrs(decoded) { return .None }
+        if !decoded.ends_with("/") { continue }
+        if decoded == "./" || decoded.starts_with("../") { return .None }
+        dirs.push(decoded[0..t3.cut.at(decoded, t3.cut.less(decoded.len, 1))].clone())
+    }
+    .Some(dirs)
+}
+
+priv fn parse_diff_header(header: str) -> Option<(str, str, str)> {
+    // :<oldmode> <newmode> <oldoid> <newoid> <status>
+    if !header.starts_with(":") { return .None }
+    let parts = std.text.split(header[1..header.len].clone(), " ")
+    if parts.len() != 5 { return .None }
+    let (old_m, new_m, st) = (parts[0].clone(), parts[1].clone(), parts[4].clone())
+    if old_m.len != 6 || new_m.len != 6 { return .None }
+    if st != "A" && st != "D" && st != "M" && st != "T" { return .None }
+    .Some((old_m, new_m, st))
+}
+
+/// Plans targeted deletes/restores from `git diff-tree -r -z --raw --no-renames`.
+/// `None` when changing paths one by one could differ from a full restore.
+pub fn plan_targeted_restore(diff: str, rewrite_paths: Vec<str>, prefix: str, ignore_case: bool, clean_dirs: Vec<str>) -> Option<TargetedPlan> {
+    let to_delete: Vec<str> = []
+    let to_restore: Vec<str> = []
+    let planned: Set<str> = Set.new<str>()
+    let fields = std.text.split(diff, "\0")
+    let idx: u64 = 0
+    while idx + 1 < fields.len() {
+        let header = fields[idx].clone()
+        let entry = fields[idx + 1].clone()
+        idx += 2
+        let (old_m, new_m, st) = parse_diff_header(header)?
+        if old_m == "160000" || new_m == "160000" || entry.contains("\u{fffd}") || !entry.starts_with(prefix) || ignore_or_attrs(entry) { return .None }
+        if st == "D" { to_delete.push(entry.clone()) } else { to_restore.push(entry.clone()) }
+        let _ = planned.insert(entry)
+    }
+    for p in rewrite_paths {
+        if planned.contains(p) { continue }
+        if p.contains("\u{fffd}") { return .None }
+        let _ = planned.insert(p.clone())
+        to_restore.push(p.clone())
+    }
+    if to_delete.len() + to_restore.len() > TARGETED_RESTORE_MAX_PATHS { return .None }
+    let both = to_delete.clone()
+    for p in to_restore { both.push(p.clone()) }
+    if ignore_case && has_case_collision(both) { return .None }
+    let restore_anc = ancestors_of(to_restore.clone())
+    for p in to_delete { if restore_anc.contains(p) { return .None } }
+    let removed_dirs: Vec<str> = []
+    for d in clean_dirs { removed_dirs.push("$prefix$d") }
+    let del_and_dirs = to_delete.clone()
+    for d in removed_dirs { del_and_dirs.push(d.clone()) }
+    let replaced = ancestors_of(del_and_dirs)
+    for d in removed_dirs { let _ = replaced.insert(d.clone()) }
+    for p in to_restore { if replaced.contains(p) { return .None } }
+    .Some(TargetedPlan { to_delete, to_restore })
+}
+
+priv fn real_or_self(path: str) -> str needs { t3.World } {
+    (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+}
+
+priv fn path_inside(root: str, target: str) -> bool {
+    if root == target { return true }
+    let base = if root.ends_with("/") { root.clone() } else { "$root/" }
+    target.starts_with(base)
+}
+
+priv fn path_dir_name(p: str) -> str {
+    let i = p.rfind("/") ?? return "."
+    if i == 0 { "/" } else { p[0..t3.cut.at(p, i)].clone() }
+}
+
+/// `folders` and every folder above them, below `cwd` only, outermost first.
+pub fn with_parents(cwd: str, top_level: str, folders: Vec<str>) -> Vec<str> {
+    let base = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
+    let dirs: Vec<str> = []
+    for folder in folders {
+        let dir = if folder.len == 0 || folder == "." { top_level.clone() } else { std.path.join(top_level, folder) }
+        while dir.starts_with(base) && !dirs.contains(dir) {
+            dirs.push(dir.clone())
+            let up = std.path.parent(dir) ?? break
+            if up == dir { break }
+            dir = up
+        }
+    }
+    dirs.sort_by({ a, b => a.len.cmp(b.len) })
+    dirs
+}
+
+/// Extracts `T3-Captured-At: <ms>` from commit log `%ct%n%B`, falling back to `<ct>000`.
+priv fn captured_since_ms(commit_log: str) -> i64 {
+    let lines = std.text.split(commit_log, "\n")
+    for l in lines {
+        if l.starts_with("$CAPTURED_AT_TRAILER: ") {
+            if (try std.text.parse_i64(l[t3.cut.at(l, CAPTURED_AT_TRAILER.len + 2)..l.len].trim())).ok() is .Some(ms) { return ms }
+        }
+    }
+    let ct = if lines.len() > 0 { std.text.parse_i64(lines[0].trim()) ?? 0 } else { 0 }
+    ct * 1_000
+}
+
+/// Removes symlinks among `folders` and their parents that were created since the checkpoint.
+/// Returns `true` if any link existed (only a full restore replaces what a link replaced).
+/// Fails with typed `VcsCheckpointLinkRemovalError` if a new link cannot be removed.
+pub fn remove_new_links(op: str, cwd: str, top_level: str, target_commit: str, folders: Vec<str>) -> bool needs { t3.World } fails { t3.git.Failed } {
+    let real_cwd = real_or_self(cwd)
+    let real_top = real_or_self(top_level)
+    let links: Vec<(str, i64)> = []
+    for folder in with_parents(real_cwd, real_top, folders) {
+        if (try std.sys.Fs.lstat(folder)).ok() is .Some(st) {
+            if st.kind == .Symlink {
+                let made_ms = std.num.max(st.changed.ns, st.modified.ns) / 1_000_000
+                links.push((folder.clone(), made_ms))
+            }
+        }
+    }
+    if links.len() == 0 { return false }
+    let log = t3.git.text(t3.git.run(op, cwd, quiet(["log", "--no-walk", "--format=%ct%n%B", target_commit.clone()]), t3.git.Options {})?)
+    let since = captured_since_ms(log)
+    for (folder, made_ms) in links {
+        if made_ms >= since {
+            let rm: Option<()> = (try std.sys.Fs.remove(folder)).ok()
+            if rm is .None {
+                // Forced: a link inside one already removed is no longer there.
+                if (try std.sys.Fs.lstat(folder)).ok() is .Some(_) {
+                    fail t3.git.Failed {
+                        tag: "VcsCheckpointLinkRemovalError",
+                        op: op.clone(),
+                        command: folder.clone(),
+                        cwd: cwd.clone(),
+                        detail: "Could not remove a folder link made since the checkpoint: $folder",
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn remove_empty_dirs(directory: str) needs { t3.World } {
+    let st = (try std.sys.Fs.lstat(directory)).ok() ?? return
+    if st.kind != .Dir { return }
+    for e in (try std.sys.Fs.list(directory)).ok() ?? [] { remove_empty_dirs(std.path.join(directory, e.name)) }
+    let _ = try std.sys.Fs.remove(directory)
+}
+
+/// Deletes what the checkpoint lacks. `false` when a file could not be removed.
+pub fn remove_targeted(cwd: str, top_level: str, to_delete: Vec<str>, clean_dirs: Vec<str>) -> bool needs { t3.World } {
+    let real_cwd = real_or_self(cwd)
+    let real_top = real_or_self(top_level)
+    for entry in to_delete {
+        let full = std.path.join(real_top, entry)
+        let rm: Option<()> = (try std.sys.Fs.remove(full)).ok()
+        if rm is .None && (try std.sys.Fs.lstat(full)).ok() is .Some(_) { return false }
+    }
+    let parents: Vec<str> = []
+    for entry in to_delete { parents.push(path_dir_name(entry)) }
+    let dirs = with_parents(real_cwd, real_top, parents)
+    let i = dirs.len()
+    while i > 0 { i -= 1; let _ = try std.sys.Fs.remove(dirs[i]) }
+    for dir in clean_dirs { remove_empty_dirs(std.path.join(real_cwd, dir)) }
+    true
+}
+
+priv fn has_flagged_index(cwd: str) -> bool needs { t3.World } {
+    let m = marked(cwd)
+    m.low || m.skip
+}
+
+priv fn list_rewrite_paths(op: str, cwd: str, args: Vec<str>) -> Option<Vec<str>> needs { t3.World } {
+    let a: Vec<str> = ["-c", "diff.relative=false"]
+    also(mut a, args)
+    let r: Option<t3.git.Out> = try t3.git.run(op, cwd, a, t3.git.Options { any_exit: true, max: TARGETED_RESTORE_MAX_OUTPUT_BYTES, cut: true, env: [("GIT_OPTIONAL_LOCKS", "0")] })
+    let o = r ?? return .None
+    if o.code != 0 || o.cut { return .None }
+    let out: Vec<str> = []
+    for p in t3.git.split0(o.out.view_of()) { if p.len > 0 { out.push(p.clone()) } }
+    .Some(out)
+}
+
+priv fn ignore_rules_inside(cwd: str, excludes_file: Option<str>) -> bool needs { t3.World } {
+    let home = t3.git.env("HOME")
+    let xdg = t3.git.env("XDG_CONFIG_HOME")
+    let config_home = if xdg.len > 0 { xdg } else if home.len > 0 { std.path.join(home, ".config") } else { "" }
+    let file = match excludes_file {
+        .None => if config_home.len > 0 { std.path.join(std.path.join(config_home, "git"), "ignore") } else { "" }
+        .Some(raw) => if raw.starts_with("~/") && home.len > 0 { std.path.join(home, raw[2..raw.len].clone()) } else { raw.clone() }
+    }
+    if file.len == 0 { return false }
+    if !file.starts_with("/") { return true }
+    let real_cwd = real_or_self(cwd)
+    let real_file = real_or_self(file)
+    path_inside(real_cwd, real_file) || path_inside(cwd, file)
+}
+
+priv fn workspace_ignored(cwd: str, prefix: str) -> bool needs { t3.World } {
+    if prefix.len == 0 { return false }
+    let trimmed = prefix[0..t3.cut.at(prefix, t3.cut.less(prefix.len, 1))].clone()
+    let name = std.path.file_name(trimmed) ?? return false
+    t3.git.holds(cwd, ["check-ignore", "--no-index", "-q", "--", "../$name"])
+}
+
+/// Gathers metadata for targeted restore before mutating the workspace.
+pub fn prepare_restore(cwd: str, ref: str, exclude: Vec<str>) -> Option<PreparedRestore> needs { t3.World } {
+    let op = "GitVcsDriver.checkpoints.prepareRestore"
+    let scope: Vec<str> = ["--", "."]
+    also(mut scope, without(exclude))
+    let rev_args: Vec<str> = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--show-prefix", "--git-path", "index", "$ref^{commit}", "$ref^{tree}"]
+    let resolved: t3.git.Out = (try t3.git.run(op, cwd, rev_args, t3.git.Options { any_exit: true })).ok()?
+    let lines = std.text.split(t3.git.text(resolved), "\n")
+    if resolved.code != 0 || lines.len() != 6 || lines[5].len != 0 { return .None }
+    let (top_level, prefix, index_path, target_commit, target_tree) = (lines[0].clone(), lines[1].clone(), lines[2].clone(), lines[3].clone(), lines[4].clone())
+    let cfg_out: t3.git.Out = (try t3.git.run(op, cwd, ["config", "--null", "--get-regexp", "^core\\.(sparsecheckout|ignorecase|excludesfile)$"], t3.git.Options { any_exit: true })).ok()?
+    let cfg_text = t3.git.text(cfg_out)
+    let sparse = if last_config_value(cfg_text, "core.sparsecheckout") is .Some(v) { git_bool(v) } else { false }
+    let ignore_case = if last_config_value(cfg_text, "core.ignorecase") is .Some(v) { git_bool(v) } else { false }
+    let excludes_file = last_config_value(cfg_text, "core.excludesfile")
+    let touched_args: Vec<str> = ["diff-files", "--ignore-submodules=all", "--diff-filter=AMT", "-z", "--name-only"]
+    also(mut touched_args, scope)
+    let touched = list_rewrite_paths(op, cwd, touched_args)
+    let untracked_args: Vec<str> = ["diff-index", "--cached", "--diff-filter=D", "-z", "--name-only", ref.clone()]
+    also(mut untracked_args, scope)
+    let untracked = list_rewrite_paths(op, cwd, untracked_args)
+    let flagged = has_flagged_index(cwd)
+    let clean_args: Vec<str> = ["-c", "core.quotePath=true", "clean", "-dn"]
+    also(mut clean_args, scope)
+    let clean_dry: Option<t3.git.Out> = (try t3.git.run(op, cwd, clean_args, t3.git.Options { any_exit: true, max: TARGETED_RESTORE_MAX_OUTPUT_BYTES, cut: true, env: [("LC_ALL", "C"), ("GIT_OPTIONAL_LOCKS", "0")] })).ok()
+    let ignore_in_ws = ignore_rules_inside(cwd, excludes_file)
+    let ws_ignored = prefix.len > 0 && workspace_ignored(cwd, prefix)
+    let clean_dirs: Option<Vec<str>> = if sparse || ignore_in_ws || ws_ignored || flagged || touched is .None || untracked is .None || clean_dry is .None {
+        .None
+    } else {
+        let cd = clean_dry ?? return .None
+        if cd.code != 0 || cd.cut { .None } else { parse_clean_dry_run_dirs(t3.git.text(cd)) }
+    }
+    let rewrite: Vec<str> = []
+    for p in touched ?? [] { rewrite.push(p.clone()) }
+    for p in untracked ?? [] { rewrite.push(p.clone()) }
+    .Some(PreparedRestore {
+        cwd: cwd.clone(),
+        ref: ref.clone(),
+        exclude_key: std.text.join(exclude, "\0"),
+        top_level,
+        prefix,
+        target_commit,
+        target_tree,
+        sparse,
+        ignore_case,
+        ignore_rules_in_workspace: ignore_in_ws,
+        index_lock_path: "$index_path.lock",
+        clean_dry_run_dirs: clean_dirs,
+        rewrite_paths: rewrite,
+    })
+}
+
+priv fn deletes_ignored(cwd: str, prefix: str, to_delete: Vec<str>) -> bool needs { t3.World } {
+    if to_delete.len() == 0 { return false }
+    let list = ""
+    let count: u64 = 0
+    for p in to_delete {
+        let rel = if prefix.len > 0 && p.starts_with(prefix) { p[t3.cut.at(p, prefix.len)..p.len].clone() } else { p.clone() }
+        list.push("$rel\0")
+        count += 1
+    }
+    let r: Option<t3.git.Out> = (try t3.git.run("GitVcsDriver.checkpoints.checkIgnored", cwd, ["check-ignore", "--no-index", "--stdin", "-z"], t3.git.Options { any_exit: true, stdin: list })).ok()
+    let o = r ?? return true
+    if o.code != 0 && o.code != 1 { return true }
+    let hit: u64 = 0
+    for s in t3.git.split0(o.out.view_of()) { if s.len > 0 { hit += 1 } }
+    hit > 0
+}
+
+/// Restores `cwd` using an optional prepared restore and current snapshot ref.
+/// Runs targeted path updates and removes new folder links when possible, falling back to full restore.
+pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str, prepared_in: Option<PreparedRestore>) -> bool needs { t3.World } fails { t3.git.Failed } {
     let op = "GitVcsDriver.checkpoints.restoreCheckpoint"
-    let commit = commit_of(cwd, ref)?
+    let exclude_key = std.text.join(exclude, "\0")
+    let prepared: Option<PreparedRestore> = match prepared_in {
+        .Some(p) => if p.cwd == cwd && p.ref == ref && p.exclude_key == exclude_key { .Some(p.clone()) } else { .None }
+        .None => .None
+    }
+    let commit = match prepared {
+        .Some(p) => p.target_commit.clone()
+        .None => commit_of(cwd, ref)?
+    }
     if commit.len == 0 { return false }
     let scope: Vec<str> = ["--", "."]
     also(mut scope, without(exclude))
     let slow = t3.git.Options { timeout_ms: 120_000, max: 64_000_000 }
+    let current_tree = recalled_ref_tree(cwd, current_ref)
+    if prepared is .Some(p) && current_tree.len > 0 && !(std.sys.Fs.exists(p.index_lock_path) ?? true) {
+        let diff_out = ""
+        let diff_cut = false
+        if current_tree != p.target_tree {
+            let dt: Vec<str> = ["-c", "core.quotePath=true", "-c", "diff.relative=false", "diff-tree", "-r", "--raw", "--no-renames", "-z", current_tree.clone(), p.target_tree.clone()]
+            also(mut dt, scope)
+            let d = t3.git.run(op, cwd, dt, t3.git.Options { max: TARGETED_RESTORE_MAX_OUTPUT_BYTES, cut: true })?
+            diff_out = t3.git.text(d)
+            diff_cut = d.cut
+        }
+        let changed_folders: Vec<str> = []
+        for rp in p.rewrite_paths {
+            let d = path_dir_name(rp)
+            if !changed_folders.contains(d) { changed_folders.push(d) }
+        }
+        if diff_cut {
+            let dt2: Vec<str> = ["-c", "core.quotePath=true", "-c", "diff.relative=false", "diff-tree", "-r", "--raw", "--no-renames", current_tree.clone(), p.target_tree.clone()]
+            also(mut dt2, scope)
+            let d2: Option<t3.git.Out> = (try t3.git.run(op, cwd, dt2, t3.git.Options { max: DIFF_MAX, cut: true })).ok()
+            if d2 is .Some(o) {
+                for line in std.text.split(t3.git.text(o), "\n") {
+                    let tab = line.find("\t") ?? continue
+                    let entry = t3.file_list.unquote(line[t3.cut.at(line, tab + 1)..line.len].clone())
+                    let f = if line.starts_with(":000000 ") || line.starts_with(":160000 ") { entry } else { path_dir_name(entry) }
+                    if !changed_folders.contains(f) { changed_folders.push(f) }
+                }
+            }
+        } else {
+            let fields = std.text.split(diff_out, "\0")
+            let idx: u64 = 0
+            while idx + 1 < fields.len() {
+                let header = fields[idx].clone()
+                let entry = fields[idx + 1].clone()
+                idx += 2
+                let f = if header.starts_with(":000000 ") || header.starts_with(":160000 ") { entry } else { path_dir_name(entry) }
+                if !changed_folders.contains(f) { changed_folders.push(f) }
+            }
+        }
+        let linked = remove_new_links(op, cwd, p.top_level, p.target_commit, changed_folders)?
+        if !linked && !diff_cut {
+            if p.clean_dry_run_dirs is .Some(clean_dirs) {
+                if plan_targeted_restore(diff_out, p.rewrite_paths.clone(), p.prefix, p.ignore_case, clean_dirs.clone()) is .Some(plan) {
+                    if !deletes_ignored(cwd, p.prefix, plan.to_delete.clone()) && remove_targeted(cwd, p.top_level, plan.to_delete.clone(), clean_dirs.clone()) {
+                        let written = plan.to_restore.len() == 0
+                        if !written {
+                            let specs = ""
+                            for e in plan.to_restore { specs.push(":(top,literal)$e\0") }
+                            let ra = t3.git.run(op, cwd, ["restore", "--source", commit.clone(), "--worktree", "--staged", "--ignore-skip-worktree-bits", "--pathspec-from-file=-", "--pathspec-file-nul"], t3.git.Options { any_exit: true, stdin: specs, timeout_ms: 120_000 })?
+                            written = ra.code == 0
+                        }
+                        if written {
+                            let _ = try std.sys.Fs.make_dir_all(cwd)
+                            let reset: Vec<str> = ["reset", "--quiet"]
+                            also(mut reset, scope)
+                            let _ = t3.git.run(op, cwd, reset, t3.git.Options { timeout_ms: 120_000 })?
+                            for sub in submodules(cwd) { let _: Option<bool> = try restore(sub, ref, []) }
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
     let known: Vec<str> = ["ls-files", "--cached", "--with-tree=$commit", "-z"]
     also(mut known, scope)
     let some = t3.git.run(op, cwd, known, t3.git.Options { max: 1, cut: true })?
@@ -562,6 +1008,12 @@ pub fn restore(cwd: str, ref: str, exclude: Vec<str>) -> bool needs { t3.World }
     // A submodule without the ref was never recorded; it keeps its files.
     for sub in submodules(cwd) { let _: Option<bool> = try restore(sub, ref, []) }
     true
+}
+
+/// Makes the files of `cwd` what they were in the snapshot, removing newer ones, and unstages
+/// everything. `false` when the snapshot is gone. `exclude` is left alone.
+pub fn restore(cwd: str, ref: str, exclude: Vec<str>) -> bool needs { t3.World } fails { t3.git.Failed } {
+    restore_prepared(cwd, ref, exclude, "", .None)?
 }
 
 // ---- Comparing two snapshots

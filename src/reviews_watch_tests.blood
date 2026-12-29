@@ -13,3 +13,38 @@ test "reviews_watch: news and its words as in the original" {
         assert t3.reviews_watch.message(7, "https://github.com/o/r/pull/7", "main", r).json() == x.get("msg").json()
     }
 }
+
+test "reviews_watch: persists checksExpected across pushes and wakes once at 15m" {
+    let t0: i64 = 1_790_942_400_000 // 2026-10-02T12:00:00.000Z
+    let t15 = t0 + t3.reviews_watch.NO_CHECKS
+    let t20 = t15 + 300_000
+    let w0 = t3.js(r#"{"startedAt":"2026-10-02T12:00:00.000Z","headSha":"aaaaaaaaaa","failedChecks":[],"passed":false,"passedChecks":[],"owedChecks":[],"awaitingApproval":[],"approvalAnnounced":false,"remarksThrough":"2026-10-02T12:00:00.000Z","remarkIds":[],"conflicting":false,"mergeQueueRemovalId":null,"wakes":0,"checksAwaitedSince":null,"checksPending":true}"#)
+    let empty_d = t3.js(r#"{"capabilities":{"checksAlwaysReport":false},"headSha":"bbbbbbbbbb","checks":[],"mergeability":"mergeable","viewer":"agent-user","author":null,"state":"open"}"#)
+    // Push to bbbbbbb with no checks while checks were running on aaaaaaa -> sets checksExpected.
+    let r1 = t3.reviews_watch.evaluate(w0, empty_d, t3.js("[]"), t0)
+    assert r1.changes.len() == 0
+    assert r1.next.bool("checksExpected") && r1.next.bool("checksPending") && r1.next.has("checksAwaitedSince")
+    // Another push to ccccccc before 15m persists checksExpected.
+    let empty_d2 = empty_d.clone()
+    empty_d2.sets("headSha", "cccccccccc")
+    let r2 = t3.reviews_watch.evaluate(r1.next, empty_d2, t3.js("[]"), t0 + 60_000)
+    assert r2.changes.len() == 0 && r2.next.bool("checksExpected")
+    let r2_no_exp = r2.next.clone()
+    r2_no_exp.del("checksExpected")
+    assert !t3.reviews_watch.same(r2.next, r2_no_exp)
+    // At 15m after ccccccc pushed, wakes ONCE with no-checks even though checksAlwaysReport is false.
+    let r3 = t3.reviews_watch.evaluate(r2.next, empty_d2, t3.js("[]"), t15 + 60_000)
+    assert r3.changes.len() == 1 && r3.changes[0].kind == "no-checks"
+    assert !r3.next.bool("checksExpected") && !r3.next.has("checksAwaitedSince") && !r3.next.bool("checksPending")
+    // Later sweep does NOT wake again.
+    let r4 = t3.reviews_watch.evaluate(r3.next, empty_d2, t3.js("[]"), t20 + 60_000)
+    assert r4.changes.len() == 0
+    // until=merged wakes once at 15m even when checksAlwaysReport is false and checks were never running.
+    let wu = t3.js(r#"{"startedAt":"2026-10-02T12:00:00.000Z","headSha":"aaaaaaaaaa","failedChecks":[],"passed":false,"passedChecks":[],"owedChecks":[],"awaitingApproval":[],"approvalAnnounced":false,"remarksThrough":"2026-10-02T12:00:00.000Z","remarkIds":[],"conflicting":false,"mergeQueueRemovalId":null,"wakes":0,"checksAwaitedSince":"2026-10-02T12:00:00.000Z","checksPending":true,"until":"merged"}"#)
+    let du = t3.js(r#"{"capabilities":{"checksAlwaysReport":false},"headSha":"aaaaaaaaaa","checks":[],"mergeability":"mergeable","viewer":"agent-user","author":null,"state":"open"}"#)
+    let ru1 = t3.reviews_watch.evaluate(wu, du, t3.js("[]"), t15)
+    assert ru1.changes.len() == 1 && ru1.changes[0].kind == "no-checks"
+    assert !ru1.next.has("checksAwaitedSince") && !ru1.next.bool("checksPending")
+    let ru2 = t3.reviews_watch.evaluate(ru1.next, du, t3.js("[]"), t20)
+    assert ru2.changes.len() == 0
+}

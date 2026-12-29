@@ -40,6 +40,7 @@ fn world(case: str) -> bool needs { std.sys.Host, std.tasks.Tasks, t3.sqlite.Lib
 fn run(case: str) -> bool needs { t3.World } {
     let r: Result<(), Wrong> = try { match case {
         "checkpoints" => checkpoints()?
+        "prepared_restore_and_links" => prepared_restore_and_links()?
         "alone" => alone()?
         "line" => line()?
         "branches" => branches()?
@@ -119,6 +120,74 @@ fn checkpoints() needs { t3.World } fails { Wrong } {
 }
 
 test "checkpoints record a run's own changes and put them back" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("checkpoints") } }
+
+fn prepared_restore_and_links() needs { t3.World } fails { Wrong } {
+    // 1. parse_clean_dry_run_dirs
+    let parsed = t3.checkpoints.parse_clean_dry_run_dirs("Would skip repository nested/\nWould remove dir1/\nWould remove file.txt\n") ?? fail Wrong { what: "parse_clean_dry_run_dirs should accept dirs" }
+    same("clean dirs", std.text.join(parsed, ","), "dir1")?
+    if t3.checkpoints.parse_clean_dry_run_dirs("Would remove .gitignore\n") is .Some(_) { fail Wrong { what: "should reject .gitignore" } }
+    if t3.checkpoints.parse_clean_dry_run_dirs("Would remove ./\n") is .Some(_) { fail Wrong { what: "should reject ./" } }
+    if t3.checkpoints.parse_clean_dry_run_dirs("Would remove ../out/\n") is .Some(_) { fail Wrong { what: "should reject ../" } }
+    if t3.checkpoints.parse_clean_dry_run_dirs("unexpected line\n") is .Some(_) { fail Wrong { what: "should reject unknown line" } }
+
+    // 2. plan_targeted_restore
+    let diff = ":100644 000000 aaaa bbbb D\0old.txt\0:000000 100644 cccc dddd A\0new.txt\0"
+    let plan = t3.checkpoints.plan_targeted_restore(diff, [], "", false, ["tmp"]) ?? fail Wrong { what: "plan should succeed" }
+    same("plan delete", std.text.join(plan.to_delete, ","), "old.txt")?
+    same("plan restore", std.text.join(plan.to_restore, ","), "new.txt")?
+    if t3.checkpoints.plan_targeted_restore(":160000 160000 aaaa bbbb M\0sub\0", [], "", false, []) is .Some(_) { fail Wrong { what: "should reject submodule" } }
+    if t3.checkpoints.plan_targeted_restore(":100644 000000 aaaa bbbb D\0.gitignore\0", [], "", false, []) is .Some(_) { fail Wrong { what: "should reject .gitignore" } }
+    if t3.checkpoints.plan_targeted_restore(":100644 000000 aaaa bbbb D\0Foo.txt\0:000000 100644 cccc dddd A\0foo.txt\0", [], "", true, []) is .Some(_) { fail Wrong { what: "should reject case collision" } }
+
+    // 3. with_parents ordering
+    let parents = t3.checkpoints.with_parents("/repo", "/repo", ["a/b/c"])
+    same("with_parents", std.text.join(parents, ","), "/repo/a,/repo/a/b,/repo/a/b/c")?
+
+    // 4. Prepared restore removes symlink created after checkpoint + writes T3-Captured-At trailer
+    let w1 = "${base()}/w1"
+    let w2 = "${base()}/w2"
+    let outside = "${base()}/outside"
+    let _ = sh(base(), "mkdir -p w1 w2 outside; echo keep > outside/secret.txt; git init -q -b main w1; cd w1; echo v1 > a.txt; mkdir -p sub; echo s1 > sub/f.txt; git add -A; git commit -qm init; git init -q -b main ../w2; cd ../w2; echo b1 > b.txt; mkdir -p ro/sub; echo r1 > ro/sub/f.txt; git add -A; git commit -qm init")?
+    let s1 = t3.turn_files.Scope { id: t3.checkpoints.scope_id("t-pr", "w1"), thread: "t-pr", cwd: w1.clone() }
+    let s2 = t3.turn_files.Scope { id: t3.checkpoints.scope_id("t-pr", "w2"), thread: "t-pr", cwd: w2.clone() }
+    let _ = try t3.turn_files.before(s1, 0, -1)
+    let _ = try t3.turn_files.before(s2, 0, -1)
+    let r1_ref = t3.checkpoints.ref(s1.id, 0)
+    let msg = sh(w1, "git log -1 --format=%B $r1_ref")?
+    if !msg.contains("T3-Captured-At: ") { fail Wrong { what: "missing T3-Captured-At trailer: $msg" } }
+
+    // Replace w1/sub with a symlink pointing outside after checkpoint, and modify w1/a.txt.
+    let _ = sh(base(), "sleep 1; rm -rf $w1/sub; ln -s $outside $w1/sub; echo v2 > $w1/a.txt")?
+    let cur1 = t3.checkpoints.ref(s1.id, 1)
+    let _ = try t3.checkpoints.capture(t3.checkpoints.Shot { cwd: w1.clone(), ref: cur1.clone() })
+    let prep1 = t3.checkpoints.prepare_restore(w1, r1_ref, [])
+    if prep1 is .None { fail Wrong { what: "prepare_restore returned None" } }
+    let ok = t3.checkpoints.restore_prepared(w1, r1_ref, [], cur1, prep1) catch { e => fail Wrong { what: "restore_prepared failed: ${e.detail}" } }
+    if !ok { fail Wrong { what: "restore_prepared returned false" } }
+    same("w1 restored a.txt", sh(w1, "cat a.txt")?, "v1")?
+    same("w1 restored sub/f.txt", sh(w1, "cat sub/f.txt")?, "s1")?
+    same("outside untouched", sh(outside, "cat secret.txt")?, "keep")?
+
+    // 5. Typed VcsCheckpointLinkRemovalError + rollback across two disposable worktrees
+    let _ = sh(base(), "echo v3 > $w1/a.txt; rm -rf $w2/ro/sub; ln -s $outside $w2/ro/sub; chmod 0555 $w2/ro")?
+    let t1 = t3.turn_files.Target { scope: s1.id.clone(), cwd: w1.clone(), ordinal: 0, ref: r1_ref, status: "ready" }
+    let t2 = t3.turn_files.Target { scope: s2.id.clone(), cwd: w2.clone(), ordinal: 0, ref: t3.checkpoints.ref(s2.id, 0), status: "ready" }
+    let res: Result<(), t3.git.Failed> = try t3.turn_files.put_back([t1, t2], [(s1.id.clone(), w1.clone()), (s2.id.clone(), w2.clone())])
+    let _ = sh(base(), "chmod 0755 $w2/ro")?
+    let err = match res {
+        .Err(e) => e
+        .Ok(_) => fail Wrong { what: "expected VcsCheckpointLinkRemovalError" }
+    }
+    same("typed error tag", err.tag, "VcsCheckpointLinkRemovalError")?
+    if !err.command.ends_with("/ro/sub") { fail Wrong { what: "unexpected linkPath: ${err.command}" } }
+    let encoded = std.text.from_utf8_lossy(t3.git.encode(err).view_of())
+    if !encoded.contains("\"linkPath\"") { fail Wrong { what: "encoded error missing linkPath: $encoded" } }
+    // w1 was restored first, then rolled back to v3 when w2 failed.
+    same("w1 rolled back", sh(w1, "cat a.txt")?, "v3")?
+    same("outside still untouched", sh(outside, "cat secret.txt")?, "keep")?
+}
+
+test "prepared restore handles folder links, typed failure, and rollback" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("prepared_restore_and_links") } }
 
 fn sql(q: str) needs { t3.World } fails { Wrong } {
     let r: Result<(), t3.sqlite.SqlError> = try t3.store.Store.writer().script(q)

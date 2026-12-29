@@ -175,6 +175,30 @@ priv fn event(kind: str, thread: str, at: str, id: str, v: t3.V) -> t3.events.Ev
     t3.events.Event { kind: kind.clone(), thread: thread.clone(), at: at.clone(), id: id.clone(), payload: v.bytes() }
 }
 
+/// The context a message keeps in another environment: drops local image/file records
+/// and preview screenshot context IDs that only the source environment can resolve.
+pub fn importable_context(context: t3.V) -> t3.V {
+    if context.is_null() { return t3.js_null() }
+    let recs = context.get("records")
+    let out = t3.js("[]")
+    for k in 0..recs.len() {
+        let r = recs.item(k)
+        let kind = r.str("kind")
+        if kind == "image" || kind == "file" { continue }
+        if kind == "preview-annotation" && r.defined("screenshotContextId") {
+            let clean = r.clone()
+            clean.del("screenshotContextId")
+            out.push(clean)
+        } else {
+            out.push(r.clone())
+        }
+    }
+    if out.len() == 0 { return t3.js_null() }
+    let res = t3.js("{\"version\":1}")
+    res.set("records", out)
+    res
+}
+
 /// The events of a new thread: itself, then two for each message.
 priv fn story(id: str, i: t3.V, origin: t3.V, at: Place) -> Vec<t3.events.Event> needs { t3.World } {
     let now = t3.core.now_iso()
@@ -188,6 +212,10 @@ priv fn story(id: str, i: t3.V, origin: t3.V, at: Place) -> Vec<t3.events.Event>
     if at.path.len > 0 { t.sets("worktreePath", at.path) } else { t.setn("worktreePath") }
     for k in ["linkedPullRequest", "branchPullRequest", "activeProviderThreadId"] { t.setn(k) }
     t.sets("historyOrigin", "v1_import")
+    let moved_from = t3.js("{}")
+    moved_from.sets("environmentId", i.str("source.environmentId"))
+    moved_from.sets("threadId", i.str("source.threadId"))
+    t.set("movedFrom", moved_from)
     let more = i.get("subagentBranches")
     if at.upload.len > 0 && more.len() > 0 {
         let names = t3.js("[]")
@@ -219,6 +247,8 @@ priv fn story(id: str, i: t3.V, origin: t3.V, at: Place) -> Vec<t3.events.Event>
         v.sets("threadId", id)
         for f in ["role", "text"] { v.set(f, m.get(f)) }
         for f in ["createdAt", "updatedAt"] { v.sets(f, when) }
+        let ctx = if user && m.has("context") { importable_context(m.get("context")) } else { t3.js_null() }
+        if !ctx.is_null() { v.set("context", ctx.clone()) }
         out.push(event("message.updated", id, when, "$PREFIX:message:$id:$k", v))
         let e = t3.js(r#"{"runId":null,"nodeId":null,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"status":"completed","title":null}"#)
         e.sets("id", item_id)
@@ -227,7 +257,7 @@ priv fn story(id: str, i: t3.V, origin: t3.V, at: Place) -> Vec<t3.events.Event>
         for f in ["startedAt", "completedAt", "updatedAt"] { e.sets(f, when) }
         e.sets("messageId", message)
         e.set("text", m.get("text"))
-        if user { e.merge(t3.js(r#"{"createdBy":"user","creationSource":"server","type":"user_message","inputIntent":"turn_start","attachments":[]}"#)) } else { e.merge(t3.js(r#"{"type":"assistant_message","streaming":false}"#)) }
+        if user { e.merge(t3.js(r#"{"createdBy":"user","creationSource":"server","type":"user_message","inputIntent":"turn_start","attachments":[]}"#)); if !ctx.is_null() { e.set("context", ctx) } } else { e.merge(t3.js(r#"{"type":"assistant_message","streaming":false}"#)) }
         out.push(event("turn-item.updated", id, when, item_id, e))
     }
     out
@@ -250,4 +280,35 @@ priv fn go_on(id: str, i: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlE
     let wider = t3.peers_client.rank(t.str("runtimeMode")) > t3.peers_client.rank(i.str("runtimeMode")) || (i.str("interactionMode") == "plan" && t.str("interactionMode") != "plan")
     if !wider { let _ = t3.commands.dispatch(c)? }
     t3.store.read_text("select run_id from orchestration_v2_projection_runs where thread_id = ?1 and json_extract(payload_json, '$.userMessageId') = ?2", [.Text(id.clone()), .Text("$id:continue")])? ?? ""
+}
+
+test "handoff import preserves movedFrom and sanitized message context" {
+    let raw_ctx = t3.js(r#"{"version":1,"records":[{"kind":"image","id":"img1"},{"kind":"file","id":"f1"},{"kind":"preview-annotation","id":"pa1","screenshotContextId":"sc1","note":"check"},{"kind":"terminal","id":"term1","text":"boom"}]}"#)
+    let clean = importable_context(raw_ctx)
+    assert !clean.is_null() && clean.int("version") == 1 && clean.get("records").len() == 2
+    assert clean.get("records").item(0).str("kind") == "preview-annotation"
+    assert !clean.get("records").item(0).defined("screenshotContextId")
+    assert clean.get("records").item(1).str("kind") == "terminal"
+    assert importable_context(t3.js(r#"{"version":1,"records":[{"kind":"image","id":"i1"}]}"#)).is_null()
+
+    let inp = t3.js(r#"{"source":{"environmentId":"env-src","threadId":"th-src","handoffId":"h1"},"projectId":"p1","title":"T","modelSelection":{"instanceId":"codex","model":"gpt-5.4"},"runtimeMode":"auto","interactionMode":"default","messages":[{"role":"user","text":"hi","createdAt":"2026-12-29T00:00:00.000Z","context":{"version":1,"records":[{"kind":"terminal","id":"t1"},{"kind":"file","id":"f1"}]}},{"role":"assistant","text":"hello","createdAt":"2026-12-29T00:00:01.000Z"}]}"#)
+    let origin = t3.js(r#"{"sessionId":"s1","label":"Box","access":"full-access"}"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let tmp = "/tmp/t3b-handoff-imp-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(tmp)?
+        let conns = t3.store.Connections.open("$tmp/state.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: tmp.clone(), state: tmp.clone(), client: "", cwd: "/", home: tmp.clone(), environment_id: "env-dst", label: "ReceiverBox", machine: "laptop", started: t3.core.now_iso(), env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("test")), t3.app.App.Live } {
+            let evs = story("thread:import:abc", inp, origin, Place {})
+            assert evs.len() == 5
+            let thread_ev = t3.js_bytes(evs[0].payload.view_of())
+            assert thread_ev.str("movedFrom.environmentId") == "env-src" && thread_ev.str("movedFrom.threadId") == "th-src"
+            let msg_ev = t3.js_bytes(evs[1].payload.view_of())
+            let item_ev = t3.js_bytes(evs[2].payload.view_of())
+            assert msg_ev.get("context.records").len() == 1 && msg_ev.get("context.records").item(0).str("kind") == "terminal"
+            assert item_ev.get("context.records").len() == 1 && item_ev.get("context.records").item(0).str("kind") == "terminal"
+        }
+        let _ = try std.sys.Fs.remove_tree(tmp)
+    }
 }

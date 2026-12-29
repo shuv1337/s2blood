@@ -71,17 +71,33 @@ priv fn mate(m: str, root: str) -> Option<Mate> {
 }
 priv fn mate_of(all: Vec<Mate>, id: str) -> Option<Mate> { for m in all { if m.id == id { return .Some(m.clone()) } }; .None }
 
-/// The last step of a conversation.
-priv fn last_step(profile: str, id: str) -> Option<str> needs { t3.World } {
+/// The last step of a conversation; when `skip_checkpoints` is true, skips `CHECKPOINT` lines and reports whether any were skipped.
+priv fn last_step_checked(profile: str, id: str, skip_checkpoints: bool) -> Option<(str, bool)> needs { t3.World } {
     let path = google_steps_file(profile, id)
     if path.len == 0 { return .None }
     let (text, _) = file_tail(path, TAIL)?
     let lines = std.text.split(text.trim_end(), "\n")
-    step_of(if lines.len() > 0 { lines[lines.len() - 1] } else { "" })
+    let compacted = false
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].trim()
+        if line.len == 0 { continue }
+        let step = step_of(line) ?? return .None
+        if !skip_checkpoints || peek(step, "type") != "CHECKPOINT" { return .Some((step, compacted)) }
+        compacted = true
+    }
+    .None
 }
 
-/// Whether a message that wakes the conversation waits unread; `None` when that cannot be told.
-priv fn waking(profile: str, id: str) -> Option<bool> needs { t3.World } {
+/// The last step of a conversation.
+priv fn last_step(profile: str, id: str) -> Option<str> needs { t3.World } {
+    let (step, _) = last_step_checked(profile, id, false)?
+    .Some(step)
+}
+
+/// Whether a high-priority message no older than `since` waits unread; `None` when that cannot be told.
+priv fn waking_since(profile: str, id: str, since: i64) -> Option<bool> needs { t3.World } {
     let dir = kept_dir(profile, id, "messages")
     if dir.len == 0 { return .Some(false) }
     let names = json_names(dir)
@@ -94,10 +110,13 @@ priv fn waking(profile: str, id: str) -> Option<bool> needs { t3.World } {
         if flag_of(read, n) { continue }
         let m = small_file(dir, "$n.json") ?? ""
         if !is_object(m) { blind = true; continue }
-        if peek(m, "priority") == "MESSAGE_PRIORITY_HIGH" && !(is_string(peek_raw(m, "id")) && flag_of(read, peek(m, "id"))) { return .Some(true) }
+        if peek(m, "priority") == "MESSAGE_PRIORITY_HIGH" && !(is_string(peek_raw(m, "id")) && flag_of(read, peek(m, "id"))) && sent_at(m, LATE) >= since { return .Some(true) }
     }
     if blind { .None } else { .Some(false) }
 }
+
+/// Whether a message that wakes the conversation waits unread; `None` when that cannot be told.
+priv fn waking(profile: str, id: str) -> Option<bool> needs { t3.World } { waking_since(profile, id, -LATE) }
 
 // ---- what they say
 

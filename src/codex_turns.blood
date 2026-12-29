@@ -360,6 +360,7 @@ priv fn finish(mut s: Session, e: End) needs { t3.World } {
     let model = model_used(mut s, thread, native)
     let usage = total(mut s, i, e.status == "completed", model)
     let done = turn_json(s, i, e.status, e.at, [("promptDropped", if e.dropped { "true" } else { "" }), ("turnTokenUsage", usage.clone()), ("model", if model.len > 0 { t3.wire.q(model) } else { "" })])
+    if s.turns[i].sub is .Some(k) { finish_sub_nodes(s, i, k, e) }
     if !holds { emit_turn(s, i, done) }
     if s.turns[i].sub is .Some(k) { finish_sub(mut s, i, k, e) }
     let broken = e.status == "interrupted" || e.status == "failed"
@@ -393,10 +394,15 @@ priv fn model_used(mut s: Session, thread: str, native: str) -> str {
     if has(s.rerouted, thread) { "" } else { peek(get(s.selections, thread) ?? "", "model") }
 }
 
-priv fn finish_sub(mut s: Session, i: u64, k: u64, e: End) needs { t3.World } {
+/// If the parent and its subagent task have already ended, the provider turn's
+/// terminal update can close the subscription. Publish both nodes before it.
+priv fn finish_sub_nodes(s: Session, i: u64, k: u64, e: End) needs { t3.World } {
     emit_node(s, child_root(s, i, k, e.status, e.at))
     emit(s, "provider_thread.updated", [("providerThread", t3.wire.with(s.subs[k].provider, [("status", "\"idle\""), ("updatedAt", t3.wire.q(e.at))]))])
     emit_node(s, sub_node(s, k, e.status, peek_raw(s.subs[k].task, "nativeTaskRef"), s.subs[k].started, e.at))
+}
+
+priv fn finish_sub(mut s: Session, i: u64, k: u64, e: End) needs { t3.World } {
     task_update(mut s, k, Change { status: e.status.clone(), ended: e.at.clone() })
     let p = s.subs[k].parent
     if s.turns[p].sub is .Some(_) || (e.status != "completed" && e.status != "failed") || s.turns[p].dead { return }
@@ -677,4 +683,80 @@ priv fn goal_expired(mut s: Session, thread: str, turn: u64, wake: bool) needs {
     s.goal_stops.push(thread.clone())
     s.claimed.push(h)
     let _ = send(mut s, "thread/goal/set", t3.wire.ob([("threadId", t3.wire.q(thread)), ("status", "\"paused\"")]), After { id: 0, kind: "goal.pause", a: thread.clone(), b: if wake { "wake" } else { "" }, due: t3.core.now_ms() + 10_000 })
+}
+
+test "codex subagent finish emits both child nodes before terminal provider turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let tmp = "/tmp/t3b-codex-sub-order-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(tmp)?
+        let conns = t3.store.Connections.open("$tmp/state.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: tmp.clone(), state: tmp.clone(), client: "", cwd: "/", home: tmp.clone(), environment_id: "test", label: "test", machine: "laptop", started: t3.core.now_iso(), env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("test")), t3.app.App.Live } {
+            let sid = "codex-sub-order-test"
+            let box = "ingest:$sid"
+            let _ = t3.jobs.Jobs.open(box)
+            let parent_in = In {
+                json: "{}", thread: "t-parent", run: "r-parent", attempt: "a-parent", root: "n-root",
+                run_ordinal: 1, ordinal: 1, mode: "default", instance: "codex", model: "gpt-5.4",
+                selection_json: "{}", policy_json: "{}", message_json: "{}", app_json: "{}",
+                provider_json: "{\"id\":\"pt-parent\",\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"nt-parent\"}}",
+            }
+            let child_in = In {
+                json: "{}", thread: "t-child", run: "", attempt: "", root: "n-child-root",
+                run_ordinal: 1, ordinal: 1, mode: "default", instance: "codex", model: "gpt-5.4",
+                selection_json: "{}", policy_json: "{}", message_json: "{}", app_json: "{}",
+                provider_json: "{\"id\":\"pt-child\",\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"nt-child\"}}",
+            }
+            let s = Session { id: sid.clone(), json: "{}", opened: "{}", instance: "codex", cwd: tmp.clone(), pid: 0, stdin: -1 }
+            s.turns.push(Turn {
+                input: parent_in, native: "nt-turn-parent", id: "pturn-parent", ordinal: 1, thread: "t-parent",
+                run: "\"r-parent\"", app: "{}", node: "n-root", parent: "n-root", root: "n-root",
+                node_started: "2026-12-29T00:00:00.000Z", started: "2026-12-29T00:00:00.000Z",
+                provider: "{\"id\":\"pt-parent\"}", provider_id: "pt-parent", native_thread: "nt-parent", live: true,
+            })
+            s.subs.push(Sub {
+                native_thread: "nt-child", parent: 0,
+                provider: "{\"id\":\"pt-child\",\"status\":\"active\"}", provider_id: "pt-child",
+                app: "{}", node: "n-sub", child_root: "n-child-root", child: "t-child",
+                started: "2026-12-29T00:00:01.000Z", item: "i-sub", ordinal: 1,
+                task: "{\"id\":\"task-1\",\"status\":\"running\",\"title\":\"child\",\"nativeTaskRef\":{\"driver\":\"codex\",\"nativeId\":\"call-1\",\"strength\":\"strong\"}}",
+            })
+            s.turns.push(Turn {
+                input: child_in, native: "nt-turn-child", id: "pturn-child", ordinal: 1, thread: "t-child",
+                run: "null", app: "{}", node: "n-child-root", parent: "n-child-root", root: "n-child-root",
+                node_started: "2026-12-29T00:00:01.000Z", started: "2026-12-29T00:00:01.000Z",
+                provider: "{\"id\":\"pt-child\"}", provider_id: "pt-child", native_thread: "nt-child", sub: .Some(0), live: true,
+            })
+            finish(mut s, End { turn: 1, status: "completed", at: "2026-12-29T00:00:05.000Z" })
+            let events: Vec<str> = []
+            while t3.jobs.Jobs.take_for(box, 10) is .Some(m) {
+                events.push(std.text.from_utf8_lossy(m.view_of()))
+            }
+            t3.jobs.Jobs.close(box)
+            let root_idx: i64 = -1
+            let thread_idx: i64 = -1
+            let sub_idx: i64 = -1
+            let turn_idx: i64 = -1
+            let task_idx: i64 = -1
+            for i in 0..events.len() {
+                let ev = events[i].clone()
+                let kind = peek(ev, "type")
+                if kind == "node.updated" {
+                    let nk = peek(peek_raw(ev, "node"), "kind")
+                    if nk == "root_turn" && root_idx < 0 { root_idx = i.to_i64() }
+                    if nk == "subagent" && sub_idx < 0 { sub_idx = i.to_i64() }
+                } else if kind == "provider_thread.updated" && thread_idx < 0 {
+                    thread_idx = i.to_i64()
+                } else if kind == "provider_turn.updated" && turn_idx < 0 {
+                    turn_idx = i.to_i64()
+                } else if kind == "subagent.updated" && task_idx < 0 {
+                    task_idx = i.to_i64()
+                }
+            }
+            assert root_idx >= 0 && thread_idx > root_idx && sub_idx > thread_idx
+            assert turn_idx > sub_idx && task_idx > turn_idx
+        }
+        let _ = try std.sys.Fs.remove_tree(tmp)
+    }
 }
