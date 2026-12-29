@@ -62,3 +62,23 @@ priv fn commands() needs { t3.World } {
     t3.jobs.Jobs.stop()
     assert sh("sleep 1.5") is .TimedOut
 }
+
+test "OpenCode referenced passwords resolve through the discovery instance" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-opencode-password-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/userdata/a.sqlite")?
+        defer { conns.close(); let _ = try std.sys.Fs.remove_tree(dir) }
+        let settings = "{\"providerInstances\":{\"opencode\":{\"driver\":\"opencode\",\"enabled\":true,\"config\":{\"serverUrl\":\"http://127.0.0.1:4919\",\"serverPassword\":{\"provider\":\"vault\",\"reference\":\"op://vault/opencode/password\"}}}},\"secretProviders\":{\"vault\":{\"kind\":\"one_password\",\"config\":{\"account\":\"acct\"}}}}"
+        std.sys.Fs.write("$dir/userdata/settings.json", std.bytes.of_str(settings))?
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            t3.memory.Memory.put("settings:now", t3.dom.bytes(t3.dom.parse(settings)).view_of())
+            t3.memory.Memory.put("checks:secret:acct\top://vault/opencode/password", std.bytes.of_str("resolved-pass"))
+            let i = find("opencode") ?? { assert false; return }
+            assert t3.opencode.password(i) == "resolved-pass"
+            let launch = t3.program.find("opencode", "opencode", "opencode")
+            assert t3.dom.text(t3.dom.parse(launch.config), "serverPassword") == "resolved-pass"
+            assert t3.dom.text(t3.dom.parse(launch.config), "serverUrl") == "http://127.0.0.1:4919"
+        }
+    }
+}

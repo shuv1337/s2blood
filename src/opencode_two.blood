@@ -138,6 +138,115 @@ priv fn o2_mcp_name(thread: str) -> str { "t3-code-${o2_sha(thread, 16)}" }
 priv fn o2_user_prefix(thread: str) -> str { "t3u-${o2_sha(thread, 8)}" }
 priv fn o2_dir(s: O2, policy: str) -> str { let v = peek(policy, "cwd"); if v.len > 0 { v } else { s.cwd.clone() } }
 
+/// Whether `server_url` is reachable from this machine over loopback or one of its own interface addresses.
+priv fn o2_reaches_local_mcp(server_url: str, addresses: Vec<str>) -> bool {
+    let u = (try http.parse_url(server_url.trim())).ok() ?? return false
+    if t3.hosts.loopback(u.host) is .Some(_) { return true }
+    let host = t3.hosts.normal(u.host)
+    if host.len == 0 { return false }
+    for a in addresses { if t3.hosts.normal(a) == host { return true } }
+    false
+}
+
+/// This host's addresses: up interfaces plus the hostname's resolved records.
+priv fn o2_local_addresses() -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    for i in t3.environment.near() { if i.name.len == 0 { continue }; for a in i.addresses { out.push(a.clone()) } }
+    let name = t3.pressure.hostname().trim().clone()
+    if name.len > 0 { for a in std.sys.Dns.resolve(name) catch { _ => [] } { out.push(a.clone()) } }
+    out
+}
+
+/// A configured server is reachable independently of whether this process owns it.
+priv fn o2_mcp_reachable(s: O2) -> bool needs { t3.World } { o2_reaches_local_mcp(s.server.url, o2_local_addresses()) }
+
+/// The registration of T3's own MCP server for `thread`, "" when none can be reached or there is none.
+priv fn o2_t3_registration(server_url: str, addresses: Vec<str>, mcp: str, thread: str, dir: str) -> str {
+    if mcp.len == 0 || !o2_reaches_local_mcp(server_url, addresses) { return "" }
+    ob([("name", q(o2_mcp_name(thread))), ("directory", q(dir)), ("url", raw(mcp, "endpoint")), ("credential", raw(mcp, "authorizationHeader"))])
+}
+
+/// The remote server config for a T3 registration.
+priv fn o2_mcp_config(registration: str) -> str {
+    ob([("type", "\"remote\""), ("url", raw(registration, "url")), ("headers", ob([("Authorization", raw(registration, "credential"))])), ("oauth", "false")])
+}
+
+/// The user's MCP servers OpenCode may register: gateway-routed servers are local to T3 and hidden from unreachable hosts.
+priv fn o2_user_servers(mcp: str, reachable: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if mcp.len == 0 { return out }
+    let endpoint = peek(mcp, "endpoint")
+    for v in rows(raw(mcp, "tools"), "servers") {
+        let t = raw(v, "transport")
+        if !reachable && endpoint.len > 0 && peek(t, "type") != "stdio" && peek(t, "url").starts_with("$endpoint/up/") { continue }
+        out.push(v.clone())
+    }
+    out
+}
+
+/// Adds newly taken active registrations to the reconnect carry without duplicating saved ones.
+priv fn o2_remember_mcp(mut saved: Vec<(u64, str)>, fresh: Vec<(u64, str)>) {
+    for (i, reg) in fresh {
+        let known = false
+        for k in 0..saved.len() { if saved[k].0 == i && saved[k].1 == reg { known = true } }
+        if !known { let ii = i; let rr = reg.clone(); saved.push((ii, rr)) }
+    }
+}
+
+/// A registration with only the fields a fresh connection needs; "" when it can no longer be restored.
+priv fn o2_renew_mcp(registration: str) -> str {
+    let name = peek(registration, "name")
+    let directory = peek(registration, "directory")
+    let url = raw(registration, "url")
+    let credential = raw(registration, "credential")
+    if name.len == 0 || directory.len == 0 || url.len == 0 || credential.len == 0 { return "" }
+    ob([("name", q(name)), ("directory", q(directory)), ("url", url), ("credential", credential)])
+}
+
+/// Saves and clears the active registrations before a reconnect; incomplete ones are dropped.
+priv fn o2_take_mcp(mut s: O2) -> Vec<(u64, str)> {
+    let saved: Vec<(u64, str)> = []
+    for i in 0..s.threads.len() {
+        if s.threads[i].mcp.len > 0 { let fresh = o2_renew_mcp(s.threads[i].mcp); if fresh.len > 0 { saved.push((i, fresh)) } }
+        s.threads[i].mcp = ""
+    }
+    saved
+}
+
+/// The registrations to restore after a reconnect, only when this host can reach OpenCode's MCP endpoint.
+priv fn o2_restore_plan(saved: Vec<(u64, str)>, reachable: bool) -> Vec<(u64, str)> {
+    if !reachable { return [] }
+    let out: Vec<(u64, str)> = []
+    for (i, registration) in saved { let fresh = o2_renew_mcp(registration); if fresh.len > 0 { out.push((i, fresh)) } }
+    out
+}
+
+/// The lost-work task for shell `h`: its roster entry when present, else its own command, carrying the owning run.
+priv fn o2_lost_task(s: O2, h: O2Shell) -> str {
+    let root = o2_root(s, h.thread)
+    let found = ""
+    for task in rows(s.threads[root].provider, "pendingBackgroundTasks") { if peek(task, "taskId") == h.id { found = task.clone(); break } }
+    if found.len == 0 {
+        let parent = if s.threads[h.thread].call >= 0 { q(s.calls[s.threads[h.thread].call.to_u64()].native) } else { "" }
+        found = ob([
+            ("taskId", q(h.id)), ("kind", "\"command\""), ("description", q(if h.command.len > 0 { h.command.clone() } else { "Shell command".clone() })),
+            ("awaited", if h.awaited { "true" } else { "" }), ("needsUserAction", if h.needs { "true" } else { "" }), ("parentTaskId", parent),
+        ])
+    } else {
+        if h.awaited && !flag(found, "awaited") { found = with(found, [("awaited", "true")]) }
+        if h.needs && !flag(found, "needsUserAction") { found = with(found, [("needsUserAction", "true")]) }
+    }
+    if h.run.len > 0 && h.run != "null" { with(found, [("runId", h.run.clone())]) } else { found }
+}
+
+/// Fields of a `background_work.lost` event for `task` on the root thread.
+priv fn o2_lost_fields(s: O2, root: u64, task: str) -> Vec<(str, str)> {
+    let pt = s.threads[root].provider.clone()
+    let app = raw(pt, "appThreadId")
+    let thread = if t3.acp.is_string(app) { app } else { q(s.thread) }
+    [("threadId", thread), ("providerThreadId", raw(pt, "id")), ("tasks", t3.wire.list([task.clone()]))]
+}
+
 /// `readableProviderErrorMessage`.
 priv fn o2_readable(message: str, status: Option<i64>, body: str) -> str {
     let said = message.trim().clone()
@@ -272,7 +381,7 @@ priv fn o2_agent_paths(mut s: O2, dir: str, agents: Vec<str>) -> Vec<str> needs 
     out.map(|r| r.1.clone())
 }
 
-priv fn o2_rules(mode: str, plan: bool, roots: Vec<str>, paths: Vec<str>, grants: Vec<str>, own: str, servers: Vec<str>, stale: Vec<str>, skills: Vec<str>) -> str {
+priv fn o2_rules(mode: str, plan: bool, roots: Vec<str>, paths: Vec<str>, grants: Vec<str>, own: str, servers: Vec<str>, stale: Vec<str>, skills: Vec<str>, external: bool) -> str {
     let out: Vec<str> = []
     if mode == "full-access" { out.push(o2_rule("*", "*", "allow")) } else {
         out.push(o2_rule("shell", "*", "ask"))
@@ -291,6 +400,8 @@ priv fn o2_rules(mode: str, plan: bool, roots: Vec<str>, paths: Vec<str>, grants
     let widest: u64 = 0
     for n in named { widest = std.num.max(widest, n.0) }
     for size in 0..widest + 1 { for n in named { if n.0 == size { out.push(n.1.clone()) } } }
+    if !external { out.push(o2_rule("browser", "*", "deny")) }
+    if own.len > 0 && !external { for tool in ["create", "update", "pause", "resume", "delete"] { out.push(o2_rule("automation_$tool", "*", "deny")) } }
     for n in skills { out.push(o2_rule("skill", n, "deny")) }
     t3.wire.list(out)
 }
@@ -310,7 +421,7 @@ priv fn o2_rules_for(mut s: O2, dir: str, agent: str, grants: Vec<str>, policy: 
     for v in rows(tools, "disabledSkills") { skills.push(t3.wire.plain(v) ?? "") }
     let roots: Vec<str> = []
     for r in rows(raw(policy, "workspace"), "extraRoots") { roots.push(t3.wire.plain(r) ?? "") }
-    o2_rules(mode, plan, roots, paths, if mode == "full-access" { [] } else { grants.clone() }, if app.len > 0 { o2_mcp_name(app) } else { "" }, wanted, stale, skills)
+    o2_rules(mode, plan, roots, paths, if mode == "full-access" { [] } else { grants.clone() }, if app.len > 0 { o2_mcp_name(app) } else { "" }, wanted, stale, skills, s.external)
 }
 
 priv fn o2_write_rules(mut s: O2, i: u64, policy: str, ms: i64) needs { t3.World } fails { No } {

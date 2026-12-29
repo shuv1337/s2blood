@@ -49,3 +49,87 @@ test "Muse gets the narrowest approval and only answers it can take" {
     let shape = mu_shape("{\"kind\":\"toolCall\",\"tool\":\"edit_file\",\"args\":\"{\\\"path\\\":\\\"a.ts\\\",\\\"new_string\\\":\\\"x\\\"}\"}", "completed")
     assert get(shape, "type") == "\"file_change\"" && get(shape, "fileName") == "\"a.ts\""
 }
+
+test "OpenCode 2 registers T3 MCP on reachable loopback servers and aligns its rules" {
+    let mcp = ob([("endpoint", q("http://127.0.0.1:14832/mcp")), ("authorizationHeader", q("Bearer test")), ("tools", "{\"servers\":[]}")])
+    let local = o2_t3_registration("http://127.0.0.1:4919", [], mcp, "thread-a", "/work")
+    assert local.len > 0 && peek(local, "name") == o2_mcp_name("thread-a") && peek(local, "directory") == "/work"
+    assert peek(local, "url") == "http://127.0.0.1:14832/mcp" && peek(local, "credential") == "Bearer test"
+    let config = o2_mcp_config(local)
+    assert peek(config, "type") == "remote" && peek(config, "url") == "http://127.0.0.1:14832/mcp"
+    assert peek(raw(config, "headers"), "Authorization") == "Bearer test"
+    assert o2_t3_registration("http://localhost:4919", [], mcp, "thread-a", "/work").len > 0
+    assert o2_t3_registration("http://[::1]:4919", [], mcp, "thread-a", "/work").len > 0
+    assert o2_t3_registration("http://192.0.2.5:4919", ["192.0.2.5"], mcp, "thread-a", "/work").len > 0
+    assert o2_t3_registration("http://198.51.100.10:4096", ["192.0.2.5"], mcp, "thread-a", "/work") == ""
+    assert o2_t3_registration("http://127.opencode.example.test:4096", ["192.0.2.5"], mcp, "thread-a", "/work") == ""
+    assert o2_t3_registration("http://127.0.0.1:4919", [], "", "thread-a", "/work") == ""
+    assert o2_reaches_local_mcp("http://127.0.1.1:4096", []) && !o2_reaches_local_mcp("not a url", [])
+    let own = o2_rules("approval-required", false, [], [], [], "t3-code-x", [], [], [], false)
+    assert own.contains("\"action\":\"browser\"") && own.contains("\"action\":\"automation_create\"") && own.contains("\"action\":\"automation_delete\"")
+    let alone = o2_rules("approval-required", false, [], [], [], "", [], [], [], false)
+    assert alone.contains("\"action\":\"browser\"") && !alone.contains("automation_")
+    let external = o2_rules("approval-required", false, [], [], [], "t3-code-x", [], [], [], true)
+    assert !external.contains("\"action\":\"browser\"") && !external.contains("automation_")
+}
+
+test "OpenCode 2 restores T3 MCP registrations after reconnect" {
+    let provider = ob([("id", q("provider-thread:root")), ("appThreadId", q("app-thread")), ("pendingBackgroundTasks", "[]")])
+    let reg = ob([("name", q(o2_mcp_name("thread-a"))), ("directory", q("/work")), ("url", q("http://127.0.0.1:14832/mcp")), ("credential", q("Bearer test"))])
+    let s = O2 {
+        w: Who { session: "s1", driver: "opencode", instance: "opencode" }, box: "", cwd: "/work", json: "{}",
+        server: OcServer { url: "http://127.0.0.1:4919" }, external: true,
+        launch: t3.program.Launch { binary: "opencode", args: [], env: [], config: "{}" }, env: "", policy: "{}", thread: "app-thread",
+        threads: [O2Thread { native: "ses-root", provider: provider, dir: "/work", policy: "{}", mcp: reg }],
+    }
+    let saved = o2_take_mcp(mut s)
+    assert saved.len() == 1 && saved[0].0 == 0 && s.threads[0].mcp.len == 0
+    let hot = o2_restore_plan(saved, true)
+    assert hot.len() == 1 && peek(hot[0].1, "name") == o2_mcp_name("thread-a") && peek(hot[0].1, "url") == "http://127.0.0.1:14832/mcp"
+    assert o2_restore_plan(hot, false).len() == 0
+    assert o2_restore_plan([(0u64, "{\"name\":\"incomplete\"}")], true).len() == 0
+}
+
+test "OpenCode 2 reports vanished awaited shells with their owning run before dropping them" {
+    let provider = ob([
+        ("id", q("provider-thread:root")), ("appThreadId", q("app-thread")),
+        ("pendingBackgroundTasks", "[{\"taskId\":\"shell-1\",\"kind\":\"command\",\"description\":\"pnpm dev\",\"awaited\":true,\"parentTaskId\":\"sub-1\"}]"),
+    ])
+    let s = O2 {
+        w: Who { session: "s1", driver: "opencode", instance: "opencode" }, box: "", cwd: "/work", json: "{}",
+        server: OcServer { url: "http://127.0.0.1:4919" }, external: true,
+        launch: t3.program.Launch { binary: "opencode", args: [], env: [], config: "{}" }, env: "", policy: "{}", thread: "app-thread",
+        threads: [O2Thread { native: "ses-root", provider: provider, dir: "/work", policy: "{}" }],
+    }
+    let h = O2Shell { id: "shell-1", thread: 0, turn: -1, tool: O2Tool { id: "", name: "shell", input: "{}" }, command: "pnpm dev", awaited: true, run: q("run:thread:app-thread:ordinal:3") }
+    let lost = o2_lost_task(s, h)
+    assert lost.len > 0 && flag(lost, "awaited") && peek(lost, "taskId") == "shell-1"
+    assert raw(lost, "runId") == q("run:thread:app-thread:ordinal:3") && peek(lost, "parentTaskId") == "sub-1"
+    let fields = o2_lost_fields(s, 0, lost)
+    assert get(fields, "threadId") == q("app-thread") && get(fields, "providerThreadId") == q("provider-thread:root")
+    assert get(fields, "tasks") == t3.wire.list([lost])
+    let fallback = o2_lost_task(s, O2Shell { id: "shell-2", thread: 0, turn: -1, tool: O2Tool { id: "", name: "shell", input: "{}" }, command: "sleep 5", awaited: true, run: "null" })
+    assert fallback.len > 0 && peek(fallback, "taskId") == "shell-2" && peek(fallback, "description") == "sleep 5" && flag(fallback, "awaited")
+    assert raw(fallback, "runId").len == 0
+}
+
+test "OpenCode 2 keeps gateway-routed user MCP servers off unreachable hosts" {
+    let auth = ob([("name", q("Authorization")), ("value", q("Bearer thread-secret")), ("sensitive", "true")])
+    let routed = ob([("name", q("docs")), ("transport", ob([("type", "\"http\""), ("url", q("http://127.0.0.1:14832/mcp/up/docs")), ("headers", t3.wire.list([auth]))]))])
+    let direct = ob([("name", q("remote")), ("transport", ob([("type", "\"http\""), ("url", q("https://mcp.example.test/mcp"))]))])
+    let mcp = ob([("endpoint", q("http://127.0.0.1:14832/mcp")), ("authorizationHeader", q("Bearer test")), ("tools", ob([("servers", t3.wire.list([routed, direct]))]))])
+    let cold = o2_user_servers(mcp, false)
+    assert cold.len() == 1 && peek(cold[0], "name") == "remote"
+    let exposed = t3.wire.list(cold)
+    assert !exposed.contains("/mcp/up/docs") && !exposed.contains("thread-secret")
+    assert o2_user_servers(mcp, true).len() == 2
+}
+
+test "OpenCode 2 keeps un-restored MCP registrations across reconnect retries" {
+    let reg = ob([("name", q(o2_mcp_name("thread-a"))), ("directory", q("/work")), ("url", q("http://127.0.0.1:14832/mcp")), ("credential", q("Bearer test"))])
+    let saved: Vec<(u64, str)> = []
+    o2_remember_mcp(mut saved, [(0u64, reg.clone())])
+    o2_remember_mcp(mut saved, [(0u64, reg.clone())])
+    assert saved.len() == 1 && saved[0].0 == 0 && peek(saved[0].1, "name") == o2_mcp_name("thread-a")
+    assert o2_restore_plan(saved, true).len() == 1
+}

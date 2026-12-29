@@ -19,7 +19,9 @@ pub fn find(id: str, driver: str, program: str) -> Launch needs { t3.World } {
     let c = std.json.Cursor.new(b.view_of())
     let env = cfg.env.clone()
     let config = ""
+    let configured = false
     if t3.wire.at(c, "providerInstances") is .Some(all) && t3.wire.at(all, id) is .Some(own) {
+        configured = true
         config = t3.wire.raw(own, "config")
         for e in t3.wire.items(own, "environment") {
             let eb = t3.wire.own(e)
@@ -36,11 +38,13 @@ pub fn find(id: str, driver: str, program: str) -> Launch needs { t3.World } {
     }
     if config.len == 0 && t3.wire.at(c, "providers") is .Some(old) { config = t3.wire.raw(old, driver) }
     if config.len == 0 { config = "{}" }
+    let parsed = t3.dom.parse(config)
+    // The file holds a mark or a secret reference in place of a credential; discovery resolves both in the instance.
+    let referenced = configured && (t3.dom.get(parsed, "serverPassword").is_object() || t3.dom.get(parsed, "apiKey").is_object())
+    if (config.contains(t3.settings.MARK) || referenced) { if t3.instances.find(id) is .Some(i) { config = i.config.encode() } }
     let cb = t3.wire.own(config)
     let own = std.json.Cursor.new(cb.view_of())
     let binary = t3.wire.str(own, "binaryPath").trim().clone()
-    // The file holds a mark in place of a secret.
-    if config.contains(t3.settings.MARK) { if t3.instances.find(id) is .Some(i) { config = i.config.encode() } }
     Launch { binary: if binary.len > 0 { expand(binary, cfg.home) } else { program.clone() }, args: words(t3.wire.str(own, "launchArgs")), env, config }
 }
 
