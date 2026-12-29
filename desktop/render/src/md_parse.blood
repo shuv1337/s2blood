@@ -1,0 +1,1461 @@
+/// Streaming-safe Markdown block + inline parser, lightweight multi-language syntax
+/// highlighter, shared dark/light palette, and `ui.View` Markdown renderer.
+namespace s2blood.render
+
+// ---------------------------------------------------------------------------
+// Palette (clean, calm, high-density s2code-faithful Dark & Light theme)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct RenderPalette {
+    pub theme: ui.tokens.Theme
+    pub canvas_bg: ui.Color
+    pub surface_bg: ui.Color
+    pub surface_alt_bg: ui.Color
+    pub user_bg: ui.Color
+    pub code_bg: ui.Color
+    pub code_header_bg: ui.Color
+    pub border: ui.Color
+    pub border_strong: ui.Color
+    pub text: ui.Color
+    pub text_muted: ui.Color
+    pub text_faint: ui.Color
+    pub accent: ui.Color
+    pub accent_soft: ui.Color
+    pub ok: ui.Color
+    pub ok_bg: ui.Color
+    pub ok_gutter: ui.Color
+    pub warn: ui.Color
+    pub warn_bg: ui.Color
+    pub danger: ui.Color
+    pub danger_bg: ui.Color
+    pub danger_gutter: ui.Color
+    pub hunk_bg: ui.Color
+    pub syn_plain: ui.Color
+    pub syn_keyword: ui.Color
+    pub syn_type: ui.Color
+    pub syn_literal: ui.Color
+    pub syn_string: ui.Color
+    pub syn_comment: ui.Color
+    pub syn_key: ui.Color
+    pub syn_punct: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+pub fn RenderPalette.for_theme(theme: ui.tokens.Theme) -> RenderPalette {
+    match theme {
+        .Dark => RenderPalette {
+            theme: .Dark
+            canvas_bg: rgb(0x0d1015u32)
+            surface_bg: rgb(0x141820u32)
+            surface_alt_bg: rgb(0x1a1f29u32)
+            user_bg: rgb(0x19202bu32)
+            code_bg: rgb(0x0a0d12u32)
+            code_header_bg: rgb(0x131720u32)
+            border: rgb(0x252c37u32)
+            border_strong: rgb(0x343e4eu32)
+            text: rgb(0xe6ebf2u32)
+            text_muted: rgb(0x9aa4b2u32)
+            text_faint: rgb(0x687385u32)
+            accent: rgb(0x5b9cf6u32)
+            accent_soft: rgb(0x1b2c44u32)
+            ok: rgb(0x56c288u32)
+            ok_bg: rgb(0x12261eu32)
+            ok_gutter: rgb(0x173226u32)
+            warn: rgb(0xe0af68u32)
+            warn_bg: rgb(0x292114u32)
+            danger: rgb(0xe57373u32)
+            danger_bg: rgb(0x2b161au32)
+            danger_gutter: rgb(0x381c21u32)
+            hunk_bg: rgb(0x151e2cu32)
+            syn_plain: rgb(0xdce2eau32)
+            syn_keyword: rgb(0xc792eau32)
+            syn_type: rgb(0x7dcfffu32)
+            syn_literal: rgb(0xe0af68u32)
+            syn_string: rgb(0x8bd49cu32)
+            syn_comment: rgb(0x6b7688u32)
+            syn_key: rgb(0x82aaffu32)
+            syn_punct: rgb(0x8994a6u32)
+        }
+        .Light => RenderPalette {
+            theme: .Light
+            canvas_bg: rgb(0xffffffu32)
+            surface_bg: rgb(0xf7f8fau32)
+            surface_alt_bg: rgb(0xedf0f5u32)
+            user_bg: rgb(0xf0f4fau32)
+            code_bg: rgb(0xf6f8fau32)
+            code_header_bg: rgb(0xebeef3u32)
+            border: rgb(0xdce1e8u32)
+            border_strong: rgb(0xbcc5d1u32)
+            text: rgb(0x181c23u32)
+            text_muted: rgb(0x555e6du32)
+            text_faint: rgb(0x828c9cu32)
+            accent: rgb(0x1f6febu32)
+            accent_soft: rgb(0xe6f0fdu32)
+            ok: rgb(0x1a7f37u32)
+            ok_bg: rgb(0xeaf7eeu32)
+            ok_gutter: rgb(0xd8f0dfu32)
+            warn: rgb(0x9a6700u32)
+            warn_bg: rgb(0xfdf4deu32)
+            danger: rgb(0xcf222eu32)
+            danger_bg: rgb(0xfdeceeu32)
+            danger_gutter: rgb(0xfad7dbu32)
+            hunk_bg: rgb(0xedf4ffu32)
+            syn_plain: rgb(0x1f2328u32)
+            syn_keyword: rgb(0x8250dfu32)
+            syn_type: rgb(0x0550aeu32)
+            syn_literal: rgb(0x953800u32)
+            syn_string: rgb(0x116329u32)
+            syn_comment: rgb(0x6e7781u32)
+            syn_key: rgb(0x0a3069u32)
+            syn_punct: rgb(0x57606au32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Syntax highlighting model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CodeLang {
+    Plain
+    Blood
+    Rust
+    TypeScript
+    JavaScript
+    Python
+    Json
+    Bash
+    Diff
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyntaxKind {
+    Plain
+    Keyword
+    TypeName
+    Literal
+    Str
+    Comment
+    Key
+    Punct
+    DiffAdd
+    DiffDel
+    DiffHunk
+}
+
+pub struct SyntaxToken {
+    pub kind: SyntaxKind
+    pub text: str
+}
+
+pub fn SyntaxKind.to_tok(k: SyntaxKind) -> ui.tokens.Tok {
+    match k {
+        .Plain | .Punct => .Plain
+        .Keyword => .Keyword
+        .TypeName | .Key | .DiffHunk => .Type
+        .Literal => .Literal
+        .Str | .DiffAdd => .Str
+        .Comment | .DiffDel => .Comment
+    }
+}
+
+pub fn SyntaxKind.color(k: SyntaxKind, p: RenderPalette) -> ui.Color {
+    match k {
+        .Plain => p.syn_plain
+        .Keyword => p.syn_keyword
+        .TypeName => p.syn_type
+        .Literal => p.syn_literal
+        .Str => p.syn_string
+        .Comment => p.syn_comment
+        .Key => p.syn_key
+        .Punct => p.syn_punct
+        .DiffAdd => p.ok
+        .DiffDel => p.danger
+        .DiffHunk => p.accent
+    }
+}
+
+pub fn parse_code_lang(tag: str) -> CodeLang {
+    let norm = std.text.ascii_lower_str(std.text.trim(tag))
+    if norm == "blood" || norm == "bl" { .Blood }
+    else if norm == "rust" || norm == "rs" { .Rust }
+    else if norm == "ts" || norm == "tsx" || norm == "typescript" { .TypeScript }
+    else if norm == "js" || norm == "jsx" || norm == "javascript" || norm == "mjs" || norm == "cjs" { .JavaScript }
+    else if norm == "py" || norm == "python" || norm == "python3" { .Python }
+    else if norm == "json" || norm == "jsonc" || norm == "jsonl" { .Json }
+    else if norm == "bash" || norm == "sh" || norm == "zsh" || norm == "shell" { .Bash }
+    else if norm == "diff" || norm == "patch" { .Diff }
+    else { .Plain }
+}
+
+pub fn CodeLang.label(lang: CodeLang) -> str {
+    match lang {
+        .Plain => "text"
+        .Blood => "blood"
+        .Rust => "rust"
+        .TypeScript => "typescript"
+        .JavaScript => "javascript"
+        .Python => "python"
+        .Json => "json"
+        .Bash => "bash"
+        .Diff => "diff"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Markdown AST
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum InlineKind {
+    Plain
+    Bold
+    Italic
+    BoldItalic
+    Strike
+    Code
+    Link
+}
+
+pub struct InlineSpan {
+    pub kind: InlineKind
+    pub text: str
+    pub url: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum TableAlign {
+    Left
+    Center
+    Right
+}
+
+pub struct ListItem {
+    pub ordered: bool
+    pub number: u64
+    pub indent: u64
+    pub spans: Vec<InlineSpan>
+}
+
+pub struct TableRow {
+    pub cells: Vec<Vec<InlineSpan>>
+}
+
+pub enum MdBlock {
+    Heading { level: u8, spans: Vec<InlineSpan> }
+    Paragraph { spans: Vec<InlineSpan> }
+    CodeBlock { lang: str, code: str, closed: bool }
+    BulletList { items: Vec<ListItem> }
+    OrderedList { items: Vec<ListItem> }
+    Blockquote { lines: Vec<Vec<InlineSpan>> }
+    HorizontalRule
+    Table { headers: Vec<Vec<InlineSpan>>, aligns: Vec<TableAlign>, rows: Vec<TableRow> }
+}
+
+pub struct MdDocument {
+    pub blocks: Vec<MdBlock>
+    pub has_unclosed_fence: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Low-level UTF-8 safe byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    std.text.byte(s, i)
+}
+
+priv fn next_char_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return n }
+    let j = i + 1u64
+    while j < n && !ui.utf8_is_lead(byte_at(s, j)) {
+        j += 1u64
+    }
+    j
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8
+}
+
+priv fn strip_cr(line: str) -> str {
+    let n = line.len()
+    if n > 0u64 && byte_at(line, n - 1u64) == 13u8 {
+        line[0u64..n - 1u64].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn split_lines_raw(src: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    let n = src.len()
+    if n == 0u64 { return move out }
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if byte_at(src, i) == 10u8 {
+            out.push(strip_cr(src[start..i].clone()))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= n {
+        out.push(strip_cr(src[start..n].clone()))
+    }
+    move out
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let i = 0u64
+    let n = s.len()
+    while i < n && (byte_at(s, i) == 32u8 || byte_at(s, i) == 9u8) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_blank(s: str) -> bool {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = byte_at(s, i)
+        if b != 32u8 && b != 9u8 && b != 13u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Inline Markdown parser (streaming-safe: unclosed delimiters degrade to plain)
+// ---------------------------------------------------------------------------
+
+priv fn push_span(mut spans: Vec<InlineSpan>, kind: InlineKind, move text: str, move url: str) {
+    if text.len() == 0u64 { return }
+    if kind == .Plain && spans.len() > 0u64 {
+        let last = spans.len() - 1u64
+        if spans[last].kind == .Plain {
+            spans[last].text.push(text)
+            return
+        }
+    }
+    spans.push(InlineSpan { kind, text: move text, url: move url })
+}
+
+priv fn find_delim_from(s: str, from: u64, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0u64 || from + m > n { return .None }
+    let i = from
+    while i + m <= n {
+        if byte_at(s, i) == 92u8 && i + 1u64 < n {
+            i = next_char_end(s, i + 1u64)
+            continue
+        }
+        if std.text.matches_at(s, i, needle) {
+            return .Some(i)
+        }
+        i = next_char_end(s, i)
+    }
+    .None
+}
+
+priv fn find_char_from(s: str, from: u64, target: u8) -> Option<u64> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if byte_at(s, i) == target { return .Some(i) }
+        i = next_char_end(s, i)
+    }
+    .None
+}
+
+/// Parses inline Markdown spans (bold, italic, bold-italic, strikethrough, inline code, links).
+/// Streaming-safe: any unclosed delimiter at the tail of an in-flight chunk renders cleanly as plain text.
+pub fn parse_inline(text: str) -> Vec<InlineSpan> {
+    let spans = Vec<InlineSpan>.new()
+    let n = text.len()
+    let i = 0u64
+    let plain_start = 0u64
+
+    while i < n {
+        let b = byte_at(text, i)
+
+        // Backslash escape for ASCII punctuation
+        if b == 92u8 && i + 1u64 < n {
+            let nxt = byte_at(text, i + 1u64)
+            if nxt == 92u8 || nxt == 96u8 || nxt == 42u8 || nxt == 95u8 || nxt == 126u8 || nxt == 91u8 || nxt == 93u8 || nxt == 40u8 || nxt == 41u8 {
+                if i > plain_start {
+                    push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
+                }
+                push_span(mut spans, .Plain, text[i + 1u64..i + 2u64].clone(), "")
+                i += 2u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Inline code `...`
+        if b == 96u8 {
+            if find_char_from(text, i + 1u64, 96u8) is .Some(end) && end > i + 1u64 {
+                if i > plain_start {
+                    push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
+                }
+                push_span(mut spans, .Code, text[i + 1u64..end].clone(), "")
+                i = end + 1u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Bold+Italic ***...***
+        if b == 42u8 && i + 2u64 < n && byte_at(text, i + 1u64) == 42u8 && byte_at(text, i + 2u64) == 42u8 {
+            if find_delim_from(text, i + 3u64, "***") is .Some(end) && end > i + 3u64 {
+                if i > plain_start {
+                    push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
+                }
+                push_span(mut spans, .BoldItalic, text[i + 3u64..end].clone(), "")
+                i = end + 3u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Bold **...** or __...__
+        if (b == 42u8 || b == 95u8) && i + 1u64 < n && byte_at(text, i + 1u64) == b {
+            let delim = if b == 42u8 { "**" } else { "__" }
+            if find_delim_from(text, i + 2u64, delim) is .Some(end) && end > i + 2u64 {
+                if i > plain_start {
+                    push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
+                }
+                push_span(mut spans, .Bold, text[i + 2u64..end].clone(), "")
+                i = end + 2u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Strikethrough ~~...~~
+        if b == 126u8 && i + 1u64 < n && byte_at(text, i + 1u64) == 126u8 {
+            if find_delim_from(text, i + 2u64, "~~") is .Some(end) && end > i + 2u64 {
+                if i > plain_start {
+                    push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
+                }
+                push_span(mut spans, .Strike, text[i + 2u64..end].clone(), "")
+                i = end + 2u64
+                plain_start = i
+                continue
+            }
+        }
+
+        // Italic *...* or _..._ (avoid triggering inside snake_case identifiers for _)
+        if b == 42u8 || b == 95u8 {
+            let ok_open = if b == 95u8 {
+                i == 0u64 || !is_ident_cont(byte_at(text, i - 1u64))
+            } else {
+                true
+            }
+            if ok_open && i + 1u64 < n && !is_ws(byte_at(text, i + 1u64)) {
+                let delim = if b == 42u8 { "*" } else { "_" }
+                if find_delim_from(text, i + 1u64, delim) is .Some(end) && end > i + 1u64 {
+                    let ok_close = if b == 95u8 {
+                        end + 1u64 >= n || !is_ident_cont(byte_at(text, end + 1u64))
+                    } else {
+                        true
+                    }
+                    if ok_close && !is_ws(byte_at(text, end - 1u64)) {
+                        if i > plain_start {
+                            push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
+                        }
+                        push_span(mut spans, .Italic, text[i + 1u64..end].clone(), "")
+                        i = end + 1u64
+                        plain_start = i
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Link [label](url)
+        if b == 91u8 {
+            if find_char_from(text, i + 1u64, 93u8) is .Some(close_br) {
+                if close_br + 1u64 < n && byte_at(text, close_br + 1u64) == 40u8 {
+                    if find_char_from(text, close_br + 2u64, 41u8) is .Some(close_p) {
+                        if i > plain_start {
+                            push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
+                        }
+                        let label = text[i + 1u64..close_br].clone()
+                        let url = text[close_br + 2u64..close_p].clone()
+                        let shown = if label.len() > 0u64 { move label } else { url.clone() }
+                        push_span(mut spans, .Link, move shown, move url)
+                        i = close_p + 1u64
+                        plain_start = i
+                        continue
+                    }
+                }
+            }
+        }
+
+        i = next_char_end(text, i)
+    }
+
+    if plain_start < n {
+        push_span(mut spans, .Plain, text[plain_start..n].clone(), "")
+    }
+    move spans
+}
+
+// ---------------------------------------------------------------------------
+// Block Markdown parser (streaming-safe)
+// ---------------------------------------------------------------------------
+
+priv struct FenceOpen {
+    pub ch: u8
+    pub count: u64
+    pub lang: str
+}
+
+priv fn match_fence_open(line: str) -> Option<FenceOpen> {
+    let lead = leading_spaces(line)
+    if lead > 3u64 || lead >= line.len() { return .None }
+    let ch = byte_at(line, lead)
+    if ch != 96u8 && ch != 126u8 { return .None }
+    let i = lead
+    let n = line.len()
+    while i < n && byte_at(line, i) == ch {
+        i += 1u64
+    }
+    let count = i - lead
+    if count < 3u64 { return .None }
+    let rest = std.text.trim(line[i..n].clone())
+    // Backtick fence info string cannot contain backticks
+    if ch == 96u8 && std.text.contains(rest, "`") { return .None }
+    // Take first whitespace-delimited token as language tag
+    let lang_end = 0u64
+    while lang_end < rest.len() && !is_ws(byte_at(rest, lang_end)) {
+        lang_end += 1u64
+    }
+    let lang = rest[0u64..lang_end].clone()
+    .Some(FenceOpen { ch, count, lang })
+}
+
+priv fn is_fence_close(line: str, ch: u8, min_count: u64) -> bool {
+    let lead = leading_spaces(line)
+    if lead > 3u64 || lead >= line.len() { return false }
+    let i = lead
+    let n = line.len()
+    while i < n && byte_at(line, i) == ch {
+        i += 1u64
+    }
+    if i - lead < min_count { return false }
+    while i < n {
+        if !is_ws(byte_at(line, i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_horizontal_rule(line: str) -> bool {
+    let t = std.text.trim(line)
+    let n = t.len()
+    if n < 3u64 { return false }
+    let first = byte_at(t, 0u64)
+    if first != 45u8 && first != 42u8 && first != 95u8 { return false }
+    let count = 0u64
+    let i = 0u64
+    while i < n {
+        let b = byte_at(t, i)
+        if b == first {
+            count += 1u64
+        } else if !is_ws(b) {
+            return false
+        }
+        i += 1u64
+    }
+    count >= 3u64
+}
+
+priv struct HeadingHit {
+    pub level: u8
+    pub body: str
+}
+
+priv fn match_heading(line: str) -> Option<HeadingHit> {
+    let lead = leading_spaces(line)
+    if lead > 3u64 || lead >= line.len() { return .None }
+    let i = lead
+    let n = line.len()
+    while i < n && byte_at(line, i) == 35u8 {
+        i += 1u64
+    }
+    let hashes = i - lead
+    if hashes == 0u64 || hashes > 6u64 { return .None }
+    if i < n && !is_ws(byte_at(line, i)) { return .None }
+    let rest = std.text.trim(line[i..n].clone())
+    // Strip optional closing ATX hashes preceded by space
+    let end = rest.len()
+    while end > 0u64 && byte_at(rest, end - 1u64) == 35u8 {
+        end -= 1u64
+    }
+    let clean = if end < rest.len() && (end == 0u64 || is_ws(byte_at(rest, end - 1u64))) {
+        std.text.trim_end(rest[0u64..end].clone())
+    } else {
+        move rest
+    }
+    let lvl: u8 = if hashes >= 4u64 { 4u8 } else { hashes.to_u8() }
+    .Some(HeadingHit { level: lvl, body: move clean })
+}
+
+priv fn match_blockquote(line: str) -> Option<str> {
+    let lead = leading_spaces(line)
+    if lead > 3u64 || lead >= line.len() { return .None }
+    if byte_at(line, lead) != 62u8 { return .None }
+    let start = lead + 1u64
+    if start < line.len() && byte_at(line, start) == 32u8 {
+        start += 1u64
+    }
+    .Some(line[start..line.len()].clone())
+}
+
+priv struct BulletHit {
+    pub indent: u64
+    pub body: str
+}
+
+priv fn match_bullet(line: str) -> Option<BulletHit> {
+    let lead = leading_spaces(line)
+    let n = line.len()
+    if lead + 1u64 >= n { return .None }
+    let b = byte_at(line, lead)
+    if b != 45u8 && b != 42u8 && b != 43u8 { return .None }
+    if !is_ws(byte_at(line, lead + 1u64)) { return .None }
+    let body = std.text.trim_start(line[lead + 2u64..n].clone())
+    .Some(BulletHit { indent: lead / 2u64, body: move body })
+}
+
+priv struct OrderedHit {
+    pub indent: u64
+    pub number: u64
+    pub body: str
+}
+
+priv fn match_ordered(line: str) -> Option<OrderedHit> {
+    let lead = leading_spaces(line)
+    let n = line.len()
+    if lead >= n { return .None }
+    let i = lead
+    let num = 0u64
+    let digits = 0u64
+    while i < n && std.text.is_ascii_digit(byte_at(line, i)) && digits < 9u64 {
+        num = num * 10u64 + (byte_at(line, i) - 48u8).to_u64()
+        i += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 || i + 1u64 >= n { return .None }
+    let sep = byte_at(line, i)
+    if sep != 46u8 && sep != 41u8 { return .None }
+    if !is_ws(byte_at(line, i + 1u64)) { return .None }
+    let body = std.text.trim_start(line[i + 2u64..n].clone())
+    .Some(OrderedHit { indent: lead / 2u64, number: num, body: move body })
+}
+
+priv fn split_table_cells(line: str) -> Vec<str> {
+    let t = std.text.trim(line)
+    let n = t.len()
+    let start = if n > 0u64 && byte_at(t, 0u64) == 124u8 { 1u64 } else { 0u64 }
+    let end = if n > start && byte_at(t, n - 1u64) == 124u8 { n - 1u64 } else { n }
+    let out = Vec<str>.new()
+    let cell_start = start
+    let i = start
+    while i < end {
+        if byte_at(t, i) == 92u8 && i + 1u64 < end && byte_at(t, i + 1u64) == 124u8 {
+            i += 2u64
+            continue
+        }
+        if byte_at(t, i) == 124u8 {
+            out.push(std.text.trim(t[cell_start..i].clone()))
+            cell_start = i + 1u64
+        }
+        i = next_char_end(t, i)
+    }
+    out.push(std.text.trim(t[cell_start..end].clone()))
+    move out
+}
+
+priv fn parse_table_separator(line: str) -> Option<Vec<TableAlign>> {
+    if !std.text.contains(line, "|") && !std.text.contains(line, "-") { return .None }
+    let cells = split_table_cells(line)
+    if cells.len() == 0u64 { return .None }
+    let aligns = Vec<TableAlign>.new()
+    for cell in cells {
+        let n = cell.len()
+        if n == 0u64 { return .None }
+        let left_colon = byte_at(cell, 0u64) == 58u8
+        let right_colon = byte_at(cell, n - 1u64) == 58u8
+        let s = if left_colon { 1u64 } else { 0u64 }
+        let e = if right_colon && n > s { n - 1u64 } else { n }
+        if e <= s { return .None }
+        let dashes = 0u64
+        for j in s..e {
+            if byte_at(cell, j) != 45u8 { return .None }
+            dashes += 1u64
+        }
+        if dashes == 0u64 { return .None }
+        let a: TableAlign = if left_colon && right_colon {
+            .Center
+        } else if right_colon {
+            .Right
+        } else {
+            .Left
+        }
+        aligns.push(a)
+    }
+    .Some(move aligns)
+}
+
+priv fn is_table_start(lines: Vec<str>, idx: u64) -> Option<Vec<TableAlign>> {
+    if idx + 1u64 >= lines.len() { return .None }
+    if !std.text.contains(lines[idx], "|") { return .None }
+    parse_table_separator(lines[idx + 1u64])
+}
+
+priv fn starts_special_block(lines: Vec<str>, idx: u64) -> bool {
+    let line = lines[idx]
+    if is_blank(line) { return true }
+    if match_fence_open(line) is .Some(_) { return true }
+    if match_heading(line) is .Some(_) { return true }
+    if is_horizontal_rule(line) { return true }
+    if match_blockquote(line) is .Some(_) { return true }
+    if match_bullet(line) is .Some(_) { return true }
+    if match_ordered(line) is .Some(_) { return true }
+    if is_table_start(lines, idx) is .Some(_) { return true }
+    false
+}
+
+/// Parses Markdown text into a structured `MdDocument`.
+/// Streaming-safe: partial/unclosed fenced code blocks and unclosed inline markers parse deterministically.
+pub fn parse_markdown(src: str) -> MdDocument {
+    let lines = split_lines_raw(src)
+    let blocks = Vec<MdBlock>.new()
+    let has_unclosed = false
+    let n = lines.len()
+    let i = 0u64
+
+    while i < n {
+        let line = lines[i]
+
+        if is_blank(line) {
+            i += 1u64
+            continue
+        }
+
+        // 1. Fenced code block (``` or ~~~)
+        if match_fence_open(line) is .Some(fence) {
+            let body = std.text.Builder.new()
+            let closed = false
+            i += 1u64
+            let first = true
+            while i < n {
+                if is_fence_close(lines[i], fence.ch, fence.count) {
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                if !first { body.push_byte(10u8) }
+                body.push_str(lines[i])
+                first = false
+                i += 1u64
+            }
+            if !closed { has_unclosed = true }
+            blocks.push(.CodeBlock { lang: fence.lang, code: body.finish(), closed })
+            continue
+        }
+
+        // 2. ATX Heading (H1-H4)
+        if match_heading(line) is .Some(h) {
+            blocks.push(.Heading { level: h.level, spans: parse_inline(h.body) })
+            i += 1u64
+            continue
+        }
+
+        // 3. Horizontal rule
+        if is_horizontal_rule(line) {
+            blocks.push(.HorizontalRule)
+            i += 1u64
+            continue
+        }
+
+        // 4. GFM Table
+        if is_table_start(lines, i) is .Some(aligns) {
+            let header_raw = split_table_cells(lines[i])
+            let headers = Vec<Vec<InlineSpan>>.new()
+            for cell in header_raw {
+                headers.push(parse_inline(cell))
+            }
+            i += 2u64
+            let rows = Vec<TableRow>.new()
+            while i < n && !is_blank(lines[i]) && std.text.contains(lines[i], "|") {
+                let raw_cells = split_table_cells(lines[i])
+                let parsed_cells = Vec<Vec<InlineSpan>>.new()
+                for c in raw_cells {
+                    parsed_cells.push(parse_inline(c))
+                }
+                rows.push(TableRow { cells: move parsed_cells })
+                i += 1u64
+            }
+            blocks.push(.Table { headers: move headers, aligns: move aligns, rows: move rows })
+            continue
+        }
+
+        // 5. Blockquote
+        if match_blockquote(line) is .Some(_) {
+            let q_lines = Vec<Vec<InlineSpan>>.new()
+            while i < n {
+                if match_blockquote(lines[i]) is .Some(content) {
+                    q_lines.push(parse_inline(content))
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            blocks.push(.Blockquote { lines: move q_lines })
+            continue
+        }
+
+        // 6. Bullet list
+        if match_bullet(line) is .Some(_) {
+            let items = Vec<ListItem>.new()
+            while i < n {
+                if match_bullet(lines[i]) is .Some(b) {
+                    items.push(ListItem { ordered: false, number: 0u64, indent: b.indent, spans: parse_inline(b.body) })
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            blocks.push(.BulletList { items: move items })
+            continue
+        }
+
+        // 7. Ordered list
+        if match_ordered(line) is .Some(_) {
+            let items = Vec<ListItem>.new()
+            while i < n {
+                if match_ordered(lines[i]) is .Some(o) {
+                    items.push(ListItem { ordered: true, number: o.number, indent: o.indent, spans: parse_inline(o.body) })
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            blocks.push(.OrderedList { items: move items })
+            continue
+        }
+
+        // 8. Paragraph (coalesce contiguous plain lines)
+        let para = std.text.Builder.new()
+        let first_p = true
+        while i < n {
+            if !first_p && starts_special_block(lines, i) { break }
+            if !first_p { para.push_byte(32u8) }
+            para.push_str(std.text.trim(lines[i]))
+            first_p = false
+            i += 1u64
+        }
+        blocks.push(.Paragraph { spans: parse_inline(para.finish()) })
+    }
+
+    MdDocument { blocks: move blocks, has_unclosed_fence: has_unclosed }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight multi-language syntax highlighter
+// ---------------------------------------------------------------------------
+
+priv fn push_tok(mut out: Vec<SyntaxToken>, kind: SyntaxKind, move text: str) {
+    if text.len() == 0u64 { return }
+    if out.len() > 0u64 {
+        let last = out.len() - 1u64
+        if out[last].kind == kind {
+            out[last].text.push(text)
+            return
+        }
+    }
+    out.push(SyntaxToken { kind, text: move text })
+}
+
+priv fn is_blood_kw(w: str) -> bool {
+    w == "fn" || w == "pub" || w == "priv" || w == "let" || w == "mut" || w == "move" ||
+    w == "struct" || w == "enum" || w == "trait" || w == "impl" || w == "namespace" ||
+    w == "if" || w == "else" || w == "match" || w == "is" || w == "for" || w == "in" ||
+    w == "while" || w == "loop" || w == "break" || w == "continue" || w == "return" ||
+    w == "defer" || w == "errdefer" || w == "try" || w == "catch" || w == "fail" ||
+    w == "needs" || w == "fails" || w == "provide" || w == "const" || w == "type" ||
+    w == "linear" || w == "view" || w == "where" || w == "requires" || w == "ensures" ||
+    w == "assert" || w == "test" || w == "service" || w == "layer" || w == "fork"
+}
+
+priv fn is_rust_kw(w: str) -> bool {
+    w == "fn" || w == "pub" || w == "let" || w == "mut" || w == "move" || w == "struct" ||
+    w == "enum" || w == "trait" || w == "impl" || w == "mod" || w == "use" || w == "crate" ||
+    w == "if" || w == "else" || w == "match" || w == "for" || w == "in" || w == "while" ||
+    w == "loop" || w == "break" || w == "continue" || w == "return" || w == "const" ||
+    w == "static" || w == "type" || w == "where" || w == "async" || w == "await" ||
+    w == "unsafe" || w == "ref" || w == "as" || w == "dyn" || w == "self" || w == "Self"
+}
+
+priv fn is_ts_kw(w: str) -> bool {
+    w == "function" || w == "const" || w == "let" || w == "var" || w == "return" ||
+    w == "if" || w == "else" || w == "for" || w == "while" || w == "do" || w == "switch" ||
+    w == "case" || w == "default" || w == "break" || w == "continue" || w == "import" ||
+    w == "export" || w == "from" || w == "type" || w == "interface" || w == "class" ||
+    w == "extends" || w == "implements" || w == "new" || w == "async" || w == "await" ||
+    w == "try" || w == "catch" || w == "finally" || w == "throw" || w == "readonly" ||
+    w == "enum" || w == "as" || w == "typeof" || w == "keyof" || w == "in" || w == "of"
+}
+
+priv fn is_py_kw(w: str) -> bool {
+    w == "def" || w == "class" || w == "return" || w == "if" || w == "elif" || w == "else" ||
+    w == "for" || w == "in" || w == "while" || w == "break" || w == "continue" ||
+    w == "import" || w == "from" || w == "as" || w == "with" || w == "try" || w == "except" ||
+    w == "finally" || w == "raise" || w == "pass" || w == "yield" || w == "lambda" ||
+    w == "async" || w == "await" || w == "and" || w == "or" || w == "not" || w == "is" ||
+    w == "match" || w == "case"
+}
+
+priv fn is_bash_kw(w: str) -> bool {
+    w == "if" || w == "then" || w == "else" || w == "elif" || w == "fi" || w == "for" ||
+    w == "in" || w == "do" || w == "done" || w == "while" || w == "until" || w == "case" ||
+    w == "esac" || w == "function" || w == "export" || w == "local" || w == "readonly" ||
+    w == "return" || w == "exit" || w == "set" || w == "exec" || w == "source" || w == "trap"
+}
+
+priv fn is_prim_type(lang: CodeLang, w: str) -> bool {
+    match lang {
+        .Blood | .Rust =>
+            w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "usize" ||
+            w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "isize" ||
+            w == "f32" || w == "f64" || w == "bool" || w == "str" || w == "char" ||
+            w == "Vec" || w == "Option" || w == "Result" || w == "Map" || w == "Box" || w == "String"
+        .TypeScript =>
+            w == "string" || w == "number" || w == "boolean" || w == "void" ||
+            w == "unknown" || w == "never" || w == "any" || w == "Promise" || w == "Record" || w == "Array"
+        .Python =>
+            w == "int" || w == "str" || w == "float" || w == "bool" || w == "list" ||
+            w == "dict" || w == "set" || w == "tuple" || w == "bytes"
+        _ => false
+    }
+}
+
+priv fn is_bool_or_null(lang: CodeLang, w: str) -> bool {
+    match lang {
+        .Python => w == "True" || w == "False" || w == "None"
+        .Json | .TypeScript | .JavaScript => w == "true" || w == "false" || w == "null" || w == "undefined"
+        .Blood | .Rust | .Bash => w == "true" || w == "false"
+        _ => false
+    }
+}
+
+priv fn is_keyword(lang: CodeLang, w: str) -> bool {
+    match lang {
+        .Blood => is_blood_kw(w)
+        .Rust => is_rust_kw(w)
+        .TypeScript | .JavaScript => is_ts_kw(w)
+        .Python => is_py_kw(w)
+        .Bash => is_bash_kw(w)
+        _ => false
+    }
+}
+
+priv fn line_comment_starts(lang: CodeLang, line: str, i: u64) -> bool {
+    let n = line.len()
+    let b = byte_at(line, i)
+    match lang {
+        .Blood | .Rust | .TypeScript | .JavaScript | .Json =>
+            b == 47u8 && i + 1u64 < n && byte_at(line, i + 1u64) == 47u8
+        .Python | .Bash => b == 35u8
+        _ => false
+    }
+}
+
+/// Tokenizes a single line of code for the given language.
+pub fn highlight_line(lang: CodeLang, line: str) -> Vec<SyntaxToken> {
+    let out = Vec<SyntaxToken>.new()
+    let n = line.len()
+    if n == 0u64 { return move out }
+
+    // Diff language: color by leading diff prefix
+    if lang == .Diff {
+        if std.text.starts_with(line, "@@") {
+            out.push(SyntaxToken { kind: .DiffHunk, text: line.clone() })
+        } else if std.text.starts_with(line, "+++") || std.text.starts_with(line, "---") || std.text.starts_with(line, "diff ") {
+            out.push(SyntaxToken { kind: .Keyword, text: line.clone() })
+        } else if byte_at(line, 0u64) == 43u8 {
+            out.push(SyntaxToken { kind: .DiffAdd, text: line.clone() })
+        } else if byte_at(line, 0u64) == 45u8 {
+            out.push(SyntaxToken { kind: .DiffDel, text: line.clone() })
+        } else {
+            out.push(SyntaxToken { kind: .Plain, text: line.clone() })
+        }
+        return move out
+    }
+
+    if lang == .Plain {
+        out.push(SyntaxToken { kind: .Plain, text: line.clone() })
+        return move out
+    }
+
+    let i = 0u64
+    while i < n {
+        let b = byte_at(line, i)
+
+        // Whitespace
+        if is_ws(b) {
+            let start = i
+            while i < n && is_ws(byte_at(line, i)) { i += 1u64 }
+            push_tok(mut out, .Plain, line[start..i].clone())
+            continue
+        }
+
+        // Line comment
+        if line_comment_starts(lang, line, i) {
+            push_tok(mut out, .Comment, line[i..n].clone())
+            break
+        }
+
+        // Attributes (@derive, @inline) in Blood/Python/TS
+        if b == 64u8 && (lang == .Blood || lang == .Python || lang == .TypeScript) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(byte_at(line, i)) { i += 1u64 }
+            push_tok(mut out, .Keyword, line[start..i].clone())
+            continue
+        }
+
+        // Bash $VAR / ${VAR}
+        if b == 36u8 && lang == .Bash {
+            let start = i
+            i += 1u64
+            if i < n && byte_at(line, i) == 123u8 {
+                while i < n && byte_at(line, i) != 125u8 { i = next_char_end(line, i) }
+                if i < n { i += 1u64 }
+            } else {
+                while i < n && is_ident_cont(byte_at(line, i)) { i += 1u64 }
+            }
+            push_tok(mut out, .TypeName, line[start..i].clone())
+            continue
+        }
+
+        // String literal ("...", '...', `...` for TS/JS)
+        let is_quote = b == 34u8 ||
+            (b == 39u8 && lang != .Json) ||
+            (b == 96u8 && (lang == .TypeScript || lang == .JavaScript))
+        if is_quote {
+            let start = i
+            let q = b
+            i += 1u64
+            while i < n {
+                let c = byte_at(line, i)
+                if c == 92u8 && i + 1u64 < n {
+                    i = next_char_end(line, i + 1u64)
+                    continue
+                }
+                i = next_char_end(line, i)
+                if c == q { break }
+            }
+            // In JSON, a quoted string followed by ':' is an object key
+            let kind: SyntaxKind = if lang == .Json {
+                let k = i
+                while k < n && is_ws(byte_at(line, k)) { k += 1u64 }
+                if k < n && byte_at(line, k) == 58u8 { .Key } else { .Str }
+            } else {
+                .Str
+            }
+            push_tok(mut out, kind, line[start..i].clone())
+            continue
+        }
+
+        // Numeric literal
+        if std.text.is_ascii_digit(b) {
+            let start = i
+            i += 1u64
+            while i < n {
+                let c = byte_at(line, i)
+                if std.text.is_ascii_alnum(c) || c == 95u8 || c == 46u8 {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            push_tok(mut out, .Literal, line[start..i].clone())
+            continue
+        }
+
+        // Identifier / keyword / type
+        if is_ident_start(b) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(byte_at(line, i)) { i += 1u64 }
+            let word = line[start..i].clone()
+            let kind: SyntaxKind = if is_keyword(lang, word) {
+                .Keyword
+            } else if is_bool_or_null(lang, word) {
+                .Literal
+            } else if is_prim_type(lang, word) || std.text.is_ascii_upper(b) {
+                .TypeName
+            } else {
+                .Plain
+            }
+            push_tok(mut out, kind, move word)
+            continue
+        }
+
+        // Punctuation / operators
+        let next_i = next_char_end(line, i)
+        let is_punct = b < 128u8 && !std.text.is_ascii_alnum(b)
+        push_tok(mut out, if is_punct { .Punct } else { .Plain }, line[i..next_i].clone())
+        i = next_i
+    }
+
+    move out
+}
+
+/// Tokenizes an entire code block line by line.
+pub fn highlight_code(lang_tag: str, code: str) -> Vec<Vec<SyntaxToken>> {
+    let lang = parse_code_lang(lang_tag)
+    let lines = split_lines_raw(code)
+    let out = Vec<Vec<SyntaxToken>>.new()
+    for line in lines {
+        out.push(highlight_line(lang, line))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// ui.View Markdown & syntax-highlighted code rendering
+// ---------------------------------------------------------------------------
+
+priv fn spans_to_plain(spans: Vec<InlineSpan>) -> str {
+    let b = std.text.Builder.new()
+    for sp in spans {
+        b.push_str(sp.text)
+    }
+    b.finish()
+}
+
+/// Formats inline spans into a single flowing text string so multi-line paragraphs wrap
+/// naturally in one column without splitting into side-by-side boxes.
+pub fn format_inline_flowing(spans: Vec<InlineSpan>) -> str {
+    let b = std.text.Builder.new()
+    for sp in spans {
+        match sp.kind {
+            .Code => {
+                b.push_byte(96u8)
+                b.push_str(sp.text)
+                b.push_byte(96u8)
+            }
+            .Strike => {
+                b.push_str("~")
+                b.push_str(sp.text)
+                b.push_str("~")
+            }
+            .Link => {
+                b.push_str(sp.text)
+            }
+            .Plain | .Bold | .Italic | .BoldItalic => {
+                b.push_str(sp.text)
+            }
+        }
+    }
+    b.finish()
+}
+
+/// Renders parsed inline Markdown spans as a single flowing full-width text block so
+/// multi-line paragraphs, list items, and blockquotes wrap naturally in one column.
+pub fn render_inline_spans<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spans: Vec<InlineSpan>,
+    p: RenderPalette,
+    size_pt: f32,
+    base_face: u8,
+    base_color: ui.Color
+) {
+    if spans.len() == 0u64 {
+        return
+    }
+    let lh: f32 = size_pt * 1.42
+    let base_font = ui.Font { line_height: lh, ..ui.Font.sized(size_pt, base_face) }
+
+    if spans.len() == 1u64 {
+        let sp = spans[0u64]
+        let st = match sp.kind {
+            .Plain => v.style(ui.Style { color: .Some(base_color), font: base_font })
+            .Bold | .BoldItalic => v.style(ui.Style {
+                color: .Some(base_color)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_SEMIBOLD) }
+            })
+            .Italic => v.style(ui.Style {
+                color: .Some(p.text_muted)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_LIGHT) }
+            })
+            .Strike => v.style(ui.Style { color: .Some(p.text_faint), font: base_font })
+            .Link => v.style(ui.Style {
+                color: .Some(p.accent)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_MEDIUM) }
+            })
+            .Code => v.style(ui.Style {
+                color: .Some(p.syn_type)
+                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt - 1.0, ui.FACE_MONO) }
+            })
+        }
+        v.text_box(key, sp.text, .Fill, .Hug, st)
+        return
+    }
+
+    let plain_st = v.style(ui.Style { color: .Some(base_color), font: base_font })
+    let flowing = format_inline_flowing(spans)
+    v.text_box(key, flowing, .Fill, .Hug, plain_st)
+}
+
+/// Renders a syntax-highlighted code block with header bar, language tag, optional streaming badge,
+/// and optional interactive copy button.
+pub fn render_code_block<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    lang: str,
+    code: str,
+    closed: bool,
+    copied: bool,
+    move copy_msg: Option<Msg>,
+    p: RenderPalette
+) {
+    let parsed_lang = parse_code_lang(lang)
+    let lang_label = if lang.len() > 0u64 { lang } else { parsed_lang.label() }
+
+    let frame_st = v.style(ui.Style {
+        bg: .Some(p.code_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 7.0
+        clip_children: true
+    })
+    let header_st = v.style(ui.Style {
+        bg: .Some(p.code_header_bg)
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let lang_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    let live_st = v.style(ui.Style {
+        color: .Some(p.accent)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    let copy_btn_st = v.style(ui.Style {
+        bg: .Some(if copied { p.ok_bg } else { p.surface_alt_bg })
+        hover_bg: .Some(p.border)
+        border_w: 1.0
+        border: .Some(if copied { p.ok } else { p.border })
+        radius: 4.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let copy_txt_st = v.style(ui.Style {
+        color: .Some(if copied { p.ok } else { p.text_muted })
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    let body_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
+    let gutter_st = v.style(ui.Style {
+        color: .Some(p.text_faint)
+        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+    })
+
+    let tok_lines = highlight_code(lang, code)
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: frame_st }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style: header_st }) { mut v =>
+            v.text("lang", lang_label, lang_st)
+            if !closed {
+                v.text("stream", "streaming…", live_st)
+            }
+            v.space()
+            if move copy_msg is .Some(msg) {
+                v.row("copy", ui.Box { w: .Hug, h: .Hug, style: copy_btn_st, align: .Center }) { mut v =>
+                    v.on_click(move msg)
+                    v.text("lbl", if copied { "Copied" } else { "Copy" }, copy_txt_st)
+                }
+            }
+        }
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: body_st }) { mut v =>
+            for line_ix in 0u64..tok_lines.len() {
+                let toks = tok_lines[line_ix]
+                v.row_ix(line_ix, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                    v.row("ln", ui.Box { w: .Fixed(28.0), h: .Hug }) { mut v =>
+                        v.text("n", "${line_ix + 1u64}", gutter_st)
+                    }
+                    if toks.len() == 0u64 {
+                        v.text("empty", " ", gutter_st)
+                    } else {
+                        for ti in 0u64..toks.len() {
+                            let tk = toks[ti]
+                            let face = if tk.kind == .Keyword { ui.FACE_SEMIBOLD } else { ui.FACE_MONO }
+                            let st = v.style(ui.Style {
+                                color: .Some(tk.kind.color(p))
+                                font: ui.Font.sized(12.0, face)
+                            })
+                            v.text("t-${ti}", tk.text, st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders a parsed `MdDocument` into `v`, calling `make_copy(block_index, code)` for code-block copy buttons.
+pub fn render_markdown<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    doc: MdDocument,
+    p: RenderPalette,
+    copied_block: Option<u64>,
+    make_copy: |u64, str| -> Option<Msg>
+) {
+    let hr_st = v.style(ui.Style { bg: .Some(p.border) })
+    let bq_bar_st = v.style(ui.Style { bg: .Some(p.border_strong), radius: 1.5 })
+    let bq_box_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 2.0) })
+    let bullet_st = v.style(ui.Style {
+        color: .Some(p.text_faint)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let table_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        clip_children: true
+    })
+    let th_row_st = v.style(ui.Style {
+        bg: .Some(p.surface_alt_bg)
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let td_row_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0) })
+    let td_alt_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg)
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let th_txt_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    })
+    let td_txt_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        for bi in 0u64..doc.blocks.len() {
+            let blk = doc.blocks[bi]
+            match blk {
+                .Heading { level, spans } => {
+                    let sz: f32 = if level == 1u8 { 19.0 }
+                        else if level == 2u8 { 16.5 }
+                        else if level == 3u8 { 14.5 }
+                        else { 13.5 }
+                    render_inline_spans(mut v, "h-${bi}", spans, p, sz, ui.FACE_SEMIBOLD, p.text)
+                }
+                .Paragraph { spans } => {
+                    render_inline_spans(mut v, "p-${bi}", spans, p, 13.5, ui.FACE_REGULAR, p.text)
+                }
+                .CodeBlock { lang, code, closed } => {
+                    let is_copied = match copied_block {
+                        .Some(cb) => cb == bi
+                        .None => false
+                    }
+                    let msg = make_copy(bi, code)
+                    render_code_block(mut v, "code-${bi}", lang, code, closed, is_copied, move msg, p)
+                }
+                .BulletList { items } => {
+                    v.col("ul-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        for li in 0u64..items.len() {
+                            let item = items[li]
+                            let pad_left: f32 = 8.0 + (item.indent.to_f32() * 14.0)
+                            let row_pad = ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 }
+                            v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start, pad: row_pad }) { mut v =>
+                                v.text("dot", "•", bullet_st)
+                                render_inline_spans(mut v, "item", item.spans, p, 13.5, ui.FACE_REGULAR, p.text)
+                            }
+                        }
+                    }
+                }
+                .OrderedList { items } => {
+                    v.col("ol-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        for li in 0u64..items.len() {
+                            let item = items[li]
+                            let pad_left: f32 = 6.0 + (item.indent.to_f32() * 14.0)
+                            let row_pad = ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 }
+                            v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start, pad: row_pad }) { mut v =>
+                                v.text("num", "${item.number}.", bullet_st)
+                                render_inline_spans(mut v, "item", item.spans, p, 13.5, ui.FACE_REGULAR, p.text)
+                            }
+                        }
+                    }
+                }
+                .Blockquote { lines } => {
+                    v.row("bq-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+                        v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, min_h: 18.0, style: bq_bar_st })
+                        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: bq_box_st }) { mut v =>
+                            for qi in 0u64..lines.len() {
+                                render_inline_spans(mut v, "q-${qi}", lines[qi], p, 13.0, ui.FACE_REGULAR, p.text_muted)
+                            }
+                        }
+                    }
+                }
+                .HorizontalRule => {
+                    v.rect("hr-${bi}", ui.Box { w: .Fill, h: .Fixed(1.0), style: hr_st })
+                }
+                .Table { headers, aligns, rows } => {
+                    let cols = headers.len()
+                    let tracks = Vec<ui.GridTrack>.new()
+                    for _ in 0u64..cols {
+                        tracks.push(ui.GridTrack.Fr { n: 1.0 })
+                    }
+                    let _ = aligns
+                    v.col("tbl-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: table_st }) { mut v =>
+                        if cols > 0u64 {
+                            v.grid("thead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: th_row_st }, tracks.view_of()) { mut v =>
+                                for ci in 0u64..cols {
+                                    v.text("th-${ci}", spans_to_plain(headers[ci]), th_txt_st)
+                                }
+                            }
+                            for ri in 0u64..rows.len() {
+                                let row = rows[ri]
+                                let row_st = if (ri % 2u64) == 1u64 { td_alt_st } else { td_row_st }
+                                v.grid("tr-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: row_st }, tracks.view_of()) { mut v =>
+                                    for ci in 0u64..cols {
+                                        let cell_txt = if ci < row.cells.len() { spans_to_plain(row.cells[ci]) } else { "" }
+                                        v.text("td-${ci}", cell_txt, td_txt_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

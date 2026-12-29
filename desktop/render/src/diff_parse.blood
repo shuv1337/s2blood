@@ -1,0 +1,780 @@
+/// Unified and side-by-side split Git diff parser and `ui.View` renderer.
+namespace s2blood.render
+
+// ---------------------------------------------------------------------------
+// Diff AST & Split Alignment Model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DiffMode {
+    Unified
+    Split
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffFileStatus {
+    Modified
+    Added
+    Deleted
+    Renamed
+    Binary
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffLineKind {
+    Context
+    Added
+    Removed
+    NoNewline
+}
+
+pub struct DiffLine {
+    pub kind: DiffLineKind
+    pub old_line: Option<u64>
+    pub new_line: Option<u64>
+    pub text: str
+}
+
+pub struct DiffHunk {
+    pub header: str
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+    pub context_label: str
+    pub lines: Vec<DiffLine>
+}
+
+pub struct DiffFile {
+    pub old_path: str
+    pub new_path: str
+    pub display_path: str
+    pub status: DiffFileStatus
+    pub added: u64
+    pub removed: u64
+    pub hunks: Vec<DiffHunk>
+}
+
+pub struct DiffDocument {
+    pub files: Vec<DiffFile>
+    pub total_added: u64
+    pub total_removed: u64
+}
+
+pub struct SplitCell {
+    pub kind: DiffLineKind
+    pub line_no: Option<u64>
+    pub text: str
+}
+
+pub struct SplitRow {
+    pub left: Option<SplitCell>
+    pub right: Option<SplitCell>
+}
+
+// ---------------------------------------------------------------------------
+// Internal parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn diff_byte(s: str, i: u64) -> u8 {
+    std.text.byte(s, i)
+}
+
+priv fn diff_strip_cr(s: str) -> str {
+    let n = s.len()
+    if n > 0u64 && diff_byte(s, n - 1u64) == 13u8 {
+        s[0u64..n - 1u64].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn diff_split_lines(raw: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    let n = raw.len()
+    if n == 0u64 { return move out }
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if diff_byte(raw, i) == 10u8 {
+            out.push(diff_strip_cr(raw[start..i].clone()))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push(diff_strip_cr(raw[start..n].clone()))
+    }
+    move out
+}
+
+priv fn clean_diff_path(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    // Strip optional trailing tab/timestamp metadata from --- / +++ headers
+    let tab_end = trimmed.len()
+    let i = 0u64
+    while i < trimmed.len() {
+        if diff_byte(trimmed, i) == 9u8 {
+            tab_end = i
+            break
+        }
+        i += 1u64
+    }
+    let path = std.text.trim(trimmed[0u64..tab_end].clone())
+    if path == "/dev/null" { return "" }
+    if std.text.starts_with(path, "a/") || std.text.starts_with(path, "b/") {
+        path[2u64..path.len()].clone()
+    } else {
+        move path
+    }
+}
+
+priv fn parse_git_header_paths(line: str) -> (str, str) {
+    // Expected: "diff --git a/foo b/bar"
+    let rest = if std.text.starts_with(line, "diff --git ") {
+        std.text.trim(line[11u64..line.len()].clone())
+    } else {
+        return ("", "")
+    }
+    let n = rest.len()
+    let i = 0u64
+    while i + 2u64 < n {
+        if diff_byte(rest, i) == 32u8 && std.text.matches_at(rest, i + 1u64, "b/") {
+            let a_part = clean_diff_path(rest[0u64..i].clone())
+            let b_part = clean_diff_path(rest[i + 1u64..n].clone())
+            return (move a_part, move b_part)
+        }
+        i += 1u64
+    }
+    let cleaned = clean_diff_path(rest)
+    (cleaned.clone(), move cleaned)
+}
+
+priv fn parse_u64_prefix(s: str, from: u64) -> (u64, u64) {
+    let n = s.len()
+    let i = from
+    let val = 0u64
+    let cap: u64 = 999_999_999_999u64
+    while i < n && std.text.is_ascii_digit(diff_byte(s, i)) {
+        let d = (diff_byte(s, i) - 48u8).to_u64()
+        if val < cap {
+            let next = val * 10u64 + d
+            val = if next > cap { cap } else { next }
+        }
+        i += 1u64
+    }
+    (val, i)
+}
+
+priv fn parse_hunk_range(s: str, from: u64) -> (u64, u64, u64) {
+    let (start, pos) = parse_u64_prefix(s, from)
+    if pos < s.len() && diff_byte(s, pos) == 44u8 {
+        let (count, next_pos) = parse_u64_prefix(s, pos + 1u64)
+        (start, count, next_pos)
+    } else {
+        (start, 1u64, pos)
+    }
+}
+
+priv struct ParsedHunkHeader {
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+    pub context_label: str
+}
+
+priv fn parse_hunk_header(line: str) -> Option<ParsedHunkHeader> {
+    if !std.text.starts_with(line, "@@ ") { return .None }
+    let n = line.len()
+    let i = 3u64
+    if i >= n || diff_byte(line, i) != 45u8 { return .None }
+    let (old_start, old_count, p1) = parse_hunk_range(line, i + 1u64)
+    let p2 = p1
+    while p2 < n && diff_byte(line, p2) == 32u8 { p2 += 1u64 }
+    if p2 >= n || diff_byte(line, p2) != 43u8 { return .None }
+    let (new_start, new_count, p3) = parse_hunk_range(line, p2 + 1u64)
+    let p4 = p3
+    while p4 < n && diff_byte(line, p4) == 32u8 { p4 += 1u64 }
+    if p4 + 1u64 >= n || diff_byte(line, p4) != 64u8 || diff_byte(line, p4 + 1u64) != 64u8 {
+        return .None
+    }
+    let ctx = std.text.trim(line[p4 + 2u64..n].clone())
+    .Some(ParsedHunkHeader { old_start, old_count, new_start, new_count, context_label: move ctx })
+}
+
+priv fn make_empty_file(old_path: str, new_path: str) -> DiffFile {
+    let display = if new_path.len() > 0u64 { new_path.clone() } else { old_path.clone() }
+    DiffFile {
+        old_path: old_path.clone()
+        new_path: new_path.clone()
+        display_path: move display
+        status: .Modified
+        added: 0u64
+        removed: 0u64
+        hunks: Vec<DiffHunk>.new()
+    }
+}
+
+priv fn finalize_file_display(mut f: DiffFile) {
+    if f.status == .Renamed && f.old_path.len() > 0u64 && f.new_path.len() > 0u64 && f.old_path != f.new_path {
+        f.display_path = "${f.old_path} -> ${f.new_path}"
+    } else if f.new_path.len() > 0u64 {
+        f.display_path = f.new_path.clone()
+    } else if f.old_path.len() > 0u64 {
+        f.display_path = f.old_path.clone()
+    } else if f.display_path.len() == 0u64 {
+        f.display_path = "patch"
+    }
+}
+
+priv fn make_empty_hunk() -> DiffHunk {
+    DiffHunk {
+        header: ""
+        old_start: 0u64
+        old_count: 0u64
+        new_start: 0u64
+        new_count: 0u64
+        context_label: ""
+        lines: Vec<DiffLine>.new()
+    }
+}
+
+/// Parses a Git unified diff (single-file, multi-file, or bare hunk patch) into `DiffDocument`.
+pub fn parse_git_diff(raw: str) -> DiffDocument {
+    let lines = diff_split_lines(raw)
+    let files = Vec<DiffFile>.new()
+    let total_added = 0u64
+    let total_removed = 0u64
+
+    let has_file = false
+    let cur_file = make_empty_file("", "")
+    let has_hunk = false
+    let cur_hunk = make_empty_hunk()
+    let old_ln = 0u64
+    let new_ln = 0u64
+
+    for line in lines {
+        // Start of a new git file section
+        if std.text.starts_with(line, "diff --git ") {
+            if has_hunk {
+                if has_file {
+                    cur_file.hunks.push(std.mem.replace(mut cur_hunk, make_empty_hunk()))
+                }
+                has_hunk = false
+            }
+            if has_file {
+                let done_f = std.mem.replace(mut cur_file, make_empty_file("", ""))
+                finalize_file_display(mut done_f)
+                total_added = total_added.saturating_add(done_f.added)
+                total_removed = total_removed.saturating_add(done_f.removed)
+                files.push(move done_f)
+            }
+            let (a_path, b_path) = parse_git_header_paths(line)
+            cur_file = make_empty_file(a_path, b_path)
+            has_file = true
+            continue
+        }
+
+        // File metadata lines
+        if std.text.starts_with(line, "new file mode ") {
+            if has_file { cur_file.status = .Added }
+            continue
+        }
+        if std.text.starts_with(line, "deleted file mode ") {
+            if has_file { cur_file.status = .Deleted }
+            continue
+        }
+        if std.text.starts_with(line, "rename from ") {
+            let p = std.text.trim(line[12u64..line.len()].clone())
+            if has_file {
+                cur_file.status = .Renamed
+                cur_file.old_path = move p
+            }
+            continue
+        }
+        if std.text.starts_with(line, "rename to ") {
+            let p = std.text.trim(line[10u64..line.len()].clone())
+            if has_file {
+                cur_file.status = .Renamed
+                cur_file.new_path = move p
+            }
+            continue
+        }
+        if std.text.starts_with(line, "Binary files ") || std.text.starts_with(line, "GIT binary patch") {
+            if has_file { cur_file.status = .Binary }
+            continue
+        }
+        if std.text.starts_with(line, "index ") || std.text.starts_with(line, "old mode ") ||
+           std.text.starts_with(line, "new mode ") || std.text.starts_with(line, "similarity index ") {
+            continue
+        }
+
+        // Unified diff --- / +++ headers (outside hunk body)
+        if !has_hunk && std.text.starts_with(line, "--- ") {
+            let p = clean_diff_path(line[4u64..line.len()].clone())
+            if has_file {
+                if p.len() == 0u64 { cur_file.status = .Added }
+                else if cur_file.old_path.len() == 0u64 { cur_file.old_path = move p }
+            } else {
+                cur_file = make_empty_file(p, "")
+                if p.len() == 0u64 { cur_file.status = .Added }
+                has_file = true
+            }
+            continue
+        }
+        if !has_hunk && std.text.starts_with(line, "+++ ") {
+            let p = clean_diff_path(line[4u64..line.len()].clone())
+            if has_file {
+                if p.len() == 0u64 { cur_file.status = .Deleted }
+                else { cur_file.new_path = move p }
+            } else {
+                cur_file = make_empty_file("", p)
+                if p.len() == 0u64 { cur_file.status = .Deleted }
+                has_file = true
+            }
+            continue
+        }
+
+        // Hunk header @@ -a,b +c,d @@
+        if parse_hunk_header(line) is .Some(hh) {
+            if !has_file {
+                cur_file = make_empty_file("patch", "patch")
+                has_file = true
+            }
+            if has_hunk {
+                cur_file.hunks.push(std.mem.replace(mut cur_hunk, make_empty_hunk()))
+            }
+            old_ln = hh.old_start
+            new_ln = hh.new_start
+            cur_hunk = DiffHunk {
+                header: line.clone()
+                old_start: hh.old_start
+                old_count: hh.old_count
+                new_start: hh.new_start
+                new_count: hh.new_count
+                context_label: move hh.context_label
+                lines: Vec<DiffLine>.new()
+            }
+            has_hunk = true
+            continue
+        }
+
+        // Hunk body lines
+        if has_hunk {
+            if std.text.starts_with(line, "\\ ") {
+                cur_hunk.lines.push(DiffLine {
+                    kind: .NoNewline
+                    old_line: .None
+                    new_line: .None
+                    text: line[2u64..line.len()].clone()
+                })
+            } else if line.len() > 0u64 && diff_byte(line, 0u64) == 43u8 {
+                let ln = new_ln
+                new_ln = new_ln.saturating_add(1u64)
+                cur_hunk.lines.push(DiffLine {
+                    kind: .Added
+                    old_line: .None
+                    new_line: .Some(ln)
+                    text: line[1u64..line.len()].clone()
+                })
+                if has_file { cur_file.added = cur_file.added.saturating_add(1u64) }
+            } else if line.len() > 0u64 && diff_byte(line, 0u64) == 45u8 {
+                let ln = old_ln
+                old_ln = old_ln.saturating_add(1u64)
+                cur_hunk.lines.push(DiffLine {
+                    kind: .Removed
+                    old_line: .Some(ln)
+                    new_line: .None
+                    text: line[1u64..line.len()].clone()
+                })
+                if has_file { cur_file.removed = cur_file.removed.saturating_add(1u64) }
+            } else if line.len() > 0u64 && diff_byte(line, 0u64) == 32u8 {
+                let o = old_ln
+                let nw = new_ln
+                old_ln = old_ln.saturating_add(1u64)
+                new_ln = new_ln.saturating_add(1u64)
+                cur_hunk.lines.push(DiffLine {
+                    kind: .Context
+                    old_line: .Some(o)
+                    new_line: .Some(nw)
+                    text: line[1u64..line.len()].clone()
+                })
+            } else if line.len() == 0u64 {
+                let o = old_ln
+                let nw = new_ln
+                old_ln = old_ln.saturating_add(1u64)
+                new_ln = new_ln.saturating_add(1u64)
+                cur_hunk.lines.push(DiffLine {
+                    kind: .Context
+                    old_line: .Some(o)
+                    new_line: .Some(nw)
+                    text: ""
+                })
+            }
+        }
+    }
+
+    if has_hunk && has_file {
+        cur_file.hunks.push(move cur_hunk)
+    }
+    if has_file {
+        finalize_file_display(mut cur_file)
+        total_added = total_added.saturating_add(cur_file.added)
+        total_removed = total_removed.saturating_add(cur_file.removed)
+        files.push(move cur_file)
+    }
+
+    DiffDocument { files: move files, total_added, total_removed }
+}
+
+/// Converts a hunk's linear unified diff lines into side-by-side aligned `SplitRow`s.
+pub fn build_split_rows(lines: Vec<DiffLine>) -> Vec<SplitRow> {
+    let out = Vec<SplitRow>.new()
+    let n = lines.len()
+    let i = 0u64
+
+    while i < n {
+        let ln = lines[i]
+        match ln.kind {
+            .Context => {
+                out.push(SplitRow {
+                    left: .Some(SplitCell { kind: .Context, line_no: ln.old_line, text: ln.text.clone() })
+                    right: .Some(SplitCell { kind: .Context, line_no: ln.new_line, text: ln.text.clone() })
+                })
+                i += 1u64
+            }
+            .NoNewline => {
+                out.push(SplitRow {
+                    left: .Some(SplitCell { kind: .NoNewline, line_no: .None, text: ln.text.clone() })
+                    right: .None
+                })
+                i += 1u64
+            }
+            .Removed => {
+                // Collect consecutive Removed lines followed by consecutive Added lines and pair them
+                let rems = Vec<SplitCell>.new()
+                while i < n && lines[i].kind == .Removed {
+                    rems.push(SplitCell {
+                        kind: .Removed
+                        line_no: lines[i].old_line
+                        text: lines[i].text.clone()
+                    })
+                    i += 1u64
+                }
+                let adds = Vec<SplitCell>.new()
+                while i < n && lines[i].kind == .Added {
+                    adds.push(SplitCell {
+                        kind: .Added
+                        line_no: lines[i].new_line
+                        text: lines[i].text.clone()
+                    })
+                    i += 1u64
+                }
+                let pairs = if rems.len() > adds.len() { rems.len() } else { adds.len() }
+                for k in 0u64..pairs {
+                    let lc: Option<SplitCell> = if k < rems.len() { .Some(rems[k].clone()) } else { .None }
+                    let rc: Option<SplitCell> = if k < adds.len() { .Some(adds[k].clone()) } else { .None }
+                    out.push(SplitRow { left: move lc, right: move rc })
+                }
+            }
+            .Added => {
+                out.push(SplitRow {
+                    left: .None
+                    right: .Some(SplitCell { kind: .Added, line_no: ln.new_line, text: ln.text.clone() })
+                })
+                i += 1u64
+            }
+        }
+    }
+
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// ui.View Unified & Split Diff Renderer
+// ---------------------------------------------------------------------------
+
+priv fn fmt_line_no(n: Option<u64>) -> str {
+    match n {
+        .Some(v) => "${v}"
+        .None => ""
+    }
+}
+
+priv fn status_tag(s: DiffFileStatus) -> str {
+    match s {
+        .Modified => "M"
+        .Added => "A"
+        .Deleted => "D"
+        .Renamed => "R"
+        .Binary => "BIN"
+    }
+}
+
+priv fn status_color(s: DiffFileStatus, p: RenderPalette) -> ui.Color {
+    match s {
+        .Modified => p.warn
+        .Added => p.ok
+        .Deleted => p.danger
+        .Renamed => p.accent
+        .Binary => p.text_muted
+    }
+}
+
+priv fn render_split_cell<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    cell: Option<SplitCell>,
+    p: RenderPalette,
+    num_st: ui.StyleId
+) {
+    match cell {
+        .None => {
+            let empty_st = v.style(ui.Style { bg: .Some(p.surface_bg), pad: ui.Insets.xy(6.0, 1.5) })
+            v.row(key, ui.Box { w: .Fill, h: .Hug, style: empty_st }) { mut v =>
+                v.text("blank", " ", num_st)
+            }
+        }
+        .Some(c) => {
+            let row_bg = match c.kind {
+                .Added => p.ok_bg
+                .Removed => p.danger_bg
+                .Context | .NoNewline => p.code_bg
+            }
+            let sign = match c.kind {
+                .Added => "+"
+                .Removed => "-"
+                .Context => " "
+                .NoNewline => "\\"
+            }
+            let sign_col = match c.kind {
+                .Added => p.ok
+                .Removed => p.danger
+                .Context | .NoNewline => p.text_faint
+            }
+            let code_col = match c.kind {
+                .NoNewline => p.text_faint
+                _ => p.syn_plain
+            }
+            let cell_st = v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(6.0, 1.5) })
+            let sign_st = v.style(ui.Style {
+                color: .Some(sign_col)
+                font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+            })
+            let code_st = v.style(ui.Style {
+                color: .Some(code_col)
+                font: ui.Font.sized(11.5, ui.FACE_MONO)
+            })
+            v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: cell_st }) { mut v =>
+                v.row("ln", ui.Box { w: .Fixed(30.0), h: .Hug }) { mut v =>
+                    v.text("n", fmt_line_no(c.line_no), num_st)
+                }
+                v.text("sg", sign, sign_st)
+                v.text("tx", if c.text.len() > 0u64 { c.text } else { " " }, code_st)
+            }
+        }
+    }
+}
+
+/// Renders a parsed `DiffDocument` in either `.Unified` or `.Split` mode, with collapsible file headers,
+/// subtle green/red row tints, tabular old/new line numbers, and hunk headers.
+pub fn render_diff_document<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    doc: DiffDocument,
+    mode: DiffMode,
+    collapsed_files: Vec<bool>,
+    p: RenderPalette,
+    on_toggle_file: |u64| -> Option<Msg>,
+    on_switch_mode: |DiffMode| -> Option<Msg>
+) {
+    let summary_st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.code_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 7.0
+        clip_children: true
+    })
+    let file_hdr_st = v.style(ui.Style {
+        bg: .Some(p.code_header_bg)
+        hover_bg: .Some(p.surface_alt_bg)
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let hunk_st = v.style(ui.Style {
+        bg: .Some(p.hunk_bg)
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let hunk_txt_st = v.style(ui.Style {
+        color: .Some(p.accent)
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let path_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let ok_stat_st = v.style(ui.Style {
+        color: .Some(p.ok)
+        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+    })
+    let del_stat_st = v.style(ui.Style {
+        color: .Some(p.danger)
+        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+    })
+    let num_st = v.style(ui.Style {
+        color: .Some(p.text_faint)
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
+    })
+    let ctx_row_st = v.style(ui.Style { bg: .Some(p.code_bg), pad: ui.Insets.xy(8.0, 1.5) })
+    let add_row_st = v.style(ui.Style { bg: .Some(p.ok_bg), pad: ui.Insets.xy(8.0, 1.5) })
+    let del_row_st = v.style(ui.Style { bg: .Some(p.danger_bg), pad: ui.Insets.xy(8.0, 1.5) })
+    let code_st = v.style(ui.Style { color: .Some(p.syn_plain), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+    let add_sign_st = v.style(ui.Style { color: .Some(p.ok), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
+    let del_sign_st = v.style(ui.Style { color: .Some(p.danger), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
+    let ctx_sign_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
+
+    let pill_on_st = v.style(ui.Style {
+        bg: .Some(p.accent_soft)
+        border_w: 1.0
+        border: .Some(p.accent)
+        radius: 4.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let pill_off_st = v.style(ui.Style {
+        bg: .Some(p.surface_alt_bg)
+        hover_bg: .Some(p.border)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 4.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let pill_on_txt = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    let pill_off_txt = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        // Top diff summary bar + Unified/Split toggle
+        v.row("summary", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: summary_st }) { mut v =>
+            let file_word = if doc.files.len() == 1u64 { "file" } else { "files" }
+            v.text("files", "${doc.files.len()} ${file_word}", muted_st)
+            v.text("add", "+${doc.total_added}", ok_stat_st)
+            v.text("del", "-${doc.total_removed}", del_stat_st)
+            v.space()
+            let u_msg = on_switch_mode(.Unified)
+            let s_msg = on_switch_mode(.Split)
+            v.row("mode-unified", ui.Box {
+                w: .Hug
+                h: .Hug
+                style: if mode == .Unified { pill_on_st } else { pill_off_st }
+                align: .Center
+            }) { mut v =>
+                if move u_msg is .Some(m) { v.on_click(move m) }
+                v.text("lbl", "Unified", if mode == .Unified { pill_on_txt } else { pill_off_txt })
+            }
+            v.row("mode-split", ui.Box {
+                w: .Hug
+                h: .Hug
+                style: if mode == .Split { pill_on_st } else { pill_off_st }
+                align: .Center
+            }) { mut v =>
+                if move s_msg is .Some(m) { v.on_click(move m) }
+                v.text("lbl", "Split", if mode == .Split { pill_on_txt } else { pill_off_txt })
+            }
+        }
+
+        // File cards
+        for fi in 0u64..doc.files.len() {
+            let file = doc.files[fi]
+            let is_collapsed = fi < collapsed_files.len() && collapsed_files[fi]
+            let toggle_msg = on_toggle_file(fi)
+            let st_badge = v.style(ui.Style {
+                color: .Some(status_color(file.status, p))
+                font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+            })
+
+            v.col("file-${fi}", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+                v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: file_hdr_st }) { mut v =>
+                    if move toggle_msg is .Some(m) { v.on_click(move m) }
+                    v.text("chev", if is_collapsed { "▸" } else { "▾" }, muted_st)
+                    v.text("st", status_tag(file.status), st_badge)
+                    v.text("path", file.display_path, path_st)
+                    v.space()
+                    if file.added > 0u64 { v.text("a", "+${file.added}", ok_stat_st) }
+                    if file.removed > 0u64 { v.text("d", "-${file.removed}", del_stat_st) }
+                }
+
+                if !is_collapsed {
+                    if file.status == .Binary {
+                        let bin_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
+                        v.row("bin", ui.Box { w: .Fill, h: .Hug, style: bin_st }) { mut v =>
+                            v.text("msg", "Binary file differs", muted_st)
+                        }
+                    } else {
+                        for hi in 0u64..file.hunks.len() {
+                            let hunk = file.hunks[hi]
+                            v.col("hunk-${hi}", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                                v.row("hh", ui.Box { w: .Fill, h: .Hug, style: hunk_st }) { mut v =>
+                                    v.text("t", hunk.header, hunk_txt_st)
+                                }
+                                match mode {
+                                    .Unified => {
+                                        for li in 0u64..hunk.lines.len() {
+                                            let dl = hunk.lines[li]
+                                            let r_st = match dl.kind {
+                                                .Added => add_row_st
+                                                .Removed => del_row_st
+                                                .Context | .NoNewline => ctx_row_st
+                                            }
+                                            let sg = match dl.kind {
+                                                .Added => "+"
+                                                .Removed => "-"
+                                                .Context => " "
+                                                .NoNewline => "\\"
+                                            }
+                                            let sg_st = match dl.kind {
+                                                .Added => add_sign_st
+                                                .Removed => del_sign_st
+                                                .Context | .NoNewline => ctx_sign_st
+                                            }
+                                            v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: r_st }) { mut v =>
+                                                v.row("old", ui.Box { w: .Fixed(32.0), h: .Hug }) { mut v =>
+                                                    v.text("n", fmt_line_no(dl.old_line), num_st)
+                                                }
+                                                v.row("new", ui.Box { w: .Fixed(32.0), h: .Hug }) { mut v =>
+                                                    v.text("n", fmt_line_no(dl.new_line), num_st)
+                                                }
+                                                v.text("sg", sg, sg_st)
+                                                v.text("tx", if dl.text.len() > 0u64 { dl.text } else { " " }, code_st)
+                                            }
+                                        }
+                                    }
+                                    .Split => {
+                                        let rows = build_split_rows(hunk.lines)
+                                        let tracks = [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+                                        for ri in 0u64..rows.len() {
+                                            let sr = rows[ri]
+                                            v.grid("sr-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, tracks) { mut v =>
+                                                render_split_cell(mut v, "L", sr.left, p, num_st)
+                                                render_split_cell(mut v, "R", sr.right, p, num_st)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
