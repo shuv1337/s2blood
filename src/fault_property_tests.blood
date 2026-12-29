@@ -153,7 +153,7 @@ test "fault_property: durable queued handoff survives BrokenPipe, restart and re
             assert !frame2.contains("\"id\":\"event:handoff:1\"") && t3.hub.Hub.backlog(slot, "\"1\"") == 0
             t3.hub.Hub.ack(slot, "\"1\"")
             assert t3.hub.Hub.try_next(slot) is .None
-            // Subsequent window: one window still drains all new events exactly once with bounded in-flight frames.
+            // After the first Ack inflight is 7; the duplicate Ack removes one window (2), leaving exactly 3 slots.
             for i in 13..29 {
                 let ev = t3.json.bytes("{\"id\":\"event:handoff:$i\",\"sequence\":$i}")
                 t3.hub.Hub.publish("thread:fault-handoff-thread", i.to_i64(), ev.view_of())
@@ -163,9 +163,8 @@ test "fault_property: durable queued handoff survives BrokenPipe, restart and re
             while t3.hub.Hub.try_next(slot) is .Some(b) {
                 delivered.push(std.bytes.Bytes.into_str_lossy(b))
                 immediate += 1
-                assert immediate <= 8
             }
-            assert immediate >= 1 && immediate <= 8
+            assert immediate == 3 && t3.hub.Hub.backlog(slot, "\"1\"") > 0
             let acked_frames: u64 = 0
             for _ in 0..64 {
                 t3.hub.Hub.ack(slot, "\"1\"")
