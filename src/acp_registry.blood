@@ -2,8 +2,15 @@
 namespace t3.acp_registry
 
 const URL: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
-/// The builds this server can run; the rest of the server is made for the same machine.
-const PLATFORM: str = "${t3.here.OS}-aarch64"
+/// The target key for an OS, arch (`"arm64"` / `"x64"`), and Linux libc (`"gnu"` / `"musl"`).
+pub fn platform_for(os: str, arch: str, libc: str) -> str {
+    let cpu = if arch == "arm64" { "aarch64" } else { "x86_64" }
+    let suffix = if os == "linux" && libc == "musl" { "-musl" } else { "" }
+    "$os-$cpu$suffix"
+}
+
+/// The builds this server can run; matches host OS, architecture, and Linux libc.
+pub fn platform() -> str needs { std.sys.Fs } { platform_for(t3.here.OS, t3.here.arch(), t3.here.linux_libc()) }
 const MAX_ARCHIVE: u64 = 1_073_741_824
 
 /// Why something was not possible: a reason clients know and a text for the user.
@@ -179,15 +186,30 @@ priv fn find(list: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
     .None
 }
 
-/// `(kind, how)`: the build of an agent to use here, by preference.
-pub fn build(a: std.json.Value, wanted: str) -> Option<(str, std.json.Value)> {
+/// `(kind, how)`: the build of an agent to use for `target`, by preference.
+/// When `command_override` is set on a musl target, falls back to the non-musl target metadata.
+pub fn build_for(a: std.json.Value, wanted: str, target: str, command_override: bool = false) -> Option<(str, std.json.Value)> {
     let d = t3.dom.get(a, "distribution")
     for kind in ["binary", "npx", "uvx"] {
         if wanted != "auto" && wanted != kind { continue }
-        let how = if kind == "binary" { t3.dom.get(t3.dom.get(d, "binary"), PLATFORM) } else { t3.dom.get(d, kind) }
-        if how.is_object() { return .Some((kind.clone(), how)) }
+        if kind == "binary" {
+            let bins = t3.dom.get(d, "binary")
+            let how = t3.dom.get(bins, target)
+            if !how.is_object() && command_override && target.ends_with("-musl") {
+                how = t3.dom.get(bins, target.replace("-musl", ""))
+            }
+            if how.is_object() { return .Some((kind.clone(), how)) }
+        } else {
+            let how = t3.dom.get(d, kind)
+            if how.is_object() { return .Some((kind.clone(), how)) }
+        }
     }
     .None
+}
+
+/// `(kind, how)`: the build of an agent to use here, by preference.
+pub fn build(a: std.json.Value, wanted: str) -> Option<(str, std.json.Value)> {
+    build_for(a, wanted, platform_for(t3.here.OS, t3.here.arch(), "gnu"), false)
 }
 
 priv fn manager(kind: str) -> str { if kind == "npx" { "npm" } else { "uv" } }
@@ -225,9 +247,10 @@ pub fn search(query: str, limit: u64) -> t3.rpc.Reply needs { t3.World } {
     let list = match refreshed(300_000, 0) { .Ok(l) => l, .Err(r) => return failed(r) }
     let env = t3.core.Cfg.get().env
     let (npm, uv) = (t3.instances.which("npm", env) is .Some(_), t3.instances.which("uv", env) is .Some(_))
+    let target = platform()
     let found: Vec<(u64, std.json.Value)> = []
     for a in list {
-        let (kind, how) = build(a, "auto") ?? continue
+        let (kind, how) = build_for(a, "auto", target, false) ?? continue
         let rank = fit(a, query) ?? continue
         if (kind == "npx" && !npm) || (kind == "uvx" && !uv) { continue }
         let shown = t3.dom.of([
@@ -325,7 +348,7 @@ priv fn binary(a: std.json.Value, how: std.json.Value) -> Result<str, Refusal> n
     let id = t3.dom.text(a, "id")
     let cmd = t3.dom.text(how, "cmd")
     let segments = inside(cmd) ?? return no("archive_invalid", "ACP Registry agent $id declares an unsafe command path '$cmd'.")
-    let root = "${home_of(a)}/$PLATFORM"
+    let root = "${home_of(a)}/${platform()}"
     let path = "$root/${std.text.join(segments, "/")}"
     if there(path) { return proper(root, path, id) }
     if (try std.sys.Fs.make_dir_all(home_of(a))) is .Err(_) { return no("install_failed", "Could not create ACP Registry cache for $id.") }
@@ -522,11 +545,12 @@ pub fn bin_directories() -> Vec<str> needs { t3.World } {
             while at > 0 && t3.semver.compare(v.name, versions[at - 1]) > 0 { at -= 1 }
             let _ = try versions.insert(at, v.name.clone())
         }
+        let target = platform()
         for v in versions {
-            let root = "${tools()}/$id/$v/$PLATFORM"
+            let root = "${tools()}/$id/$v/$target"
             if !there(root) { continue }
             let dir = root.clone()
-            for a in list { if t3.dom.text(a, "id") == id && t3.acp_probe.component(t3.dom.text(a, "version").trim()) == v { if inside(t3.dom.text(t3.dom.get(t3.dom.get(t3.dom.get(a, "distribution"), "binary"), PLATFORM), "cmd")) is .Some(segments) { dir = std.path.parent("$root/${std.text.join(segments, "/")}") ?? root.clone() } } }
+            for a in list { if t3.dom.text(a, "id") == id && t3.acp_probe.component(t3.dom.text(a, "version").trim()) == v { if inside(t3.dom.text(t3.dom.get(t3.dom.get(t3.dom.get(a, "distribution"), "binary"), target), "cmd")) is .Some(segments) { dir = std.path.parent("$root/${std.text.join(segments, "/")}") ?? root.clone() } } }
             if there(dir) && !out.contains(dir) { out.push(dir) }
         }
     }
@@ -558,14 +582,16 @@ priv fn dashed(s: str) -> str { let out = std.text.ascii_lower_str(s).replace("_
 
 /// Whether any version of an agent's own build is on this machine.
 priv fn some_version(id: str) -> bool needs { t3.World } {
-    for v in (try std.sys.Fs.list("${tools()}/$id")).ok() ?? [] { if there("${tools()}/$id/${v.name}/$PLATFORM") { return true } }
+    let target = platform()
+    for v in (try std.sys.Fs.list("${tools()}/$id")).ok() ?? [] { if there("${tools()}/$id/${v.name}/$target") { return true } }
     false
 }
 
 pub fn prepare(id: str) -> t3.rpc.Reply needs { t3.World } {
     let list = match refreshed(0, 0) { .Ok(l) => l, .Err(r) => return failed(r) }
     let a = find(list, id) ?? return refuse("agent_not_found", "ACP Registry does not contain agent '$id'.")
-    let (kind, how) = build(a, "auto") ?? return refuse("unsupported_distribution", "ACP Registry agent $id has no compatible distribution for ${t3.here.OS}-arm64.")
+    let target = platform()
+    let (kind, how) = build_for(a, "auto", target, false) ?? return refuse("unsupported_distribution", "ACP Registry agent $id has no compatible distribution for $target.")
     hold(id)
     defer let_go(id)
     if kind == "binary" {
@@ -628,7 +654,8 @@ pub fn look(i: t3.instances.Instance) -> Look needs { t3.World } {
     let a = find(list, w.agent) ?? return Look { message: "ACP Registry does not contain agent '${w.agent}'." }
     let version = t3.dom.text(a, "version").trim().clone()
     let none = Look { version: version.clone(), message: "ACP Registry agent '${w.agent}' has no compatible distribution for this environment." }
-    let (kind, how) = build(a, w.build) ?? return none
+    let target = platform()
+    let (kind, how) = build_for(a, w.build, target, w.command.len > 0) ?? return none
     let docs = t3.dom.opt(a, "website") ?? t3.dom.text(a, "repository")
     let good = Look { installed: true, status: "ready", version: version.clone(), docs, mark: "$version\n$kind\n${w.command}\n${how.encode()}" }
     if w.command.len > 0 {
@@ -639,7 +666,7 @@ pub fn look(i: t3.instances.Instance) -> Look needs { t3.World } {
     let segments = inside(t3.dom.text(how, "cmd")) ?? return none
     // The settings name it now.
     let _ = t3.memory.Memory.remove("providers:acp-kept:${w.agent}")
-    let root = "${home_of(a)}/$PLATFORM"
+    let root = "${home_of(a)}/$target"
     let path = "$root/${std.text.join(segments, "/")}"
     if there(path) { return match proper(root, path, w.agent) { .Ok(_) => good, .Err(r) => Look { message: "Could not inspect ACP Registry agent: ${r.message}" } } }
     if some_version(w.agent) { return good }
@@ -683,7 +710,8 @@ pub fn launch(i: t3.instances.Instance) -> Result<Launch, Refusal> needs { t3.Wo
 
 priv fn from_list(i: t3.instances.Instance, w: Wish, list: Vec<std.json.Value>, given: str) -> Result<Launch, Refusal> needs { t3.World } {
     let a = find(list, w.agent) ?? return no("agent_not_found", "ACP Registry does not contain agent '${w.agent}'.")
-    let (kind, how) = build(a, w.build) ?? return no("unsupported_distribution", "ACP Registry agent ${w.agent} has no ${if w.build == "auto" { "compatible" } else { w.build }} distribution for ${t3.here.OS}-arm64.")
+    let target = platform()
+    let (kind, how) = build_for(a, w.build, target, w.command.len > 0) ?? return no("unsupported_distribution", "ACP Registry agent ${w.agent} has no ${if w.build == "auto" { "compatible" } else { w.build }} distribution for $target.")
     let env = i.env.clone()
     let vars = t3.dom.get(how, "env")
     for k in t3.dom.keys(vars) { t3.instances.put(mut env, k, t3.dom.text(vars, k)) }

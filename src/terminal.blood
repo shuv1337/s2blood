@@ -1029,6 +1029,20 @@ priv fn hand(mut x: Session, who: str, data: [u8]) needs { t3.World } {
     t3.pty_job.tell(x.job, b.view_of())
 }
 
+/// Retires queries delivered to the writer's attached viewer; called only once a write is accepted.
+/// Viewer-less accepted writes (`slot == 0` / internal callers) clear all outstanding queries.
+priv fn retire_for(mut s: State, i: u64, slot: u64) {
+    if slot == 0 {
+        s.sessions[i].asked.clear()
+        return
+    }
+    for w in s.viewers {
+        if w.attached && w.slot == slot && w.thread == s.sessions[i].thread && w.id == s.sessions[i].id && w.generation == s.sessions[i].generation {
+            answered(mut s.sessions[i], w.seen)
+        }
+    }
+}
+
 priv fn write(mut s: State, at: Option<u64>, v: [u8], slot: u64, rid: str, p: std.json.Cursor) needs { t3.World } fails { Failed, std.json.Bad } {
     let expected = p.i64_or("expectedPid", 0)?
     let i = at ?? {
@@ -1046,12 +1060,6 @@ priv fn write(mut s: State, at: Option<u64>, v: [u8], slot: u64, rid: str, p: st
         let thread = s.sessions[i].thread.clone()
         let id = s.sessions[i].id.clone()
         if !answers(mut s, slot, thread, id) { return reply(slot, rid, .Done) }
-    }
-    // Its writer answered what it was shown, so nobody else is asked again.
-    for w in s.viewers {
-        if w.attached && w.slot == slot && w.thread == s.sessions[i].thread && w.id == s.sessions[i].id && w.generation == s.sessions[i].generation {
-            answered(mut s.sessions[i], w.seen)
-        }
     }
     let binary = p.bool_or("binary", false)?
     let marked = p.str_or("bracketedPaste", "")?
@@ -1073,11 +1081,18 @@ priv fn write(mut s: State, at: Option<u64>, v: [u8], slot: u64, rid: str, p: st
         if bracketed && phase == "end" && !tail.ends_with(PASTE_END) { fail refused(s.sessions[i], "Missing end of bracketed paste") }
         if phase == "continue" {
             s.sessions[i].paste = .Some(Paste { slot, bracketed, last: now, tail: ending(tail) })
+            retire_for(mut s, i, slot)
             return hand(mut s.sessions[i], who, data.view_of())
         }
-        if phase == "abort" && bracketed { hand(mut s.sessions[i], who, std.bytes.of_str(PASTE_END)) }
+        if phase == "abort" && bracketed {
+            retire_for(mut s, i, slot)
+            hand(mut s.sessions[i], who, std.bytes.of_str(PASTE_END))
+        }
         else if phase == "abort" { reply(slot, rid, .Done) }
-        else { hand(mut s.sessions[i], who, data.view_of()) }
+        else {
+            retire_for(mut s, i, slot)
+            hand(mut s.sessions[i], who, data.view_of())
+        }
         s.sessions[i].paste = .None
         return resume(mut s, i)
     }
@@ -1089,6 +1104,7 @@ priv fn write(mut s: State, at: Option<u64>, v: [u8], slot: u64, rid: str, p: st
         if bracketed && !text.starts_with(PASTE_START) { fail refused(s.sessions[i], "Missing start of bracketed paste") }
         s.sessions[i].paste = .Some(Paste { slot, bracketed, last: now, tail: ending(text) })
     }
+    retire_for(mut s, i, slot)
     hand(mut s.sessions[i], who, data.view_of())
 }
 
@@ -1254,4 +1270,59 @@ priv fn look(mut s: State, i: u64, table: Vec<t3.procs.Proc>) needs { t3.World }
     s.sessions[i].busy = w.busy
     s.sessions[i].child = w.child
     activity(mut s, i, false)
+}
+
+priv fn try_write(mut s: State, v: [u8], slot: u64) -> bool needs { t3.World } {
+    write(mut s, .Some(0), v, slot, "", std.json.Cursor.new(v)) catch { Failed { .. } => return false, std.json.Bad { .. } => return false }
+    true
+}
+
+test "terminal writes retire queries only once accepted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-term-retire-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/userdata/a.sqlite")?
+        defer { conns.close(); let _ = try std.sys.Fs.remove_tree(dir) }
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "laptop", started: "", env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            let s = State {
+                manager: "m",
+                sessions: [Session {
+                    thread: "t", id: "term-1", cwd: dir.clone(), tree: .None, status: "running", pid: 42, job: 1,
+                    past: t3.history.History.new(""), held: t3.history.Held.none(), generation: "m:1", cols: 80, rows: 24,
+                    env: [], unset: [], deltas: [], base: Delta { seq: 0, at: 0, open: false }, waiting: [], asks: [],
+                    asked: [(3, "\x1b[c"), (7, "\x1b]4;1;?\x07")],
+                }],
+                viewers: [Viewer {
+                    topic: "topic", slot: 1, rid: "r", thread: "t", id: "term-1", attached: true, seen: 5, generation: "m:1", most: .None, states: false,
+                }],
+                seats: [], dying: [], closed: [],
+            }
+            // Refused writes leave all outstanding queries intact.
+            let bad = std.bytes.of_str(r#"{"data":"x","binary":true,"plainWrite":"start"}"#)
+            assert !try_write(mut s, bad.view_of(), 1) && s.sessions[0].asked.len() == 2
+            let missing_start = std.bytes.of_str(r#"{"data":"no-marker","bracketedPaste":"start"}"#)
+            assert !try_write(mut s, missing_start.view_of(), 1) && s.sessions[0].asked.len() == 2
+            let inactive_end = std.bytes.of_str(r#"{"data":"x","plainWrite":"end"}"#)
+            assert !try_write(mut s, inactive_end.view_of(), 1) && s.sessions[0].asked.len() == 2
+            // Stale-generation viewer does not retire queries.
+            s.viewers[0].generation = "m:0"
+            let ok = std.bytes.of_str(r#"{"data":"hi"}"#)
+            assert try_write(mut s, ok.view_of(), 1) && s.sessions[0].asked.len() == 2
+            // Accepted write during active paste from another slot queues without retiring yet.
+            s.viewers[0].generation = "m:1"
+            s.sessions[0].paste = .Some(Paste { slot: 2, bracketed: false, last: 0, tail: "" })
+            assert try_write(mut s, ok.view_of(), 1) && s.sessions[0].waiting.len() == 1 && s.sessions[0].asked.len() == 2
+            // Plain abort of active paste writes nothing and retires nothing.
+            s.sessions[0].paste = .Some(Paste { slot: 1, bracketed: false, last: 0, tail: "" })
+            let abort = std.bytes.of_str(r#"{"data":"","plainWrite":"abort"}"#)
+            assert try_write(mut s, abort.view_of(), 1) && s.sessions[0].asked.len() == 2
+            // Accepted write retires only queries up to the viewer's delivered sequence.
+            assert try_write(mut s, ok.view_of(), 1) && s.sessions[0].asked.len() == 1 && s.sessions[0].asked[0].0 == 7
+            // Refused viewer-less write keeps outstanding queries; accepted viewer-less write clears them all.
+            s.sessions[0].asked = [(3, "\x1b[c"), (7, "\x1b]4;1;?\x07")]
+            assert !try_write(mut s, bad.view_of(), 0) && s.sessions[0].asked.len() == 2
+            assert try_write(mut s, ok.view_of(), 0) && s.sessions[0].asked.len() == 0
+        }
+    }
 }

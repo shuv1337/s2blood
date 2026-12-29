@@ -453,10 +453,8 @@ priv fn visit(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t
 }
 
 /// Counts an opening toward how often a thread is used, and remembers the query it was picked for.
-// ponytail: folds only ASCII letters in the query; the original also strips accents.
 pub fn opens(was: t3.V, at: i64, query: str) -> t3.V {
-    let pick = std.text.ascii_lower_str(query.trim())
-    if pick.len > 32 { let n: u64 = 32; while n > 0 && pick.byte(n) & 0xc0 == 0x80 { n -= 1 }; pick = pick[0..t3.cut.at(pick, n)].trim().clone() }
+    let pick = t3.rank.picked(query)
     let picks = t3.js("[]")
     if pick.len > 0 { let x = t3.js("{}"); x.sets("query", pick); x.seti("at", at); picks.push(x) }
     let old = was.get("picks")
@@ -611,6 +609,11 @@ test "commands: openings close together count once" {
     assert a.json() == r#"{"openedAt":1000,"score":1,"picks":[{"query":"foo","at":1000}]}"#
     let b = opens(a, 2000, "")
     assert b.int("openedAt") == 2000 && b.int("scoredAt") == 1000 && b.int("score") == 1
+    // Unicode folding, accent stripping, and UTF-16 32-unit clipping without splitting surrogate pairs.
+    let u = opens(t3.js_null(), 3000, "  \"R\u{e9}sum\u{e9}  Caf\u{e9}\"  ")
+    assert u.get("picks").item(0).str("query") == "resume cafe"
+    let e = opens(t3.js_null(), 4000, "${"a".repeat(31)}\u{1f600}tail")
+    assert e.get("picks").item(0).str("query") == "a".repeat(31)
 }
 priv fn read(v: str) -> str { match t3.command_types.decode(t3.js(v)) { .Ok(d) => d.json(), .Err(why) => why.clone() } }
 test "commands: a client's command is read as the contract has it" {
