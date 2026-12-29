@@ -139,8 +139,8 @@ fn prepared_restore_and_links() needs { t3.World } fails { Wrong } {
     if t3.checkpoints.plan_targeted_restore(":100644 000000 aaaa bbbb D\0.gitignore\0", [], "", false, []) is .Some(_) { fail Wrong { what: "should reject .gitignore" } }
     if t3.checkpoints.plan_targeted_restore(":100644 000000 aaaa bbbb D\0Foo.txt\0:000000 100644 cccc dddd A\0foo.txt\0", [], "", true, []) is .Some(_) { fail Wrong { what: "should reject case collision" } }
 
-    // 3. with_parents ordering
-    let parents = t3.checkpoints.with_parents("/repo", "/repo", ["a/b/c"])
+    // 3. with_parents ordering and traversal rejection
+    let parents = t3.checkpoints.with_parents("/repo", "/repo", ["a/b/c", "../escape", "/etc/passwd"])
     same("with_parents", std.text.join(parents, ","), "/repo/a,/repo/a/b,/repo/a/b/c")?
 
     // 4. Prepared restore removes symlink created after checkpoint + writes T3-Captured-At trailer
@@ -156,6 +156,21 @@ fn prepared_restore_and_links() needs { t3.World } fails { Wrong } {
     let msg = sh(w1, "git log -1 --format=%B $r1_ref")?
     if !msg.contains("T3-Captured-At: ") { fail Wrong { what: "missing T3-Captured-At trailer: $msg" } }
 
+    // 4b. remove_new_links and remove_targeted refuse traversal / absolute paths
+    let trav_res: Result<bool, t3.git.Failed> = try t3.checkpoints.remove_new_links("test", w1, w1, r1_ref, ["../outside"])
+    match trav_res {
+        .Err(e) => same("traversal error tag", e.tag, "VcsCheckpointLinkRemovalError")?
+        .Ok(_) => fail Wrong { what: "remove_new_links accepted traversal path" }
+    }
+    let abs_res: Result<bool, t3.git.Failed> = try t3.checkpoints.remove_new_links("test", w1, w1, r1_ref, ["/etc/passwd"])
+    match abs_res {
+        .Err(e) => same("abs error tag", e.tag, "VcsCheckpointLinkRemovalError")?
+        .Ok(_) => fail Wrong { what: "remove_new_links accepted absolute path" }
+    }
+    if t3.checkpoints.remove_targeted(w1, w1, ["../outside/secret.txt"], []) { fail Wrong { what: "remove_targeted accepted traversal delete" } }
+    if t3.checkpoints.remove_targeted(w1, w1, [], ["../outside"]) { fail Wrong { what: "remove_targeted accepted traversal clean dir" } }
+    same("outside untouched after traversal checks", sh(outside, "cat secret.txt")?, "keep")?
+
     // Replace w1/sub with a symlink pointing outside after checkpoint, and modify w1/a.txt.
     let _ = sh(base(), "sleep 1; rm -rf $w1/sub; ln -s $outside $w1/sub; echo v2 > $w1/a.txt")?
     let cur1 = t3.checkpoints.ref(s1.id, 1)
@@ -168,8 +183,8 @@ fn prepared_restore_and_links() needs { t3.World } fails { Wrong } {
     same("w1 restored sub/f.txt", sh(w1, "cat sub/f.txt")?, "s1")?
     same("outside untouched", sh(outside, "cat secret.txt")?, "keep")?
 
-    // 5. Typed VcsCheckpointLinkRemovalError + rollback across two disposable worktrees
-    let _ = sh(base(), "echo v3 > $w1/a.txt; rm -rf $w2/ro/sub; ln -s $outside $w2/ro/sub; chmod 0555 $w2/ro")?
+    // 5. Typed VcsCheckpointLinkRemovalError + rollback (preserving staging) across two disposable worktrees
+    let _ = sh(base(), "echo v3 > $w1/a.txt; echo keep-staged > $w1/staged.txt; git -C $w1 add staged.txt; rm -rf $w2/ro/sub; ln -s $outside $w2/ro/sub; chmod 0555 $w2/ro")?
     let t1 = t3.turn_files.Target { scope: s1.id.clone(), cwd: w1.clone(), ordinal: 0, ref: r1_ref, status: "ready" }
     let t2 = t3.turn_files.Target { scope: s2.id.clone(), cwd: w2.clone(), ordinal: 0, ref: t3.checkpoints.ref(s2.id, 0), status: "ready" }
     let res: Result<(), t3.git.Failed> = try t3.turn_files.put_back([t1, t2], [(s1.id.clone(), w1.clone()), (s2.id.clone(), w2.clone())])
@@ -182,9 +197,24 @@ fn prepared_restore_and_links() needs { t3.World } fails { Wrong } {
     if !err.command.ends_with("/ro/sub") { fail Wrong { what: "unexpected linkPath: ${err.command}" } }
     let encoded = std.text.from_utf8_lossy(t3.git.encode(err).view_of())
     if !encoded.contains("\"linkPath\"") { fail Wrong { what: "encoded error missing linkPath: $encoded" } }
-    // w1 was restored first, then rolled back to v3 when w2 failed.
+    // w1 was restored first, then rolled back to v3 with staged.txt still staged.
     same("w1 rolled back", sh(w1, "cat a.txt")?, "v3")?
+    same("w1 staging preserved", sh(w1, "git diff --cached --name-only")?, "staged.txt")?
     same("outside still untouched", sh(outside, "cat secret.txt")?, "keep")?
+
+    // 6. Nested workspace checkpoint-time parent .gitignore protection
+    let nested_root = "${base()}/nested_repo"
+    let nested_ws = "$nested_root/apps/web"
+    let _ = sh(base(), "mkdir -p $nested_ws; git init -q -b main $nested_root; printf 'secret.local\\n' > $nested_root/.gitignore; echo app1 > $nested_ws/app.txt; git -C $nested_root add -A; git -C $nested_root commit -qm init")?
+    let sn = t3.turn_files.Scope { id: t3.checkpoints.scope_id("t-ign", "web"), thread: "t-ign", cwd: nested_ws.clone() }
+    let _ = try t3.turn_files.before(sn, 0, -1)
+    let ign_ref = t3.checkpoints.ref(sn.id, 0)
+    // Remove parent ignore rule and stage secret.local inside nested workspace.
+    let _ = sh(base(), ": > $nested_root/.gitignore; echo precious > $nested_ws/secret.local; git -C $nested_ws add secret.local; echo app2 > $nested_ws/app.txt")?
+    let restored_n = t3.checkpoints.restore(nested_ws, ign_ref, []) catch { e => fail Wrong { what: "nested restore failed: ${e.detail}" } }
+    if !restored_n { fail Wrong { what: "nested restore returned false" } }
+    same("nested app restored", sh(nested_ws, "cat app.txt")?, "app1")?
+    same("parent-ignored staged file preserved", sh(nested_ws, "cat secret.local")?, "precious")?
 }
 
 test "prepared restore handles folder links, typed failure, and rollback" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("prepared_restore_and_links") } }

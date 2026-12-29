@@ -195,3 +195,18 @@ test "google_steer returns steer-declined for ended turns and protocol error for
         let _ = try std.sys.Fs.remove_tree(tmp)
     }
 }
+
+test "opening prompt timestamp is retained per native session across steers and promptless continuations" {
+    let s = Session { id: "s", driver: "antigravity", flavor: "antigravity", kiro: false, instance: "antigravity", opened: "{}", cwd: "/", argv: [], env: [], on: true, defers: true, takes: true, active: "n1" }
+    assert opening_prompt_sent_at(s, "n1") == -LATE
+    // Record opening prompt timestamp for n1.
+    s.turn_prompt_sent_at = [("n1", 1000)]
+    s.t = Turn { id: "t1", session: "n1", prompts: [1], prompt_sent_at: 2000 }
+    // Steer updated s.t.prompt_sent_at, NOT the session's opening prompt timestamp.
+    assert opening_prompt_sent_at(s, "n1") == 1000
+    // Promptless continuation resets s.t without clearing the per-session entry.
+    s.t = Turn { id: "t2", session: "n1", prompts: [] }
+    assert opening_prompt_sent_at(s, "n1") == 1000
+    // Another native session stays isolated.
+    assert opening_prompt_sent_at(s, "n2") == -LATE
+}

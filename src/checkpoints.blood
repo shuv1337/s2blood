@@ -680,12 +680,49 @@ priv fn path_dir_name(p: str) -> str {
     if i == 0 { "/" } else { p[0..t3.cut.at(p, i)].clone() }
 }
 
+priv fn safe_rel_path(rel: str) -> bool {
+    if rel.len == 0 || rel.starts_with("/") || rel.contains("\0") { return false }
+    for part in std.text.split(rel, "/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+priv fn safe_join_inside(root: str, rel: str) -> Option<str> {
+    if !safe_rel_path(rel) { return .None }
+    let norm: Vec<str> = []
+    for part in std.text.split(rel, "/") {
+        if part.len == 0 || part == "." { continue }
+        if part == ".." { return .None }
+        norm.push(part.clone())
+    }
+    if norm.len() == 0 { return .None }
+    let out = root.clone()
+    for part in norm { out = std.path.join(out, part) }
+    if path_inside(root, out) { .Some(out) } else { .None }
+}
+
+priv fn parent_inside(root: str, candidate: str) -> bool needs { t3.World } {
+    let parent = path_dir_name(candidate)
+    if parent == candidate { return false }
+    let real_parent = real_or_self(parent)
+    path_inside(root, real_parent)
+}
+
+priv fn is_git_meta_path(line: str) -> bool {
+    let clean = if line.starts_with("\"") { t3.file_list.unquote(line) } else { line.clone() }
+    let name = std.text.ascii_lower_str(std.path.file_name(clean) ?? clean)
+    name.starts_with(".git")
+}
+
 /// `folders` and every folder above them, below `cwd` only, outermost first.
+/// Rejects absolute paths and `..` traversal segments.
 pub fn with_parents(cwd: str, top_level: str, folders: Vec<str>) -> Vec<str> {
     let base = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
     let dirs: Vec<str> = []
     for folder in folders {
-        let dir = if folder.len == 0 || folder == "." { top_level.clone() } else { std.path.join(top_level, folder) }
+        if folder.len == 0 || folder == "." { continue }
+        let dir = safe_join_inside(top_level, folder) ?? continue
         while dir.starts_with(base) && !dirs.contains(dir) {
             dirs.push(dir.clone())
             let up = std.path.parent(dir) ?? break
@@ -709,17 +746,44 @@ priv fn captured_since_ms(commit_log: str) -> i64 {
     ct * 1_000
 }
 
+priv fn link_removal_error(op: str, cwd: str, link_path: str, detail: str) -> t3.git.Failed {
+    t3.git.Failed {
+        tag: "VcsCheckpointLinkRemovalError",
+        op: op.clone(),
+        command: link_path.clone(),
+        cwd: cwd.clone(),
+        detail: detail.clone(),
+    }
+}
+
 /// Removes symlinks among `folders` and their parents that were created since the checkpoint.
+/// Refuses traversal / absolute paths and verifies canonical parent containment inside `cwd`.
 /// Returns `true` if any link existed (only a full restore replaces what a link replaced).
-/// Fails with typed `VcsCheckpointLinkRemovalError` if a new link cannot be removed.
+/// Fails with typed `VcsCheckpointLinkRemovalError` if a path is unsafe or a new link cannot be removed.
 pub fn remove_new_links(op: str, cwd: str, top_level: str, target_commit: str, folders: Vec<str>) -> bool needs { t3.World } fails { t3.git.Failed } {
     let real_cwd = real_or_self(cwd)
     let real_top = real_or_self(top_level)
+    for raw in folders {
+        if raw.len == 0 || raw == "." { continue }
+        if !safe_rel_path(raw) {
+            fail link_removal_error(op, cwd, raw, "Refused unsafe folder link path outside workspace: $raw")
+        }
+        let _ = safe_join_inside(real_top, raw) ?? fail link_removal_error(op, cwd, raw, "Refused unsafe folder link path outside workspace: $raw")
+    }
     let links: Vec<(str, i64)> = []
+    let link_roots: Vec<str> = []
     for folder in with_parents(real_cwd, real_top, folders) {
+        // Never traverse through a symlink we already saw (older or queued for removal).
+        let under_link = false
+        for lr in link_roots { if path_inside(lr, folder) && folder != lr { under_link = true } }
+        if under_link { continue }
+        if !parent_inside(real_cwd, folder) {
+            fail link_removal_error(op, cwd, folder, "Refused folder link path escaping workspace root: $folder")
+        }
         if (try std.sys.Fs.lstat(folder)).ok() is .Some(st) {
             if st.kind == .Symlink {
                 let made_ms = std.num.max(st.changed.ns, st.modified.ns) / 1_000_000
+                link_roots.push(folder.clone())
                 links.push((folder.clone(), made_ms))
             }
         }
@@ -729,17 +793,14 @@ pub fn remove_new_links(op: str, cwd: str, top_level: str, target_commit: str, f
     let since = captured_since_ms(log)
     for (folder, made_ms) in links {
         if made_ms >= since {
+            if !parent_inside(real_cwd, folder) {
+                fail link_removal_error(op, cwd, folder, "Refused folder link path escaping workspace root: $folder")
+            }
             let rm: Option<()> = (try std.sys.Fs.remove(folder)).ok()
             if rm is .None {
                 // Forced: a link inside one already removed is no longer there.
                 if (try std.sys.Fs.lstat(folder)).ok() is .Some(_) {
-                    fail t3.git.Failed {
-                        tag: "VcsCheckpointLinkRemovalError",
-                        op: op.clone(),
-                        command: folder.clone(),
-                        cwd: cwd.clone(),
-                        detail: "Could not remove a folder link made since the checkpoint: $folder",
-                    }
+                    fail link_removal_error(op, cwd, folder, "Could not remove a folder link made since the checkpoint: $folder")
                 }
             }
         }
@@ -747,19 +808,34 @@ pub fn remove_new_links(op: str, cwd: str, top_level: str, target_commit: str, f
     true
 }
 
-priv fn remove_empty_dirs(directory: str) needs { t3.World } {
+priv fn remove_empty_dirs(root: str, directory: str) needs { t3.World } {
+    if directory == root || !path_inside(root, directory) || !parent_inside(root, directory) { return }
     let st = (try std.sys.Fs.lstat(directory)).ok() ?? return
     if st.kind != .Dir { return }
-    for e in (try std.sys.Fs.list(directory)).ok() ?? [] { remove_empty_dirs(std.path.join(directory, e.name)) }
+    for e in (try std.sys.Fs.list(directory)).ok() ?? [] {
+        if e.name.len == 0 || e.name == "." || e.name == ".." || e.name.contains("/") { continue }
+        remove_empty_dirs(root, std.path.join(directory, e.name))
+    }
     let _ = try std.sys.Fs.remove(directory)
 }
 
-/// Deletes what the checkpoint lacks. `false` when a file could not be removed.
+/// Deletes what the checkpoint lacks. `false` when a path escapes `cwd` or a file could not be removed.
 pub fn remove_targeted(cwd: str, top_level: str, to_delete: Vec<str>, clean_dirs: Vec<str>) -> bool needs { t3.World } {
     let real_cwd = real_or_self(cwd)
     let real_top = real_or_self(top_level)
+    let full_deletes: Vec<str> = []
     for entry in to_delete {
-        let full = std.path.join(real_top, entry)
+        let full = safe_join_inside(real_top, entry) ?? return false
+        if !path_inside(real_cwd, full) || !parent_inside(real_cwd, full) { return false }
+        full_deletes.push(full)
+    }
+    let full_clean_dirs: Vec<str> = []
+    for dir in clean_dirs {
+        let full = safe_join_inside(real_cwd, dir) ?? return false
+        if !path_inside(real_cwd, full) || !parent_inside(real_cwd, full) { return false }
+        full_clean_dirs.push(full)
+    }
+    for full in full_deletes {
         let rm: Option<()> = (try std.sys.Fs.remove(full)).ok()
         if rm is .None && (try std.sys.Fs.lstat(full)).ok() is .Some(_) { return false }
     }
@@ -767,9 +843,156 @@ pub fn remove_targeted(cwd: str, top_level: str, to_delete: Vec<str>, clean_dirs
     for entry in to_delete { parents.push(path_dir_name(entry)) }
     let dirs = with_parents(real_cwd, real_top, parents)
     let i = dirs.len()
-    while i > 0 { i -= 1; let _ = try std.sys.Fs.remove(dirs[i]) }
-    for dir in clean_dirs { remove_empty_dirs(std.path.join(real_cwd, dir)) }
+    while i > 0 {
+        i -= 1
+        if parent_inside(real_cwd, dirs[i]) { let _ = try std.sys.Fs.remove(dirs[i]) }
+    }
+    for full in full_clean_dirs { remove_empty_dirs(real_cwd, full) }
     true
+}
+
+// ---- Preserving preexisting Git staging across rollback
+
+/// Saves the Git index (and populated submodules' indexes) before a rewind.
+/// Returns a list of `(cwd, saved_index_path)` pairs for `restore_index` / `drop_saved_indexes`.
+pub fn save_indexes(cwd: str) -> Vec<(str, str)> needs { t3.World } {
+    let out: Vec<(str, str)> = []
+    for sub in submodules(cwd) {
+        for item in save_indexes(sub) { out.push(item.clone()) }
+    }
+    let idx = t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
+    if idx.len == 0 || !(std.sys.Fs.exists(idx) ?? false) { return out }
+    let dir = std.path.join(path_dir_name(idx), "t3-index-${t3.core.uuid()}")
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)).ok() is .None { return out }
+    let copy = std.path.join(dir, "index")
+    let r: Option<()> = (try t3.git.copy_index("GitVcsDriver.checkpoints.saveIndex", cwd, copy)).ok()
+    if r is .None {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        return out
+    }
+    out.push((cwd.clone(), copy))
+    out
+}
+
+/// Restores a previously saved Git index atomically while holding `<index>.lock`, then deletes its temp dir.
+pub fn restore_indexes(saved: Vec<(str, str)>) needs { t3.World } {
+    for (cwd, copy) in saved {
+        let idx = t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
+        let dir = path_dir_name(copy)
+        if idx.len > 0 && (std.sys.Fs.exists(copy) ?? false) {
+            let lock = "$idx.lock"
+            let fd: Option<std.os.Fd> = (try std.sys.Fs.open(lock, .CreateNew)).ok()
+            match move fd {
+                .Some(f) => {
+                    std.sys.Fs.close_quiet(move f)
+                    let _ = try std.sys.Fs.rename(copy, idx)
+                    let _ = try std.sys.Fs.remove(lock)
+                }
+                .None => {}
+            }
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+/// Deletes saved index copies without applying them.
+pub fn drop_saved_indexes(saved: Vec<(str, str)>) needs { t3.World } {
+    for (_, copy) in saved {
+        let _ = try std.sys.Fs.remove_tree(path_dir_name(copy))
+    }
+}
+
+// ---- Checkpoint-time .gitignore protection
+
+priv fn list_ignored_index_paths(op: str, cwd: str, exclude: Vec<str>, work_tree: str) -> Set<str> needs { t3.World } fails { t3.git.Failed } {
+    let a: Vec<str> = []
+    if work_tree.len > 0 { a.push("--work-tree=$work_tree") }
+    also(mut a, ["-c", "core.quotePath=true", "ls-files", "--cached", "--ignored", "--exclude-standard", "--full-name", "--", "."])
+    also(mut a, without(exclude))
+    let out: Set<str> = Set.new<str>()
+    let r = t3.git.run(op, cwd, a, t3.git.Options { max: 64_000_000 })?
+    for line in std.text.split(t3.git.text(r), "\n") { if line.len > 0 { let _ = out.insert(line.clone()) } }
+    out
+}
+
+priv fn list_ignored_at_checkpoint(op: str, cwd: str, commit: str, exclude: Vec<str>, top_level: str, prefix: str) -> Option<(Set<str>, str)> needs { t3.World } fails { t3.git.Failed } {
+    let ignore_files: Vec<str> = [":(glob,icase)**/.gitignore"]
+    also(mut ignore_files, without(exclude))
+    let parent = ""
+    for folder in std.text.split(prefix, "/") {
+        if folder.len == 0 { break }
+        ignore_files.push(":(top,literal,icase)$parent.gitignore")
+        parent.push("$folder/")
+    }
+    let chk: Vec<str> = ["diff-index", "--no-renames", "--name-only", commit.clone(), "--"]
+    also(mut chk, ignore_files)
+    let changed = t3.git.run(op, cwd, chk, t3.git.Options { max: 1, cut: true })?
+    if changed.out.len() == 0 { return .None }
+    let common_dir = t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if common_dir.len == 0 { return .None }
+    let dir = std.path.join(common_dir, "t3-checkpoint-ignore-${t3.core.uuid()}")
+    let wt = std.path.join(dir, "rules")
+    let made: Option<()> = (try std.sys.Fs.make_dir_all(wt)).ok()
+    if made is .None {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        fail t3.git.Failed { tag: "VcsCheckpointStorageError", op: op.clone(), cwd: cwd.clone(), detail: "Could not isolate checkpoint objects." }
+    }
+    let env: Vec<(str, str)> = [("GIT_INDEX_FILE", std.path.join(dir, "index"))]
+    let top = if top_level.len > 0 { top_level.clone() } else { t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel"]) }
+    let res: Result<Set<str>, t3.git.Failed> = try {
+        let ra = flat(["-c", "core.sparseCheckout=false", "reset", "--quiet", commit.clone(), "--"])
+        also(mut ra, ignore_files)
+        let _ = t3.git.run(op, cwd, ra, t3.git.Options { env: env.clone() })?
+        let ca = flat(["-c", "core.sparseCheckout=false", "checkout-index", "--all", "--prefix=$wt/"])
+        let _ = t3.git.run(op, top, ca, t3.git.Options { env: env.clone() })?
+        let paths = list_ignored_index_paths(op, cwd, [], wt)?
+        if prefix.len > 0 && paths.len() > 0 {
+            let td = t3.git.run(op, cwd, ["-c", "core.quotePath=true", "ls-tree", "-dr", "--name-only", "--full-name", commit.clone(), "--", "."], t3.git.Options { max: 64_000_000 })?
+            for line in std.text.split(t3.git.text(td), "\n") {
+                if line.len > 0 { let _ = paths.remove(line) }
+            }
+        }
+        paths
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+    .Some((res?, prefix.clone()))
+}
+
+/// Streams `git diff-tree -r --raw --no-renames` lines with no truncation cap so folder links
+/// in arbitrarily large (>10 MB) diffs cannot escape inspection. Fails closed on any error.
+priv fn collect_large_diff_folders(op: str, cwd: str, current_tree: str, target_tree: str, scope: Vec<str>, mut changed_folders: Vec<str>) needs { t3.World } fails { t3.git.Failed } {
+    let argv: Vec<str> = ["git", "-c", "core.quotePath=true", "-c", "diff.relative=false", "diff-tree", "-r", "--raw", "--no-renames", current_tree.clone(), target_tree.clone()]
+    also(mut argv, scope)
+    let buf = ""
+    let res: Result<t3.git.Out, std.os.Errno> = try t3.git.exec(argv, cwd, t3.git.Options { timeout_ms: 120_000 }, { stream, bytes =>
+        if stream != 1 { return }
+        buf.push(std.text.from_utf8_lossy(bytes))
+        loop {
+            let nl = buf.find("\n") ?? break
+            let line = buf[0..t3.cut.at(buf, nl)].clone()
+            buf = buf[t3.cut.at(buf, nl + 1)..buf.len].clone()
+            let tab = line.find("\t") ?? continue
+            let entry = t3.file_list.unquote(line[t3.cut.at(line, tab + 1)..line.len].clone())
+            let f = if line.starts_with(":000000 ") || line.starts_with(":160000 ") { entry } else { path_dir_name(entry) }
+            if !changed_folders.contains(f) { changed_folders.push(f) }
+        }
+    })
+    let out = match res {
+        .Ok(o) => o
+        .Err(_) => fail t3.git.Failed { tag: "VcsProcessExitError", op: op.clone(), command: "git diff-tree", cwd: cwd.clone(), detail: "Could not inspect diff for folder links." }
+    }
+    if buf.len > 0 {
+        let tab: Option<u64> = try buf.find("\t")
+        if tab is .Some(t) {
+            let entry = t3.file_list.unquote(buf[t3.cut.at(buf, t + 1)..buf.len].clone())
+            let f = if buf.starts_with(":000000 ") || buf.starts_with(":160000 ") { entry } else { path_dir_name(entry) }
+            if !changed_folders.contains(f) { changed_folders.push(f) }
+        }
+    }
+    if out.code != 0 {
+        let err = std.text.from_utf8_lossy(out.err.view_of()).trim()
+        fail t3.git.Failed { tag: "VcsProcessExitError", op: op.clone(), command: "git diff-tree", cwd: cwd.clone(), code: out.code, detail: if err.len > 0 { err } else { "Could not inspect diff for folder links." } }
+    }
 }
 
 priv fn has_flagged_index(cwd: str) -> bool needs { t3.World } {
@@ -897,6 +1120,10 @@ pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str,
     let scope: Vec<str> = ["--", "."]
     also(mut scope, without(exclude))
     let slow = t3.git.Options { timeout_ms: 120_000, max: 64_000_000 }
+    let top_for_ignore = match prepared { .Some(p) => p.top_level.clone(), .None => "" }
+    let prefix_for_ignore = match prepared { .Some(p) => p.prefix.clone(), .None => t3.git.ask(cwd, ["rev-parse", "--show-prefix"]) }
+    let checkpoint_ignores_loaded = false
+    let checkpoint_ignores: Option<(Set<str>, str)> = .None
     let current_tree = recalled_ref_tree(cwd, current_ref)
     if prepared is .Some(p) && current_tree.len > 0 && !(std.sys.Fs.exists(p.index_lock_path) ?? true) {
         let diff_out = ""
@@ -914,17 +1141,8 @@ pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str,
             if !changed_folders.contains(d) { changed_folders.push(d) }
         }
         if diff_cut {
-            let dt2: Vec<str> = ["-c", "core.quotePath=true", "-c", "diff.relative=false", "diff-tree", "-r", "--raw", "--no-renames", current_tree.clone(), p.target_tree.clone()]
-            also(mut dt2, scope)
-            let d2: Option<t3.git.Out> = (try t3.git.run(op, cwd, dt2, t3.git.Options { max: DIFF_MAX, cut: true })).ok()
-            if d2 is .Some(o) {
-                for line in std.text.split(t3.git.text(o), "\n") {
-                    let tab = line.find("\t") ?? continue
-                    let entry = t3.file_list.unquote(line[t3.cut.at(line, tab + 1)..line.len].clone())
-                    let f = if line.starts_with(":000000 ") || line.starts_with(":160000 ") { entry } else { path_dir_name(entry) }
-                    if !changed_folders.contains(f) { changed_folders.push(f) }
-                }
-            }
+            // Stream the full diff without truncation so links beyond the cap cannot escape inspection.
+            collect_large_diff_folders(op, cwd, current_tree, p.target_tree, scope, mut changed_folders)?
         } else {
             let fields = std.text.split(diff_out, "\0")
             let idx: u64 = 0
@@ -940,7 +1158,13 @@ pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str,
         if !linked && !diff_cut {
             if p.clean_dry_run_dirs is .Some(clean_dirs) {
                 if plan_targeted_restore(diff_out, p.rewrite_paths.clone(), p.prefix, p.ignore_case, clean_dirs.clone()) is .Some(plan) {
-                    if !deletes_ignored(cwd, p.prefix, plan.to_delete.clone()) && remove_targeted(cwd, p.top_level, plan.to_delete.clone(), clean_dirs.clone()) {
+                    let del_ckpt_ignored = false
+                    if p.prefix.len > 0 && plan.to_delete.len() > 0 {
+                        checkpoint_ignores = list_ignored_at_checkpoint(op, cwd, commit, exclude, top_for_ignore, prefix_for_ignore)?
+                        checkpoint_ignores_loaded = true
+                        if checkpoint_ignores is .Some((paths, _)) { if paths.len() > 0 { del_ckpt_ignored = true } }
+                    }
+                    if !del_ckpt_ignored && !deletes_ignored(cwd, p.prefix, plan.to_delete.clone()) && remove_targeted(cwd, p.top_level, plan.to_delete.clone(), clean_dirs.clone()) {
                         let written = plan.to_restore.len() == 0
                         if !written {
                             let specs = ""
@@ -961,6 +1185,51 @@ pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str,
             }
         }
     }
+    // Preserve ignored files staged during the turn (including those protected by a parent .gitignore at checkpoint time).
+    let added_args: Vec<str> = ["-c", "core.quotePath=true", "-c", "diff.relative=false", "diff-index", "--cached", "--name-only", "--diff-filter=A", commit.clone()]
+    also(mut added_args, scope)
+    let added = t3.git.run(op, cwd, added_args, t3.git.Options { max: 1, cut: true })?
+    let staged_ignored: Set<str> = Set.new<str>()
+    let nested_ignored: Option<Set<str>> = .None
+    if added.out.len() > 0 {
+        let ignored_now = list_ignored_index_paths(op, cwd, exclude, "")?
+        if !checkpoint_ignores_loaded {
+            checkpoint_ignores = list_ignored_at_checkpoint(op, cwd, commit, exclude, top_for_ignore, prefix_for_ignore)?
+            checkpoint_ignores_loaded = true
+        }
+        let ckpt_paths = match checkpoint_ignores { .Some((paths, _)) => paths.clone(), .None => Set.new<str>() }
+        if checkpoint_ignores is .Some((_, pfx)) { if pfx.len > 0 { nested_ignored = .Some(ckpt_paths.clone()) } }
+        let added_full = t3.git.run(op, cwd, added_args, t3.git.Options { max: 64_000_000 })?
+        for line in std.text.split(t3.git.text(added_full), "\n") {
+            if line.len == 0 { continue }
+            if !ignored_now.contains(line) && !ckpt_paths.contains(line) { continue }
+            if !is_git_meta_path(line) { let _ = staged_ignored.insert(line.clone()) }
+        }
+    }
+    if staged_ignored.len() > 0 {
+        let del_log = t3.git.run(op, cwd, quiet(["-c", "core.quotePath=true", "-c", "diff.relative=false", "log", "--no-walk", "--format=", "--first-parent", "-m", "--no-renames", "--name-only", "--diff-filter=D", commit.clone()]), t3.git.Options { max: 64_000_000 })?
+        for line in std.text.split(t3.git.text(del_log), "\n") {
+            if line.len > 0 { let _ = staged_ignored.remove(line) }
+        }
+    }
+    let keep_indexed: Vec<str> = []
+    if nested_ignored is .Some(ni) {
+        let to_keep: Vec<str> = []
+        for entry in staged_ignored.items_view() {
+            if ni.contains(entry) { to_keep.push(entry.clone()) }
+        }
+        for entry in to_keep {
+            let _ = staged_ignored.remove(entry)
+            let excl = ":(top,exclude,literal)"
+            keep_indexed.push(if entry.starts_with("\"") { "\"$excl${entry[1..entry.len]}" } else { "$excl$entry" })
+        }
+    }
+    if staged_ignored.len() > 0 {
+        let absent = "0 ${"0".repeat(commit.len)}"
+        let list = ""
+        for entry in staged_ignored.items_view() { list.push("$absent\t$entry\n") }
+        let _ = t3.git.run(op, cwd, ["update-index", "--index-info"], t3.git.Options { stdin: list, timeout_ms: 120_000 })?
+    }
     let known: Vec<str> = ["ls-files", "--cached", "--with-tree=$commit", "-z"]
     also(mut known, scope)
     let some = t3.git.run(op, cwd, known, t3.git.Options { max: 1, cut: true })?
@@ -969,13 +1238,23 @@ pub fn restore_prepared(cwd: str, ref: str, exclude: Vec<str>, current_ref: str,
         let a: Vec<str> = ["restore", "--source", commit.clone(), "--worktree", "--staged"]
         // Outside a sparse checkout every skip-worktree mark was set by hand, and the snapshot has the file.
         if !sparse { a.push("--ignore-skip-worktree-bits") }
-        also(mut a, scope)
-        let _ = t3.git.run(op, cwd, a, slow)?
+        let stdin_spec = ""
+        if keep_indexed.len() > 0 {
+            a.push("--pathspec-from-file=-")
+            let lines: Vec<str> = ["."]
+            also(mut lines, without(exclude))
+            for k in keep_indexed { lines.push(k.clone()) }
+            stdin_spec = "${std.text.join(lines, "\n")}\n"
+        } else {
+            also(mut a, scope)
+        }
+        let restore_opt = t3.git.Options { timeout_ms: 120_000, max: 64_000_000, stdin: stdin_spec.clone() }
+        let _ = t3.git.run(op, cwd, a, restore_opt)?
         let _ = try std.sys.Fs.make_dir_all(cwd)
         // Where case does not count, removing an old spelling can take the new file with it.
         let lost: Vec<str> = ["ls-files", "--deleted", "-z"]
         also(mut lost, scope)
-        if t3.git.run(op, cwd, lost, t3.git.Options { max: 1, cut: true })?.out.len() > 0 { let _ = t3.git.run(op, cwd, a, slow)? }
+        if t3.git.run(op, cwd, lost, t3.git.Options { max: 1, cut: true })?.out.len() > 0 { let _ = t3.git.run(op, cwd, a, restore_opt)? }
     }
     let sweep: Vec<str> = ["clean", "-fd"]
     also(mut sweep, scope)
