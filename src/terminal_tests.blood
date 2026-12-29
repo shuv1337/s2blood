@@ -46,4 +46,19 @@ test "a shell's environment hides the server's own" {
     for (k, _) in env { names.push(k.clone()) }
     for k in ["PORT", "T3CODE_X", "TMUX", "SECRET", "LC_CTYPE"] { assert !names.contains(k) }
     for (k, v) in env { if k == "CODEX_HOME" { assert v == "/h/c" }; if k == "TERM" { assert v == "xterm-256color" } }
+    // On Linux without a locale, C.UTF-8 is set only when installed, and never overrides configured locale vars.
+    let no_locale = t3.pty_job.environment(l, ["HOME=/h"], "/h", "", true)
+    let without_c_utf8 = t3.pty_job.environment(l, ["HOME=/h"], "/h", "", false)
+    let with_lang = t3.pty_job.environment(l, ["HOME=/h", "LANG=en_GB.UTF-8"], "/h", "", true)
+    let with_lc_all = t3.pty_job.environment(l, ["HOME=/h", "LC_ALL=C"], "/h", "", true)
+    let got_ctype = ""
+    for (k, v) in no_locale { if k == "LC_CTYPE" { got_ctype = v.clone() } }
+    if std.os.linux() {
+        assert got_ctype == "C.UTF-8"
+        for (k, _) in without_c_utf8 { assert k != "LC_CTYPE" }
+    } else {
+        assert got_ctype == "en_US.UTF-8"
+    }
+    for (k, _) in with_lang { assert k != "LC_CTYPE" }
+    for (k, _) in with_lc_all { assert k != "LC_CTYPE" }
 }

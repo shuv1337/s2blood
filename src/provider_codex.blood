@@ -11,8 +11,19 @@ const WITHDRAWN: str = "This Codex release was withdrawn. Check for updates and 
 struct Release { version: str, target: str, sha: str, bytes: i64 = 0 }
 pub struct Program { path: str, version: str, managed: bool }
 
-// ponytail: 64-bit ARM only, like its other downloads; add the other rows of the original's table with other builds.
-priv fn pinned() -> Release { if std.os.linux() { Release { version: "0.166.0", target: "aarch64-unknown-linux-musl", sha: "7821b77dda2e6283fb1f63f3165177a271da8833e857cf673c6ca1c9db3bfcc6", bytes: 187_370_368 } } else { Release { version: "0.166.0", target: "aarch64-apple-darwin", sha: "55a440cb579f970abe7c79ab181e54b0ea4c419be99f333bbd868eebac9c21f0", bytes: 165_951_869 } } }
+priv fn pinned_for(os: str, arch: str) -> Option<Release> {
+    match "$os-$arch" {
+        "darwin-arm64" => .Some(Release { version: "0.166.0", target: "aarch64-apple-darwin", sha: "55a440cb579f970abe7c79ab181e54b0ea4c419be99f333bbd868eebac9c21f0", bytes: 165_951_869 })
+        "darwin-x64" => .Some(Release { version: "0.166.0", target: "x86_64-apple-darwin", sha: "1cb65690230be5982c654ba2655e3a3b594dce9c55b780e78bfdfeff829d7ad9", bytes: 180_076_524 })
+        "linux-arm64" => .Some(Release { version: "0.166.0", target: "aarch64-unknown-linux-musl", sha: "7821b77dda2e6283fb1f63f3165177a271da8833e857cf673c6ca1c9db3bfcc6", bytes: 187_370_368 })
+        "linux-x64" => .Some(Release { version: "0.166.0", target: "x86_64-unknown-linux-musl", sha: "1d44b28bc4ac9937d7d3532264baa68a507ce364956a0d4ebb856f331cdee254", bytes: 199_694_962 })
+        _ => .None
+    }
+}
+
+priv fn pinned() -> Release {
+    pinned_for(t3.here.OS, t3.here.arch()) ?? Release { version: "0.166.0", target: "x86_64-unknown-linux-musl", sha: "1d44b28bc4ac9937d7d3532264baa68a507ce364956a0d4ebb856f331cdee254", bytes: 199_694_962 }
+}
 
 priv fn link(r: Release) -> str { "$RELEASES/rust-v${r.version}/codex-package-${r.target}.tar.gz" }
 pub fn root() -> str needs { t3.World } { "${t3.core.Cfg.get().base}/tools/codex" }
@@ -461,4 +472,19 @@ test "managed codex: versions are plain folder names, and the launch arguments s
     assert words.len() == 12
     assert words[1] == "model_provider=\"openai_token_sharing\""
     assert words[3].contains("command=\"/x y/t3b\",args=[\"__managed\",\"a\\\"b\"]")
+}
+
+test "managed codex: release selection matches host os and arch" {
+    let lx = pinned_for("linux", "x64") ?? Release { version: "", target: "", sha: "" }
+    assert lx.target == "x86_64-unknown-linux-musl" && lx.bytes == 199_694_962
+    assert lx.sha == "1d44b28bc4ac9937d7d3532264baa68a507ce364956a0d4ebb856f331cdee254"
+    assert link(lx) == "$RELEASES/rust-v0.166.0/codex-package-x86_64-unknown-linux-musl.tar.gz"
+    let la = pinned_for("linux", "arm64") ?? Release { version: "", target: "", sha: "" }
+    assert la.target == "aarch64-unknown-linux-musl" && la.bytes == 187_370_368
+    assert la.sha == "7821b77dda2e6283fb1f63f3165177a271da8833e857cf673c6ca1c9db3bfcc6"
+    let dx = pinned_for("darwin", "x64") ?? Release { version: "", target: "", sha: "" }
+    assert dx.target == "x86_64-apple-darwin" && dx.bytes == 180_076_524
+    let da = pinned_for("darwin", "arm64") ?? Release { version: "", target: "", sha: "" }
+    assert da.target == "aarch64-apple-darwin" && da.bytes == 165_951_869
+    assert pinned_for("linux", "ppc64") is .None
 }

@@ -105,7 +105,7 @@ priv fn hidden(name: str) -> bool {
 }
 
 /// The shell's environment: the server's own without what must not leak, then what was asked for.
-pub fn environment(l: Launch, inherited: Vec<str>, home: str, browser: str = "") -> Vec<(str, str)> {
+pub fn environment(l: Launch, inherited: Vec<str>, home: str, browser: str = "", c_utf8: bool = false) -> Vec<(str, str)> {
     let env: Vec<(str, str)> = []
     for e in inherited {
         let at = e.find_from("=", 0) ?? continue
@@ -121,7 +121,11 @@ pub fn environment(l: Launch, inherited: Vec<str>, home: str, browser: str = "")
     put(mut env, "T3CODE_THREAD_ID", l.thread)
     // One that the person or an agent's account set wins, even an empty one, and so does taking it away.
     if browser.len > 0 && !l.unset.contains("BROWSER") && value(env, "BROWSER") is .None { put(mut env, "BROWSER", browser) }
-    if !std.os.linux() && (value(env, "LC_ALL") ?? "") == "" && (value(env, "LC_CTYPE") ?? "") == "" && (value(env, "LANG") ?? "") == "" { put(mut env, "LC_CTYPE", "en_US.UTF-8") }
+    // Services and containers can start without a locale; shells in the C locale mismeasure non-ASCII prompts.
+    if (value(env, "LC_ALL") ?? "") == "" && (value(env, "LC_CTYPE") ?? "") == "" && (value(env, "LANG") ?? "") == "" {
+        if !std.os.linux() { put(mut env, "LC_CTYPE", "en_US.UTF-8") }
+        else if c_utf8 { put(mut env, "LC_CTYPE", "C.UTF-8") }
+    }
     if (value(env, "COLORTERM") ?? "") == "" && value(l.env, "COLORTERM") is .None { put(mut env, "COLORTERM", "truecolor") }
     // fish waits for a terminal reply at startup before any viewer can give one.
     let fish = value(env, "fish_features") ?? ""
@@ -173,7 +177,8 @@ pub fn tell(id: i64, message: [u8]) needs { t3.World } {
 priv fn spawn(arg: str, mut runs: Vec<Run>, mut ptys: Vec<pty.Pty>) needs { t3.World } {
     let l = decode(arg) catch { std.json.Bad { .. } => return }
     let cfg = t3.core.Cfg.get()
-    let env = environment(l, cfg.env, cfg.home, browser())
+    let c_utf8 = std.os.linux() && ((try std.sys.Fs.exists("/usr/lib/locale/C.utf8/LC_CTYPE")).ok() ?? false)
+    let env = environment(l, cfg.env, cfg.home, browser(), c_utf8)
     // Agents T3 installed are found too, after the person's own tools.
     let path = value(env, "PATH") ?? "/bin:/usr/bin"
     for d in t3.acp_registry.bin_directories() { if !std.text.split(path, ":").contains(d) { path = "$path:$d" } }

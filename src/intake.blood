@@ -92,16 +92,19 @@ pub fn dispatch(v0: t3.V) -> Result<t3.commands.Done, t3.orch.Refused> needs { t
         v.set("attachments", t3.js("[]"))
         for i in 0..list.len() { let m = list.item(i); if m.str("id") == v.str("guestMessageId") && m.str("status") == "pending" && m.has("attachments") { v.set("attachments", m.get("attachments")) } }
     }
+    // An accepted edit's retry replays its receipt even if a later cleanup removed its files.
+    if kind == "queued-run.edit" && v.has("attachments") && done(v.str("commandId"))? {
+        return t3.commands.dispatch(v)?
+    }
     let paths: Vec<str> = []
     try {
         if kind == "runtime-request.respond" && v.has("attachmentsByQuestionId") { answer(mut v, thread, mut paths)? }
         else if kind == "message.dispatch" || (kind == "queued-run.edit" && v.has("attachments")) {
-            let known = done(v.str("commandId"))?
-            if kind == "queued-run.edit" && !known {
+            if kind == "queued-run.edit" {
                 let l = v.get("attachments")
                 for i in 0..l.len() { let a = l.item(i); if !pending(a) && t3.attachments.find(a.str("id")) is .None { fail Bad { message: "Attachment '${a.str("name")}' cannot be sent: attachment not found." } } }
             }
-            // A repeat may have lost its uploads after the first attempt took them.
+            // A repeat may have lost its uploads after the first send or edit committed its own copy.
             let r: Result<Claimed, Bad> = try claim(thread, v.get("attachments"))
             match move r {
                 .Ok(c) => {
@@ -109,7 +112,7 @@ pub fn dispatch(v0: t3.V) -> Result<t3.commands.Done, t3.orch.Refused> needs { t
                     v.set("attachments", c.attachments)
                     for p in c.paths { paths.push(p.clone()) }
                 }
-                .Err(e) => if kind == "queued-run.edit" || !known { fail Bad { message: e.message.clone() } }
+                .Err(e) => if !done(v.str("commandId"))? { fail Bad { message: e.message.clone() } }
             }
         }
     } catch {
@@ -161,4 +164,35 @@ priv fn answer(mut v: t3.V, thread: str, mut paths: Vec<str>) needs { t3.World }
     }
     v.set("answers", answers)
     v.set("attachmentsByQuestionId", by)
+}
+
+test "queued-run.edit replays an accepted receipt after attachment cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-intake-replay-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/userdata/a.sqlite")?
+        defer { conns.close(); let _ = try std.sys.Fs.remove_tree(dir) }
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "laptop", started: "", env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            let missing_pending = t3.js(r#"{"type":"queued-run.edit","commandId":"cmd-edit-missing","threadId":"th-1","runId":"run-1","text":"hi","attachments":[{"type":"image","id":"pending-missing-1.png","name":"a.png","mimeType":"image/png","sizeBytes":10}]}"#)
+            // Without a receipt, a missing pending upload is rejected with AttachmentClaimError.
+            let fresh = dispatch(missing_pending)?
+            assert fresh is .Err(t3.orch.Refused { name: "AttachmentClaimError", .. })
+            // Missing already-claimed attachment without a receipt is also rejected with AttachmentClaimError.
+            let missing_claimed = t3.js(r#"{"type":"queued-run.edit","commandId":"cmd-edit-claimed-missing","threadId":"th-1","runId":"run-1","text":"hi","attachments":[{"type":"image","id":"th-1-gone-1.png","name":"b.png","mimeType":"image/png","sizeBytes":10}]}"#)
+            let fresh_claimed = dispatch(missing_claimed)?
+            assert fresh_claimed is .Err(t3.orch.Refused { name: "AttachmentClaimError", .. })
+            // Once a receipt exists, retrying after upload cleanup replays the receipt instead of failing.
+            t3.store.tx { db =>
+                let _ = db.exec("insert into orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, command_type) values ('cmd-edit-replay', 'thread', 'th-1', '2026-01-01T00:00:00.000Z', 42, 'accepted', 'queued-run.edit')", [])?
+            }?
+            let replay_pending = t3.js(r#"{"type":"queued-run.edit","commandId":"cmd-edit-replay","threadId":"th-1","runId":"run-1","text":"hi","attachments":[{"type":"image","id":"pending-missing-1.png","name":"a.png","mimeType":"image/png","sizeBytes":10}]}"#)
+            let replayed = dispatch(replay_pending)?
+            assert replayed is .Ok(t3.commands.Done { sequence: 42, .. })
+            // Same when a retry references an already-claimed attachment that later cleanup removed.
+            let replay_claimed = t3.js(r#"{"type":"queued-run.edit","commandId":"cmd-edit-replay","threadId":"th-1","runId":"run-1","text":"hi","attachments":[{"type":"image","id":"th-1-gone-1.png","name":"b.png","mimeType":"image/png","sizeBytes":10}]}"#)
+            let replayed_claimed = dispatch(replay_claimed)?
+            assert replayed_claimed is .Ok(t3.commands.Done { sequence: 42, .. })
+        }
+    }
 }
