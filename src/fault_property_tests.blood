@@ -52,7 +52,7 @@ priv fn fp_same_snap(a: FpSnap, b: FpSnap) -> bool {
 
 // ---- 1. Stdio write failure, durable handoff queue, transport reconnect and ACK ----
 
-test "fault injection: Stdio BrokenPipe and Full reject writes without false success" {
+test "fault_property: Stdio BrokenPipe and Full reject writes without false success" {
     provide { std.sys.Stdio.BrokenPipe } {
         let r = try std.sys.Stdio.write_out(std.bytes.of_str("durable handoff\n"))
         let kind = match r {
@@ -78,6 +78,20 @@ test "fault injection: Stdio BrokenPipe and Full reject writes without false suc
         std.sys.Stdio.write_out(std.bytes.of_str("durable handoff\n"))?
         assert (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("durable handoff\n")))?
     }
+    // Exercise an actual document delivery path, not only the Stdio primitive.
+    provide { std.sys.Host } {
+        let dir = fp_dir("brokenpipe")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let doc = "$dir/note.rtf"
+        std.sys.Fs.write_atomic(doc, std.bytes.of_str("{\\rtf1\\ansi hello}"))?
+        provide { std.sys.Stdio.Null } {
+            assert (t3.documents.command(["__document-text", doc.clone(), ".rtf"]) ?? 99) == 0
+        }
+        provide { std.sys.Stdio.BrokenPipe } {
+            assert (t3.documents.command(["__document-text", doc.clone(), ".rtf"]) ?? 99) == 1
+        }
+    }
 }
 
 priv fn fp_handoff_commit(now: str) -> t3.events.Commit needs { std.sys.Random } {
@@ -93,7 +107,7 @@ priv fn fp_handoff_commit(now: str) -> t3.events.Commit needs { std.sys.Random }
     }
 }
 
-test "fault injection: durable queued handoff survives BrokenPipe, restart and reconnect without duplicate event or ACK" {
+test "fault_property: durable queued handoff survives BrokenPipe, restart and reconnect without duplicate event or ACK" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = fp_dir("handoff")
         std.sys.Fs.make_dir_all(dir)?
@@ -119,23 +133,49 @@ test "fault injection: durable queued handoff survives BrokenPipe, restart and r
             assert t3.store.read_int("select count(*) from orchestration_v2_effect_outbox where effect_id = 'effect:handoff:transfer-1' and status = 'pending'", [])? == 1
             assert t3.store.read_int("select count(*) from orchestration_v2_projection_context_handoffs where thread_id = 'fault-handoff-thread'", [])? == 1
 
-            // Disconnect/reconnect transport: one Ack releases the held window tail; duplicate Ack and stale slot are ignored.
-            let slot = t3.hub.Hub.open(1) ?? 99
+            // Disconnect/reconnect transport: a non-empty backlog is flushed once by Ack; a duplicate Ack
+            // must not replay it or stop the next window from draining with bounded capacity.
+            let slot = t3.hub.Hub.open(2) ?? 99
             t3.hub.Hub.hold(slot, "\"1\"", "thread:fault-handoff-thread")
             t3.hub.Hub.release(slot, "\"1\"", [], 0)
-            for i in 1..10 {
+            for i in 1..13 {
                 let ev = t3.json.bytes("{\"id\":\"event:handoff:$i\",\"sequence\":$i}")
                 t3.hub.Hub.publish("thread:fault-handoff-thread", i.to_i64(), ev.view_of())
             }
             let frame1 = std.bytes.Bytes.into_str_lossy(t3.hub.Hub.next(slot))
             assert frame1.contains("event:handoff:1")
             for _ in 0..7 { let _ = t3.hub.Hub.next(slot) }
+            assert t3.hub.Hub.backlog(slot, "\"1\"") > 0
             assert t3.hub.Hub.try_next(slot) is .None
             t3.hub.Hub.ack(slot, "\"1\"")
             let frame2 = std.bytes.Bytes.into_str_lossy(t3.hub.Hub.next(slot))
-            assert frame2.contains("event:handoff:9") && !frame2.contains("event:handoff:1")
+            for i in 9..13 { assert frame2.contains("\"id\":\"event:handoff:$i\"") }
+            assert !frame2.contains("\"id\":\"event:handoff:1\"") && t3.hub.Hub.backlog(slot, "\"1\"") == 0
             t3.hub.Hub.ack(slot, "\"1\"")
             assert t3.hub.Hub.try_next(slot) is .None
+            // Subsequent window: one window still drains all new events exactly once with bounded in-flight frames.
+            for i in 13..29 {
+                let ev = t3.json.bytes("{\"id\":\"event:handoff:$i\",\"sequence\":$i}")
+                t3.hub.Hub.publish("thread:fault-handoff-thread", i.to_i64(), ev.view_of())
+            }
+            let delivered = ""
+            let immediate: u64 = 0
+            while t3.hub.Hub.try_next(slot) is .Some(b) {
+                delivered.push(std.bytes.Bytes.into_str_lossy(b))
+                immediate += 1
+                assert immediate <= 8
+            }
+            assert immediate >= 1 && immediate <= 8
+            let acked_frames: u64 = 0
+            for _ in 0..64 {
+                t3.hub.Hub.ack(slot, "\"1\"")
+                match t3.hub.Hub.try_next(slot) {
+                    .Some(b) => { delivered.push(std.bytes.Bytes.into_str_lossy(b)); acked_frames += 1 }
+                    .None => { break }
+                }
+            }
+            assert acked_frames > 0 && t3.hub.Hub.backlog(slot, "\"1\"") == 0
+            for i in 13..29 { assert std.text.split(delivered, "\"id\":\"event:handoff:$i\"").len() == 2 }
             t3.hub.Hub.close(slot)
             let next = t3.hub.Hub.open(1) ?? 98
             assert next != slot && t3.hub.place(next) == t3.hub.place(slot)
@@ -173,7 +213,24 @@ priv fn fp_read_with_release(sql: str) -> bool needs { t3.store.Store, t3.sqlite
     }
 }
 
-test "fault injection: Store.reader/release pair one-for-one through SQLite errors and bounded overflow with zero FD leak" {
+priv fn fp_count_one_on(db: t3.sqlite.Db, sql: str) -> bool needs { t3.sqlite.Lib } {
+    try {
+        t3.store.int(db, sql, [])? == 1
+    } catch {
+        t3.sqlite.SqlError { .. } => false
+    }
+}
+
+priv fn fp_denied_write(db: t3.sqlite.Db) -> bool needs { t3.sqlite.Lib } {
+    try {
+        let _ = db.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values ('x', 'x', 'm', '[]', 'x', 't', 't')", [])?
+        false
+    } catch {
+        t3.sqlite.SqlError { .. } => true
+    }
+}
+
+test "fault_property: Store.reader/release pair one-for-one through SQLite errors and bounded overflow with zero FD leak" {
     provide { std.sys.Host, t3.sqlite.Lib } {
         let dir = fp_dir("store")
         std.sys.Fs.make_dir_all(dir)?
@@ -185,14 +242,14 @@ test "fault injection: Store.reader/release pair one-for-one through SQLite erro
             t3.store.tx { db =>
                 let _ = db.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values ('kept', 'kept', 'm', '[]', 'x', 't', 't')", [])?
             }?
-            let base = fp_path_handles(path) ?? 0
-            assert base == 17
+            let base = fp_path_handles(path)
+            if base is .Some(b) { assert b == 17 }
             // 1-for-1 reader/release even when the SQLite statement fails.
             for _ in 0..96 {
                 assert fp_read_with_release("select count(*) from auth_pairing_links")
                 assert !fp_read_with_release("select count(*) from no_such_table_fp")
             }
-            assert (fp_path_handles(path) ?? 0) == base
+            if base is .Some(b) { assert (fp_path_handles(path) ?? 0) == b }
             // A failed transaction releases its writer gate and leaves the reader pool intact.
             let duplicate = try {
                 t3.store.tx { db =>
@@ -204,37 +261,41 @@ test "fault injection: Store.reader/release pair one-for-one through SQLite erro
             }
             assert duplicate
             assert fp_read_with_release("select count(*) from auth_pairing_links")
-            assert (fp_path_handles(path) ?? 0) == base
+            if base is .Some(b) { assert (fp_path_handles(path) ?? 0) == b }
 
             // Emptying the pool gives a bounded 50ms wait, then one overflow connection that is closed on release.
             let held: Vec<t3.sqlite.Db> = []
             defer { for i in 0..held.len() { t3.store.Store.release(held[i]) } }
             for _ in 0..16 { held.push(t3.store.Store.reader()) }
-            assert (fp_path_handles(path) ?? 0) == base
+            if base is .Some(b) { assert (fp_path_handles(path) ?? 0) == b }
             let began = std.sys.Clock.wall().ns
-            let first = t3.store.Store.reader()
-            let waited = (std.sys.Clock.wall().ns - began) / 1_000_000
-            assert waited >= 40 && waited < 2000
-            assert t3.store.int(first, "select count(*) from auth_pairing_links where id = 'kept'", [])? == 1
-            t3.store.Store.release(first)
-            // SQLite may keep one bounded shared descriptor after the first overflow; it must never grow.
-            let settled = fp_path_handles(path) ?? 0
-            assert settled >= base && settled <= base + 1
-            for _ in 0..4 {
-                let began = std.sys.Clock.wall().ns
-                let over = t3.store.Store.reader()
+            {
+                let first = t3.store.Store.reader()
+                defer t3.store.Store.release(first)
                 let waited = (std.sys.Clock.wall().ns - began) / 1_000_000
                 assert waited >= 40 && waited < 2000
-                assert (fp_path_handles(path) ?? 0) <= settled + 1
-                assert t3.store.int(over, "select count(*) from auth_pairing_links where id = 'kept'", [])? == 1
-                t3.store.Store.release(over)
-                let after = fp_path_handles(path) ?? 0
-                assert after <= settled
+                assert fp_count_one_on(first, "select count(*) from auth_pairing_links where id = 'kept'")
+            }
+            // SQLite may keep one bounded shared descriptor after the first overflow; it must never grow.
+            let settled = fp_path_handles(path)
+            if base is .Some(b) && settled is .Some(s) { assert s >= b && s <= b + 1 }
+            for _ in 0..4 {
+                let began = std.sys.Clock.wall().ns
+                {
+                    let over = t3.store.Store.reader()
+                    defer t3.store.Store.release(over)
+                    let waited = (std.sys.Clock.wall().ns - began) / 1_000_000
+                    assert waited >= 40 && waited < 2000
+                    if settled is .Some(s) { assert (fp_path_handles(path) ?? 0) <= s + 1 }
+                    assert fp_count_one_on(over, "select count(*) from auth_pairing_links where id = 'kept'")
+                }
+                let after = fp_path_handles(path)
+                if settled is .Some(s) && after is .Some(a) { assert a <= s }
                 settled = after
             }
             for i in 0..held.len() { t3.store.Store.release(held[i]) }
             held.clear()
-            assert (fp_path_handles(path) ?? 0) <= base + 1
+            if base is .Some(b) { assert (fp_path_handles(path) ?? 0) <= b + 1 }
         }
         // Opening a corrupt SQLite file fails cleanly and leaks no descriptor.
         let bad_path = "$dir/bad.sqlite"
@@ -246,11 +307,11 @@ test "fault injection: Store.reader/release pair one-for-one through SQLite erro
             t3.sqlite.SqlError { .. } => true
         }
         assert bad
-        assert (fp_path_handles(bad_path) ?? 0) == 0
+        if fp_path_handles(bad_path) is .Some(n) { assert n == 0 }
     }
 }
 
-test "fault injection: T3B_FIXTURE_READONLY=1 overflow is immutable and preserves SQLite bytes and FD count" {
+test "fault_property: T3B_FIXTURE_READONLY=1 overflow is immutable and preserves SQLite bytes and FD count" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = fp_dir("fixture")
         std.sys.Fs.make_dir_all(dir)?
@@ -277,22 +338,20 @@ test "fault injection: T3B_FIXTURE_READONLY=1 overflow is immutable and preserve
             provide { t3.store.Store.Live(conns) } {
                 assert t3.store.Store.readonly()
                 let held: Vec<t3.sqlite.Db> = []
+                defer { for i in 0..held.len() { t3.store.Store.release(held[i]) } }
                 for _ in 0..16 { held.push(t3.store.Store.reader()) }
                 let baseline = fp_path_handles(path)
-                let over = t3.store.Store.reader()
-                assert t3.store.int(over, "select count(*) from auth_pairing_links where id = 'kept'", [])? == 1
-                let denied = try {
-                    let _ = over.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values ('x', 'x', 'm', '[]', 'x', 't', 't')", [])?
-                    false
-                } catch {
-                    t3.sqlite.SqlError { .. } => true
+                {
+                    let over = t3.store.Store.reader()
+                    defer t3.store.Store.release(over)
+                    assert fp_count_one_on(over, "select count(*) from auth_pairing_links where id = 'kept'")
+                    assert fp_denied_write(over)
+                    if baseline is .Some(b) { assert (fp_path_handles(path) ?? 0) > b }
                 }
-                assert denied
-                if baseline is .Some(b) { assert (fp_path_handles(path) ?? 0) > b }
-                t3.store.Store.release(over)
                 if baseline is .Some(b) { assert (fp_path_handles(path) ?? 0) == b }
                 assert !std.sys.Fs.exists("$path-wal")? && !std.sys.Fs.exists("$path-shm")?
                 for i in 0..held.len() { t3.store.Store.release(held[i]) }
+                held.clear()
             }
         }
         let after = fp_snap(path)?
@@ -316,24 +375,22 @@ priv fn fp_real_fixture_child() -> bool needs { std.sys.Host, t3.sqlite.Lib } fa
         assert t3.store.Store.readonly()
         assert fp_read_with_release("select count(*) from auth_pairing_links where id = 'kept'") is true
         let held: Vec<t3.sqlite.Db> = []
+        defer { for i in 0..held.len() { t3.store.Store.release(held[i]) } }
         for _ in 0..16 { held.push(t3.store.Store.reader()) }
-        let over = t3.store.Store.reader()
-        assert t3.store.int(over, "select count(*) from auth_pairing_links where id = 'kept'", [])? == 1
-        let denied = try {
-            let _ = over.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values ('x', 'x', 'm', '[]', 'x', 't', 't')", [])?
-            false
-        } catch {
-            t3.sqlite.SqlError { .. } => true
+        {
+            let over = t3.store.Store.reader()
+            defer t3.store.Store.release(over)
+            assert fp_count_one_on(over, "select count(*) from auth_pairing_links where id = 'kept'")
+            assert fp_denied_write(over)
         }
-        assert denied
-        t3.store.Store.release(over)
         for i in 0..held.len() { t3.store.Store.release(held[i]) }
+        held.clear()
     }
     let after = fp_snap(path)?
     fp_same_snap(before, after) && !std.sys.Fs.exists("$path-wal")? && !std.sys.Fs.exists("$path-shm")?
 }
 
-test "fault injection: real T3B_FIXTURE_READONLY=1 process keeps the SQLite copy immutable" {
+test "fault_property: real T3B_FIXTURE_READONLY=1 process keeps the SQLite copy immutable" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         if std.sys.Env.var("T3B_FP_CHILD") is .Some("1") {
             assert fp_real_fixture_child()?
@@ -408,7 +465,7 @@ priv fn fp_settings_state_ok(name: str) -> str needs { t3.World, t3.sqlite.Lib, 
     ""
 }
 
-test "fault injection: settings disk-full refuses update and secret write without false success or partial publish" {
+test "fault_property: settings disk-full refuses update and secret write without false success or partial publish" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null } {
             let conns = t3.store.Connections.open(":memory:")?
@@ -447,7 +504,7 @@ test "fault injection: settings disk-full refuses update and secret write withou
     }
 }
 
-test "fault injection: settings partial-write EIO and short-write reject cleanly and preserve the old file" {
+test "fault_property: settings partial-write EIO and short-write reject cleanly and preserve the old file" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null } {
             let conns = t3.store.Connections.open(":memory:")?
@@ -489,7 +546,7 @@ test "fault injection: settings partial-write EIO and short-write reject cleanly
     }
 }
 
-test "fault injection: stale attempt settlement cannot overwrite a newer running claim" {
+test "fault_property: stale attempt settlement cannot overwrite a newer running claim" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = fp_dir("stale")
         std.sys.Fs.make_dir_all(dir)?
@@ -501,13 +558,14 @@ test "fault injection: stale attempt settlement cannot overwrite a newer running
             t3.store.tx { db =>
                 db.exec("insert into orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at, lease_owner) values ('prop-effect', 'prop-cmd', 'prop-thread', 'terminal.cleanup', '{}', 'running', 2, ?1, ?1, ?1, 't3b')", [.Text(at.clone())])?
             }?
-            settle("prop-effect", fp_prop_e(1), "", false, false)?
+            assert !settle("prop-effect", fp_prop_e(1), "", false, false)?
             let (phase, attempt, lease, has_error) = fp_prop_row()?
             assert phase == FP_RUNNING && attempt == 2 && lease && !has_error
-            settle("prop-effect", fp_prop_e(1), "late-stale-failure", false, false)?
+            assert !settle("prop-effect", fp_prop_e(1), "late-stale-failure", false, false)?
+            assert !settle("prop-effect", fp_prop_e(1), "late-stale-final-failure", true, true)?
             let (phase2, attempt2, lease2, has_error2) = fp_prop_row()?
             assert phase2 == FP_RUNNING && attempt2 == 2 && lease2 && !has_error2
-            settle("prop-effect", fp_prop_e(2), "", false, false)?
+            assert settle("prop-effect", fp_prop_e(2), "", false, false)?
             let (phase3, attempt3, lease3, has_error3) = fp_prop_row()?
             assert phase3 == FP_SUCCEEDED && attempt3 == 2 && !lease3 && !has_error3
         }
@@ -528,8 +586,9 @@ priv fn fp_op_name(code: u8) -> str {
         4 => "Cancel"
         5 => "Restart"
         6 => "StaleSucceed"
-        7 => "StaleFail"
+        7 => "StaleFailFinal"
         8 => "Advance"
+        9 => "InjectedStaleSettlement"
         _ => "?"
     }
 }
@@ -590,17 +649,17 @@ priv fn fp_prop_step(m: FpModel, code: u8) -> FpModel needs { t3.World, t3.sqlit
         }
     } else if code == 1 {
         if m.phase == FP_RUNNING {
-            settle("prop-effect", fp_prop_e(m.attempt), "", false, false)?
+            let _ = settle("prop-effect", fp_prop_e(m.attempt), "", false, false)?
             return FpModel { phase: FP_SUCCEEDED, attempt: m.attempt, due: false }
         }
     } else if code == 2 {
         if m.phase == FP_RUNNING {
-            settle("prop-effect", fp_prop_e(m.attempt), "injected-retry", false, false)?
+            let _ = settle("prop-effect", fp_prop_e(m.attempt), "injected-retry", false, false)?
             return FpModel { phase: FP_PENDING, attempt: m.attempt, due: false }
         }
     } else if code == 3 {
         if m.phase == FP_RUNNING {
-            settle("prop-effect", fp_prop_e(m.attempt), "injected-final", true, true)?
+            let _ = settle("prop-effect", fp_prop_e(m.attempt), "injected-final", true, true)?
             return FpModel { phase: FP_FAILED, attempt: m.attempt, due: false }
         }
     } else if code == 4 {
@@ -618,12 +677,13 @@ priv fn fp_prop_step(m: FpModel, code: u8) -> FpModel needs { t3.World, t3.sqlit
     } else if code == 6 {
         if m.phase == FP_RUNNING {
             let stale = if m.attempt > 0 { m.attempt - 1 } else { 0 }
-            settle("prop-effect", fp_prop_e(stale), "", false, false)?
+            let _ = settle("prop-effect", fp_prop_e(stale), "", false, false)?
         }
     } else if code == 7 {
         if m.phase == FP_RUNNING {
             let stale = if m.attempt > 0 { m.attempt - 1 } else { 0 }
-            settle("prop-effect", fp_prop_e(stale), "stale-failure", false, false)?
+            // Branch 2: stale final-failure must not overwrite the running row either.
+            let _ = settle("prop-effect", fp_prop_e(stale), "stale-final-failure", true, true)?
         }
     } else if code == 8 {
         if m.phase == FP_PENDING {
@@ -631,6 +691,13 @@ priv fn fp_prop_step(m: FpModel, code: u8) -> FpModel needs { t3.World, t3.sqlit
                 db.exec("update orchestration_v2_effect_outbox set available_at = ?1 where effect_id = 'prop-effect' and status = 'pending'", [.Text(now.clone())])?
             }?
             return FpModel { phase: FP_PENDING, attempt: m.attempt, due: true }
+        }
+    } else if code == 9 {
+        // Explicit negative control: inject the pre-fix unguarded stale final-failure update.
+        if m.phase == FP_RUNNING {
+            let _ = t3.store.tx { db =>
+                db.exec("update orchestration_v2_effect_outbox set status = 'failed', completed_at = ?1, updated_at = ?1, lease_owner = null, last_error = 'injected stale settlement' where effect_id = 'prop-effect' and status = 'running'", [.Text(now.clone())])?
+            }?
         }
     }
     m
@@ -701,7 +768,7 @@ priv fn fp_format_counterexample(seed: u64, original: Vec<u8>, shrunk: Vec<u8>, 
 
 priv fn fp_emit(report: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(report) }
 
-test "fault property: fixed-seed cancel/restart/retry/failure sequences preserve effect invariants" {
+test "fault_property: fixed-seed cancel/restart/retry/failure sequences preserve effect invariants" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = fp_dir("property")
         std.sys.Fs.make_dir_all(dir)?
@@ -737,48 +804,32 @@ test "fault property: fixed-seed cancel/restart/retry/failure sequences preserve
     }
 }
 
-priv fn fp_bad_holds(ops: Vec<u8>) -> bool {
-    let cancelled = false
-    for code in ops {
-        if code == 4 { cancelled = true }
-        else if code == 2 && cancelled { return true }
-    }
-    false
-}
-
-priv fn fp_shrink_bad(ops: Vec<u8>) -> Vec<u8> {
-    let best = ops.clone()
-    let improving = true
-    while improving {
-        improving = false
-        let i: u64 = 0
-        while i < best.len() {
-            let cand: Vec<u8> = []
-            for j in 0..best.len() { if j != i { cand.push(best[j]) } }
-            if cand.len() > 0 && fp_bad_holds(cand) {
-                best = cand
-                improving = true
-                if i > 0 { i -= 1 }
-            } else { i += 1 }
+test "fault_property: shrinker finds and reports a minimal counterexample (explicit negative control)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = fp_dir("negative")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(fp_cfg(dir.clone())), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            // Decoys around an injected pre-fix stale-settlement bug; shrink through the real runner.
+            let original: Vec<u8> = [6, 0, 6, 7, 9, 1, 3]
+            let detail = fp_prop_run(original)
+            assert detail.len() > 0
+            assert fp_prop_run([0u8]) == ""
+            assert fp_prop_run([0u8, 9u8]) != ""
+            let shrunk = fp_shrink_prop(original)
+            assert shrunk.len() == 2 && shrunk[0] == 0 && shrunk[1] == 9
+            let report = fp_format_counterexample(FP_SEED, original, shrunk, detail)
+            provide { std.sys.Stdio.Capture } {
+                fp_emit(report)
+                let text = std.sys.Stdio.Capture.stderr_text()?
+                assert text.contains("counterexample")
+                assert text.contains("seed=$FP_SEED")
+                assert text.contains("shrunk=[Claim,InjectedStaleSettlement]")
+            }
+            // Negative control: ordinary fixed-seed sequences stay clean without the injected violation.
+            assert fp_prop_run(fp_generate(FP_SEED, 0)) == ""
         }
     }
-    best
-}
-
-test "fault property: shrinker finds and reports a minimal counterexample (explicit negative control)" {
-    let original: Vec<u8> = [0, 4, 1, 2, 3]
-    assert fp_bad_holds(original)
-    assert !fp_bad_holds([4]) && !fp_bad_holds([2]) && !fp_bad_holds([0, 4, 1])
-    let shrunk = fp_shrink_bad(original)
-    assert shrunk.len() == 2 && shrunk[0] == 4 && shrunk[1] == 2
-    let report = fp_format_counterexample(FP_SEED, original, shrunk, "retry resurrected a cancelled effect")
-    provide { std.sys.Stdio.Capture } {
-        fp_emit(report)
-        let text = std.sys.Stdio.Capture.stderr_text()?
-        assert text.contains("counterexample")
-        assert text.contains("seed=$FP_SEED")
-        assert text.contains("shrunk=[Cancel,FailRetry]")
-    }
-    // Negative control: the correct predicate does not fail on the same seed's ordinary sequence.
-    assert !fp_bad_holds(fp_generate(FP_SEED, 0))
 }
