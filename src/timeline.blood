@@ -502,6 +502,8 @@ pub fn window(db: t3.sqlite.Db, id: str, w: Wanted) -> Window needs { t3.sqlite.
     let visible: Vec<t3.fold.Row> = []
     for r in t.rows { if shows(t, r, false) { visible.push(r.clone()) } }
     let own = newest(db, mut t, visible, WINDOW_ROWS, w, true)?
+    // Local rows are also used in the projection's turnItems; load their bodies once.
+    bodies(db, mut own)?
     let local: Vec<t3.fold.Row> = []
     for r in own { if shows(t, r, false) { local.push(r.clone()) } }
     let turns = count_turns(local)
@@ -519,6 +521,7 @@ pub fn window(db: t3.sqlite.Db, id: str, w: Wanted) -> Window needs { t3.sqlite.
             shown.push(marker(t.record, f.0, f.1))
         }
     }
+    bodies(db, mut shown)?
     for r in local { shown.push(r.clone()) }
     for i in 0..shown.len() { shown[i].position = (i + offset).to_i64() }
     let prompt: Option<t3.fold.Row> = .None
@@ -534,8 +537,6 @@ pub fn window(db: t3.sqlite.Db, id: str, w: Wanted) -> Window needs { t3.sqlite.
             }
         }
     }
-    bodies(db, mut own)?
-    bodies(db, mut shown)?
     let raw = own.map(|r| r.item.clone())
     let groups = t3.records.beside(db, id, t.record, raw, w.prune)?
     let have: std.Set<str> = std.Set.new()
@@ -580,6 +581,7 @@ fn lead(t: Thread, visible: Vec<t3.fold.Row>, first: i64) -> Option<u64> {
 
 /// Loads each row's stored item.
 pub fn bodies(db: t3.sqlite.Db, mut rows: Vec<t3.fold.Row>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    if rows.len() == 0 { return }
     let st = db.prepare("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE rowid = ?1")?
     defer st.finish()
     for i in 0..rows.len() {

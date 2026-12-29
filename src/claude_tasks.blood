@@ -65,15 +65,18 @@ priv fn show_tool(mut s: Sess, t: Tool, x: Out, status: str, not_run: str, now: 
     let failed = status == "failed"
     let title = or(tool_title(t.name, t.key, t.input), text(t.present, "title"))
     let base = with(item(t.at, t.id, nid, t.ordinal, status, title, t.started, done, now, "strong", kind), [("toolNonExecutionKind", qn_none(not_run))])
+    let input = t.input.trim()
+    let placeholder = status == "running" && input.starts_with("{") && input.ends_with("}") && blank(input[1..t3.cut.at(input, input.len - 1)])
     let more = match kind {
         "command_execution" => {
             let out = command_text(x)
             let about = first(t.input, ["description"]).trim()
-            o([("input", q(command_of(t.name, t.input))), ("description", if about.len > 0 { q(about) } else { "" }), ("output", if out.len > 0 { q(out) } else { "" }), ("exitCode", if failed { exit_code(out) } else { "" })])
+            o([("input", q(if placeholder { "" } else { command_of(t.name, t.input) })), ("description", if about.len > 0 { q(about) } else { "" }), ("output", if out.len > 0 { q(out) } else { "" }), ("exitCode", if failed { exit_code(out) } else { "" })])
         }
         "file_change" => {
             let out = change_text(x)
-            o([("fileName", q(or(first(t.input, ["file_path", "notebook_path", "path", "filename", "fileName"]), "${t.name} result"))), ("operation", file_operation(t.key, x)), ("diffStr", if out.len > 0 { q(out) } else { "" })])
+            let file = or(first(t.input, ["file_path", "notebook_path", "path", "filename", "fileName"]), if placeholder { "file" } else { "${t.name} result" })
+            o([("fileName", q(file)), ("operation", file_operation(t.key, x)), ("diffStr", if out.len > 0 { q(out) } else { "" })])
         }
         "web_search" => web_fields(t.key, t.input, x, failed),
         _ => {
@@ -89,13 +92,14 @@ priv fn qn_none(v: str) -> str { if v.len > 0 { q(v) } else { "" } }
 
 priv fn sub_place(b: Sub) -> Where { Where { thread: q(b.child_thread), run: "null", parent: q(b.child_root), root: q(b.child_root), pthread: "null", pturn: "null" } }
 
-/// Reports a tool call once. `parent` is the Agent call of the subagent that made it.
-priv fn start_tool(mut s: Sess, id: str, name: str, input: str, present: str, parent: str) needs { t3.World } {
+/// Reports a tool call or enriches its streamed preview. `parent` is the subagent's Agent call.
+priv fn start_tool(mut s: Sess, id: str, name: str, input: str, present: str, parent: str, streamed: bool = false) needs { t3.World } {
     if s.tools.lookup(id) is .Some(t) {
-        if t.present.len > 0 || present.len == 0 { return }
-        s.tools.modify(id) { mut x => x.present = present.clone() }
-        let again = s.tools.lookup(id) ?? return
-        show_tool(mut s, again, Out {}, "running", "", now_q())
+        let next = t.clone()
+        if t.streamed { next.input = or(input, "{}"); next.streamed = streamed }
+        if t.present.len == 0 { next.present = present.clone() }
+        s.tools.insert(id.clone(), next.clone())
+        if next.input != t.input || next.present != t.present { show_tool(mut s, next, Out {}, "running", "", now_q()) }
         return
     }
     let task = s.sub_of.lookup(parent) ?? ""
@@ -103,7 +107,7 @@ priv fn start_tool(mut s: Sess, id: str, name: str, input: str, present: str, pa
     let n: i64 = 0
     if s.subs.lookup(task) is .Some(b) { at = sub_place(b); n = child_ordinal(mut s, task) } else { task = ""; n = ordinal(mut s.turn, id) }
     let now = now_q()
-    let t = Tool { id: id.clone(), name: name.clone(), key: tool_key(name), input: or(input, "{}"), at, ordinal: n, started: now.clone(), owner: task, present: present.clone(), at_ms: t3.core.now_ms() }
+    let t = Tool { id: id.clone(), name: name.clone(), key: tool_key(name), input: or(input, "{}"), at, ordinal: n, started: now.clone(), owner: task, present: present.clone(), at_ms: t3.core.now_ms(), streamed }
     show_tool(mut s, t, Out {}, "running", "", now)
     s.tools.insert(id.clone(), t)
 }

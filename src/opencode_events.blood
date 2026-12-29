@@ -143,6 +143,21 @@ priv fn oc_idle(mut s: Oc, i: u64, t: u64) -> bool needs { t3.World } {
 priv fn oc_error_event(mut s: Oc, p: str, from: str, i: Option<u64>, t: Option<u64>) needs { t3.World } {
     let error = raw(p, "error")
     let name = peek(error, "name")
+    let failure = oc_session_failure(error)
+    if name == "ContextOverflowError" { if t is .Some(o) { s.turns[o].overflow = failure; return } }
+    let aborted = name == "MessageAbortedError"
+    if from.len > 0 { set(mut s.outcomes, from, if aborted { "interrupted" } else { "failed" }) }
+    let main = from.len == 0
+    if i is .Some(n) { if s.threads[n].sub < 0 { main = true } }
+    if !aborted && main { oc_put_session(mut s, "error", peek(failure, "message")) }
+    for n in 0..s.threads.len() {
+        if from.len > 0 && s.threads[n].native != from { continue }
+        if oc_live(s, n) is .Some(o) { oc_finalize(mut s, n, o, if s.turns[o].interrupted || aborted { "interrupted" } else { "failed" }, failure, from.len == 0) }
+    }
+}
+
+priv fn oc_session_failure(error: str) -> str {
+    let name = peek(error, "name")
     let data = raw(error, "data")
     let status = num(data, "statusCode")
     let said = peek(data, "message").trim().clone()
@@ -153,17 +168,21 @@ priv fn oc_error_event(mut s: Oc, p: str, from: str, i: Option<u64>, t: Option<u
         else if status is .Some(n) { "The model provider failed the request (HTTP $n)." }
         else if said.len > 0 { "The model provider failed the request and did not include an error message." } else { name.clone() }
     let code: Option<str> = if name.len > 0 { .Some(name.clone()) } else { .None }
-    if name == "ContextOverflowError" { if t is .Some(o) { s.turns[o].overflow = t3.wire.failure(message, code, "provider_error", "", ""); return } }
-    let aborted = name == "MessageAbortedError"
-    if from.len > 0 { set(mut s.outcomes, from, if aborted { "interrupted" } else { "failed" }) }
-    let failure = t3.wire.failure(message, code, if name == "APIError" && status == .Some(429) { "usage_limit" } else { "provider_error" }, "", "")
-    let main = from.len == 0
-    if i is .Some(n) { if s.threads[n].sub < 0 { main = true } }
-    if !aborted && main { oc_put_session(mut s, "error", peek(failure, "message")) }
-    for n in 0..s.threads.len() {
-        if from.len > 0 && s.threads[n].native != from { continue }
-        if oc_live(s, n) is .Some(o) { oc_finalize(mut s, n, o, if s.turns[o].interrupted || aborted { "interrupted" } else { "failed" }, failure, from.len == 0) }
-    }
+    let limited = (name == "APIError" && status == .Some(429)) ||
+        ((name == "UnknownError" || (name == "APIError" && status != .Some(402))) &&
+            matches(r#"^You've hit your [^\n·]*\blimit\b|(?i:\b(?:usage|rate)[ _-]?limit\b|\btoo[ _]many[ _]requests\b|\bquota\b|\busage exceeded\b|\bfree messages\b)"#, message))
+    let reset = if limited { group(rx(r#"(?i)\bResets at (\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))\.?\s*$"#, message), 1) } else { "" }
+    t3.wire.failure(message, code, if limited { "usage_limit" } else { "provider_error" }, "", reset)
+}
+
+test "OpenCode session errors distinguish quota from billing and report explicit resets" {
+    let quota = oc_session_failure(r#"{"name":"UnknownError","data":{"message":"You've hit your weekly limit. Resets at 2026-01-08T12:00:00+02:00."}}"#)
+    assert peek(quota, "class") == "usage_limit"
+    assert peek(quota, "resetAt") == "2026-01-08T10:00:00.000Z"
+    let local = oc_session_failure(r#"{"name":"APIError","data":{"statusCode":503,"message":"Quota exceeded. Resets at 2026-01-08T12:00:00."}}"#)
+    assert peek(local, "class") == "usage_limit" && peek(local, "resetAt") == ""
+    assert peek(oc_session_failure(r#"{"name":"APIError","data":{"statusCode":402,"message":"Quota used up"}}"#), "class") == "provider_error"
+    assert peek(oc_session_failure(r#"{"name":"APIError","data":{"statusCode":429,"message":"<none>"}}"#), "class") == "usage_limit"
 }
 
 // ---- messages

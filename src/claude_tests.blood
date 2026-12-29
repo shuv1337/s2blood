@@ -126,3 +126,79 @@ test "a failure keeps no secrets" {
     for x in ["abc123", "hunter2", "dXNlcg", "u:p", "k1"] { assert(!said.contains(x)) }
     assert(said.contains("https://h.invalid/v1"))
 }
+
+priv fn next_tool_item(box: str, id: str) -> str needs { t3.jobs.Jobs } {
+    let node = t3.jobs.Jobs.try_take(box) ?? { assert false; return "" }
+    assert text(std.text.from_utf8_lossy(node.view_of()), "type") == "node.updated"
+    let event = t3.jobs.Jobs.try_take(box) ?? { assert false; return "" }
+    let body = std.text.from_utf8_lossy(event.view_of())
+    assert text(body, "type") == "turn_item.updated" && text(body, "turnItem.id") == item_id(id)
+    raw(body, "turnItem")
+}
+
+test "Claude streams a tool once and reconciles its input from the assistant message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let base = t3.core.scratch("claude-tool-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let conns = t3.store.Connections.open("$base/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(base)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let s = new_session("s")
+            let box = "ingest:s"
+            assert t3.jobs.Jobs.open(box)
+            defer t3.jobs.Jobs.close(box)
+            s.turn.on = true
+            stream(mut s, r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Bash","input":{}}}"#)
+            let command = next_tool_item(box, "call")
+            assert text(command, "type") == "command_execution" && text(command, "status") == "running" && raw(command, "input") == "\"\""
+            stream(mut s, r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"write","name":"Write","input":{ }}}"#)
+            let file = next_tool_item(box, "write")
+            assert text(file, "type") == "file_change" && text(file, "status") == "running" && text(file, "fileName") == "file"
+            let first = s.tools.lookup("call") ?? { assert false; return }
+            assert first.streamed && first.input == "{}"
+            stream(mut s, r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"nested\":{\"command\":\"ignored\"},\"command\":\"pri"}}"#)
+            assert (s.tools.lookup("call") ?? first).input == "{}"
+            stream(mut s, r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ntf hi\",\"description\":"}}"#)
+            let preview = s.tools.lookup("call") ?? first
+            assert preview.input == r#"{"command":"printf hi"}"#
+            assert text(next_tool_item(box, "call"), "input") == "printf hi"
+            stream(mut s, r#"{"type":"content_block_stop","index":0}"#)
+            assert !s.turn.tool_blocks.contains("0")
+            tool_used(mut s, "{}", r#"{"id":"call","name":"Bash","input":{"command":"printf hi","description":"Say hello"}}"#, "")
+            let final_tool = s.tools.lookup("call") ?? first
+            assert !final_tool.streamed && text(final_tool.input, "description") == "Say hello"
+            assert final_tool.ordinal == first.ordinal && final_tool.started == first.started
+        }
+    }
+}
+
+test "Claude fails and removes only abandoned streamed calls when a new message starts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let base = t3.core.scratch("claude-tool-retry-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let conns = t3.store.Connections.open("$base/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(base)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let s = new_session("s")
+            let box = "ingest:s"
+            assert t3.jobs.Jobs.open(box)
+            defer t3.jobs.Jobs.close(box)
+            s.turn.on = true
+            stream(mut s, r#"{"type":"message_start","message":{"id":"attempt"}}"#)
+            stream(mut s, r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"abandoned","name":"Bash","input":{}}}"#)
+            assert text(next_tool_item(box, "abandoned"), "status") == "running"
+            tool_used(mut s, "{}", r#"{"id":"confirmed","name":"Bash","input":{"command":"printf hi"}}"#, "")
+            assert text(next_tool_item(box, "confirmed"), "status") == "running"
+            s.turn.steer_at = 1
+            s.turn.steers.insert("steer", Steer { message: "steer", text: "", requeued: false })
+            steer_clock(mut s, 5000)
+            assert s.turn.moves.contains("confirmed") && !s.turn.moves.contains("abandoned")
+
+            stream(mut s, r#"{"type":"message_start","message":{"id":"retry"}}"#)
+            let failed = next_tool_item(box, "abandoned")
+            assert text(failed, "status") == "failed" && text(failed, "completedAt").len > 0
+            assert !s.tools.contains("abandoned") && s.tools.contains("confirmed")
+            assert !s.turn.tool_blocks.contains("0") && t3.jobs.Jobs.waiting(box) == 0
+        }
+    }
+}

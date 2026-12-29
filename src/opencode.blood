@@ -114,7 +114,7 @@ priv fn probe_server(i: t3.instances.Instance) -> Result<str, str> needs { t3.Wo
         let ms = limit(i, 5000)
         let began = t3.core.now_ms()
         let a = ask(s, path, ms) ?? return .Err(if t3.core.now_ms() - began >= ms { "Timed out while checking the OpenCode server version." } else { "Couldn't reach the OpenCode server." })
-        if a.status == 401u16 { return .Err("401 Unauthorized: the OpenCode server rejected the password.") }
+        if probe_auth_error(a.status) is .Some(why) { return .Err(why) }
         if a.status != 200u16 || !json_type(a) { continue }
         let v = body(a)
         let version = t3.dom.text(v, "version")
@@ -122,6 +122,14 @@ priv fn probe_server(i: t3.instances.Instance) -> Result<str, str> needs { t3.Wo
         if fits && t3.semver.parse(version) is .Some(_) { return .Ok(version) }
     }
     .Err("The server did not identify itself as OpenCode.")
+}
+
+priv fn probe_auth_error(status: u16) -> Option<str> {
+    match status {
+        401 => .Some("401 Unauthorized: the OpenCode server rejected the password.")
+        403 => .Some("403 Forbidden: the OpenCode server denied access.")
+        _ => .None
+    }
 }
 
 priv fn trimmed(url: str) -> str { let s = url.clone(); while s.ends_with("/") { s = s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() }; s }
@@ -791,4 +799,13 @@ test "a newer model of the same line makes the older one legacy" {
     assert m[1].encode().contains("\"label\":\"Extra High\"")
     assert listening("opencode server listening on http://127.0.0.1:4096") == .Some("http://127.0.0.1:4096")
     assert second("2.0.1") && !second("1.19.6")
+}
+
+test "OpenCode discovery treats both 401 and 403 as authentication failures" {
+    let instance = t3.instances.Instance { id: "local", driver: "opencode", enabled: true, env: [], group: "", binary: "opencode", home: "", config: t3.dom.parse(r#"{"serverUrl":"http://localhost:4096"}"#) }
+    for status in [401u16, 403u16] {
+        let why = probe_auth_error(status) ?? ""
+        assert worded(instance, why, "version") == ("OpenCode server rejected authentication. Check the server URL and password.", true, true)
+    }
+    assert probe_auth_error(404) is .None
 }
