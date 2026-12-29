@@ -48,11 +48,41 @@ test "platform targets select arch and linux libc" {
     assert platform_for("darwin", "x64", "gnu") == "darwin-x86_64"
     assert platform_for("darwin", "arm64", "musl") == "darwin-aarch64"
     let agent = t3.dom.parse(r#"{"distribution":{"binary":{"linux-x86_64":{"cmd":"bin/x"},"linux-x86_64-musl":{"cmd":"bin/xm"},"linux-aarch64":{"cmd":"bin/a"}}}}"#)
-    let (k1, h1) = build_for(agent, "auto", platform_for("linux", "x64", "gnu")) ?? ("", .Null)
+    let (k1, h1) = build_for(agent, "auto", platform_for("linux", "x64", "gnu"), false) ?? ("", .Null)
     assert k1 == "binary" && t3.dom.text(h1, "cmd") == "bin/x"
-    let (k2, h2) = build_for(agent, "auto", platform_for("linux", "x64", "musl")) ?? ("", .Null)
+    let (k2, h2) = build_for(agent, "auto", platform_for("linux", "x64", "musl"), false) ?? ("", .Null)
     assert k2 == "binary" && t3.dom.text(h2, "cmd") == "bin/xm"
-    let (k3, h3) = build_for(agent, "auto", platform_for("linux", "arm64", "gnu")) ?? ("", .Null)
+    let (k2o, h2o) = build_for(agent, "auto", platform_for("linux", "x64", "musl"), true) ?? ("", .Null)
+    assert k2o == "binary" && t3.dom.text(h2o, "cmd") == "bin/xm"
+    let (k3, h3) = build_for(agent, "auto", platform_for("linux", "arm64", "gnu"), false) ?? ("", .Null)
     assert k3 == "binary" && t3.dom.text(h3, "cmd") == "bin/a"
-    assert build_for(agent, "auto", platform_for("linux", "arm64", "musl")) is .None
+    assert build_for(agent, "auto", platform_for("linux", "arm64", "musl"), false) is .None
+    // Explicit commandPath override on musl falls back to the non-musl target metadata.
+    let (k4, h4) = build_for(agent, "auto", platform_for("linux", "arm64", "musl"), true) ?? ("", .Null)
+    assert k4 == "binary" && t3.dom.text(h4, "cmd") == "bin/a"
+}
+
+test "search and look honor runtime platform and commandPath override" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-acp-plat-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/userdata/a.sqlite")?
+        defer { conns.close(); let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            let target = platform()
+            let gnu = target.replace("-musl", "")
+            let entry = t3.dom.parse("{\"id\":\"demo-acp\",\"name\":\"Demo\",\"version\":\"1.0.0\",\"distribution\":{\"binary\":{\"$gnu\":{\"archive\":\"https://example.invalid/demo.tar.gz\",\"cmd\":\"bin/demo\"}}}}")
+            let index = t3.dom.of([("agents", .Some(t3.dom.of_list([entry]))), ("fetchedAt", .Some(t3.dom.of_int(t3.core.now_ms())))])
+            t3.memory.Memory.put("providers:acp-index", t3.dom.bytes(index).view_of())
+            let found = match search("demo", 10) { .Ok(b) => t3.dom.items(t3.dom.parse(std.text.from_utf8_lossy(b.view_of())), "agents").len(), _ => 99u64 }
+            assert found == (if target == gnu { 1u64 } else { 0u64 })
+            let inst = t3.instances.Instance {
+                id: "demo", driver: "acpRegistry", label: "Demo", group: "demo", binary: "", home: dir.clone(),
+                env: ["PATH=/usr/bin:/bin"], enabled: true, usage_access: false,
+                config: t3.dom.parse("{\"agentId\":\"demo-acp\",\"commandPath\":\"/bin/sh\"}"),
+            }
+            let looked = look(inst)
+            assert looked.installed && looked.status == "ready"
+        }
+    }
 }

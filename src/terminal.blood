@@ -1030,7 +1030,12 @@ priv fn hand(mut x: Session, who: str, data: [u8]) needs { t3.World } {
 }
 
 /// Retires queries delivered to the writer's attached viewer; called only once a write is accepted.
+/// Viewer-less accepted writes (`slot == 0` / internal callers) clear all outstanding queries.
 priv fn retire_for(mut s: State, i: u64, slot: u64) {
+    if slot == 0 {
+        s.sessions[i].asked.clear()
+        return
+    }
     for w in s.viewers {
         if w.attached && w.slot == slot && w.thread == s.sessions[i].thread && w.id == s.sessions[i].id && w.generation == s.sessions[i].generation {
             answered(mut s.sessions[i], w.seen)
@@ -1314,6 +1319,10 @@ test "terminal writes retire queries only once accepted" {
             assert try_write(mut s, abort.view_of(), 1) && s.sessions[0].asked.len() == 2
             // Accepted write retires only queries up to the viewer's delivered sequence.
             assert try_write(mut s, ok.view_of(), 1) && s.sessions[0].asked.len() == 1 && s.sessions[0].asked[0].0 == 7
+            // Refused viewer-less write keeps outstanding queries; accepted viewer-less write clears them all.
+            s.sessions[0].asked = [(3, "\x1b[c"), (7, "\x1b]4;1;?\x07")]
+            assert !try_write(mut s, bad.view_of(), 0) && s.sessions[0].asked.len() == 2
+            assert try_write(mut s, ok.view_of(), 0) && s.sessions[0].asked.len() == 0
         }
     }
 }

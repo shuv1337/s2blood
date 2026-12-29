@@ -5,21 +5,26 @@ namespace t3.here
 pub const OS: str = if std.os.linux() { "linux" } else { "darwin" }
 pub fn arch() -> str { if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" } }
 
-/// Whether `/proc/self/maps` belongs to a `musl` or `gnu` process.
-pub fn linux_libc_of(maps: str) -> str {
+/// Whether `/proc/self/maps` belongs to a `musl` or `gnu` process; `None` when unreadable/indeterminate.
+pub fn linux_libc_of(maps: str) -> Option<str> {
     let musl = false
     for l in std.text.split(maps, "\n") {
         let low = std.text.ascii_lower_str(l)
-        if low.contains("ld-linux") || low.contains("/libc.so.6") || low.contains("/libc-") { return "gnu" }
-        if low.contains("ld-musl") { musl = true }
+        if low.contains("ld-linux") || low.contains("/libc.so.6") || low.contains("/libc-") { return .Some("gnu") }
+        if low.contains("ld-musl") || low.contains("libc.musl-") { musl = true }
     }
-    if musl { "musl" } else { "gnu" }
+    if musl { .Some("musl") } else { .None }
+}
+
+priv fn musl_loader(cpu: str) -> str {
+    if cpu == "arm64" { "/lib/ld-musl-aarch64.so.1" } else { "/lib/ld-musl-x86_64.so.1" }
 }
 
 /// The running Linux C library (`"gnu"` or `"musl"`); `"gnu"` off Linux.
 pub fn linux_libc() -> str needs { std.sys.Fs } {
     if !std.os.linux() { return "gnu" }
-    linux_libc_of(text("/proc/self/maps"))
+    if linux_libc_of(text("/proc/self/maps")) is .Some(libc) { return libc }
+    if (try std.sys.Fs.exists(musl_loader(arch()))).ok() ?? false { "musl" } else { "gnu" }
 }
 
 /// Where an administrator keeps Claude Code's settings for everybody.
@@ -94,8 +99,12 @@ priv fn kind(chassis: str, vendor: str, product: str) -> str {
 test "a machine's name and kind" {
     assert pretty("# x\nPRETTY_HOSTNAME=\"Ann\\\"s \\$$5 box\"\n") == "Ann\"s $$5 box" && pretty("PRETTY_HOSTNAME='a b'") == "a b" && pretty("X=1\n") == ""
     assert kind("10", "LENOVO", "ThinkPad") == "laptop" && kind("1", "QEMU", "x") == "cloud" && kind("3", "Apple Inc.", "Macmini9,1") == "mac-mini" && kind("", "", "") == ""
-    assert linux_libc_of("7f00-7f01 r-xp 0 /usr/lib/libc.so.6\n7f02-7f03 r-xp 0 /lib/ld-musl-x86_64.so.1\n") == "gnu"
-    assert linux_libc_of("7f00-7f01 r-xp 0 /lib/ld-musl-x86_64.so.1\n") == "musl"
-    assert linux_libc_of("7f00-7f01 r-xp 0 /lib64/ld-linux-x86-64.so.2\n") == "gnu"
-    assert linux_libc_of("") == "gnu"
+    assert linux_libc_of("7f00-7f01 r-xp 0 /usr/lib/libc.so.6\n7f02-7f03 r-xp 0 /lib/ld-musl-x86_64.so.1\n") == .Some("gnu")
+    assert linux_libc_of("7f00-7f01 r-xp 0 /lib/ld-musl-x86_64.so.1\n") == .Some("musl")
+    assert linux_libc_of("7f00-7f01 r-xp 0 /lib/libc.musl-x86_64.so.1\n") == .Some("musl")
+    assert linux_libc_of("7f00-7f01 r-xp 0 /lib/libc.musl-aarch64.so.1\n") == .Some("musl")
+    assert linux_libc_of("7f00-7f01 r-xp 0 /lib64/ld-linux-x86-64.so.2\n") == .Some("gnu")
+    assert linux_libc_of("") is .None
+    assert musl_loader("x64") == "/lib/ld-musl-x86_64.so.1"
+    assert musl_loader("arm64") == "/lib/ld-musl-aarch64.so.1"
 }
