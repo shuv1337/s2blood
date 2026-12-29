@@ -126,3 +126,30 @@ test "a failure keeps no secrets" {
     for x in ["abc123", "hunter2", "dXNlcg", "u:p", "k1"] { assert(!said.contains(x)) }
     assert(said.contains("https://h.invalid/v1"))
 }
+
+test "Claude streams a tool once and reconciles its input from the assistant message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let base = t3.core.scratch("claude-tool-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let conns = t3.store.Connections.open("$base/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(base)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let s = new_session("s")
+            s.turn.on = true
+            stream(mut s, r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Bash","input":{}}}"#)
+            let first = s.tools.lookup("call") ?? { assert false; return }
+            assert first.streamed && first.input == "{}"
+            stream(mut s, r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"nested\":{\"command\":\"ignored\"},\"command\":\"pri"}}"#)
+            assert (s.tools.lookup("call") ?? first).input == "{}"
+            stream(mut s, r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ntf hi\",\"description\":"}}"#)
+            let preview = s.tools.lookup("call") ?? first
+            assert preview.input == r#"{"command":"printf hi"}"#
+            stream(mut s, r#"{"type":"content_block_stop","index":0}"#)
+            assert !s.turn.tool_blocks.contains("0")
+            tool_used(mut s, "{}", r#"{"id":"call","name":"Bash","input":{"command":"printf hi","description":"Say hello"}}"#, "")
+            let final_tool = s.tools.lookup("call") ?? first
+            assert !final_tool.streamed && text(final_tool.input, "description") == "Say hello"
+            assert final_tool.ordinal == first.ordinal && final_tool.started == first.started
+        }
+    }
+}

@@ -289,6 +289,7 @@ priv fn stream(mut s: Sess, e: str) needs { t3.World } {
         "message_start" => {
             s.turn.message = text(e, "message.id")
             s.turn.open = Map.new()
+            s.turn.tool_blocks = Map.new()
             s.turn.usage_message = s.turn.message.clone()
             s.turn.usage = or(raw(e, "message.usage"), "{}")
             s.turn.requested_at = t3.core.now_ms()
@@ -300,6 +301,14 @@ priv fn stream(mut s: Sess, e: str) needs { t3.World } {
         }
         "content_block_start" => {
             let kind = text(e, "content_block.type")
+            if one_of(kind, ["tool_use", "server_tool_use", "mcp_tool_use"]) {
+                let id = text(e, "content_block.id")
+                let name = text(e, "content_block.name")
+                if id.len == 0 || name.len == 0 || name == "Agent" || name == "TodoWrite" { return }
+                s.turn.tool_blocks.insert(index, StreamTool { id: id.clone(), name: name.clone() })
+                start_tool(mut s, id, name, raw(e, "content_block.input"), "", "", true)
+                return
+            }
             if msg.len == 0 || !(kind == "thinking" || kind == "text") { return }
             let native = "$msg:$kind:${bump(mut s.turn, "$msg:$kind")}"
             s.turn.open.insert(index, native.clone())
@@ -315,13 +324,32 @@ priv fn stream(mut s: Sess, e: str) needs { t3.World } {
                 if !blank(d) { withdraw_text(mut s, msg) }
                 append(mut s, native, d)
             } else if kind == "thinking_delta" { append(mut s, native, text(e, "delta.thinking")) }
+            else if kind == "input_json_delta" { stream_tool_input(mut s, index, text(e, "delta.partial_json")) }
         }
         "content_block_stop" => {
+            let _ = s.turn.tool_blocks.shift_remove(index)
             let native = s.turn.open.shift_remove(index) ?? return
             let _ = end_block(mut s, native, "")
         }
         _ => {}
     }
+}
+
+/// Shows a useful top-level field while the rest of the tool input is still arriving.
+priv fn stream_tool_input(mut s: Sess, index: str, chunk: str) needs { t3.World } {
+    let tool = s.turn.tool_blocks.lookup(index) ?? return
+    let remaining = t3.cut.less(2048, tool.partial.len)
+    tool.partial.push(chunk[0..t3.cut.at(chunk, remaining)])
+    if chunk.contains("\"") {
+        for f in t3.doc.fields(tool.partial.trim()) {
+            if !one_of(f.key, ["file_path", "notebook_path", "path", "filename", "fileName", "command", "cmd", "script", "pattern", "glob", "query", "url"]) || blank(t3.doc.unquote(f.raw)) { continue }
+            let _ = s.turn.tool_blocks.shift_remove(index)
+            start_tool(mut s, tool.id, tool.name, t3.doc.encode([f.clone()]), "", "", true)
+            return
+        }
+    }
+    if chunk.len >= remaining { let _ = s.turn.tool_blocks.shift_remove(index) }
+    else { s.turn.tool_blocks.insert(index.clone(), tool) }
 }
 
 /// Takes back the text of a message the API gave up on, once its replacement shows text.
