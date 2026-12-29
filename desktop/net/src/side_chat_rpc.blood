@@ -1,0 +1,286 @@
+/// Effect RPC v2 wrappers for tabbed side-chat lifecycle and title lookup.
+///
+/// Extends `s2blood.net.Client` using its public `Client.call` primitive and
+/// matches the server schemas in `src/commands.blood`, `src/command_types.blood`,
+/// and `src/shell.blood`.
+namespace s2blood.net
+
+priv const SIDE_AUTHOR: str = r#","createdBy":"user","creationSource":"web""#
+
+priv fn enc_str(s: str) -> str { std.json.encode(s) }
+
+/// Fork a side-chat thread from the latest stable point of `source_thread`.
+///
+/// Omits `"title"` when `title` is blank so the server's non-blank (`:n`) check
+/// succeeds and falls back to `"<source title> fork"`.
+pub fn Client.fork_side_chat(
+    mut c: Client,
+    cmd_id: str,
+    source_thread: str,
+    target_thread: str,
+    title: str,
+) -> Key needs { Wire } fails { Error } {
+    let title_field = if title.trim().len > 0 { ",\"title\":${enc_str(title)}" } else { "" }
+    let payload = "{\"type\":\"thread.fork\",\"commandId\":${enc_str(cmd_id)}$SIDE_AUTHOR,\"sourceThreadId\":${enc_str(source_thread)},\"targetThreadId\":${enc_str(target_thread)},\"sourcePoint\":{\"type\":\"latest_stable\"},\"sideChat\":true$title_field}"
+    c.call("orchestration.dispatchCommand", payload)?
+}
+
+/// Delete a thread (such as a side-chat thread) via `orchestration.dispatchCommand`.
+pub fn Client.delete_thread(
+    mut c: Client,
+    cmd_id: str,
+    thread_id: str,
+) -> Key needs { Wire } fails { Error } {
+    let payload = "{\"type\":\"thread.delete\",\"commandId\":${enc_str(cmd_id)},\"threadId\":${enc_str(thread_id)}}"
+    c.call("orchestration.dispatchCommand", payload)?
+}
+
+/// Merge context from a side-chat/fork `source_thread` back into `target_thread`
+/// at `source_thread`'s latest stable point.
+pub fn Client.merge_back_thread(
+    mut c: Client,
+    cmd_id: str,
+    source_thread: str,
+    target_thread: str,
+) -> Key needs { Wire } fails { Error } {
+    let payload = "{\"type\":\"thread.merge_back\",\"commandId\":${enc_str(cmd_id)}$SIDE_AUTHOR,\"sourceThreadId\":${enc_str(source_thread)},\"targetThreadId\":${enc_str(target_thread)},\"sourcePoint\":{\"type\":\"latest_stable\"}}"
+    c.call("orchestration.dispatchCommand", payload)?
+}
+
+/// Resolve thread titles for a batch of thread IDs via `orchestration.getThreadTitles`.
+pub fn Client.get_thread_titles(
+    mut c: Client,
+    ids: [str],
+) -> Key needs { Wire } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"threadIds\":[")
+    for i in 0..ids.len() {
+        if i > 0 { body.push_str(",") }
+        body.push_str(enc_str(ids[i]))
+    }
+    body.push_str("]}")
+    let payload = std.bytes.Bytes.into_str(move body) ?? fail Error.Protocol
+    c.call("orchestration.getThreadTitles", payload)?
+}
+
+// ---- Loopback wire tests
+
+priv bundle SideLive = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks }
+
+priv fn side_endpoint(listener: std.os.Fd) -> Endpoint needs { std.sys.Net } fails { std.sys.IoError } {
+    Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), timeout_ms: 3000 }
+}
+
+priv fn side_accept(listener: std.os.Fd) -> std.os.Fd needs { Transport } fails { Error } {
+    ready(listener, false, deadline(4000))?
+    std.sys.Net.accept(listener) catch { e => fail .Io(e.kind) }
+}
+
+priv fn side_write(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.send(fd, data) catch { e => fail .Io(e.kind) }
+}
+
+priv fn side_read_exact(fd: std.os.Fd, n: u64) -> std.bytes.Bytes needs { Transport } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let end = deadline(4000)
+    while b.len() < n {
+        ready(fd, false, end)?
+        let got = std.sys.Net.recv_upto(fd, mut b, n - b.len()) catch { e => fail .Io(e.kind) }
+        if got == 0 { fail .Disconnected }
+    }
+    b
+}
+
+priv fn side_incoming(fd: std.os.Fd) -> str needs { Transport } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let end = deadline(4000)
+    loop {
+        ready(fd, false, end)?
+        if !receive(fd, mut b, end)? { fail .Disconnected }
+        n = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        if n < b.len() { break }
+    }
+    let head = b.to_str_range(0, n) ?? fail Error.Protocol
+    for row in std.text.split(head, "\r\n") {
+        if row.starts_with("Content-Length: ") {
+            let size = std.num.parse_u64(row[16..row.len]) ?? fail Error.Protocol
+            if b.len() < n + 4 + size { b.push_bytes(side_read_exact(fd, n + 4 + size - b.len())?) }
+        }
+    }
+    b.to_str() ?? fail Error.Protocol
+}
+
+priv fn side_http_reply(listener: std.os.Fd, reply: str) needs { Transport } fails { Error } {
+    let fd = side_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = side_incoming(fd)?
+    side_write(fd, "HTTP/1.1 200 OK\r\nContent-Length: ${reply.len}\r\n\r\n$reply")?
+}
+
+priv fn side_upgrade(fd: std.os.Fd) needs { Transport } fails { Error } {
+    let req = side_incoming(fd)?
+    let key = ""
+    for row in std.text.split(req, "\r\n") {
+        if row.starts_with("Sec-WebSocket-Key: ") { key = row[19..row.len].clone() }
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n")
+    side_write(fd, tx)?
+}
+
+priv fn side_client_frame(fd: std.os.Fd, op: u8) -> str needs { Transport } fails { Error } {
+    let h = side_read_exact(fd, 2)?
+    assert h.view_of()[0] == (128 | op) && h.view_of()[1] >= 128
+    let n = (h.view_of()[1] & 127).to_u64()
+    if n == 126 { n = std.bytes.load_u16_be(side_read_exact(fd, 2)?, 0).to_u64() }
+    else if n == 127 { n = std.bytes.load_u64_be(side_read_exact(fd, 8)?, 0) }
+    let mask = side_read_exact(fd, 4)?
+    let body = side_read_exact(fd, n)?
+    for i in 0..n { body.set(i, body.view_of()[i] ^ mask.view_of()[i % 4]) }
+    if op == 8 { return "" }
+    body.to_str() ?? fail Error.Protocol
+}
+
+priv fn side_server_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { Error } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_byte(129)
+    if text.len < 126 { tx.push_byte(text.len.to_u8()) }
+    else { tx.push_byte(126); tx.push_u16_be(text.len.to_u16()) }
+    tx.push_str(text)
+    side_write(fd, tx)?
+}
+
+priv fn side_field(text: str, name: str) -> str fails { Error } {
+    try { std.json.Cursor.new(text).field(name)?.as_str()? } catch { _ => fail .Protocol }
+}
+
+priv fn side_raw(text: str, name: str) -> str fails { Error } {
+    try { std.text.from_utf8_lossy(std.json.Cursor.new(text).field(name)?.raw()?) } catch { _ => fail .Protocol }
+}
+
+priv fn side_asked(fd: std.os.Fd, id: u64, tag: str) -> str needs { Transport } fails { Error } {
+    let msg = side_client_frame(fd, 1)?
+    assert side_field(msg, "_tag")? == "Request"
+    assert side_field(msg, "id")? == "$id"
+    assert side_field(msg, "tag")? == tag
+    assert msg.contains("\"headers\":[]")
+    side_raw(msg, "payload")?
+}
+
+priv fn side_next(mut c: Client) -> Vec<Event> needs { Wire, std.sys.Clock } fails { Error } {
+    let end = deadline(4000)
+    loop {
+        let events = c.poll()?
+        if events.len() > 0 { return events }
+        if std.perf.now_ns() >= end { fail .Io(.TimedOut) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+priv fn side_server_verify(listener: std.os.Fd) needs { Transport } fails { Error } {
+    side_http_reply(listener, r#"{"environmentId":"side-env","orchestrationProtocolVersion":2}"#)?
+    side_http_reply(listener, r#"{"ticket":"side-ticket"}"#)?
+    let fd = side_accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    side_upgrade(fd)?
+
+    // 1. fork_side_chat with explicit title
+    let p1 = side_asked(fd, 1, "orchestration.dispatchCommand")?
+    assert side_field(p1, "type")? == "thread.fork"
+    assert side_field(p1, "commandId")? == "cmd-fork-1"
+    assert side_field(p1, "createdBy")? == "user"
+    assert side_field(p1, "creationSource")? == "web"
+    assert side_field(p1, "sourceThreadId")? == "main-thread"
+    assert side_field(p1, "targetThreadId")? == "side-thread-1"
+    assert side_field(p1, "title")? == "Check \"parser\" edge"
+    assert (try { std.json.Cursor.new(p1).field("sideChat")?.as_bool()? } catch { _ => false }) == true
+    let sp1 = side_raw(p1, "sourcePoint")?
+    assert side_field(sp1, "type")? == "latest_stable"
+    assert !p1.contains("\"threadId\"")
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":11}}}"#)?
+
+    // 2. fork_side_chat with blank title omits "title" key
+    let p2 = side_asked(fd, 2, "orchestration.dispatchCommand")?
+    assert side_field(p2, "type")? == "thread.fork"
+    assert side_field(p2, "commandId")? == "cmd-fork-2"
+    assert side_field(p2, "createdBy")? == "user"
+    assert side_field(p2, "creationSource")? == "web"
+    assert !p2.contains("\"title\"")
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"2","exit":{"_tag":"Success","value":{"sequence":12}}}"#)?
+
+    // 3. merge_back_thread
+    let p3 = side_asked(fd, 3, "orchestration.dispatchCommand")?
+    assert side_field(p3, "type")? == "thread.merge_back"
+    assert side_field(p3, "commandId")? == "cmd-merge-3"
+    assert side_field(p3, "createdBy")? == "user"
+    assert side_field(p3, "creationSource")? == "web"
+    assert side_field(p3, "sourceThreadId")? == "side-thread-1"
+    assert side_field(p3, "targetThreadId")? == "main-thread"
+    let sp3 = side_raw(p3, "sourcePoint")?
+    assert side_field(sp3, "type")? == "latest_stable"
+    assert !p3.contains("\"threadId\"")
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"3","exit":{"_tag":"Success","value":{"sequence":13}}}"#)?
+
+    // 4. delete_thread
+    let p4 = side_asked(fd, 4, "orchestration.dispatchCommand")?
+    assert side_field(p4, "type")? == "thread.delete"
+    assert side_field(p4, "commandId")? == "cmd-del-4"
+    assert side_field(p4, "threadId")? == "side-thread-1"
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"4","exit":{"_tag":"Success","value":{"sequence":14}}}"#)?
+
+    // 5. get_thread_titles (populated and empty)
+    let p5 = side_asked(fd, 5, "orchestration.getThreadTitles")?
+    assert p5 == r#"{"threadIds":["side-1","side-2","a\"b"]}"#
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"5","exit":{"_tag":"Success","value":{"side-1":"Parser audit","side-2":"Follow-up"}}}"#)?
+
+    let p6 = side_asked(fd, 6, "orchestration.getThreadTitles")?
+    assert p6 == r#"{"threadIds":[]}"#
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"6","exit":{"_tag":"Success","value":{}}}"#)?
+
+    let _ = side_client_frame(fd, 8)?
+}
+
+test "side-chat RPC wrappers emit exact Effect RPC v2 envelopes over loopback" {
+    provide { SideLive } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = side_endpoint(l)?
+        let m = Manager.new()
+        defer m.close()
+        scope {
+            let t = fork { side_server_verify(l)? }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+            let i = m.add(at)?
+            m.clients[i].set_bearer("side-test-token")?
+            m.clients[i].reconnect()?
+
+            let k1 = m.clients[i].fork_side_chat("cmd-fork-1", "main-thread", "side-thread-1", "Check \"parser\" edge")?
+            let e1 = side_next(mut m.clients[i])?
+            assert e1.len() == 1 && e1[0].key == k1 && e1[0].kind is .Success && e1[0].json == r#"{"sequence":11}"#
+
+            let k2 = m.clients[i].fork_side_chat("cmd-fork-2", "main-thread", "side-thread-2", "   ")?
+            let e2 = side_next(mut m.clients[i])?
+            assert e2.len() == 1 && e2[0].key == k2 && e2[0].kind is .Success
+
+            let k3 = m.clients[i].merge_back_thread("cmd-merge-3", "side-thread-1", "main-thread")?
+            let e3 = side_next(mut m.clients[i])?
+            assert e3.len() == 1 && e3[0].key == k3 && e3[0].kind is .Success
+
+            let k4 = m.clients[i].delete_thread("cmd-del-4", "side-thread-1")?
+            let e4 = side_next(mut m.clients[i])?
+            assert e4.len() == 1 && e4[0].key == k4 && e4[0].kind is .Success
+
+            let k5 = m.clients[i].get_thread_titles(["side-1", "side-2", "a\"b"])?
+            let e5 = side_next(mut m.clients[i])?
+            assert e5.len() == 1 && e5[0].key == k5 && e5[0].kind is .Success && e5[0].json.contains("Parser audit")
+
+            let empty_ids: Vec<str> = []
+            let k6 = m.clients[i].get_thread_titles(empty_ids)?
+            let e6 = side_next(mut m.clients[i])?
+            assert e6.len() == 1 && e6[0].key == k6 && e6[0].kind is .Success && e6[0].json == "{}"
+
+            m.clients[i].disconnect()
+        }
+    }
+}

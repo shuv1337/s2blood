@@ -1,0 +1,317 @@
+/// Headless `ui.Scene`, `ui.lint_layout`, `ui.lint_contrast`, interaction,
+/// and read-only guard tests for `s2blood.views.side_chat`.
+namespace s2blood.views.side_chat.tests
+
+priv struct Harness {
+    pane: s2blood.views.side_chat.SideChatPane
+    last: s2blood.views.side_chat.Intent = .None
+}
+
+priv fn draw_harness(h: Harness, mut v: ui.View<s2blood.views.side_chat.Msg>) {
+    s2blood.views.side_chat.draw(h.pane, mut v)
+}
+
+priv fn on_harness(
+    mut h: Harness,
+    move msg: s2blood.views.side_chat.Msg,
+    move cmds: ui.Cmds<s2blood.views.side_chat.Msg>,
+) -> ui.Cmds<s2blood.views.side_chat.Msg> {
+    h.last = s2blood.views.side_chat.update(mut h.pane, move msg)
+    move cmds
+}
+
+priv fn header_id() -> ui.Id {
+    ui.key("side-pane").child("header")
+}
+
+priv fn tab_bar_id() -> ui.Id {
+    header_id().child("tab-bar")
+}
+
+priv fn sub_header_id() -> ui.Id {
+    header_id().child("sub-header")
+}
+
+priv fn sample_tabs() -> Vec<s2blood.views.side_chat.PanelTab> {
+    [
+        s2blood.views.side_chat.PanelTab.SideChat {
+            thread_id: "side-1"
+            title: "Audit parser state transitions"
+            done: false
+        },
+        s2blood.views.side_chat.PanelTab.Subagent {
+            thread_id: "sub-2"
+            title: "Inspect cache layout"
+        },
+        s2blood.views.side_chat.PanelTab.Diff,
+        s2blood.views.side_chat.PanelTab.File {
+            path: "desktop/views/src/side_chat_view.blood"
+            title: "side_chat_view.blood"
+        },
+    ]
+}
+
+priv fn assert_clean_scene(
+    h: Harness,
+    vw: f32,
+    vh: f32,
+    theme: ui.tokens.Theme,
+    label: str,
+) {
+    let sh = ui.Window.headless(theme)
+    let scene = ui.Scene.open<s2blood.views.side_chat.Msg>(512u64, vw, vh)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let text = ui.OutlineText {}
+
+    scene.invalidate()
+    let _ = scene.step_with(h, mut sh, text, draw_harness)
+    scene.invalidate()
+    let _ = scene.step_with(h, mut sh, text, draw_harness)
+
+    let lcfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, vw, vh)
+        theme
+        check_viewport_read: true
+        check_text_below_6pt: true
+    }
+    let layout_findings = ui.lint_layout(scene, lcfg)
+    for f in layout_findings {
+        let _ = dbg("side-chat layout[$label ${vw}x${vh}]: ${f.rule.slug()} — ${f.detail}")
+    }
+    assert layout_findings.len() == 0u64
+
+    let contrast_findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut contrast_findings)
+    for cf in contrast_findings {
+        let _ = dbg("side-chat contrast[$label ${vw}x${vh}]: ${cf.rule.slug()} — ${cf.detail}")
+    }
+    assert contrast_findings.len() == 0u64
+}
+
+test "side-chat: zero layout and AA contrast findings across Dark/Light at 408x860 and 360x640" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for (vw, vh) in [(408.0f32, 860.0f32), (360.0f32, 640.0f32)] {
+            // Single side-chat tab (writable, done = false and done = true)
+            for done in [false, true] {
+                let p1 = s2blood.views.side_chat.SideChatPane.new(
+                    [s2blood.views.side_chat.PanelTab.SideChat {
+                        thread_id: "side-1"
+                        title: "Verify token contrast on compact pane widths"
+                        done
+                    }],
+                    false,
+                    theme,
+                )
+                p1.set_width(vw)
+                assert_clean_scene(Harness { pane: move p1 }, vw, vh, theme, if done { "single-done" } else { "single-writable" })
+            }
+
+            // Multi-tab (SideChat + Subagent + Diff + File)
+            for active_ix in 0..4u64 {
+                let pm = s2blood.views.side_chat.SideChatPane.new(sample_tabs(), false, theme)
+                pm.set_width(vw)
+                pm.active = active_ix
+                assert_clean_scene(Harness { pane: move pm }, vw, vh, theme, "multi-tab-$active_ix")
+            }
+
+            // Read-only mode (multi-tab)
+            let pro = s2blood.views.side_chat.SideChatPane.new(sample_tabs(), true, theme)
+            pro.set_width(vw)
+            assert_clean_scene(Harness { pane: move pro }, vw, vh, theme, "read-only")
+
+            // Empty pane (writable and read-only)
+            let pe = s2blood.views.side_chat.SideChatPane.new([], false, theme)
+            pe.set_width(vw)
+            assert_clean_scene(Harness { pane: move pe }, vw, vh, theme, "empty-writable")
+
+            let pero = s2blood.views.side_chat.SideChatPane.new([], true, theme)
+            pero.set_width(vw)
+            assert_clean_scene(Harness { pane: move pero }, vw, vh, theme, "empty-ro")
+        }
+    }
+}
+
+test "side-chat: tab switching, closing tabs, new tab, Add to chat, delete, promote, and chrome tools" {
+    let pane = s2blood.views.side_chat.SideChatPane.new(sample_tabs(), false, .Dark)
+    pane.set_width(408.0)
+    let app = Harness { pane: move pane }
+
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<s2blood.views.side_chat.Msg>(512u64, 408.0, 860.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut sh, text, draw_harness)
+
+    // Verify top tab bar and sub-header heights match spec (36pt and 34pt).
+    let .Some(bar_rect) = scene.rect_of(tab_bar_id()) else { assert false; return }
+    assert bar_rect.h == s2blood.views.side_chat.TAB_BAR_H
+    let .Some(sub_rect) = scene.rect_of(sub_header_id()) else { assert false; return }
+    assert sub_rect.h == s2blood.views.side_chat.SUB_HEADER_H
+
+    // Click "Add to chat" on active SideChat tab.
+    scene.input_with(mut app, .Activate { id: sub_header_id().child("add-to-chat") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.AddToMainChat {
+        thread_id: "side-1"
+        title: "Audit parser state transitions"
+    }
+
+    // Click delete button on active SideChat tab.
+    scene.input_with(mut app, .Activate { id: sub_header_id().child("delete").child("action") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.DeleteTab { thread_id: "side-1" }
+
+    // Click [+] new side-chat tab button.
+    scene.input_with(mut app, .Activate { id: tab_bar_id().child("new-tab").child("action") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.NewSideChat
+
+    // Click promote-to-main, toggle-inspector, and close-pane buttons.
+    let tools = tab_bar_id().child("tools")
+    scene.input_with(mut app, .Activate { id: tools.child("promote").child("action") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.PromoteToMain { thread_id: "side-1" }
+
+    scene.input_with(mut app, .Activate { id: tools.child("inspector").child("action") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.ToggleInspector
+
+    scene.input_with(mut app, .Activate { id: tools.child("close-pane").child("action") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.ClosePane
+
+    // Switch to tab 2 (Diff) and verify sub-header hides Add to chat & delete.
+    scene.input_with(mut app, .Activate { id: tab_bar_id().child("tabs").index(2u64).child("select") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.SelectTab { index: 2u64 }
+    assert app.pane.active == 2u64
+    let _ = scene.step_with(app, mut sh, text, draw_harness)
+    assert scene.rect_of(sub_header_id().child("add-to-chat")) is .None
+    assert scene.rect_of(sub_header_id().child("delete")) is .None
+    assert scene.rect_of(tools.child("promote")) is .None
+
+    // Close tab 2 via sub-header close button; active stays in bounds.
+    scene.input_with(mut app, .Activate { id: sub_header_id().child("close-tab").child("action") }, draw_harness, on_harness)
+    assert app.last == s2blood.views.side_chat.Intent.CloseTab { index: 2u64, tab: .Diff }
+    assert app.pane.tabs.len() == 3u64 && app.pane.active == 2u64
+
+    // Close tab 0 via inline tab close button; active shifts from 2 to 1.
+    let _ = scene.step_with(app, mut sh, text, draw_harness)
+    scene.input_with(mut app, .Activate { id: tab_bar_id().child("tabs").index(0u64).child("close").child("action") }, draw_harness, on_harness)
+    assert app.pane.tabs.len() == 2u64 && app.pane.active == 1u64
+}
+
+test "side-chat: read-only mode renders zero mutation controls and refuses mutating messages" {
+    let pane = s2blood.views.side_chat.SideChatPane.new(sample_tabs(), true, .Dark)
+    pane.set_width(408.0)
+    let app = Harness { pane: move pane }
+
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<s2blood.views.side_chat.Msg>(512u64, 408.0, 860.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut sh, text, draw_harness)
+
+    // Zero mutation controls rendered in RO mode.
+    assert scene.rect_of(tab_bar_id().child("new-tab")) is .None
+    assert scene.rect_of(sub_header_id().child("add-to-chat")) is .None
+    assert scene.rect_of(sub_header_id().child("delete")) is .None
+    // Read-only badge and non-mutating close/navigation controls remain visible.
+    assert scene.rect_of(sub_header_id().child("ro")) is .Some(_)
+    assert scene.rect_of(sub_header_id().child("close-tab")) is .Some(_)
+    assert scene.rect_of(tab_bar_id().child("tools").child("close-pane")) is .Some(_)
+
+    // Even direct programmatic dispatch of mutating messages must fail closed.
+    assert s2blood.views.side_chat.update(mut app.pane, .NewSideChat) == .None
+    assert s2blood.views.side_chat.update(mut app.pane, .AddToMainChat) == .None
+    assert s2blood.views.side_chat.update(mut app.pane, .DeleteActive) == .None
+
+    // Non-mutating tab switch and tab close still work in RO mode.
+    assert s2blood.views.side_chat.update(mut app.pane, .SelectTab { index: 1u64 }) == .SelectTab { index: 1u64 }
+    assert s2blood.views.side_chat.update(mut app.pane, .PromoteToMain) == .PromoteToMain { thread_id: "sub-2" }
+}
+
+test "side-chat: open_tab deduplicates by identity and title/done updates target matching thread" {
+    let pane = s2blood.views.side_chat.SideChatPane.new([], false, .Light)
+    let i0 = pane.open_tab(.SideChat { thread_id: "t-1", title: "Initial", done: false })
+    assert i0 == 0u64 && pane.active == 0u64 && pane.tabs.len() == 1u64
+
+    let i1 = pane.open_tab(.Diff)
+    assert i1 == 1u64 && pane.active == 1u64 && pane.tabs.len() == 2u64
+
+    // Re-opening Diff selects index 1 instead of duplicating.
+    let i1_again = pane.open_tab(.Diff)
+    assert i1_again == 1u64 && pane.tabs.len() == 2u64
+
+    // Re-opening SideChat t-1 updates and selects index 0.
+    let i0_again = pane.open_tab(.SideChat { thread_id: "t-1", title: "Renamed", done: false })
+    assert i0_again == 0u64 && pane.tabs.len() == 2u64
+    assert pane.update_side_chat_title("t-1", "Final title")
+    assert pane.set_side_chat_done("t-1", true)
+    assert !pane.update_side_chat_title("missing", "Noop")
+    assert pane.active_tab() == .Some(.SideChat { thread_id: "t-1", title: "Final title", done: true })
+}
+
+priv enum HostMsg {
+    Side(s2blood.views.side_chat.Msg)
+    BodyPing
+}
+
+priv struct HostApp {
+    pane: s2blood.views.side_chat.SideChatPane
+    last_intent: s2blood.views.side_chat.Intent = .None
+    pings: u64 = 0u64
+}
+
+priv fn wrap_host(move msg: s2blood.views.side_chat.Msg) -> HostMsg {
+    HostMsg.Side(move msg)
+}
+
+priv fn draw_host(app: HostApp, mut v: ui.View<HostMsg>) {
+    let chrome = s2blood.views.side_chat.draw_side_chat_chrome(app.pane, mut v, wrap_host)
+    defer s2blood.views.side_chat.end_side_chat_chrome(mut v, move chrome)
+    let p = s2blood.views.Colors.of(app.pane.theme)
+    let box_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(12.0) })
+    v.col("host-slot", ui.Box { style: box_st, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        s2blood.views.button(mut v, "ping", "Ping host body", .Outline, true, p, HostMsg.BodyPing)
+    }
+}
+
+priv fn on_host(mut app: HostApp, move msg: HostMsg, move cmds: ui.Cmds<HostMsg>) -> ui.Cmds<HostMsg> {
+    match move msg {
+        .Side(m) => app.last_intent = s2blood.views.side_chat.update(mut app.pane, move m)
+        .BodyPing => app.pings += 1u64
+    }
+    move cmds
+}
+
+test "side-chat: draw_side_chat_chrome mounts a decoupled host body slot with zero render coupling" {
+    let pane = s2blood.views.side_chat.SideChatPane.new(sample_tabs(), false, .Dark)
+    pane.set_width(408.0)
+    let app = HostApp { pane: move pane }
+
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<HostMsg>(512u64, 408.0, 860.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut sh, text, draw_host)
+
+    // Header events route through HostMsg.Side; body slot events route directly through HostMsg.
+    scene.input_with(mut app, .Activate { id: sub_header_id().child("add-to-chat") }, draw_host, on_host)
+    assert app.last_intent == s2blood.views.side_chat.Intent.AddToMainChat {
+        thread_id: "side-1"
+        title: "Audit parser state transitions"
+    }
+
+    let body_btn = ui.key("side-pane").child("body").child("host-slot").child("ping")
+    scene.input_with(mut app, .Activate { id: body_btn }, draw_host, on_host)
+    assert app.pings == 1u64
+
+    let lcfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 408.0, 860.0)
+        theme: .Dark
+        check_viewport_read: true
+        check_text_below_6pt: true
+    }
+    assert ui.lint_layout(scene, lcfg).len() == 0u64
+    let contrast: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark }, mut contrast)
+    assert contrast.len() == 0u64
+}

@@ -1,0 +1,199 @@
+/// Pure helper managing the active side-chat tab stream subscription state,
+/// stale-event fencing across tab/slot switches and reconnects, and fail-closed
+/// `(slot, thread_id)` read-only mutation gating.
+namespace s2blood.desktop
+
+/// Fail-closed side-pane mutation gate: allows a write only when the environment
+/// is writable, an active side slot is bound (`!= 0`), and `target_slot` matches
+/// `active_slot` exactly.
+pub fn can_mutate_side(read_only: bool, active_slot: u64, target_slot: u64) -> bool {
+    !read_only && active_slot != 0u64 && target_slot != 0u64 && active_slot == target_slot
+}
+
+/// Fail-closed `(slot, thread_id)` mutation gate for side-chat actions such as
+/// sending a side-chat message, merging back to main, or deleting a side chat.
+pub fn can_mutate_side_thread(
+    read_only: bool,
+    active_slot: u64,
+    target_slot: u64,
+    active_thread: str,
+    target_thread: str,
+) -> bool {
+    can_mutate_side(read_only, active_slot, target_slot)
+        && active_thread != ""
+        && active_thread == target_thread
+}
+
+/// Pure tracking state for the currently subscribed side-pane thread stream.
+///
+/// Every tab switch, clear, or transport drop bumps `generation` so delayed
+/// snapshots, deltas, or subscription completions from a previous tab or socket
+/// generation are fenced out before touching UI state.
+@derive(Eq)
+pub struct SideStreamState {
+    pub slot: u64 = 0u64
+    pub thread_id: str = ""
+    pub stream_key: Option<s2blood.net.Key> = .None
+    pub generation: u64 = 0u64
+}
+
+pub fn SideStreamState.new() -> SideStreamState {
+    SideStreamState {}
+}
+
+pub fn SideStreamState.is_active(s: SideStreamState) -> bool {
+    s.slot != 0u64 && s.thread_id != ""
+}
+
+/// Switches the active side stream target to `(slot, thread_id)`, bumping
+/// `generation` and returning any prior `stream_key` that the bridge must cancel.
+/// Invalid targets (`slot == 0` or blank `thread_id`) clear the state instead.
+pub fn SideStreamState.open(mut s: SideStreamState, slot: u64, thread_id: str) -> Option<s2blood.net.Key> {
+    let prev = std.mem.replace(mut s.stream_key, .None)
+    s.generation += 1u64
+    if slot == 0u64 || thread_id.trim().len == 0 {
+        s.slot = 0u64
+        s.thread_id = ""
+        return prev
+    }
+    s.slot = slot
+    s.thread_id = thread_id.clone()
+    prev
+}
+
+/// Binds a live RPC subscription `key` to the current target only if the
+/// generation and `(slot, thread_id)` still match. Returns `false` for stale
+/// subscription replies that arrived after a tab switch or disconnect.
+pub fn SideStreamState.attach_stream(
+    mut s: SideStreamState,
+    slot: u64,
+    thread_id: str,
+    expected_gen: u64,
+    move key: s2blood.net.Key,
+) -> bool {
+    if !s.is_active() || s.generation != expected_gen || s.slot != slot || s.thread_id != thread_id {
+        return false
+    }
+    s.stream_key = .Some(move key)
+    true
+}
+
+/// Clears the active side stream target and returns any prior `stream_key` to cancel.
+pub fn SideStreamState.clear(mut s: SideStreamState) -> Option<s2blood.net.Key> {
+    let prev = std.mem.replace(mut s.stream_key, .None)
+    s.generation += 1u64
+    s.slot = 0u64
+    s.thread_id = ""
+    prev
+}
+
+/// Invalidates the live stream key when `slot` disconnects or drops offline,
+/// fencing out any events queued from the previous connection generation.
+pub fn SideStreamState.on_slot_offline(mut s: SideStreamState, slot: u64) -> bool {
+    if s.slot != slot { return false }
+    s.generation += 1u64
+    s.stream_key = .None
+    true
+}
+
+/// Clears the side stream completely when its owning environment `slot` is removed.
+pub fn SideStreamState.on_slot_removed(mut s: SideStreamState, slot: u64) -> Option<s2blood.net.Key> {
+    if s.slot != slot { return .None }
+    s.clear()
+}
+
+/// Returns `true` only if an incoming `s2blood.net.Event` belongs to the active
+/// side slot and matches the exact `(env, gen, id)` subscription `Key`.
+pub fn SideStreamState.accepts_event(s: SideStreamState, slot: u64, key: s2blood.net.Key) -> bool {
+    if !s.is_active() || s.slot != slot { return false }
+    if s.stream_key is .Some(cur) { cur == key } else { false }
+}
+
+/// Returns `true` only if an asynchronous UI notice matches the active
+/// `(slot, thread_id, generation)` fence.
+pub fn SideStreamState.accepts_notice(s: SideStreamState, slot: u64, thread_id: str, gen: u64) -> bool {
+    s.is_active() && s.slot == slot && s.thread_id == thread_id && s.generation == gen
+}
+
+/// Fail-closed mutation check scoped to the currently active side-chat stream.
+pub fn SideStreamState.can_mutate(
+    s: SideStreamState,
+    read_only: bool,
+    target_slot: u64,
+    target_thread: str,
+) -> bool {
+    can_mutate_side_thread(read_only, s.slot, target_slot, s.thread_id, target_thread)
+}
+
+// ---- Unit tests
+
+test "can_mutate_side fails closed on read-only, unbound, and cross-slot targets" {
+    assert !can_mutate_side(true, 1u64, 1u64)
+    assert !can_mutate_side(false, 0u64, 0u64)
+    assert !can_mutate_side(false, 0u64, 1u64)
+    assert !can_mutate_side(false, 1u64, 0u64)
+    assert !can_mutate_side(false, 1u64, 2u64)
+    assert can_mutate_side(false, 2u64, 2u64)
+
+    assert !can_mutate_side_thread(true, 1u64, 1u64, "side-1", "side-1")
+    assert !can_mutate_side_thread(false, 1u64, 1u64, "", "")
+    assert !can_mutate_side_thread(false, 1u64, 1u64, "side-1", "side-2")
+    assert !can_mutate_side_thread(false, 1u64, 2u64, "side-1", "side-1")
+    assert can_mutate_side_thread(false, 1u64, 1u64, "side-1", "side-1")
+}
+
+test "SideStreamState fences stale events across tab switches, reconnects, and slot removals" {
+    let st = SideStreamState.new()
+    assert !st.is_active()
+    let k1 = s2blood.net.Key { env: "env-a", gen: 1u64, id: 10u64 }
+    assert !st.accepts_event(1u64, k1.clone())
+
+    // Open side-1 on slot 1 and attach stream key k1.
+    assert st.open(1u64, "side-1") is .None
+    let g1 = st.generation
+    assert st.is_active() && g1 == 1u64
+    assert !st.attach_stream(1u64, "side-1", g1 + 1u64, k1.clone())
+    assert !st.attach_stream(2u64, "side-1", g1, k1.clone())
+    assert st.attach_stream(1u64, "side-1", g1, k1.clone())
+    assert st.accepts_event(1u64, k1.clone())
+    assert !st.accepts_event(2u64, k1.clone())
+    assert st.accepts_notice(1u64, "side-1", g1)
+    assert !st.accepts_notice(1u64, "side-2", g1)
+    assert st.can_mutate(false, 1u64, "side-1")
+    assert !st.can_mutate(true, 1u64, "side-1")
+    assert !st.can_mutate(false, 1u64, "side-2")
+
+    // Switching to side-2 returns k1 for cancellation and fences out old events/notices.
+    let cancel1 = st.open(1u64, "side-2")
+    assert cancel1 == .Some(k1.clone())
+    let g2 = st.generation
+    assert g2 == g1 + 1u64
+    assert !st.accepts_event(1u64, k1.clone())
+    assert !st.accepts_notice(1u64, "side-1", g1)
+    // Late attach from generation g1 is rejected.
+    assert !st.attach_stream(1u64, "side-1", g1, k1.clone())
+
+    let k2 = s2blood.net.Key { env: "env-a", gen: 1u64, id: 11u64 }
+    assert st.attach_stream(1u64, "side-2", g2, k2.clone())
+    assert st.accepts_event(1u64, k2.clone())
+
+    // Offline event on another slot does not touch slot 1; offline on slot 1 drops k2.
+    assert !st.on_slot_offline(2u64)
+    assert st.accepts_event(1u64, k2.clone())
+    assert st.on_slot_offline(1u64)
+    assert !st.accepts_event(1u64, k2.clone())
+    assert !st.accepts_notice(1u64, "side-2", g2)
+
+    // Reconnect binds a new key with incremented socket gen; old gen key stays fenced.
+    let g3 = st.generation
+    let k3 = s2blood.net.Key { env: "env-a", gen: 2u64, id: 1u64 }
+    assert st.attach_stream(1u64, "side-2", g3, k3.clone())
+    assert st.accepts_event(1u64, k3.clone())
+    assert !st.accepts_event(1u64, s2blood.net.Key { env: "env-a", gen: 1u64, id: 1u64 })
+
+    // Removing slot 1 clears the stream and returns k3.
+    assert st.on_slot_removed(2u64) is .None
+    assert st.on_slot_removed(1u64) == .Some(k3)
+    assert !st.is_active()
+    assert !st.can_mutate(false, 1u64, "side-2")
+}
