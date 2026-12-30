@@ -115,10 +115,10 @@ pub fn Thread.badge(t: Thread) -> str {
 }
 
 /// Whether the badge counts work still under way, shown green with the pull-request mark: a
-/// diff's added lines, or the pull requests of a running turn. Any other badge names linked
-/// pull requests, shown lavender with the merge mark.
+/// diff's added lines, or the pull requests of a running turn, one or several. Any other badge
+/// names linked pull requests, shown lavender with the merge mark.
 pub fn Thread.badge_is_active(t: Thread) -> bool {
-    t.pr_count == 0 || (t.pr_count > 1 && t.run is Run.Running)
+    t.pr_count == 0 || t.run is Run.Running
 }
 
 /// A custom thread group, as its row shows it. A group belongs to one environment: two servers
@@ -233,8 +233,6 @@ priv const MORE_MIN: f32 = 28.0
 priv const GEAR: f32 = 24.0
 /// The footer's left inset, which puts the gear under the sidebar toggle's icon.
 priv const BAR_LEFT: f32 = 9.0
-/// Below this width a finished thread shows the check without the word.
-priv const NARROW: f32 = 220.0
 /// The side of the marks drawn in a row: the check, the spinner, the pull-request mark, the pin.
 priv const CHECK: f32 = 14.0
 priv const MARK: f32 = 12.0
@@ -809,7 +807,8 @@ pub fn monogram<M>(mut v: ui.View<M>, key: str, name: str, id: str, theme: ui.to
 }
 
 /// An environment's name as the bar shows it. A name that is only a URL is cut to its host,
-/// without any sign-in part, and a loopback address reads `Local :PORT`.
+/// without any sign-in part, and a loopback address reads `Local :PORT`. A URL that is a
+/// sign-in part and no host gives nothing, so what it holds is never shown.
 pub fn short_label(name: str) -> str {
     let from: u64 = if name.starts_with("http://") { 7 } else if name.starts_with("https://") { 8 } else { return name.clone() }
     let b: [u8] = name
@@ -824,7 +823,7 @@ pub fn short_label(name: str) -> str {
     }
     let address = name[host..colon]
     if !(address == "127.0.0.1" || address == "localhost" || address == "[::1]") {
-        return if host < end { name[host..end].clone() } else { name.clone() }
+        return if host < end || host > from { name[host..end].clone() } else { name.clone() }
     }
     if colon + 1 < end { "Local :${name[colon + 1..end]}" } else { "Local" }
 }
@@ -1027,8 +1026,8 @@ priv fn thread_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, thread: u6
         v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, t.run.word(t.unread))
         v.row("in", ui.Box { style: if under { k.nested } else { k.lead }, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
             let badge = t.badge()
-            // A root row has room to say Done; a nested or narrow one shows the check alone.
-            let word = done && !under && m.width >= NARROW
+            // A root row says Done at every width; a nested one shows the check alone.
+            let word = done && !under
             // What is left for the title once the insets, the monogram and what trails it are placed.
             let room = m.width - 2.0 * LIST_PAD - INSET - (if under { NESTED } else { INSET }) - MONOGRAM - 8.0
             if t.pinned { room -= MARK + 8.0 }

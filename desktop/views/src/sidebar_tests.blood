@@ -269,6 +269,11 @@ test "sidebar: monogram initials and pull-request badges" {
     assert (s2blood.views.sidebar.Thread { title: "t", pr_count: 1 }).badge() == "1"
     // Green for work under way: a running turn's pull requests, or a diff's added lines.
     assert m.threads()[0].badge_is_active() && m.threads()[3].badge_is_active()
+    // One pull request is as green as several while its turn runs, and lavender once it rests.
+    let one = s2blood.views.sidebar.Thread { title: "t", run: .Running, pr_count: 1, pr_number: 7 }
+    assert one.badge() == "7" && one.badge_is_active()
+    assert !(s2blood.views.sidebar.Thread { run: .Done, ..one.clone() }).badge_is_active()
+    assert !(s2blood.views.sidebar.Thread { run: .Waiting, ..one.clone() }).badge_is_active()
     // Lavender for linked pull requests: one by its number, or those of a turn at rest.
     assert !m.threads()[5].badge_is_active() && !m.threads()[8].badge_is_active() && !m.threads()[11].badge_is_active()
 }
@@ -437,6 +442,9 @@ test "sidebar: no layout or contrast findings in Dark and Light at 256, 236 and 
             // The Inbox folded, which is when it shows a chevron.
             let _ = s2blood.views.sidebar.update(mut few.m, .ToggleSection { section: .Pinned })
             failures += lint(mut few, theme, width, 640.0, "inbox folded")
+            // Without folders: root rows that say Done after a pull-request badge, at every width.
+            let _ = s2blood.views.sidebar.update(mut few.m, .ToggleFolders)
+            failures += lint(mut few, theme, width, 640.0, "root rows")
         }
     }
     assert failures == 0
@@ -935,10 +943,21 @@ test "sidebar: rows are 32 points, Done has no capsule, nested rows have a guide
     assert drawn(flat, row_in(4).child("done")) && flat.rect_of(row_in(4).child("guide")) is .Some(_)
     flat.close()
 
-    // Too narrow for the word, a root row shows the check alone.
-    let (_, narrow) = small_scene(.Dark, 200.0, true)
-    assert drawn(narrow, row_in(8).child("done")) && narrow.rect_of(row_in(8).child("done").child("word")) is .None
-    narrow.close()
+    // A root row says Done at every sidebar width, inside the row and after its title; a
+    // nested row shows the check alone at every one.
+    for width in [256.0f32, 236.0f32, 200.0f32] {
+        let (_, w) = small_scene(.Dark, width, true)
+        let root = row_in(8)
+        let .Some(row) = w.rect_of(list.child("thread").index(8)) else { assert false; return }
+        let .Some(title) = w.rect_of(root.child("title")) else { assert false; return }
+        let .Some(tick) = w.rect_of(root.child("done").child("check")) else { assert false; return }
+        let .Some(word) = w.rect_of(root.child("done").child("word")) else { assert false; return }
+        assert drawn(w, root.child("done").child("check"))
+        assert tick.x >= title.x + title.w && word.x > tick.x + tick.w && word.w > 0.0
+        assert word.x + word.w <= row.x + row.w
+        assert drawn(w, row_in(4).child("done")) && w.rect_of(row_in(4).child("done").child("word")) is .None
+        w.close()
+    }
 }
 
 test "sidebar: an environment named by its URL gets a short label" {
@@ -954,6 +973,10 @@ test "sidebar: an environment named by its URL gets a short label" {
     assert s2blood.views.sidebar.short_label("Live Sandbox") == "Live Sandbox"
     assert s2blood.views.sidebar.short_label("Real-DB 21.5G") == "Real-DB 21.5G"
     assert s2blood.views.sidebar.short_label("https://") == "https://"
+    // A sign-in part with no host after it is dropped whole, never echoed.
+    assert s2blood.views.sidebar.short_label("https://someone:hidden@") == ""
+    assert s2blood.views.sidebar.short_label("http://someone:hidden@/path") == ""
+    assert s2blood.views.sidebar.short_label("https://someone:hidden@:8443") == ":8443"
     assert s2blood.views.sidebar.short_label("") == ""
 
     for width in [256.0f32, 236.0f32, 200.0f32] {
