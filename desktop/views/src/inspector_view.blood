@@ -50,6 +50,9 @@ pub struct Inspector {
     pub scripts: Vec<Script> = []
     pub changes: Option<Changes> = .None
     pub automations: Vec<Automation> = []
+    pub task_rows: u64 = TASK_LIMIT
+    pub task_scroll: f32 = 0.0
+    pub editing: str = ""
     pub lineage: Vec<Thread> = []
     pub side_chats: Vec<Thread> = []
     pub providers: Vec<Provider> = []
@@ -79,6 +82,8 @@ pub enum Msg {
     ToggleLineage
     ToggleChats
     ToggleProviders
+    EditAutomation { id: str }
+    ScrollTasks { dy: f32 }
     Choose { id: str }
 }
 
@@ -88,9 +93,15 @@ pub fn update(mut m: Inspector, move msg: Msg) -> Intent {
         .ToggleLineage => m.lineage_open = !m.lineage_open
         .ToggleChats => m.chats_open = !m.chats_open
         .ToggleProviders => m.picking = !m.picking
+        .EditAutomation { id } => { if !m.read_only { m.editing = move id } }
+        .ScrollTasks { dy } => {
+            let max_scroll = (m.automations.len() - visible_tasks(m)).to_f32() * TASK_ROW
+            m.task_scroll = std.num.clamp<f32>(std.num.min(m.task_scroll, max_scroll) + dy, 0.0, max_scroll)
+        }
         .Choose { id } => { m.selected_provider = id; m.picking = false }
         .Request(action) => {
             if m.read_only && !(action is .OpenSideThread { .. }) { return .None }
+            if action is .SetAutomationEnabled { .. } { m.editing = "" }
             return action
         }
     }
@@ -182,31 +193,59 @@ priv fn orange_switch(mut v: ui.View<Msg>, a: Automation, enabled: bool, t: s2bl
         action(mut v, enabled, a.title, .Request(.SetAutomationEnabled { id: a.id.clone(), enabled: !checked }))
         v.describe_switch(checked)
         if checked { v.spacer("offset", .Fill, .Fill) }
-        s2blood.views.dot(mut v, "thumb", 14.0, rgb(if checked { t.switch_thumb } else { t.switch_off_thumb }))
+        let thumb = if !enabled { t.switch_ro_thumb } else if checked { t.switch_thumb } else { t.switch_off_thumb }
+        s2blood.views.dot(mut v, "thumb", 14.0, rgb(thumb))
     }
 }
 
-priv fn icon_action(mut v: ui.View<Msg>, key: str, name: str, icon: s2blood.views.S2Icon, enabled: bool, t: s2blood.tokens.S2Tokens, move intent: Intent) {
+priv fn icon_action(mut v: ui.View<Msg>, key: str, name: str, icon: s2blood.views.S2Icon, enabled: bool, t: s2blood.tokens.S2Tokens, move msg: Msg, size: f32 = 15.0) {
     let b = row(mut v, key, t, enabled)
     v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), justify: .Center, ..b }) { mut v =>
-        action(mut v, enabled, name, .Request(intent.clone()))
-        symbol(mut v, icon, if enabled { t.text_primary } else { t.text_faint })
+        action(mut v, enabled, name, msg.clone())
+        s2blood.views.draw_icon(mut v, "icon", icon, size, rgb(if enabled { t.text_muted } else { t.text_faint }))
     }
 }
 
 priv const TASK_HEADER: f32 = 30.0
-priv const TASK_ROW: f32 = 44.0
-priv const TASK_LIMIT: f32 = 192.0
+pub const TASK_ROW: f32 = 44.0
+pub const TASK_LIMIT: u64 = 4
+
+priv fn visible_tasks(m: Inspector) -> u64 {
+    std.num.min(m.automations.len(), std.num.clamp<u64>(m.task_rows, 1, TASK_LIMIT))
+}
 
 priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32) {
+    // Preserve precise wheel deltas, but always paint from a row boundary.
+    let count = visible_tasks(m)
+    let first = std.num.min((m.task_scroll / TASK_ROW + 0.5).to_u64(), m.automations.len() - count)
+    let at_end = first + count == m.automations.len()
     v.row("tasks", ui.Box { h: .Fixed(TASK_HEADER), align: .Center }) { mut v =>
-        label(mut v, "heading", "Automations", width - 16.0, t.text_muted, true)
+        label(mut v, "heading", "Automations", width - 72.0, t.text_muted, true)
         v.describe_heading()
+        if count < m.automations.len() {
+            icon_action(mut v, "previous", "Previous automation", .ChevronUp, first > 0, t, .ScrollTasks { dy: -TASK_ROW }, 13.0)
+            icon_action(mut v, "next", "Next automation", .ChevronDown, !at_end, t, .ScrollTasks { dy: TASK_ROW }, 13.0)
+        }
         symbol(mut v, .Sliders, t.text_muted)
     }
     if m.automations.is_empty() { label(mut v, "empty", "No automations", width, t.text_muted); return }
-    v.scroll("automations-scroll", ui.Box { w: .Fill, h: .Fill, max_h: TASK_LIMIT }) { mut v =>
-        for a in m.automations {
+    v.col("automations-scroll", ui.Box { h: .Fixed(TASK_ROW * count.to_f32()) }) { mut v =>
+        for i in first..first + count {
+            let a = m.automations[i]
+            // Enabled is the editable field supported by the desktop task API.
+            if !m.read_only && m.editing == a.id {
+                v.row("task-${a.id}", ui.Box { h: .Fixed(TASK_ROW), gap: 6.0, align: .Center }) { mut v =>
+                    v.col("summary", ui.Box { gap: 1.0 }) { mut v =>
+                        label(mut v, "title", a.title, width - 116.0, t.text_primary)
+                        label(mut v, "when", a.schedule, width - 116.0, t.text_muted, true)
+                    }
+                    let p = s2blood.views.Colors.of(m.theme)
+                    s2blood.views.button(mut v, "apply", if a.enabled { "Disable" } else { "Enable" }, .Outline, true, p,
+                        Msg.Request(.SetAutomationEnabled { id: a.id.clone(), enabled: !a.enabled }))
+                    icon_action(mut v, "cancel", "Cancel edit", .Close, true, t, .EditAutomation { id: "" })
+                }
+                continue
+            }
             v.row("task-${a.id}", ui.Box { h: .Fixed(TASK_ROW), gap: 6.0, align: .Center }) { mut v =>
                 v.stack("calendar", ui.Box.fixed(20.0, 20.0)) { mut v =>
                     v.col("glyph", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v => symbol(mut v, .CalendarClock, t.text_muted) }
@@ -216,11 +255,23 @@ priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Token
                     }
                 }
                 v.col("summary", ui.Box { gap: 1.0 }) { mut v =>
-                    label(mut v, "title", a.title, width - 98.0, t.text_primary)
-                    label(mut v, "when", a.schedule, width - 98.0, t.text_muted, true)
+                    label(mut v, "title", a.title, width - 132.0, t.text_primary)
+                    label(mut v, "when", a.schedule, width - 132.0, t.text_muted, true)
                 }
-                icon_action(mut v, "run", "Run ${a.title} now", .Play, !m.read_only && !a.running && !a.is_webhook, t, .RunAutomation { id: a.id.clone() })
+                icon_action(mut v, "edit", "Edit ${a.title}", .Edit, !m.read_only, t, .EditAutomation { id: a.id.clone() })
+                icon_action(mut v, "run", "Run ${a.title} now", .Play, !m.read_only && !a.running && !a.is_webhook, t, .Request(.RunAutomation { id: a.id.clone() }))
                 orange_switch(mut v, a, !m.read_only, t)
+            }
+        }
+    }
+    if count < m.automations.len() {
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+            match e.kind {
+                .Wheel { dy, .. } => {
+                    if !std.f32.is_finite(dy) || (dy < 0.0 && first == 0) || (dy > 0.0 && at_end) { .Pass }
+                    else { .Send(Msg.ScrollTasks { dy }) }
+                }
+                _ => .Pass
             }
         }
     }
@@ -268,8 +319,8 @@ priv fn compact(n: u64) -> str {
     if tenths == 0 { "${n / unit}$suffix" } else { "${n / unit}.$tenths$suffix" }
 }
 
-priv fn bar(mut v: ui.View<Msg>, width: f32, ratio: f32, fg: ui.Color, bg: ui.Color, radius: f32, rim: Option<ui.Color> = .None) {
-    let track = v.style(ui.Style { bg: .Some(bg), radius, border: rim, border_w: if rim is .Some(_) { 1.0 } else { 0.0 } })
+priv fn bar(mut v: ui.View<Msg>, width: f32, ratio: f32, fg: ui.Color, bg: ui.Color, radius: f32) {
+    let track = v.style(ui.Style { bg: .Some(bg), radius })
     let fill = v.style(ui.Style { bg: .Some(fg), radius })
     v.row("track", ui.Box { style: track, h: .Fill }) { mut v =>
         v.decorative()
@@ -294,13 +345,19 @@ priv fn meter(mut v: ui.View<Msg>, key: str, t: s2blood.tokens.S2Tokens, width: 
     let left = std.num.clamp<f32>(m.remaining, 0.0, 100.0)
     let value = "${(left + 0.5).to_u64()}%"
     let (fill, track, rim) = meter_colors(t, left)
-    v.stack(key, ui.Box { w: .Fill, h: .Fixed(31.0) }) { mut v =>
-        bar(mut v, width, left / 100.0, rgb(fill), rgb(track), 6.0, .Some(rgb(rim)))
-        v.row("legend", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(7.0, 0.0), gap: 3.0 }) { mut v =>
+    // Keep both labels on the same tinted surface. A narrow strip carries
+    // the high-contrast progress boundary without cutting through the text.
+    let surface = ui.Color.mix_srgb(rgb(t.card_bg), rgb(fill), 0.35)
+    let pill = v.style(ui.Style { bg: .Some(surface), radius: 8.0, border: .Some(rgb(rim)), border_w: 1.0, clip_children: true })
+    v.col(key, ui.Box { style: pill, w: .Fill, h: .Fixed(31.0) }) { mut v =>
+        v.row("legend", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0), gap: 3.0 }) { mut v =>
             let font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
-            label(mut v, "name", m.label, width - 18.0 - v.measure_text(value, font), t.text_primary, true)
+            label(mut v, "name", m.label, width - 19.0 - v.measure_text(value, font), t.text_primary, true)
             let st = v.style(ui.Style { font, color: .Some(rgb(t.text_primary)) })
             v.text("value", value, st)
+        }
+        v.stack("progress", ui.Box { h: .Fixed(3.0), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            bar(mut v, width - 12.0, left / 100.0, rgb(fill), rgb(track), 1.5)
         }
     }
 }
@@ -321,10 +378,11 @@ priv fn quota(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, wid
                 action(mut v, true, "Choose provider: ${p.label}", .ToggleProviders)
                 v.describe(if m.picking { ui.EXPANDED } else { 0u8 }, "")
             }
-            label(mut v, "name", p.label, width - 52.0, t.text_primary)
-            if can_pick { symbol(mut v, .ChevronDown, t.text_muted) }
+            s2blood.views.draw_icon(mut v, "provider-icon", .Provider, 14.0, rgb(t.text_muted))
+            label(mut v, "name", p.label, width - 71.0, t.text_primary)
+            if can_pick { s2blood.views.draw_icon(mut v, "icon", .ChevronDown, 13.0, rgb(t.text_muted)) }
         }
-        icon_action(mut v, "refresh", "Refresh ${p.label} quota", .Refresh, !m.read_only, t, .RefreshProvider { instance_id: p.id.clone() })
+        icon_action(mut v, "refresh", "Refresh ${p.label} quota", .Refresh, !m.read_only, t, .Request(.RefreshProvider { instance_id: p.id.clone() }), 13.0)
     }
     if can_pick && m.picking {
         for choice in m.providers {
@@ -355,7 +413,7 @@ priv fn context(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, w
     v.row("context", ui.Box { h: .Fixed(24.0), gap: 10.0, align: .Center }) { mut v =>
         let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
         let muted = v.style(ui.Style { font, color: .Some(rgb(t.text_muted)) })
-        let st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(rgb(t.text_primary)) })
+        let st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(rgb(t.text_muted)) })
         let room = std.num.max<f32>(0.0, width - 20.0 - v.measure_text("Context", font) - v.measure_text(value, font))
         v.text("heading", "Context", muted)
         v.stack("bar", ui.Box.fixed(room, 3.0)) { mut v =>
@@ -372,11 +430,7 @@ pub fn draw(m: Inspector, mut v: ui.View<Msg>) {
     v.col("inspector", ui.Box { style: card, w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
         v.scroll("body", ui.Box { h: .Fill, gap: if m.compact { 6.0 } else { 10.0 } }) { mut v =>
             v.col("workspace", ui.Box {}) { mut v => workspace(m, mut v, t, width) }
-            // Give space back to the other sections on short windows, retaining at least one row.
-            let tasks = if m.automations.is_empty() { ui.Box {} } else {
-                ui.Box { h: .Fill, min_h: TASK_HEADER + TASK_ROW, max_h: TASK_HEADER + TASK_LIMIT }
-            }
-            v.col("automations", tasks) { mut v => automations(m, mut v, t, width) }
+            v.col("automations", ui.Box {}) { mut v => automations(m, mut v, t, width) }
             v.col("lineage", ui.Box {}) { mut v => family(mut v, t, width, "Lineage", m.lineage_open, m.lineage, .ToggleLineage) }
             v.col("chats", ui.Box {}) { mut v => family(mut v, t, width, "Side chats", m.chats_open, m.side_chats, .ToggleChats) }
             v.col("quota", ui.Box { gap: 5.0 }) { mut v => quota(m, mut v, t, width) }

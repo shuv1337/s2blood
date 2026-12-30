@@ -489,7 +489,7 @@ test "sidebar: the brand bar sends back and forward only when there is somewhere
     w.close()
 }
 
-test "sidebar: the footer opens Settings, switches environments and leaves RO to the header" {
+test "sidebar: the footer opens Settings, switches environments and marks read-only pills" {
     for width in [256.0f32, 236.0f32, 200.0f32] {
         let app = Probe { m: corpus(6, 60, 3) }
         app.m.width = width
@@ -512,8 +512,7 @@ test "sidebar: the footer opens Settings, switches environments and leaves RO to
             let .Some(pill) = w.rect_of(bar.index(i)) else { assert false; return }
             assert pill.x >= gear.x + gear.w && pill.x + pill.w <= width
         }
-        // No pill wears an RO chip: the header has the one badge. A screen reader is still told.
-        for i in 0..3u64 { assert w.rect_of(bar.index(i).child("ro")) is .None }
+        for i in 0..3u64 { assert (w.rect_of(bar.index(i).child("ro")) is .Some(_)) == (i == 1) }
         assert w.a11y.speak(bar.index(1)).contains("read-only")
         assert !w.a11y.speak(bar.index(0)).contains("read-only")
 
@@ -522,6 +521,7 @@ test "sidebar: the footer opens Settings, switches environments and leaves RO to
         let _ = w.step_with(app, mut sh, text, probe_draw)
         let .Some(picked) = w.a11y.node(bar.index(1)) else { assert false; return }
         assert (picked.flags & ui.SELECTED) != 0u8
+        assert fill_of(w, side().child("tools").child("folders")) == .Some(s2blood.views.Colors.of(.Dark).selected)
         // Only that environment's threads are listed, and it cannot start a thread.
         for r in app.m.rows() {
             if r is s2blood.views.sidebar.Row.Thread { section: _, thread } { assert app.m.projects()[app.m.threads()[thread].project].environment == 1 }
@@ -824,8 +824,6 @@ test "sidebar: every icon is a drawn vector, with no system symbol and no icon g
 test "sidebar: monogram tiles and tool buttons are containers that carry their own fill" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
         let (app, w) = small_scene(theme, 256.0, false)
-        let p = s2blood.views.Colors.of(theme)
-
         // The Project Manager's tile is red in both themes, whatever its ID, and its initials
         // are readable on it.
         let (pm_ink, pm_tile) = s2blood.views.sidebar.monogram_inks("Project Manager", "pm", theme)
@@ -835,7 +833,7 @@ test "sidebar: monogram tiles and tool buttons are containers that carry their o
         assert fill_of(w, row_in(7).child("monogram")) == .Some(ui.Color.from_rgb(pm_tile, 1.0))
         // Any other project keeps the hue its ID picks.
         let (ink, tile) = s2blood.views.sidebar.monogram_inks("S2Blood", "s2", theme)
-        assert tile != pm_tile && ui.tokens.contrast_ratio(ink, tile) >= 4.5
+        assert tile != pm_tile && ui.tokens.contrast_ratio(ink, tile) >= 10.0
         assert fill_of(w, row_in(8).child("monogram")) == .Some(ui.Color.from_rgb(tile, 1.0))
 
         for thread in [7u64, 8u64, 0u64] {
@@ -857,7 +855,7 @@ test "sidebar: monogram tiles and tool buttons are containers that carry their o
         assert fill_of(w, tools.child("new")) == .Some(ui.Color.clear())
         assert fill_of(w, side().child("environment").child("settings")) == .Some(ui.Color.clear())
         assert !app.m.is_flat()
-        assert fill_of(w, tools.child("folders")) == .Some(p.selected)
+        assert fill_of(w, tools.child("folders")) == .Some(ui.Color.clear())
         for id in [top.child("toggle"), top.child("back"), tools.child("folders"), tools.child("new"), side().child("environment").child("settings")] {
             assert radius_of(w, id) == 6.0
         }
@@ -878,6 +876,29 @@ test "sidebar: monogram tiles and tool buttons are containers that carry their o
         w.input_with(mut app, .Activate { id: settle }, probe_draw, probe_on)
         assert app.last == s2blood.views.sidebar.Intent.Settle { thread: 7, settled: true }
         w.close()
+    }
+}
+
+test "sidebar: selection has a rim and only filtering highlights the funnel" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let (app, w) = small_scene(theme, 256.0, false)
+        defer w.close()
+        let sh = ui.Window.headless(theme)
+        let p = s2blood.views.Colors.of(theme)
+        let funnel = side().child("tools").child("folders")
+        let row = list_id().child("thread").index(1)
+        app.m.select(.Some(1))
+        for query in ["  ", "Manager", ""] {
+            let _ = s2blood.views.sidebar.update(mut app.m, .Filter { text: query.clone() })
+            w.invalidate()
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
+            let .Some(selected) = w.slab.v.decl.find(row) else { assert false; return }
+            let .Some(filter) = w.slab.v.decl.find(funnel) else { assert false; return }
+            assert fill_of(w, row) == .Some(p.selected) && w.slab.v.decl.style_of(selected.to_u64()).border == .Some(p.border)
+            let active = query == "Manager"
+            assert fill_of(w, funnel) == .Some(if active { p.selected } else { ui.Color.clear() })
+            assert (w.slab.v.decl.style_of(filter.to_u64()).border is .Some(_)) == active
+        }
     }
 }
 
@@ -990,7 +1011,7 @@ test "sidebar: an environment named by its URL gets a short label" {
         for (i, port) in [(0u64, "13773"), (1u64, "13774")] {
             let said = w.a11y.speak(bar.index(i))
             assert said.contains("Local :$port") && !said.contains("http") && !said.contains("127.0.0.1")
-            assert w.rect_of(bar.index(i).child("ro")) is .None
+            assert (w.rect_of(bar.index(i).child("ro")) is .Some(_)) == (i == 1)
         }
         w.close()
     }

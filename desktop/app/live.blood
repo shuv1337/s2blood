@@ -766,6 +766,23 @@ fn draw_inspector(s: Live, mut v: ui.View<LiveMsg>, width: f32, popover: bool = 
     }
 }
 
+// A local preview uses the full tab strip with inert actions. Its composer
+// and the actual pane model stay read-only even on a writable connection.
+fn draw_side_preview(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
+    let tabs = s.side.clone()
+    tabs.set_read_only(false)
+    let chrome = s2blood.views.side_chat.draw_side_chat_chrome(tabs, mut v, side_msg)
+    defer s2blood.views.side_chat.end_side_chat_chrome(mut v, move chrome)
+    v.col("empty", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        s2blood.views.draw_icon(mut v, "chat", .Chat, 22.0, p.faint)
+        v.text("title", "No messages yet", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+        v.text("subtitle", "Local side chat preview", s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+    }
+    v.col("dock", ui.Box { pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
+        v.scope("composer", side_composer_msg) { mut v => s2blood.views.composer.draw(s.side_composer, mut v, true, width - 24.0) }
+    }
+}
+
 fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
     let p = s2blood.views.Colors.of(s.desk.theme())
     let layout = s.panes(v.vp().w, v.vp().h)
@@ -794,7 +811,10 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
             }
             if layout.side_w > 0.0 {
                 pane_rule(mut v, "side-rule", p)
-                v.col("side", ui.Box { w: .Fixed(layout.side_w), h: .Fill }) { mut v => draw_side(s, mut v, p, layout.side_w) }
+                v.col("side", ui.Box { w: .Fixed(layout.side_w), h: .Fill }) { mut v =>
+                    if s.side.active_tab() is .Some(.SideChat { thread_id: "", .. }) { draw_side_preview(s, mut v, p, layout.side_w) }
+                    else { draw_side(s, mut v, p, layout.side_w) }
+                }
             }
         }
         if layout.inspector_mode is .Popover {
@@ -834,6 +854,22 @@ fn measure_live(mut s: Live, scene: ui.Scene<LiveMsg>) -> bool {
     let frame = ui.key("workbench").child("frame")
     let main = measure_list(mut s.timeline, scene, frame.child("main"))
     let side = measure_list(mut s.side_timeline, scene, frame.child("side").child("side-pane").child("body"))
+    // Measure the other sections together so changing a disclosure or quota
+    // window gives back whole task rows. Both endpoints scroll together.
+    if !s.inspector.automations.is_empty() {
+        let layout = s.panes(s.width, s.height)
+        let parent = if layout.inspector_mode is .Inline { frame } else { ui.key("workbench").child("popover") }
+        let body = parent.child("card").child("panel").child("inspector").child("body")
+        if scene.rect_of(body.child("workspace")) is .Some(first)
+            && scene.rect_of(body.child("context")) is .Some(last)
+            && scene.rect_of(body.child("automations").child("automations-scroll")) is .Some(tasks) {
+            let available = s.height - HEADER_H - CARD_GUTTER - 12.0 - 20.0
+            let room = available - (last.y + last.h - first.y - tasks.h)
+            let rows = (ui.nonneg_f32(room) / s2blood.views.inspector.TASK_ROW).to_u64()
+            let count = std.num.clamp<u64>(rows, 1, s2blood.views.inspector.TASK_LIMIT)
+            if count != s.inspector.task_rows { s.inspector.task_rows = count; return true }
+        }
+    }
     main || side
 }
 
@@ -903,6 +939,47 @@ fn Live.prepare_shot(mut s: Live) -> bool {
     s.loaded && s.servers[i].quotas_loaded && s.servers[i].tasks_loaded && (!s.side_open || s.side_loaded)
 }
 
+// The capture has finished receiving notices. Keep the local tab unbound:
+// no side subscription, fork, draft or write can target a server thread.
+fn Live.preview_side_chat(mut s: Live) {
+    if s.side_open || s.opened.slot == 0 { return }
+    s.side_open = true
+    let _ = s.side.open_tab(.SideChat { thread_id: "", title: "Side chat", done: false })
+    s.side.set_read_only(true)
+    s.side_timeline.read_only = true
+    s.side_composer.set_read_only(true)
+    s.layout()
+}
+
+// Offline four-pane shots use the same live views without connecting a server.
+fn Live.demo_shot(mut s: Live) {
+    let panel = s2blood.views.inspector.Inspector {
+        host: "Demo"
+        providers: [s2blood.views.inspector.Provider { id: "demo", label: "Codex", meters: [
+            s2blood.views.inspector.Meter { label: "Session", remaining: 94.0 },
+            s2blood.views.inspector.Meter { label: "Weekly", remaining: 81.0 }
+        ] }]
+    }
+    for i in 0..6 {
+        panel.automations.push(s2blood.views.inspector.Automation { id: "$i", title: "Daily checks ${i + 1}", schedule: "Daily at 9:00 AM", enabled: i != 1 })
+    }
+    let shell = LiveShell {
+        projects: [LiveProject { id: "sample", name: "Sample project", root: "", scripts: [] }]
+        rows: [LiveRow { id: "review", project: "sample", active: "", view: s2blood.views.sidebar.Thread { title: "Review changes", run: .Done, pinned: true } }]
+    }
+    s.servers.push(Server { slot: 1, view: s2blood.views.Environment { name: "Demo", read_only: true }, shell, panel })
+    s.reindex()
+    let _ = s.open_first()
+    s.pending.clear()
+    s.receive(Notice { slot: 1, thread: "review", change: .Snapshot(Transcript {
+        context_meter: .Some(ContextMeter { used_tokens: 24000, max_tokens: 475000 })
+        entries: [
+            s2blood.render.TimelineEntry { id: "question", item: .UserMessage { text: "What changed in the latest review?" } },
+            s2blood.render.TimelineEntry { id: "answer", item: .AssistantMessage { text: "The review is complete. The sidebar shows finished threads, and the inspector lists scheduled checks and provider limits." } }
+        ]
+    }) })
+}
+
 fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, width_pt: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
     let mode = ui.SurfaceMode.Headless { scale: .Retina2x }
     let sh = ui.Window.open(width_pt, height_pt, "Blood Rune", theme, mode)
@@ -914,9 +991,13 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
 
     let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
     let expected = all.len()
+    // The network wrapper forwards the two fixed CLI capture presets by size.
+    let four_panes = width_pt == SIDE_CHAT_SHOT.w && height_pt == SIDE_CHAT_SHOT.h
     s.desk.inspector_open = width_pt >= 1360.0
     s.resize(width_pt, height_pt)
-    if expected == 0 { s.desk.page = .Settings }
+    if expected == 0 {
+        if four_panes { s.demo_shot() } else { s.desk.page = .Settings }
+    }
     for spec in move all { s.add(move spec) }
     flush_jobs(mut s, jobs)
 
@@ -924,6 +1005,7 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
     let opened_first = false
     let settle_ticks = 0u64
     for _ in 0..300 {
+        if expected == 0 { break }
         let got = false
         for _ in 0..64 {
             let .Ok(n) = out.try_recv() else { break }
@@ -941,6 +1023,7 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
         std.sys.Clock.sleep(std.time.millis(20))
     }
 
+    if four_panes { s.preview_side_chat() }
     for _ in 0..4 {
         scene.invalidate()
         let k = scene.step_host_with(s, mut sh, draw_live)

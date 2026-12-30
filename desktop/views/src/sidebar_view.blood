@@ -862,7 +862,7 @@ priv fn looks(mut v: ui.View<Msg>, theme: ui.tokens.Theme, p: s2blood.views.Colo
     let row = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 }
     Looks {
         row: v.style(row)
-        chosen: v.style(ui.Style { bg: .Some(p.selected), hover_bg: .Some(p.selected), ..row })
+        chosen: v.style(ui.Style { bg: .Some(p.selected), hover_bg: .Some(p.selected), border: .Some(p.border), border_w: 1.0, ..row })
         lead: v.style(ui.Style { pad: ui.Insets { left: INSET, right: INSET } })
         nested: v.style(ui.Style { pad: ui.Insets { left: GUIDE_AT, right: INSET } })
         guide: v.style(ui.Style { bg: .Some(p.border) })
@@ -892,6 +892,8 @@ priv fn tile(mut v: ui.View<Msg>, key: str, mark: str, label: str, icon: s2blood
     let live = msg is .Some(_)
     let st = v.style(ui.Style {
         bg: .Some(if on { p.selected } else { ui.Color.clear() })
+        border: if on { .Some(p.border) } else { .None }
+        border_w: if on { 1.0 } else { 0.0 }
         hover_bg: if live { .Some(p.pressed) } else { .None }
         pressed_bg: if live { .Some(p.border) } else { .None }
         radius: 6.0
@@ -903,10 +905,7 @@ priv fn tile(mut v: ui.View<Msg>, key: str, mark: str, label: str, icon: s2blood
     }
     v.describe_label(label)
     match move msg {
-        .Some(m) => {
-            v.on_click(move m)
-            if on { v.describe(ui.CHECKED, "") }
-        }
+        .Some(m) => v.on_click(move m)
         .None => v.describe(ui.DISABLED, "")
     }
 }
@@ -1111,7 +1110,10 @@ priv fn tools(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             color: .Some(if m.query.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.accent), focus_for: id
         })
         v.field("filter", "Search", m.query, ui.FieldSpec { h: .Fixed(26.0), style: field }) { move text => Msg.Filter { text: move text } }
-        tool(mut v, "folders", "Group by project", .Filter, 24.0, 14.0, !m.flat, p, .Some(Msg.ToggleFolders))
+        // The funnel highlights active filters; its checked state describes grouping.
+        let filtered = m.query.trim() != "" || m.environment is .Some(_)
+        tool(mut v, "folders", "Group by project", .Filter, 24.0, 14.0, filtered, p, .Some(Msg.ToggleFolders))
+        if !m.flat { v.describe(ui.CHECKED, "") }
         tool(mut v, "new", "New thread", .Compose, 24.0, 14.0, false, p, if m.can_start() { .Some(Msg.NewThread { project: .None }) } else { .None })
     }
 }
@@ -1161,8 +1163,7 @@ priv fn drawer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 /// The footer: Settings, then the environments as a compact switcher. Each pill is a link
 /// light and a short name; picking one filters the list to it. As many as fit are shown, always
 /// with the picked one among them; when some do not fit, a `+N` pill steps to the next of those,
-/// so every environment can be reached. The conversation header says when the open thread is
-/// read-only, so a pill only tells a screen reader.
+/// so every environment can be reached. Reserve room for RO before shortening the name.
 priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     // The gear stands under the sidebar toggle's icon.
     let pad = v.style(ui.Style { pad: ui.Insets { left: BAR_LEFT, right: INSET } })
@@ -1194,14 +1195,26 @@ priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             let short = short_label(e.name)
             // The pill's share of the bar, less its padding and the light.
             let space = (room - (shown - 1).to_f32() * PILL_GAP) / shown.to_f32() - 12.0 - 7.0
-            let label = if space >= 21.0 { s2blood.views.fit_title(mut v, short, font, space - 5.0) } else { "" }
+            if e.read_only { space -= 25.0 }
+            // Preserve the distinguishing port when the badge crowds a local name.
+            let display = if short.starts_with("Local :") && v.measure_text(short, font) > space - 5.0 {
+                short[6..short.len].clone()
+            } else { short.clone() }
+            let label = if space >= 21.0 { s2blood.views.fit_title(mut v, display, font, space - 5.0) } else { "" }
             v.row_ix(i, ui.Box { style: if chosen { on } else { off }, h: .Fixed(24.0), gap: 5.0, align: .Center, justify: if label == "" { .Center } else { .Start } }) { mut v =>
                 v.on_click(Msg.PickEnvironment { environment: i })
                 let access = if e.read_only { ", read-only" } else { "" }
                 v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${e.link.label()}$access, ${s2blood.views.grouped(m.per_environment[i])} threads")
                 v.describe_label(short)
                 s2blood.views.dot(mut v, "link", 7.0, p.link(e.link))
-                if label != "" { v.text_box("name", label, .Fill, .Fixed(14.0), if chosen { picked } else { name }) }
+                if label != "" { v.text("name", label, if chosen { picked } else { name }) }
+                if e.read_only {
+                    let badge = v.style(ui.Style { bg: .Some(p.warn_bg), radius: 4.0 })
+                    v.row("ro", ui.Box { style: badge, w: .Fixed(20.0), h: .Fixed(14.0), justify: .Center, align: .Center }) { mut v =>
+                        v.text("label", "RO", s2blood.views.ink(mut v, 9.0, ui.FACE_SEMIBOLD, p.warn))
+                        v.decorative()
+                    }
+                }
             }
         }
         if shown < n {

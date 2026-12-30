@@ -57,18 +57,34 @@ priv fn check_panel(theme: ui.tokens.Theme, w: f32, h: f32, ro: bool) {
     let tasks = body.child("automations").child("automations-scroll")
     let toggle = tasks.child("task-a").child("switch")
     let run = tasks.child("task-a").child("run")
+    let edit = tasks.child("task-a").child("edit")
     let editor = body.child("workspace").child("editor")
     assert scene.rect_of(toggle) is .Some(r) && r.w == 32.0 && r.h == 18.0
     assert scene.a11y.node(toggle) is .Some(on) && (on.flags & ui.CHECKED) != 0u8
     assert scene.a11y.node(tasks.child("task-b").child("switch")) is .Some(off) && (off.flags & ui.CHECKED) == 0u8
     if ro {
         let t = s2blood.tokens.S2Tokens.of(theme)
-        for (id, color, thumb) in [(toggle, t.switch_ro_on, t.switch_thumb), (tasks.child("task-b").child("switch"), t.switch_ro_off, t.switch_off_thumb)] {
+        for (id, color) in [(toggle, t.switch_ro_on), (tasks.child("task-b").child("switch"), t.switch_ro_off)] {
             let .Some(index) = scene.slab.v.decl.find(id) else { assert false; return }
             let style = scene.slab.v.decl.style_of(index.to_u64())
             assert style.opacity == 1.0 && style.bg == .Some(rgb(color))
-            assert ui.tokens.contrast_ratio(color, thumb) >= 3.0
+            let .Some(dot) = scene.slab.v.decl.find(id.child("thumb")) else { assert false; return }
+            assert scene.slab.v.decl.style_of(dot.to_u64()).bg == .Some(rgb(0xffffff))
+            assert ui.tokens.contrast_ratio(color, t.switch_ro_thumb) >= 3.0
         }
+    }
+    assert scene.a11y.node(edit) is .Some(pencil) && ((pencil.flags & ui.DISABLED) != 0u8) == ro
+    scene.input_with(mut s, .Activate { id: edit }, render, handle)
+    assert s.last is .None
+    if ro { assert s.panel.editing == "" }
+    else {
+        assert s.panel.editing == "a"
+        let _ = scene.step_with(s, mut sh, text, render)
+        audit(scene, theme, w, h)
+        scene.input_with(mut s, .Activate { id: tasks.child("task-a").child("apply") }, render, handle)
+        assert s.last == Intent.SetAutomationEnabled { id: "a", enabled: false } && s.panel.editing == ""
+        s.last = .None
+        let _ = scene.step_with(s, mut sh, text, render)
     }
     assert scene.a11y.node(tasks.child("task-c").child("run")) is .Some(busy) && (busy.flags & ui.DISABLED) != 0u8
     let webhook = tasks.child("task-d").child("run")
@@ -89,8 +105,23 @@ priv fn check_panel(theme: ui.tokens.Theme, w: f32, h: f32, ro: bool) {
     if h <= 620.0 { assert scene.scroll_of(body) > 0.0 }
     audit(scene, theme, w, h)
     assert scene.rect_of(body.child("context")) is .Some(c) && c.y + c.h <= h
-    let session = body.child("quota").child("pair").child("session").child("track")
+    let quota = body.child("quota")
+    let provider = quota.child("provider")
+    assert scene.rect_of(provider.child("pick").child("provider-icon")) is .Some(_)
+    for key in ["pick", "refresh"] {
+        assert scene.rect_of(provider.child(key).child("icon")) is .Some(icon) && icon.w == 13.0
+    }
+    for key in ["session", "weekly"] {
+        let id = quota.child("pair").child(key)
+        let .Some(pill) = scene.rect_of(id) else { assert false; return }
+        let .Some(name) = scene.rect_of(id.child("legend").child("name")) else { assert false; return }
+        let .Some(value) = scene.rect_of(id.child("legend").child("value")) else { assert false; return }
+        assert name.x > pill.x && name.x + name.w <= value.x && value.x + value.w <= pill.x + pill.w - 7.0
+    }
+    let session = quota.child("pair").child("session").child("progress").child("track")
     let context = body.child("context").child("bar").child("track")
+    let .Some(tokens) = scene.slab.v.decl.find(body.child("context").child("tokens")) else { assert false; return }
+    assert scene.slab.v.decl.style_of(tokens.to_u64()).color == .Some(rgb(s2blood.tokens.S2Tokens.of(theme).text_muted))
     for (id, fraction) in [(session, 0.94f32), (context, 0.474f32)] {
         let .Some(track) = scene.rect_of(id) else { assert false; return }
         let .Some(fill) = scene.rect_of(id.child("fill")) else { assert false; return }
@@ -113,14 +144,22 @@ test "inspector: fifteen automations scroll independently with quota and context
         let body = ui.key("inspector").child("body")
         let tasks = body.child("automations").child("automations-scroll")
         let .Some(list) = scene.rect_of(tasks) else { assert false; return }
-        assert list.h == 192.0
+        assert list.h == TASK_ROW * 4.0
+        assert scene.rect_of(tasks.child("task-d")) is .Some(row) && row.y + row.h == list.y + list.h
         let .Some(quota) = scene.rect_of(body.child("quota")) else { assert false; return }
         let .Some(context) = scene.rect_of(body.child("context")) else { assert false; return }
         assert quota.y >= list.y + list.h && context.y >= quota.y + quota.h && context.y + context.h <= 840.0
+        scene.input_with(mut s, .Wheel { x: list.x + 36.0, y: list.y + 20.0, dy: 35.0 }, render, handle)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+        assert scene.rect_of(tasks.child("task-b")) is .Some(top) && top.y == list.y
+        assert scene.rect_of(tasks.child("task-4")) is .Some(bottom) && bottom.y + bottom.h == list.y + list.h
         scene.input_with(mut s, .Wheel { x: list.x + 36.0, y: list.y + 20.0, dy: 1000.0 }, render, handle)
         let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
-        assert scene.scroll_of(tasks) > 0.0 && scene.scroll_of(body) == 0.0
+        assert scene.scroll_of(body) == 0.0
         assert scene.rect_of(tasks.child("task-14")) is .Some(last) && last.y >= list.y && last.y + last.h <= list.y + list.h
+        scene.input_with(mut s, .Activate { id: body.child("automations").child("tasks").child("previous") }, render, handle)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+        assert scene.rect_of(tasks.child("task-13")) is .Some(prev) && prev.y + prev.h == list.y + list.h
         assert scene.rect_of(body.child("context")) is .Some(c) && c.y == context.y
         audit(scene, theme, 252.0, 840.0)
     }

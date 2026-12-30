@@ -137,6 +137,47 @@ test "headless capture waits for Inspector snapshots and the selected side strea
     assert !s.prepare_shot()
     s.receive(Notice { slot: 1, thread: "side", side_gen: s.binding.generation, change: .Snapshot(Transcript {}) })
     assert s.prepare_shot() && s.pending.len() == 1 && s.side.read_only
+    s.preview_side_chat()
+    assert s.side_selected("side") && s.side.tabs.len() == 1 && s.pending.len() == 1
+}
+
+test "side-chat is a headless-only capture option" {
+    assert parse_cli_args(["--side-chat"]) is .Err(_)
+    assert parse_cli_args(["--headless-shot", "--side-chat"]) is .Err(_)
+    let .Ok(normal) = parse_cli_args(["--headless-shot", "out.png"]) else { assert false; return }
+    assert !normal.side_chat && normal.shot_size().w == DEFAULT_WINDOW_WIDTH && normal.shot_size().h == DEFAULT_WINDOW_HEIGHT
+    let .Ok(opts) = parse_cli_args(["--side-chat", "--light", "--headless-shot=out.png"]) else { assert false; return }
+    assert opts.side_chat && opts.theme_override == .Some(.Light) && opts.headless_shot == "out.png"
+    assert opts.shot_size().w == 1680.0 && opts.shot_size().h == 960.0
+    assert parse_cli_args(["--demo", "--headless-shot", "out.png", "--side-chat"]) is .Ok(CliOptions { demo: true, side_chat: true, .. })
+}
+
+test "four-pane capture uses an unbound local tab without a fork or writes" {
+    provide { ui.WindowHost } {
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            for ro in [true, false] {
+                let s = live_fixture(theme, ro)?
+                s.resize(SIDE_CHAT_SHOT.w, SIDE_CHAT_SHOT.h)
+                s.receive(Notice { slot: 1, thread: "t", change: .Family { lineage: [], chats: [] } })
+                s.preview_side_chat()
+                assert s.side_open && s.side.read_only && !s.binding.is_active()
+                assert s.side_composer.is_read_only() && s.desk.composer.is_read_only() == ro
+                let panes = s.panes(s.width, s.height)
+                assert panes.inspector_mode is .Inline && panes.side_w > 0.0 && panes.sidebar_w > 0.0 && panes.center_w > 0.0
+                assert lint_live(mut s, SIDE_CHAT_SHOT.w, SIDE_CHAT_SHOT.h, "local side chat") == 0
+                s.side_action(.NewSideChat)
+                s.side_action(.AddToMainChat)
+                s.side_action(.DeleteActive)
+                s.compose_side(.Send)
+                assert s.pending.is_empty() && s.side.tabs.len() == 1
+            }
+            let demo = Live.new(theme, 0)
+            demo.demo_shot()
+            demo.preview_side_chat()
+            assert lint_live(mut demo, SIDE_CHAT_SHOT.w, SIDE_CHAT_SHOT.h, "offline side chat") == 0
+            assert demo.pending.is_empty()
+        }
+    }
 }
 
 test "provider effort descriptors survive catalog, thread selection and submission" {
@@ -182,7 +223,7 @@ priv fn lint_live(mut s: Live, w: f32, h: f32, label: str) -> u64 needs { ui.Win
         let .Some(context) = scene.rect_of(body.child("context")) else { assert false; return 1 }
         assert context.y + context.h + 10.0 == card.y + card.h
         if s.inspector.automations.len() == 15 {
-            assert scene.rect_of(body.child("automations").child("automations-scroll")) is .Some(list) && list.h >= 44.0 && list.h <= 192.0
+            assert scene.rect_of(body.child("automations").child("automations-scroll")) is .Some(list) && list.h == s.inspector.task_rows.to_f32() * 44.0
             assert scene.rect_of(body.child("quota")) is .Some(q) && q.y + q.h <= context.y
             assert scene.scroll_of(body) == 0.0
         }
@@ -190,6 +231,15 @@ priv fn lint_live(mut s: Live, w: f32, h: f32, label: str) -> u64 needs { ui.Win
     if layout.side_w > 0.0 {
         let pane = frame.child("side").child("side-pane")
         assert scene.rect_of(pane) is .Some(r) && r.w == layout.side_w
+        if s.side.active_tab() is .Some(.SideChat { thread_id: "", .. }) {
+            let header = pane.child("header")
+            assert scene.rect_of(header.child("tab-bar").child("strip").child("new-tab")) is .Some(_)
+            for key in ["add-to-chat", "delete", "close-tab"] {
+                assert scene.rect_of(header.child("sub-header").child(key)) is .Some(_)
+            }
+            assert scene.rect_of(pane.child("body").child("empty")) is .Some(_)
+            assert scene.rect_of(pane.child("body").child("dock").child("composer").child("composer")) is .Some(_)
+        }
         if s.binding.is_active() {
             assert scene.rect_of(pane.child("body").child("timeline").child("timeline-root")) is .Some(r) && r.h == s.side_timeline.viewport_h
             assert s.side_timeline.content_w == layout.side_w - 32.0
