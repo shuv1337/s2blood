@@ -1,0 +1,126 @@
+/// The threads visited, for Back and Forward. Pure state: the host pushes each thread it opens,
+/// and opens whatever `back` and `forward` return without pushing it again.
+namespace s2blood.desktop
+
+/// Visits kept before the oldest is dropped.
+const NAV_LIMIT: u64 = 64
+
+/// A thread on one connection. Thread IDs only have meaning within their own slot.
+@derive(Eq, Show)
+struct Visit { slot: u64 = 0, thread_id: str = "" }
+
+/// Visits oldest first, with a cursor on the open one. Opening a thread after going back drops
+/// the visits ahead of the cursor, as a browser does.
+struct NavHistory {
+    priv visits: Vec<Visit> = []
+    /// The open visit's index. Means nothing while there are no visits.
+    priv at: u64 = 0
+    priv limit: u64 = NAV_LIMIT
+}
+
+/// A history that keeps `limit` visits, and never fewer than one.
+fn NavHistory.bounded(limit: u64) -> NavHistory { NavHistory { limit: std.num.max(limit, 1) } }
+
+fn NavHistory.len(h: NavHistory) -> u64 { h.visits.len() }
+
+/// The open visit.
+fn NavHistory.current(h: NavHistory) -> Option<Visit> {
+    if h.visits.is_empty() { .None } else { .Some(h.visits[h.at].clone()) }
+}
+
+fn NavHistory.can_back(h: NavHistory) -> bool { h.at > 0 }
+
+fn NavHistory.can_forward(h: NavHistory) -> bool { h.at + 1 < h.visits.len() }
+
+/// Records that a thread was opened. Opening the open thread again records nothing.
+fn NavHistory.push(mut h: NavHistory, slot: u64, thread_id: str) {
+    if !h.visits.is_empty() {
+        if h.visits[h.at].slot == slot && h.visits[h.at].thread_id == thread_id { return }
+        h.visits.truncate(h.at + 1)
+    }
+    h.visits.push(Visit { slot, thread_id: thread_id.clone() })
+    // One visit came in, so at most one goes out.
+    if h.visits.len() > h.limit { let _ = try h.visits.remove(0) }
+    h.at = h.visits.len() - 1
+}
+
+/// Steps to the visit before the open one and returns it, or `.None` at the oldest.
+fn NavHistory.back(mut h: NavHistory) -> Option<Visit> {
+    if !h.can_back() { return .None }
+    h.at -= 1
+    h.current()
+}
+
+/// Steps to the visit after the open one and returns it, or `.None` at the newest.
+fn NavHistory.forward(mut h: NavHistory) -> Option<Visit> {
+    if !h.can_forward() { return .None }
+    h.at += 1
+    h.current()
+}
+
+test "NavHistory steps back and forward through the threads opened" {
+    let h = NavHistory {}
+    assert !h.can_back() && !h.can_forward()
+    assert h.current() is .None
+    assert h.back() is .None && h.forward() is .None
+
+    h.push(1, "a")
+    h.push(1, "b")
+    h.push(2, "a")
+    assert h.len() == 3
+    assert h.can_back() && !h.can_forward()
+    assert h.back() == .Some(Visit { slot: 1, thread_id: "b" })
+    assert h.back() == .Some(Visit { slot: 1, thread_id: "a" })
+    assert h.back() is .None
+    assert !h.can_back() && h.can_forward()
+    assert h.forward() == .Some(Visit { slot: 1, thread_id: "b" })
+    assert h.forward() == .Some(Visit { slot: 2, thread_id: "a" })
+    assert h.forward() is .None
+    assert h.current() == .Some(Visit { slot: 2, thread_id: "a" })
+}
+
+test "NavHistory records the open thread once and tells slots apart" {
+    let h = NavHistory {}
+    h.push(1, "a")
+    h.push(1, "a")
+    assert h.len() == 1
+    // The same thread ID on another connection is another thread.
+    h.push(2, "a")
+    assert h.len() == 2
+    h.push(1, "a")
+    assert h.len() == 3
+
+    // Opening what Back returned, as the host does, changes nothing.
+    assert h.back() == .Some(Visit { slot: 2, thread_id: "a" })
+    h.push(2, "a")
+    assert h.len() == 3 && h.can_forward()
+}
+
+test "NavHistory drops the visits ahead when a thread is opened after going back" {
+    let h = NavHistory {}
+    for id in ["a", "b", "c", "d"] { h.push(1, id) }
+    let _ = h.back()
+    let _ = h.back()
+    assert h.current() == .Some(Visit { slot: 1, thread_id: "b" })
+    h.push(1, "e")
+    assert h.len() == 3
+    assert !h.can_forward()
+    assert h.back() == .Some(Visit { slot: 1, thread_id: "b" })
+    assert h.forward() == .Some(Visit { slot: 1, thread_id: "e" })
+}
+
+test "NavHistory keeps the newest visits within its bound" {
+    let h = NavHistory.bounded(3)
+    for i in 0..10u64 { h.push(1, "t$i") }
+    assert h.len() == 3
+    assert h.current() == .Some(Visit { slot: 1, thread_id: "t9" })
+    assert h.back() == .Some(Visit { slot: 1, thread_id: "t8" })
+    assert h.back() == .Some(Visit { slot: 1, thread_id: "t7" })
+    assert h.back() is .None
+
+    let one = NavHistory.bounded(0)
+    one.push(1, "a")
+    one.push(1, "b")
+    assert one.len() == 1 && !one.can_back()
+    assert one.current() == .Some(Visit { slot: 1, thread_id: "b" })
+}

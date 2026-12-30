@@ -1,0 +1,237 @@
+/// The conversation header: where the open thread sits, as `Project / Parent / Thread`, and the
+/// pane toggles. Pure: it draws what `Header` says and sends the host's own messages.
+namespace s2blood.desktop
+
+const HEADER_H: f32 = 40.0
+
+priv const HEADER_PAD: f32 = 12.0
+priv const HEADER_GAP: f32 = 6.0
+priv const HEADER_TOGGLE: f32 = 26.0
+priv const HEADER_TITLE_PT: f32 = 13.0
+/// The least width worth giving a crumb; below it the crumb is left out.
+priv const HEADER_CRUMB_MIN: f32 = 44.0
+
+/// What the header shows.
+struct Header {
+    project: str = ""
+    /// The server's project ID, which picks the monogram's hue. Without one the name does.
+    project_id: str = ""
+    /// The middle crumb: the parent thread's title, or the thread's group. Empty leaves it out.
+    parent: str = ""
+    title: str = ""
+    read_only: bool = false
+    inspector_open: bool = false
+    side_chat_open: bool = false
+}
+
+/// The header for the sidebar's thread at index `thread`. `parent_title` is the title of the
+/// thread it was started from, if the host knows it; otherwise its group stands in.
+fn Header.of(side: s2blood.views.sidebar.Sidebar, thread: u64, parent_title: str) -> Header {
+    if thread >= side.threads().len() { return Header {} }
+    let t = side.threads()[thread]
+    let h = Header {
+        parent: if parent_title != "" { parent_title.clone() } else { t.group_name.clone() }
+        title: t.title.clone()
+        read_only: !side.is_writable(thread)
+    }
+    if t.project < side.projects().len() {
+        h.project = side.projects()[t.project].name.clone()
+        h.project_id = side.projects()[t.project].id.clone()
+    }
+    h
+}
+
+priv fn header_title_font() -> ui.Font { ui.Font.sized(HEADER_TITLE_PT, ui.FACE_MEDIUM) }
+priv fn header_crumb_font() -> ui.Font { ui.Font.sized(HEADER_TITLE_PT, ui.FACE_REGULAR) }
+
+/// A pane toggle: a square icon that is its own button, shown raised while its pane is open.
+priv fn header_toggle<M>(mut v: ui.View<M>, key: str, label: str, symbol: str, on: bool, p: s2blood.views.Colors, move msg: M) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.selected } else { ui.Color.clear() })
+        hover_bg: .Some(p.pressed), pressed_bg: .Some(p.border), radius: 5.0, focus_for: id
+    })
+    v.system_symbol_styled(key, symbol, HEADER_TOGGLE, 13.0, ui.FACE_MEDIUM, .Color { color: if on { p.text } else { p.muted } }, st)
+    v.describe_label(label)
+    v.on_click(move msg)
+    if on { v.describe(ui.CHECKED, "") }
+}
+
+/// Declares the header, `width` points wide. The thread's title keeps its room first; the
+/// crumbs before it share what is left, the middle one going first when there is too little.
+fn draw_conversation_header<M>(mut v: ui.View<M>, h: Header, theme: ui.tokens.Theme, width: f32, move inspector: M, move side_chat: M) {
+    let p = s2blood.views.Colors.of(theme)
+    let pad = v.style(ui.Style { pad: ui.Insets { left: HEADER_PAD, right: HEADER_PAD } })
+    v.row("header", ui.Box { style: pad, h: .Fixed(HEADER_H), gap: HEADER_GAP, align: .Center }) { mut v =>
+        let slash = v.measure_text("/", header_crumb_font()) + 2.0 * HEADER_GAP
+        // What the crumbs and the title share: the row less its padding, the toggles and the badges.
+        let room = width - 2.0 * HEADER_PAD - 2.0 * HEADER_TOGGLE - 2.0 * HEADER_GAP
+        if h.project != "" { room -= s2blood.views.sidebar.MONOGRAM + HEADER_GAP }
+        if h.read_only { room -= v.measure_text("RO", ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)) + 10.0 + HEADER_GAP }
+        room = ui.nonneg_f32(room)
+
+        let title_w = v.measure_text(h.title, header_title_font())
+        // The title may take half the room from the crumbs, and all that they leave.
+        let spare = if title_w > room * 0.5 { room * 0.5 } else { room - title_w }
+        let show_parent = h.parent != "" && spare >= 2.0 * (HEADER_CRUMB_MIN + slash)
+        let show_project = h.project != "" && spare >= HEADER_CRUMB_MIN + slash
+        let project = ""
+        let parent = ""
+        if show_project {
+            let share = if show_parent { (spare - 2.0 * slash) * 0.4 } else { spare - slash }
+            project = s2blood.views.fit_title(mut v, h.project, header_crumb_font(), share)
+            spare -= v.measure_text(project, header_crumb_font()) + slash
+        }
+        if show_parent {
+            parent = s2blood.views.fit_title(mut v, h.parent, header_crumb_font(), spare - slash)
+            spare -= v.measure_text(parent, header_crumb_font()) + slash
+        }
+        let used = if title_w > room * 0.5 { room * 0.5 - spare } else { room - title_w - spare }
+        let title = s2blood.views.fit_title(mut v, h.title, header_title_font(), room - used)
+
+        let crumb = v.style(ui.Style { font: header_crumb_font(), color: .Some(p.muted) })
+        let mark = v.style(ui.Style { font: header_crumb_font(), color: .Some(p.faint) })
+        if h.project != "" { s2blood.views.sidebar.monogram(mut v, "monogram", h.project, h.project_id, theme) }
+        if project != "" {
+            v.text("project", project, crumb)
+            v.text("slash-project", "/", mark)
+            v.decorative()
+        }
+        if parent != "" {
+            v.text("parent", parent, crumb)
+            v.text("slash-parent", "/", mark)
+            v.decorative()
+        }
+        v.text_box("title", title, .Fill, .Fixed(17.0), v.style(ui.Style { font: header_title_font(), color: .Some(p.text) }))
+        if h.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
+        header_toggle(mut v, "side-chat", "Side chat", "text.alignleft", h.side_chat_open, p, move side_chat)
+        header_toggle(mut v, "inspector", "Inspector", "rectangle.split.2x1.fill", h.inspector_open, p, move inspector)
+    }
+}
+
+@derive(Copy)
+priv enum HeaderProbeMsg { Inspector, SideChat }
+
+priv struct HeaderProbe {
+    h: Header
+    theme: ui.tokens.Theme = .Dark
+    width: f32 = 720.0
+    inspector: u64 = 0
+    side_chat: u64 = 0
+}
+
+priv fn header_probe_draw(s: HeaderProbe, mut v: ui.View<HeaderProbeMsg>) {
+    let bg = v.style(ui.Style { bg: .Some(s2blood.views.Colors.of(s.theme).bg) })
+    v.col("pane", ui.Box { style: bg, w: .Fixed(s.width), h: .Fill }) { mut v =>
+        draw_conversation_header(mut v, s.h, s.theme, s.width, HeaderProbeMsg.Inspector, HeaderProbeMsg.SideChat)
+    }
+}
+
+priv fn header_probe_on(mut s: HeaderProbe, move msg: HeaderProbeMsg, move cmds: ui.Cmds<HeaderProbeMsg>) -> ui.Cmds<HeaderProbeMsg> {
+    match msg {
+        HeaderProbeMsg.Inspector => s.inspector += 1
+        HeaderProbeMsg.SideChat => s.side_chat += 1
+    }
+    cmds
+}
+
+priv fn header_id(key: str) -> ui.Id { ui.key("pane").child("header").child(key) }
+
+test "conversation header: no layout or contrast findings from wide to narrow, in Dark and Light" {
+    let long = Header {
+        project: "Project Manager", project_id: "pm"
+        parent: "PM: Project Manager (2026-12-24..12-27) and the week before it"
+        title: "PM: Project Manager * with a title longer than any header is wide enough to show in full"
+        read_only: true, inspector_open: true
+    }
+    let short = Header { project: "S2Blood", title: "Lead: S2Blood *", side_chat_open: true }
+    let failures: u64 = 0
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for width in [1152.0f32, 720.0f32, 480.0f32, 360.0f32, 280.0f32] {
+            for h in [long.clone(), short.clone(), Header { title: "New thread" }] {
+                let app = HeaderProbe { h: h.clone(), theme, width }
+                let scene = ui.Scene.open<HeaderProbeMsg>(256, width, 200.0)
+                let sh = ui.Window.headless(theme)
+                let text = ui.OutlineText {}
+                for _ in 0..2 {
+                    scene.invalidate()
+                    let _ = scene.step_with(app, mut sh, text, header_probe_draw)
+                }
+                let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+                    theme, viewport: ui.Rect.new(0.0, 0.0, width, 200.0), check_viewport_read: true, check_text_below_6pt: true
+                })
+                ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+                for f in findings {
+                    let _ = dbg("${if theme is .Dark { "dark" } else { "light" }} $width '${app.h.title}': ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} (${f.measured} vs ${f.limit})")
+                }
+                failures += findings.len()
+
+                // The title is always there, and the toggles keep the right edge.
+                let .Some(title) = scene.rect_of(header_id("title")) else { assert false; return }
+                let .Some(inspector) = scene.rect_of(header_id("inspector")) else { assert false; return }
+                let .Some(bar) = scene.rect_of(ui.key("pane").child("header")) else { assert false; return }
+                assert bar.h == HEADER_H
+                assert title.w > 0.0 && title.x + title.w <= inspector.x
+                assert inspector.x + inspector.w == width - 12.0
+                scene.close()
+            }
+        }
+    }
+    assert failures == 0
+}
+
+test "conversation header: crumbs give way to the title, the middle one first" {
+    let h = Header { project: "Project Manager", project_id: "pm", parent: "PM: Project Manager (2026-12-24..12-27)", title: "PM: Project Manager *", read_only: true }
+    let shown: Vec<(bool, bool)> = []
+    for width in [900.0f32, 360.0f32, 240.0f32] {
+        let app = HeaderProbe { h: h.clone(), width }
+        let scene = ui.Scene.open<HeaderProbeMsg>(256, width, 200.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = scene.step_with(app, mut sh, ui.OutlineText {}, header_probe_draw)
+        shown.push((scene.rect_of(header_id("project")) is .Some(_), scene.rect_of(header_id("parent")) is .Some(_)))
+        // The monogram and the read-only badge stay at every width.
+        assert scene.rect_of(header_id("monogram")) is .Some(_)
+        assert scene.rect_of(header_id("ro")) is .Some(_)
+        scene.close()
+    }
+    assert shown[0] == (true, true)
+    assert shown[1] == (true, false)
+    assert shown[2] == (false, false)
+}
+
+test "conversation header: the toggles send the host's messages and say which pane is open" {
+    let app = HeaderProbe { h: Header { project: "S2Blood", title: "Lead: S2Blood *", inspector_open: true } }
+    let scene = ui.Scene.open<HeaderProbeMsg>(256, 720.0, 200.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(app, mut sh, text, header_probe_draw)
+    let .Some(inspector) = scene.a11y.node(header_id("inspector")) else { assert false; return }
+    let .Some(side_chat) = scene.a11y.node(header_id("side-chat")) else { assert false; return }
+    assert (inspector.flags & ui.CHECKED) != 0u8 && (side_chat.flags & ui.CHECKED) == 0u8
+    assert scene.rect_of(header_id("ro")) is .None
+
+    scene.input_with(mut app, .Activate { id: header_id("inspector") }, header_probe_draw, header_probe_on)
+    assert app.inspector == 1 && app.side_chat == 0
+    scene.input_with(mut app, .Activate { id: header_id("side-chat") }, header_probe_draw, header_probe_on)
+    scene.input_with(mut app, .Activate { id: header_id("side-chat") }, header_probe_draw, header_probe_on)
+    assert app.inspector == 1 && app.side_chat == 2
+    scene.close()
+}
+
+test "conversation header: built from the sidebar's thread, its parent or its group" {
+    let side = s2blood.views.sidebar.Sidebar.new(
+        [s2blood.views.Environment { name: "Sample", url: "https://sample.example.test" }, s2blood.views.Environment { name: "Mirror", url: "https://mirror.example.test", read_only: true }],
+        [s2blood.views.sidebar.Project { name: "Project Manager", id: "pm" }, s2blood.views.sidebar.Project { name: "web-client", environment: 1 }],
+        [
+            s2blood.views.sidebar.Thread { title: "PM: Project Manager *", group_id: "g", group_name: "Projects" },
+            s2blood.views.sidebar.Thread { title: "Lead: web-client *", project: 1 },
+        ], 0)
+    let grouped = Header.of(side, 0, "")
+    assert grouped.project == "Project Manager" && grouped.project_id == "pm"
+    assert grouped.parent == "Projects" && grouped.title == "PM: Project Manager *" && !grouped.read_only
+    // A known parent comes before the group.
+    assert Header.of(side, 0, "PM: last week").parent == "PM: last week"
+    let mirror = Header.of(side, 1, "")
+    assert mirror.project == "web-client" && mirror.parent == "" && mirror.read_only
+    assert Header.of(side, 9, "").title == ""
+}

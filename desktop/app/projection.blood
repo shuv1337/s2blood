@@ -12,6 +12,8 @@ struct LiveRow {
 struct LiveShell {
     projects: Vec<LiveProject> = []
     rows: Vec<LiveRow> = []
+    /// Settled threads the server counted but kept out of `rows`.
+    older_settled: u64 = 0
 }
 
 fn string_at(c: std.json.Cursor, key: str, fallback: str = "") -> str {
@@ -28,6 +30,32 @@ fn run_state(status: str) -> s2blood.views.sidebar.Run {
         "completed" | "succeeded" => .Done
         _ => .Idle
     }
+}
+
+/// A thread's pull requests: how many, and the number of the first. Anything but a list is none.
+/// A link the person dismissed from a stack stays in the list as a tombstone, and is not one.
+fn pull_requests(c: std.json.Cursor) -> (u64, u64) fails { std.json.Bad } {
+    if !(c.kind()? is .Array) { return (0, 0) }
+    let links = c
+    let count: u64 = 0
+    let first: u64 = 0
+    while links.next_elem()? is .Some(link) {
+        if !(link.kind()? is .Object) || string_at(link, "source") == "stack-dismissed" { continue }
+        if count == 0 { first = number_at(link, "number") }
+        count += 1
+    }
+    (count, first)
+}
+
+/// The settled threads a shell leaves out, summed over its per-project counts.
+fn older_settled(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if !(c.kind()? is .Array) { return 0 }
+    let counts = c
+    let total: u64 = 0
+    while counts.next_elem()? is .Some(n) {
+        if n.kind()? is .Object { total += number_at(n, "count") }
+    }
+    total
 }
 
 fn shell_row(c: std.json.Cursor) -> LiveRow fails { std.json.Bad } {
@@ -51,6 +79,23 @@ fn shell_row(c: std.json.Cursor) -> LiveRow fails { std.json.Bad } {
             "unread" => row.view.unread = f.value.as_bool() ?? false
             "lastResultAt" => last_result = f.value.as_str() ?? ""
             "lastVisitedAt" => visited = f.value.as_str() ?? ""
+            "group" => {
+                if f.value.kind()? is .Object {
+                    row.view.group_id = string_at(f.value, "id")
+                    row.view.group_name = string_at(f.value, "name")
+                }
+            }
+            "pullRequests" => {
+                let (count, first) = pull_requests(f.value)?
+                row.view.pr_count = count
+                row.view.pr_number = first
+            }
+            "lineage" => {
+                if f.value.kind()? is .Object {
+                    row.view.is_side_chat = f.value.bool_or("sideChat", false) ?? false
+                    row.view.parent_thread_id = string_at(f.value, "parentThreadId")
+                }
+            }
             "updatedAt" => {
                 if (try std.time.parse_rfc3339(f.value.as_str() ?? "")) is .Ok(t) && t.ns > 0 {
                     row.view.updated_s = (t.ns / 1_000_000_000).to_u64()
@@ -72,6 +117,12 @@ fn shell_data(c: std.json.Cursor) -> LiveShell fails { std.json.Bad } {
     }
     let rows = c.field("threads")?
     while rows.next_elem()? is .Some(t) { data.rows.push(shell_row(t)?) }
+    // A paged shell nests the counts under `olderSettled`; an unpaged one lists them beside the rows.
+    if c.opt_field("olderSettled")? is .Some(older) && older.kind()? is .Object {
+        if older.opt_field("counts")? is .Some(counts) { data.older_settled = older_settled(counts)? }
+    } else if c.opt_field("counts")? is .Some(counts) {
+        data.older_settled = older_settled(counts)?
+    }
     data
 }
 
@@ -107,4 +158,77 @@ fn catalog_from(c: std.json.Cursor) -> Vec<s2blood.views.composer.Provider> fail
         if provider.models.len() > 0 { out.push(move provider) }
     }
     out
+}
+
+test "shell rows carry their group, pull requests and lineage" {
+    let json = r#"{"projects":[{"id":"p","title":"Sample project"}],"threads":[
+        {"id":"lead","projectId":"p","title":"Lead","status":"completed","group":{"id":"g-1","name":"Projects"},
+         "pullRequests":[{"number":412,"host":"git.example.test","repository":"sample/app","url":"https://git.example.test/sample/app/pull/412"},{"number":7}],
+         "lineage":{"parentThreadId":null,"rootThreadId":"lead","relationshipToParent":null,"sideChat":false}},
+        {"id":"side","projectId":"p","title":"Side question","lineage":{"parentThreadId":"lead","rootThreadId":"lead","sideChat":true}},
+        {"id":"plain","projectId":"p","title":"Plain","group":null,"pullRequests":[],"lineage":null},
+        {"id":"bare","projectId":"p","title":"Bare"},
+        {"id":"stack","projectId":"p","title":"Stacked","pullRequests":[
+            {"number":90,"source":"stack-dismissed","url":"https://git.example.test/sample/app/pull/90"},
+            null, 91,
+            {"number":92,"source":"stack","url":"https://git.example.test/sample/app/pull/92"},
+            {"number":93,"source":"stack-dismissed"},
+            {"number":94}]},
+        {"id":"gone","projectId":"p","title":"Dismissed","pullRequests":[{"number":95,"source":"stack-dismissed"}]}
+    ]}"#
+    let .Ok(shell) = (try shell_data(std.json.Cursor.new(json))) else { assert false; return }
+    assert shell.rows.len() == 6 && shell.older_settled == 0
+
+    // Dismissed links and stray values are not pull requests: neither counted nor the first.
+    let stack: view s2blood.views.sidebar.Thread = shell.rows[4].view
+    assert stack.pr_count == 2 && stack.pr_number == 92
+    let gone: view s2blood.views.sidebar.Thread = shell.rows[5].view
+    assert gone.pr_count == 0 && gone.pr_number == 0 && gone.badge() == ""
+
+    let lead: view s2blood.views.sidebar.Thread = shell.rows[0].view
+    assert lead.group_id == "g-1" && lead.group_name == "Projects"
+    assert lead.pr_count == 2 && lead.pr_number == 412
+    assert !lead.is_side_chat && lead.parent_thread_id == ""
+    assert lead.run is s2blood.views.sidebar.Run.Done
+
+    let side: view s2blood.views.sidebar.Thread = shell.rows[1].view
+    assert side.is_side_chat && side.parent_thread_id == "lead"
+    assert side.group_name == "" && side.pr_count == 0
+
+    // A null or missing field is the same as none.
+    for i in 2..4u64 {
+        let t: view s2blood.views.sidebar.Thread = shell.rows[i].view
+        assert t.group_id == "" && t.group_name == "" && t.pr_count == 0 && t.pr_number == 0
+        assert !t.is_side_chat && t.parent_thread_id == ""
+    }
+
+    // The side chat stays in the shell for its parent's pane, and out of the sidebar's list.
+    let threads: Vec<s2blood.views.sidebar.Thread> = []
+    for row in shell.rows { threads.push(row.view.clone()) }
+    let m = s2blood.views.sidebar.Sidebar.new(
+        [s2blood.views.Environment { name: "Sample", url: "https://sample.example.test" }],
+        [s2blood.views.sidebar.Project { name: "Sample project", id: "p" }], move threads, 0)
+    let listed: u64 = 0
+    for r in m.rows() {
+        if r is s2blood.views.sidebar.Row.Thread { section: _, thread } {
+            assert thread != 1
+            listed += 1
+        }
+    }
+    assert listed == 5
+    assert m.groups().len() == 1 && m.groups()[0].name == "Projects" && m.groups()[0].prs == 2
+}
+
+test "a shell sums the settled threads it leaves out, paged or not" {
+    let paged = r#"{"projects":[],"threads":[],"olderSettled":{"before":"2026-12-01T00:00:00Z","asOfSequence":9,"counts":[{"projectId":"a","count":900},{"projectId":"b","count":29}]}}"#
+    let .Ok(a) = (try shell_data(std.json.Cursor.new(paged))) else { assert false; return }
+    assert a.older_settled == 929
+
+    let unpaged = r#"{"projects":[],"threads":[],"counts":[{"projectId":"a","count":4},{"projectId":"b","count":0},{"projectId":"c"}]}"#
+    let .Ok(b) = (try shell_data(std.json.Cursor.new(unpaged))) else { assert false; return }
+    assert b.older_settled == 4
+
+    let none = r#"{"projects":[],"threads":[],"olderSettled":null,"counts":null}"#
+    let .Ok(d) = (try shell_data(std.json.Cursor.new(none))) else { assert false; return }
+    assert d.older_settled == 0
 }
