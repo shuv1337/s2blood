@@ -1,0 +1,604 @@
+/// Far-right tabbed Side Chat pane: horizontal tabs for side chats, subagents,
+/// diffs, and files; side-chat sub-header (`Add to chat`, delete, close); and a
+/// decoupled `draw_side_chat_chrome` body slot for `app/pane_side.blood`.
+namespace s2blood.views.side_chat
+
+/// Height of the top tab bar in points.
+pub const TAB_BAR_H: f32 = 36.0
+/// Height of the active-tab sub-header in points.
+pub const SUB_HEADER_H: f32 = 34.0
+/// Default side-pane width matching the wide four-pane reference layout.
+pub const DEFAULT_WIDTH: f32 = 408.0
+
+@derive(Eq, Show)
+pub enum PanelTab {
+    SideChat { thread_id: str, title: str, done: bool }
+    Subagent { thread_id: str, title: str }
+    Diff
+    File { path: str, title: str }
+}
+
+priv fn is_blank_text(s: str) -> bool {
+    for c in s.chars() {
+        let ws = (c >= 9 && c <= 13)
+            || c == 0x20
+            || c == 0xA0
+            || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200A)
+            || c == 0x2028
+            || c == 0x2029
+            || c == 0x202F
+            || c == 0x205F
+            || c == 0x3000
+            || c == 0xFEFF
+        if !ws { return false }
+    }
+    true
+}
+
+pub fn PanelTab.label(tab: PanelTab) -> str {
+    match tab {
+        .SideChat { title, .. } => if !is_blank_text(title) { title.clone() } else { "Side chat" }
+        .Subagent { title, .. } => if !is_blank_text(title) { title.clone() } else { "Subagent" }
+        .Diff => "Diff"
+        .File { path, title } => if !is_blank_text(title) { title.clone() } else { path.clone() }
+    }
+}
+
+pub fn PanelTab.thread_id(tab: PanelTab) -> Option<str> {
+    match tab {
+        .SideChat { thread_id, .. } | .Subagent { thread_id, .. } => .Some(thread_id.clone())
+        .Diff | .File { .. } => .None
+    }
+}
+
+pub fn PanelTab.symbol(tab: PanelTab) -> str {
+    match tab {
+        .SideChat { .. } => "bubble.left"
+        .Subagent { .. } => "cpu"
+        .Diff => "doc.text.magnifyingglass"
+        .File { .. } => "doc.text"
+    }
+}
+
+pub fn PanelTab.is_side_chat(tab: PanelTab) -> bool {
+    tab is .SideChat { .. }
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    SelectTab { index: u64 }
+    PrevTab
+    NextTab
+    CloseTab { index: u64 }
+    NewSideChat
+    PromoteToMain
+    ToggleInspector
+    ClosePane
+    AddToMainChat
+    DeleteActive
+}
+
+@derive(Eq, Show)
+pub enum Intent {
+    None
+    SelectTab { index: u64 }
+    CloseTab { index: u64, tab: PanelTab }
+    NewSideChat
+    PromoteToMain { thread_id: str }
+    ToggleInspector
+    ClosePane
+    AddToMainChat { thread_id: str, title: str }
+    DeleteTab { thread_id: str }
+}
+
+pub struct SideChatPane {
+    pub tabs: Vec<PanelTab> = []
+    pub active: u64 = 0u64
+    pub read_only: bool = false
+    pub theme: ui.tokens.Theme = .Dark
+    pub width: f32 = DEFAULT_WIDTH
+}
+
+pub fn SideChatPane.new(
+    move tabs: Vec<PanelTab> = [],
+    read_only: bool = false,
+    theme: ui.tokens.Theme = .Dark,
+) -> SideChatPane {
+    SideChatPane { tabs: move tabs, active: 0u64, read_only, theme, width: DEFAULT_WIDTH }
+}
+
+pub fn SideChatPane.set_width(mut s: SideChatPane, width: f32) {
+    s.width = if std.f32.is_finite(width) && width >= 200.0 { width } else { 200.0 }
+}
+
+pub fn SideChatPane.set_read_only(mut s: SideChatPane, read_only: bool) {
+    s.read_only = read_only
+}
+
+pub fn SideChatPane.is_empty(s: SideChatPane) -> bool {
+    s.tabs.len() == 0u64
+}
+
+pub fn SideChatPane.active_tab(s: SideChatPane) -> Option<PanelTab> {
+    if s.active < s.tabs.len() {
+        .Some(s.tabs[s.active].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn same_tab_identity(a: PanelTab, b: PanelTab) -> bool {
+    match a {
+        .SideChat { thread_id, .. } => {
+            b is .SideChat { thread_id: other, .. } && thread_id == other
+        }
+        .Subagent { thread_id, .. } => {
+            b is .Subagent { thread_id: other, .. } && thread_id == other
+        }
+        .Diff => b is .Diff
+        .File { path, .. } => {
+            b is .File { path: other, .. } && path == other
+        }
+    }
+}
+
+/// Opens `tab` or selects an existing tab with the same identity. Returns the active index.
+pub fn SideChatPane.open_tab(mut s: SideChatPane, move tab: PanelTab) -> u64 {
+    for i in 0..s.tabs.len() {
+        if same_tab_identity(s.tabs[i], tab) {
+            s.tabs[i] = move tab
+            s.active = i
+            return i
+        }
+    }
+    let ix = s.tabs.len()
+    s.tabs.push(move tab)
+    s.active = ix
+    ix
+}
+
+/// Closes tab at `index`, keeping `active` clamped to a valid remaining tab.
+pub fn SideChatPane.close_tab(mut s: SideChatPane, index: u64) -> Option<PanelTab> {
+    if index >= s.tabs.len() { return .None }
+    let removed = s.tabs[index].clone()
+    let kept: Vec<PanelTab> = []
+    for i in 0..s.tabs.len() {
+        if i != index { kept.push(s.tabs[i].clone()) }
+    }
+    s.tabs = move kept
+    if s.tabs.len() == 0u64 {
+        s.active = 0u64
+    } else if s.active > index {
+        s.active -= 1u64
+    } else if s.active >= s.tabs.len() {
+        s.active = s.tabs.len() - 1u64
+    }
+    .Some(move removed)
+}
+
+/// Updates the title of an open side-chat tab matching `thread_id`.
+pub fn SideChatPane.update_side_chat_title(mut s: SideChatPane, thread_id: str, title: str) -> bool {
+    for i in 0..s.tabs.len() {
+        let matched: Option<(str, bool)> = if s.tabs[i] is .SideChat { thread_id: id, done, .. } && id == thread_id {
+            .Some((id.clone(), done))
+        } else {
+            .None
+        }
+        if matched is .Some((id, done)) {
+            s.tabs[i] = .SideChat { thread_id: move id, title: title.clone(), done }
+            return true
+        }
+    }
+    false
+}
+
+/// Updates the completion flag of an open side-chat tab matching `thread_id`.
+pub fn SideChatPane.set_side_chat_done(mut s: SideChatPane, thread_id: str, done: bool) -> bool {
+    for i in 0..s.tabs.len() {
+        let matched: Option<(str, str)> = if s.tabs[i] is .SideChat { thread_id: id, title, .. } && id == thread_id {
+            .Some((id.clone(), title.clone()))
+        } else {
+            .None
+        }
+        if matched is .Some((id, title)) {
+            s.tabs[i] = .SideChat { thread_id: move id, title: move title, done }
+            return true
+        }
+    }
+    false
+}
+
+/// Pure MVU reducer with fail-closed read-only guards on all mutating actions.
+pub fn update(mut s: SideChatPane, move msg: Msg) -> Intent {
+    match move msg {
+        .SelectTab { index } => {
+            if index < s.tabs.len() {
+                s.active = index
+                .SelectTab { index }
+            } else {
+                .None
+            }
+        }
+        .PrevTab => {
+            if s.tabs.len() == 0u64 || s.active == 0u64 { return .None }
+            s.active -= 1u64
+            .SelectTab { index: s.active }
+        }
+        .NextTab => {
+            if s.active + 1u64 >= s.tabs.len() { return .None }
+            s.active += 1u64
+            .SelectTab { index: s.active }
+        }
+        .CloseTab { index } => {
+            if s.close_tab(index) is .Some(tab) {
+                .CloseTab { index, tab: move tab }
+            } else {
+                .None
+            }
+        }
+        .NewSideChat => {
+            if s.read_only { return .None }
+            .NewSideChat
+        }
+        .PromoteToMain => {
+            match s.active_tab() {
+                .Some(.SideChat { thread_id, .. }) | .Some(.Subagent { thread_id, .. }) => {
+                    .PromoteToMain { thread_id }
+                }
+                _ => .None
+            }
+        }
+        .ToggleInspector => .ToggleInspector
+        .ClosePane => .ClosePane
+        .AddToMainChat => {
+            if s.read_only { return .None }
+            match s.active_tab() {
+                .Some(.SideChat { thread_id, title, .. }) => .AddToMainChat { thread_id, title }
+                _ => .None
+            }
+        }
+        .DeleteActive => {
+            if s.read_only { return .None }
+            match s.active_tab() {
+                .Some(.SideChat { thread_id, .. }) => .DeleteTab { thread_id }
+                _ => .None
+            }
+        }
+    }
+}
+
+priv fn effective_width(s: SideChatPane) -> f32 {
+    if std.f32.is_finite(s.width) && s.width >= 200.0 { s.width } else { DEFAULT_WIDTH }
+}
+
+priv fn visible_tab_range(count: u64, active: u64, max_slots: u64) -> (u64, u64) {
+    if count == 0u64 || max_slots == 0u64 { return (0u64, 0u64) }
+    if count <= max_slots { return (0u64, count) }
+    let half = max_slots / 2u64
+    let start = if active > half { active - half } else { 0u64 }
+    let start = if start + max_slots > count { count - max_slots } else { start }
+    (start, start + max_slots)
+}
+
+priv fn nav_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    symbol: str,
+    side: f32,
+    enabled: bool,
+    p: s2blood.views.Colors,
+    move msg: Msg,
+) {
+    if enabled {
+        s2blood.views.icon_button(mut v, key, label, symbol, side, p, move msg)
+    } else {
+        let _ = move msg
+        let inset = v.style(ui.Style { pad: ui.Insets.all((side - 14.0) * 0.5) })
+        v.col(key, ui.Box { style: inset, w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            v.describe_label(label)
+            v.describe(ui.DISABLED, "")
+            v.system_symbol("icon", symbol, 14.0, 11.0, ui.FACE_MEDIUM, .Color { color: p.faint })
+        }
+    }
+}
+
+priv fn draw_tab_bar(s: SideChatPane, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pane_w = effective_width(s)
+    let compact = pane_w <= 240.0
+    let has_promote = match s.active_tab() {
+        .Some(.SideChat { .. }) | .Some(.Subagent { .. }) => true
+        _ => false
+    }
+    let btn_side: f32 = if compact { 20.0 } else { 24.0 }
+    let nav_side: f32 = if compact { 20.0 } else { 22.0 }
+    let close_side: f32 = 20.0
+    let icon_side: f32 = if compact { 10.0 } else { 12.0 }
+    let strip_gap: f32 = if compact { 2.0 } else { 4.0 }
+    let tools_gap: f32 = if compact { 1.0 } else { 2.0 }
+    let tab_inner_gap: f32 = if compact { 1.0 } else { 3.0 }
+    let pad_x: f32 = if compact { 2.0 } else { 8.0 }
+
+    let tools_count: f32 = if has_promote { 3.0 } else { 2.0 }
+    let tools_w = tools_count * btn_side + (tools_count - 1.0) * tools_gap
+    let plus_w: f32 = if s.read_only { 0.0 } else { btn_side + strip_gap }
+    let inner_w = pane_w - 2.0 * pad_x
+    let strip_avail = inner_w - tools_w - plus_w - strip_gap
+
+    // Tab fixed overhead:
+    // compact: pad(4+4) + icon(10) + gaps(2) + close(20) = 40pt (select >= 24pt => min_tab_w = 64pt)
+    // regular: pad(6+6) + icon(12) + gaps(6) + close(20) = 50pt (select >= 24pt => min_tab_w = 80pt)
+    let tab_overhead: f32 = if compact { 40.0 } else { 52.0 }
+    let min_tab_w: f32 = if compact { 64.0 } else { 80.0 }
+
+    let fit_without_nav_f = (strip_avail + strip_gap) / (min_tab_w + strip_gap)
+    let fit_without_nav: u64 = if fit_without_nav_f >= 1.0 { fit_without_nav_f.to_u64() } else { 1u64 }
+    let overflow = s.tabs.len() > fit_without_nav
+
+    let nav_w: f32 = if overflow { 2.0 * (nav_side + strip_gap) } else { 0.0 }
+    let tabs_avail_raw = strip_avail - nav_w
+    let tabs_avail = if tabs_avail_raw > min_tab_w { tabs_avail_raw } else { min_tab_w }
+    let max_slots_f = (tabs_avail + strip_gap) / (min_tab_w + strip_gap)
+    let max_slots: u64 = if max_slots_f >= 1.0 { max_slots_f.to_u64() } else { 1u64 }
+
+    let (first, end) = visible_tab_range(s.tabs.len(), s.active, max_slots)
+    let shown = end - first
+    let per_tab_w: f32 = if shown == 0u64 {
+        0.0
+    } else {
+        let raw = (tabs_avail - (shown - 1u64).to_f32() * strip_gap) / shown.to_f32()
+        if raw > 196.0 { 196.0 } else if raw < min_tab_w { min_tab_w } else { raw }
+    }
+    let tab_font = ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)
+
+    let bar_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.xy(pad_x, 0.0) })
+    v.row("tab-bar", ui.Box { style: bar_st, h: .Fixed(TAB_BAR_H), gap: strip_gap, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("strip", ui.Box { w: .Hug, h: .Fixed(26.0), gap: strip_gap, align: .Center }) { mut v =>
+            if overflow {
+                nav_button(mut v, "prev-tab", "Previous tab", "chevron.left", nav_side, s.active > 0u64, p, Msg.PrevTab)
+            }
+            v.row("tabs", ui.Box { w: .Hug, h: .Fixed(26.0), gap: strip_gap, align: .Center }) { mut v =>
+                for i in first..end {
+                    let tab = s.tabs[i]
+                    let is_active = i == s.active
+                    let tab_pad = if compact { ui.Insets.xy(4.0, 0.0) } else { ui.Insets.xy(6.0, 0.0) }
+                    let tab_radius: f32 = if compact { 4.0 } else { 6.0 }
+                    let tab_st = if is_active {
+                        v.style(ui.Style {
+                            bg: .Some(p.raised)
+                            border: .Some(p.border)
+                            border_w: 1.0
+                            radius: tab_radius
+                            pad: tab_pad
+                        })
+                    } else {
+                        v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(p.hover)
+                            pressed_bg: .Some(p.pressed)
+                            radius: tab_radius
+                            pad: tab_pad
+                        })
+                    }
+                    let max_select_w = per_tab_w - tab_overhead
+                    let max_select_w = if max_select_w >= 24.0 { max_select_w } else { 24.0 }
+                    let title_budget = max_select_w - 10.0
+                    let title_budget = if title_budget > 0.0 { title_budget } else { 0.0 }
+                    let fitted = s2blood.views.fit_title(mut v, tab.label(), tab_font, title_budget)
+                    let text_w = v.measure_text(fitted, tab_font)
+                    let select_w_raw = text_w + 10.0
+                    let select_w = if select_w_raw < 24.0 {
+                        24.0
+                    } else if select_w_raw > max_select_w {
+                        max_select_w
+                    } else {
+                        select_w_raw
+                    }
+
+                    v.row_ix(i, ui.Box { style: tab_st, w: .Hug, h: .Fixed(26.0), gap: tab_inner_gap, align: .Center }) { mut v =>
+                        v.system_symbol("kind", tab.symbol(), icon_side, if compact { 9.0 } else { 10.0 }, ui.FACE_MEDIUM, .Color { color: if is_active { p.text } else { p.muted } })
+                        v.decorative()
+                        let sel_id = v.scope_id().child("select")
+                        let label_st = v.style(ui.Style {
+                            font: ui.Font.aligned(s2blood.views.SMALL_PT, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center)
+                            text_trim: .Cap
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(if is_active { p.raised } else { p.hover })
+                            pressed_bg: .Some(p.pressed)
+                            radius: 4.0
+                            pad: ui.Insets.xy(4.0, 0.0)
+                            color: .Some(if is_active { p.text } else { p.muted })
+                            focus_for: sel_id
+                        })
+                        v.button_box("select", fitted, .Fixed(select_w), .Fixed(22.0), label_st, Msg.SelectTab { index: i })
+                        v.describe(if is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        s2blood.views.icon_button(mut v, "close", "Close ${tab.label()}", "xmark", close_side, p, Msg.CloseTab { index: i })
+                    }
+                }
+            }
+            if overflow {
+                nav_button(mut v, "next-tab", "Next tab", "chevron.right", nav_side, s.active + 1u64 < s.tabs.len(), p, Msg.NextTab)
+            }
+            if !s.read_only {
+                s2blood.views.icon_button(mut v, "new-tab", "New side chat", "plus", btn_side, p, Msg.NewSideChat)
+            }
+        }
+
+        v.row("tools", ui.Box { w: .Hug, h: .Fixed(btn_side), gap: tools_gap, align: .Center }) { mut v =>
+            if has_promote {
+                s2blood.views.icon_button(mut v, "promote", "Open in main chat", "arrow.up.left.and.arrow.down.right", btn_side, p, Msg.PromoteToMain)
+            }
+            s2blood.views.icon_button(mut v, "inspector", "Toggle inspector", "sidebar.right", btn_side, p, Msg.ToggleInspector)
+            s2blood.views.icon_button(mut v, "close-pane", "Close side pane", "xmark", btn_side, p, Msg.ClosePane)
+        }
+    }
+}
+
+priv fn draw_sub_header(s: SideChatPane, tab: PanelTab, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let pane_w = effective_width(s)
+    let compact = pane_w <= 220.0
+    let pad_l: f32 = if compact { 8.0 } else { 12.0 }
+    let pad_r: f32 = if compact { 6.0 } else { 8.0 }
+    let gap: f32 = if compact { 4.0 } else { 6.0 }
+    let btn_side: f32 = if compact { 20.0 } else { 24.0 }
+    let inner_w = pane_w - pad_l - pad_r
+
+    let done_w: f32 = if tab is .SideChat { done: true, .. } { 7.0 + gap } else { 0.0 }
+    let add_label = if compact { "Add" } else { "Add to chat" }
+    let add_font = ui.Font.aligned(s2blood.views.SMALL_PT, ui.FACE_MEDIUM, .Center)
+    let add_pad_x: f32 = if compact { 6.0 } else { 8.0 }
+    let add_w_raw = v.measure_text(add_label, add_font) + 2.0 * add_pad_x + 4.0
+    let add_w: f32 = if add_w_raw < 24.0 { 24.0 } else { add_w_raw }
+    let chip_font = ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)
+
+    let controls_w: f32 = match tab {
+        .SideChat { .. } => {
+            if !s.read_only {
+                add_w + gap + btn_side + gap + btn_side + gap
+            } else {
+                v.measure_text("RO", chip_font) + 12.0 + gap + btn_side + gap
+            }
+        }
+        .Subagent { .. } => v.measure_text("Subagent", chip_font) + 12.0 + gap + btn_side + gap
+        .Diff => v.measure_text("Diff", chip_font) + 12.0 + gap + btn_side + gap
+        .File { .. } => v.measure_text("File", chip_font) + 12.0 + gap + btn_side + gap
+    }
+
+    let exact_avail = inner_w - done_w - controls_w - 4.0
+    let title_budget = if exact_avail > 0.0 { exact_avail } else { 0.0 }
+    let title_font = ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_SEMIBOLD)
+    let fitted = s2blood.views.fit_title(mut v, tab.label(), title_font, title_budget)
+
+    let sub_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets { left: pad_l, right: pad_r } })
+    v.row("sub-header", ui.Box { style: sub_st, h: .Fixed(SUB_HEADER_H), gap, align: .Center }) { mut v =>
+        if tab is .SideChat { done: true, .. } {
+            s2blood.views.dot(mut v, "done-dot", 7.0, p.ok)
+        }
+        let title_ink = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_SEMIBOLD, p.text)
+        v.text_box("title", fitted, .Fill, .Fixed(18.0), title_ink)
+        v.describe_heading()
+
+        match tab {
+            .SideChat { .. } => {
+                if !s.read_only {
+                    let add_id = v.scope_id().child("add-to-chat")
+                    let add_st = v.style(ui.Style {
+                        font: add_font
+                        text_trim: .Cap
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(p.hover)
+                        pressed_bg: .Some(p.pressed)
+                        radius: 5.0
+                        pad: ui.Insets.xy(add_pad_x, 0.0)
+                        color: .Some(p.muted)
+                        focus_for: add_id
+                    })
+                    v.button_box("add-to-chat", add_label, .Fixed(add_w), .Fixed(24.0), add_st, Msg.AddToMainChat)
+                    s2blood.views.icon_button(mut v, "delete", "Delete side chat", "trash", btn_side, p, Msg.DeleteActive)
+                } else {
+                    s2blood.views.read_only_chip(mut v, "ro", p)
+                }
+            }
+            .Subagent { .. } => s2blood.views.chip(mut v, "kind-chip", "Subagent", p.muted, p.raised)
+            .Diff => s2blood.views.chip(mut v, "kind-chip", "Diff", p.muted, p.raised)
+            .File { .. } => s2blood.views.chip(mut v, "kind-chip", "File", p.muted, p.raised)
+        }
+
+        s2blood.views.icon_button(mut v, "close-tab", "Close tab", "xmark", btn_side, p, Msg.CloseTab { index: s.active })
+    }
+}
+
+priv fn draw_header(s: SideChatPane, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    draw_tab_bar(s, mut v, p)
+    s2blood.views.rule(mut v, "tab-rule", p.border)
+    if s.active_tab() is .Some(tab) {
+        draw_sub_header(s, tab, mut v, p)
+        s2blood.views.rule(mut v, "sub-rule", p.border)
+    }
+}
+
+/// Decoupled chrome header helper so `app/pane_side.blood` can wrap the top tab bar and
+/// sub-header with `v.scope("header", wrap)` and then drop any host body (timeline + composer,
+/// diff viewer, or file viewer) directly into the remaining pane column.
+pub fn draw_side_chat_header(s: SideChatPane, mut v: ui.View<Msg>) {
+    let p = s2blood.views.Colors.of(s.theme)
+    draw_header(s, mut v, p)
+}
+
+priv fn mount_header<Host>(
+    s: SideChatPane,
+    mut v: ui.View<Host>,
+    wrap: fn(move Msg) -> Host,
+    p: s2blood.views.Colors,
+) {
+    v.scope("header", { move m => wrap(move m) }) { mut hv => draw_header(s, mut hv, p) }
+}
+
+/// Linear token for an open side-pane chrome container + body slot.
+/// Must be closed with `end_side_chat_chrome(mut v, move chrome)` (typically via `defer`).
+pub linear struct SideChatChrome {
+    priv pane: ui.Group
+    priv body: ui.Group
+}
+
+/// Opens the side-pane column, mounts the scoped top tab bar + sub-header via `wrap`,
+/// and opens the `"body"` fill slot so `app/pane_side.blood` can drop in
+/// `s2blood.render.draw_timeline` + `s2blood.views.composer.draw` (or diff/file viewers)
+/// directly with zero coupling between `s2blood.views` and `s2blood.render`.
+pub fn draw_side_chat_chrome<Host>(
+    s: SideChatPane,
+    mut v: ui.View<Host>,
+    wrap: fn(move Msg) -> Host,
+) -> SideChatChrome {
+    let p = s2blood.views.Colors.of(s.theme)
+    let pane_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let pane = v.open_col("side-pane", ui.Box { style: pane_st, w: .Fill, h: .Fill })
+    mount_header(s, mut v, wrap, p)
+    let body = v.open_col("body", ui.Box { w: .Fill, h: .Fill })
+    SideChatChrome { pane: move pane, body: move body }
+}
+
+/// Closes the body slot and side-pane column opened by `draw_side_chat_chrome`.
+pub fn end_side_chat_chrome<Host>(mut v: ui.View<Host>, move chrome: SideChatChrome) {
+    let SideChatChrome { pane, body } = move chrome
+    v.end(move body)
+    v.end(move pane)
+}
+
+priv fn identity_msg(move msg: Msg) -> Msg { move msg }
+
+/// Standalone draw with a minimal body summary, suitable for headless scenes and previews.
+pub fn draw(s: SideChatPane, mut v: ui.View<Msg>) {
+    let chrome = draw_side_chat_chrome(s, mut v, identity_msg)
+    defer end_side_chat_chrome(mut v, move chrome)
+    let p = s2blood.views.Colors.of(s.theme)
+    let pad = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets.all(14.0) })
+    v.col("content", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        let body_w = effective_width(s) - 28.0
+        let body_font = ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_REGULAR)
+        let body_ink = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.muted)
+        match s.active_tab() {
+            .Some(.SideChat { title, done, .. }) => {
+                let status = if done { "Side chat completed." } else if s.read_only { "Read-only side chat." } else { "Side chat ready." }
+                v.text("status", s2blood.views.fit_title(mut v, status, body_font, body_w), body_ink)
+                let note_ink = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+                let fitted = s2blood.views.fit_title(mut v, title, ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_REGULAR), body_w)
+                v.text("summary", fitted, note_ink)
+            }
+            .Some(.Subagent { title, .. }) => {
+                let fitted = s2blood.views.fit_title(mut v, "Subagent · $title", body_font, body_w)
+                v.text("status", fitted, body_ink)
+            }
+            .Some(.Diff) => v.text("status", s2blood.views.fit_title(mut v, "Turn diff viewer slot.", body_font, body_w), body_ink)
+            .Some(.File { path, .. }) => {
+                let fitted = s2blood.views.fit_title(mut v, path, body_font, body_w)
+                v.text("status", fitted, body_ink)
+            }
+            .None => {
+                let empty = if s.read_only { "No open side tabs." } else { "Start a side chat with +." }
+                v.text("empty", s2blood.views.fit_title(mut v, empty, body_font, body_w), body_ink)
+            }
+        }
+    }
+}
