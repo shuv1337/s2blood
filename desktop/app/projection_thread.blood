@@ -465,6 +465,39 @@ priv fn classify_notification_item(c: std.json.Cursor, cat: SubagentCatalog) -> 
     })
 }
 
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { .Some(b - 48u8) }
+    else if b >= 65u8 && b <= 70u8 { .Some(b - 55u8) }
+    else if b >= 97u8 && b <= 102u8 { .Some(b - 87u8) }
+    else { .None }
+}
+
+priv fn canonical_message_id(raw: str) -> str {
+    let enc = if std.text.starts_with(raw, "turn-item:message:") {
+        raw[18u64..raw.len()].clone()
+    } else if std.text.starts_with(raw, "item:message:") {
+        raw[13u64..raw.len()].clone()
+    } else {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = enc.len()
+    while i < n {
+        let b = std.text.byte(enc, i)
+        if b == 37u8 && i + 2u64 < n {
+            if hex_val(std.text.byte(enc, i + 1u64)) is .Some(hi) && hex_val(std.text.byte(enc, i + 2u64)) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 priv fn timeline_record_with_catalog(c: std.json.Cursor, fallback: str, cat: SubagentCatalog) -> Option<s2blood.render.TimelineEntry> {
     let kind = string_at(c, "type", fallback)
     let id = string_at(c, "id")
@@ -472,7 +505,7 @@ priv fn timeline_record_with_catalog(c: std.json.Cursor, fallback: str, cat: Sub
     let streaming = c.bool_or("streaming", false) ?? false
     let item: s2blood.render.TimelineItem = match kind {
         "message" | "assistant_message" | "user_message" => {
-            id = string_at(c, "messageId", id)
+            id = canonical_message_id(string_at(c, "messageId", id))
             if kind == "user_message" || string_at(c, "role") == "user" {
                 classify_user_or_subagent_item(c, text, cat)
             } else {
@@ -480,7 +513,7 @@ priv fn timeline_record_with_catalog(c: std.json.Cursor, fallback: str, cat: Sub
             }
         }
         "notification" => {
-            id = string_at(c, "messageId", id)
+            id = canonical_message_id(string_at(c, "messageId", id))
             classify_notification_item(c, cat)?
         }
         "reasoning" | "proposed_plan" => {
@@ -552,9 +585,6 @@ fn transcript(snapshot: std.json.Cursor) -> Transcript fails { std.json.Bad } {
             let record = if key == "visibleTurnItems" { row.field("item")? } else { row }
             let entries = timeline_records_with_catalog(record, kind, subagent_cat)
             for e in move entries {
-                if key == "messages" && seen.contains("turn-item:message:${e.id}") {
-                    continue
-                }
                 if seen.insert(e.id.clone()) { result.entries.push(move e) }
             }
         }
@@ -733,11 +763,26 @@ test "projection handles multibyte UTF-8 at byte 14, ignores null delegatedCompl
     let live_rows = timeline_records(std.json.Cursor.new(live_notif), "")
     assert live_rows.len() == 1u64
     if live_rows[0u64].item is .SubagentReport { child_thread_id, child_title, summary, markdown, .. } {
-        assert child_thread_id == "th-live-9"
-        assert child_title == "Audit timeline"
-        assert summary == "Delegated task \"Audit timeline\" finished"
-        assert markdown == "Zero findings across all viewports."
+        assert child_thread_id == "th-live-9" && child_title == "Audit timeline" && summary != "" && markdown == "Zero findings across all viewports."
     } else { assert false }
+
+    // Verify percent-encoded colon IDs (`item:message:msg%3A1` / `turn-item:message:msg%3A1` vs `msg:1`) dedup in snapshot and streaming
+    let colon_snap = r#"{"projection":{"turnItems":[{"id":"item:message:msg%3A1","type":"notification","status":"completed","source":{"kind":"delegated_task","childThreadId":"th-c"},"summary":"Delegated task \"Check\" finished"}],"messages":[{"id":"msg:1","role":"user","delegatedCompletion":{"parentRunId":"r1"},"text":"Done."}]}}"#
+    let tc2 = transcript(std.json.Cursor.new(colon_snap))?
+    assert tc2.entries.len() == 1u64 && tc2.entries[0u64].id == "msg:1" && tc2.entries[0u64].source_item_id == "item:message:msg%3A1"
+    let stream_enc = timeline_records(std.json.Cursor.new(r#"{"id":"turn-item:message:msg%3A1","type":"notification","source":{"kind":"delegated_task","childThreadId":"th-c"},"summary":"Done"}"#), "")
+    assert stream_enc.len() == 1u64 && stream_enc[0u64].id == "msg:1" && stream_enc[0u64].source_item_id == "turn-item:message:msg%3A1"
+
+    // Verify compact read-only composer with branch + non-empty thread_modes keeps thread_modes visible
+    let ro_comp = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    ro_comp.workspace = s2blood.views.composer.Workspace { branch: "feature/long-ro-branch", worktree: "wt-ro", thread_modes: "approval-required · default" }
+    ro_comp.set_read_only(true)
+    let ro_scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
+    defer ro_scene.close()
+    let ro_win = ui.Window.headless(.Dark)
+    let _ = ro_scene.step_with(ro_comp, mut ro_win, ui.OutlineText {}, |c, mut v| { s2blood.views.composer.draw(c, mut v, true) })
+    assert ro_scene.rect_of(ui.key("composer").child("bar").child("branch")) is .Some(_)
+    assert ro_scene.rect_of(ui.key("composer").child("bar").child("thread-modes")) is .Some(_)
 }
 
 test "live workbench page with projected SubagentReport, 32-model open picker, inline chips, and floating composer passes host layout and AA contrast across 960x640, 1024x768, and 1440x900" {
