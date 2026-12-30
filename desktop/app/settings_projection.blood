@@ -7,6 +7,7 @@ pub struct KeybindingRow {
     pub command: str = ""
     pub key: str = ""
     pub when: str = ""
+    pub when_ast: str = ""
 }
 
 pub struct NotificationSettings {
@@ -51,7 +52,7 @@ pub struct ThreadSettings {
     pub enabled: bool = true
     pub groups_enabled: bool = false
     pub auto_settle_on_merge: bool = true
-    pub auto_settle_after_days: u64 = 7
+    pub auto_settle_after_days: f64 = 7.0
     pub keep_pull_requests: bool = false
     pub show_archived: bool = false
     pub hide_tagged: bool = false
@@ -116,7 +117,7 @@ pub struct ProviderSettingRow {
     pub driver: str = ""
     pub display_name: str = ""
     pub version: str = ""
-    pub enabled: bool = true
+    pub enabled: bool = false
     pub installed: bool = false
     pub status: str = "unknown"
     pub auth_status: str = "unknown"
@@ -140,6 +141,7 @@ pub struct StorageCleanupSummary {
     pub tool_output_bytes: u64 = 0
     pub database_bytes: u64 = 0
     pub item_count: u64 = 0
+    pub bytes_freed: u64 = 0
 }
 
 pub struct DiagnosticsSummary {
@@ -246,6 +248,33 @@ priv fn sp_first_obj(c: std.json.Cursor, keys: [str]) -> Option<std.json.Cursor>
     .None
 }
 
+priv fn sp_raw_value(c: std.json.Cursor, key: str) -> Option<str> {
+    if !sp_is_object(c) { return .None }
+    let fields = c
+    loop {
+        let got: Option<Option<std.json.Field>> = try fields.next_field()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let f = match inner { .Some(v) => v, .None => break }
+        let name: Option<str> = try f.key_str()
+        if name is .Some(found) && found == key {
+            let raw: Option<[u8]> = try f.value.raw()
+            return .Some(std.text.from_utf8_lossy(raw ?? []))
+        }
+    }
+    .None
+}
+
+priv fn sp_has_key(c: std.json.Cursor, key: str) -> bool {
+    sp_raw_value(c, key) is .Some(_)
+}
+
+priv fn sp_is_explicit_null(c: std.json.Cursor, key: str) -> bool {
+    if sp_raw_value(c, key) is .Some(raw) { return raw.trim() == "null" }
+    false
+}
+
 priv fn sp_is_object(c: std.json.Cursor) -> bool {
     let kind: Option<std.json.Kind> = try c.kind()
     (kind ?? .Null) is .Object
@@ -264,6 +293,25 @@ priv fn sp_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
 priv fn sp_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
     let got: Option<Option<bool>> = try c.opt_bool(key)
     got ?? .None
+}
+
+priv fn sp_opt_boolish(c: std.json.Cursor, key: str) -> Option<bool> {
+    if sp_opt_bool(c, key) is .Some(v) { return .Some(v) }
+    let text = sp_opt_str(c, key) ?? return .None
+    match std.text.ascii_lower_str(text.trim()) {
+        "true" | "1" | "on" | "yes" | "enabled" => .Some(true)
+        "false" | "0" | "off" | "no" | "disabled" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn sp_raw_field(c: std.json.Cursor, key: str) -> str {
+    let v = sp_opt_field(c, key) ?? return ""
+    let raw: Option<[u8]> = try v.raw()
+    match raw {
+        .Some(bytes) => std.text.from_utf8_lossy(bytes)
+        .None => ""
+    }
 }
 
 priv fn sp_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
@@ -310,6 +358,20 @@ priv fn sp_first_bool(c: std.json.Cursor, keys: [str], fallback: bool) -> bool {
     fallback
 }
 
+priv fn sp_first_boolish(c: std.json.Cursor, keys: [str], fallback: bool) -> bool {
+    for key in keys {
+        if sp_opt_boolish(c, key) is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn sp_first_boolish_opt(c: std.json.Cursor, keys: [str]) -> Option<bool> {
+    for key in keys {
+        if sp_opt_boolish(c, key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
 priv fn sp_first_u64(c: std.json.Cursor, keys: [str], fallback: u64) -> u64 {
     for key in keys {
         if sp_opt_u64(c, key) is .Some(v) { return v }
@@ -339,30 +401,43 @@ priv fn sp_array_len(c: std.json.Cursor, key: str) -> u64 {
     out
 }
 
+priv fn sp_first_array_len(c: std.json.Cursor, keys: [str]) -> Option<u64> {
+    for key in keys {
+        if sp_opt_field(c, key) is .Some(list) && sp_is_array(list) { return .Some(sp_array_len(c, key)) }
+    }
+    .None
+}
+
 priv fn sp_root(text: str) -> Option<std.json.Cursor> {
     let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
     let .Some(value) = parsed else { return .None }
     if value is .Object { .. } || value is .List(_) { .Some(std.json.Cursor.new(text)) } else { .None }
 }
 
-priv fn sp_doc(c: std.json.Cursor) -> std.json.Cursor {
-    let root = c
-    if sp_field_obj(root, "config") is .Some(cfg) {
-        if sp_field_obj(cfg, "settings") is .Some(settings) { return settings }
-        return cfg
-    }
-    if sp_field_obj(root, "settings") is .Some(settings) { return settings }
-    if sp_field_obj(root, "sparseSettings") is .Some(settings) { return settings }
+priv fn sp_config_root(root: std.json.Cursor) -> std.json.Cursor {
+    if sp_field_obj(root, "config") is .Some(cfg) { return cfg }
     root
+}
+
+priv fn sp_doc(c: std.json.Cursor) -> std.json.Cursor {
+    let cfg = sp_config_root(c)
+    if sp_field_obj(cfg, "settings") is .Some(settings) { return settings }
+    if sp_field_obj(cfg, "sparseSettings") is .Some(settings) { return settings }
+    cfg
+}
+
+priv fn sp_key_token(key: str) -> str {
+    if key == " " { "space".clone() } else { key.clone() }
 }
 
 priv fn sp_keybinding(c: std.json.Cursor) -> KeybindingRow {
     let row = KeybindingRow {}
     row.command = sp_str(c, "command", "")
-    row.key = sp_str(c, "key", "")
+    row.key = sp_key_token(sp_str(c, "key", ""))
     row.when = sp_str(c, "when", "")
+    row.when_ast = sp_raw_field(c, "whenAst")
     if sp_field_obj(c, "shortcut") is .Some(sc) {
-        let key = sp_str(sc, "key", "")
+        let key = sp_key_token(sp_str(sc, "key", ""))
         if key != "" {
             let out = ""
             if sp_bool(sc, "modKey", false) { out.push("mod+") }
@@ -391,6 +466,13 @@ priv fn sp_keybindings(root: std.json.Cursor) -> Vec<KeybindingRow> {
         if sp_is_object(elem) { rows.push(sp_keybinding(elem)) }
     }
     rows
+}
+
+priv fn sp_storage_rules_present(sc: std.json.Cursor) -> bool {
+    for key in ["worktreeKeepWhen", "worktreeAfterDays", "worktreeSettledAfterDays", "worktreeOnMerge", "worktreeOnDelete", "worktreeUnchanged", "browserArtifactsAfterDays", "logsAfterDays"] {
+        if sp_has_key(sc, key) { return true }
+    }
+    false
 }
 
 priv fn sp_server_settings(doc: std.json.Cursor) -> ServerSettingsState {
@@ -480,7 +562,14 @@ priv fn sp_server_settings(doc: std.json.Cursor) -> ServerSettingsState {
         thread.enabled = sp_first_bool(t, ["enabled"], thread.enabled)
         thread.groups_enabled = sp_first_bool(t, ["groupsEnabled"], thread.groups_enabled)
         thread.auto_settle_on_merge = sp_first_bool(t, ["autoSettleOnMerge"], thread.auto_settle_on_merge)
-        thread.auto_settle_after_days = sp_first_u64(t, ["autoSettleAfterDays"], thread.auto_settle_after_days)
+        let days = sp_first_f64(t, ["autoSettleAfterDays", "autoSettleDays"], -1.0)
+        if days >= 0.0 && std.f64.is_finite(days) {
+            thread.auto_settle_after_days = days
+        } else {
+            for key in ["autoSettleAfterDays", "autoSettleDays", "sidebarAutoSettleAfterDays"] {
+                if sp_is_explicit_null(t, key) { thread.auto_settle_after_days = 0.0 }
+            }
+        }
         thread.keep_pull_requests = sp_first_bool(t, ["keepPullRequests"], thread.keep_pull_requests)
         thread.show_archived = sp_first_bool(t, ["showArchived"], thread.show_archived)
         thread.hide_tagged = sp_first_bool(t, ["hideTagged"], thread.hide_tagged)
@@ -488,25 +577,39 @@ priv fn sp_server_settings(doc: std.json.Cursor) -> ServerSettingsState {
     thread.enabled = sp_first_bool(doc, ["threadEnabled"], thread.enabled)
     thread.groups_enabled = sp_first_bool(doc, ["threadGroupsEnabled"], thread.groups_enabled)
     thread.auto_settle_on_merge = sp_first_bool(doc, ["sidebarAutoSettleOnMerge"], thread.auto_settle_on_merge)
-    thread.auto_settle_after_days = sp_first_u64(doc, ["sidebarAutoSettleAfterDays"], thread.auto_settle_after_days)
+    let days = sp_first_f64(doc, ["autoSettleDays", "sidebarAutoSettleAfterDays", "autoSettleAfterDays"], -1.0)
+    if days >= 0.0 && std.f64.is_finite(days) {
+        thread.auto_settle_after_days = days
+    } else {
+        for key in ["sidebarAutoSettleAfterDays", "autoSettleDays", "autoSettleAfterDays"] {
+            if sp_is_explicit_null(doc, key) { thread.auto_settle_after_days = 0.0 }
+        }
+    }
     thread.keep_pull_requests = sp_first_bool(doc, ["sidebarAutoSettleKeepPullRequests"], thread.keep_pull_requests)
     thread.show_archived = sp_first_bool(doc, ["threadShowArchived"], thread.show_archived)
     thread.hide_tagged = sp_first_bool(doc, ["hideTaggedThreads"], thread.hide_tagged)
     state.thread = move thread
 
     let worktree = WorktreeSettings {}
+    let cleanup_mode = ""
     if sp_field_obj(doc, "worktree") is .Some(w) {
         worktree.enabled = sp_first_bool(w, ["enabled"], worktree.enabled)
-        worktree.cleanup_mode = sp_first_str(w, ["cleanupMode", "mode"], worktree.cleanup_mode)
+        cleanup_mode = sp_first_str(w, ["cleanupMode", "mode"], "")
         worktree.start_from_origin = sp_first_bool(w, ["startFromOrigin", "newWorktreesStartFromOrigin"], worktree.start_from_origin)
         worktree.submodules = sp_first_str(w, ["submodules"], worktree.submodules)
         worktree.default_env_mode = sp_first_str(w, ["defaultEnvMode", "defaultThreadEnvMode"], worktree.default_env_mode)
     }
     if sp_field_obj(doc, "worktreeCleanup") is .Some(wc) {
-        worktree.cleanup_mode = sp_first_str(wc, ["mode"], worktree.cleanup_mode)
+        cleanup_mode = sp_first_str(wc, ["mode"], cleanup_mode)
     }
     worktree.enabled = sp_first_bool(doc, ["worktreeEnabled"], worktree.enabled)
-    worktree.cleanup_mode = sp_first_str(doc, ["worktreeCleanupMode"], worktree.cleanup_mode)
+    if sp_opt_str(doc, "worktreeCleanupMode") is .Some(mode) { cleanup_mode = mode }
+    if cleanup_mode == "" {
+        if sp_field_obj(doc, "storageCleanup") is .Some(sc) && sp_storage_rules_present(sc) {
+            cleanup_mode = "custom"
+        } else { cleanup_mode = "off" }
+    }
+    worktree.cleanup_mode = cleanup_mode
     worktree.start_from_origin = sp_first_bool(doc, ["newWorktreesStartFromOrigin"], worktree.start_from_origin)
     worktree.submodules = sp_first_str(doc, ["worktreeSubmodules"], worktree.submodules)
     worktree.default_env_mode = sp_first_str(doc, ["defaultThreadEnvMode"], worktree.default_env_mode)
@@ -535,7 +638,9 @@ priv fn sp_server_settings(doc: std.json.Cursor) -> ServerSettingsState {
     device.require_approval = sp_first_bool(doc, ["requireConnectDeviceApproval"], device.require_approval)
     if sp_opt_u64(doc, "deviceHostsConfigured") is .Some(v) { device.hosts_configured = v }
     if sp_field_obj(doc, "device") is .None && device.hosts_configured == 0 {
-        device.hosts_configured = sp_array_len(doc, "deviceHosts") + sp_array_len(doc, "easDeviceHosts") + sp_array_len(doc, "simlockDeviceHosts")
+        device.hosts_configured = sp_array_len(doc, "deviceHosts")
+            .saturating_add(sp_array_len(doc, "easDeviceHosts"))
+            .saturating_add(sp_array_len(doc, "simlockDeviceHosts"))
     }
     state.device = move device
 
@@ -578,13 +683,15 @@ priv fn sp_server_settings(doc: std.json.Cursor) -> ServerSettingsState {
     state
 }
 
-/// Parse a `server.getSettings` object (or a config wrapper around it).
+/// Parse a `server.getSettings` object, a `subscribeServerConfig` snapshot, or
+/// a compact snapshot with `config.settings` / `config.sparseSettings`.
 pub fn parse_server_settings(text: str) -> ServerSettingsState {
     let root = sp_root(text) ?? return ServerSettingsState {}
     if !sp_is_object(root) { return ServerSettingsState {} }
+    let cfg = sp_config_root(root)
     let state = sp_server_settings(sp_doc(root))
-    let from_root = sp_keybindings(root)
-    if from_root.len() > 0 { state.keybindings = move from_root }
+    let from_cfg = sp_keybindings(cfg)
+    if from_cfg.len() > 0 { state.keybindings = move from_cfg }
     state
 }
 
@@ -598,7 +705,11 @@ priv fn sp_provider_row(c: std.json.Cursor, fallback_id: str) -> ProviderSetting
     row.display_name = sp_first_str(c, ["displayName", "name"], "")
     if row.display_name == "" { row.display_name = if row.driver != "" { row.driver.clone() } else { row.instance_id.clone() } }
     row.version = sp_str(c, "version", "")
-    row.enabled = sp_first_bool(c, ["enabled"], true)
+    row.enabled = sp_first_bool(c, ["enabled"], false)
+    if row.enabled && cfg is .Some(cfg_c) && sp_opt_bool(cfg_c, "enabled") is .Some(false) {
+        row.enabled = false
+    }
+    if sp_has_key(c, "usageLimitDisabled") || row.driver == "grok" { row.enabled = false }
     row.installed = sp_first_bool(c, ["installed"], false)
     row.status = sp_str(c, "status", if row.enabled { "unknown" } else { "disabled" })
     row.auth_status = sp_first_str(c, ["authStatus", "authenticationStatus"], "unknown")
@@ -650,37 +761,111 @@ priv fn sp_provider_map(c: std.json.Cursor) -> Vec<ProviderSettingRow> {
     rows
 }
 
+priv fn sp_provider_field_rows(c: std.json.Cursor, key: str) -> Vec<ProviderSettingRow> {
+    let val = sp_opt_field(c, key) ?? return []
+    if sp_is_array(val) { return sp_provider_array(val) }
+    if sp_is_object(val) { return sp_provider_map(val) }
+    []
+}
+
+priv fn sp_merge_provider(move cur: ProviderSettingRow, move inc: ProviderSettingRow) -> ProviderSettingRow {
+    let out = cur
+    if out.driver == "" { out.driver = inc.driver.clone() }
+    if out.display_name == "" || out.display_name == out.instance_id || out.display_name == out.driver {
+        if inc.display_name != "" { out.display_name = inc.display_name.clone() }
+    }
+    if out.version == "" { out.version = inc.version.clone() }
+    if !out.installed && inc.installed { out.installed = true }
+    if out.status == "unknown" && inc.status != "unknown" { out.status = inc.status.clone() }
+    if out.auth_status == "unknown" && inc.auth_status != "unknown" { out.auth_status = inc.auth_status.clone() }
+    if out.binary_path == "" { out.binary_path = inc.binary_path.clone() }
+    if out.home_path == "" { out.home_path = inc.home_path.clone() }
+    if out.shadow_home_path == "" { out.shadow_home_path = inc.shadow_home_path.clone() }
+    if inc.turn_off_at_usage_limit { out.turn_off_at_usage_limit = true }
+    out
+}
+
+priv fn sp_merge_provider_rows(mut rows: Vec<ProviderSettingRow>, incoming: Vec<ProviderSettingRow>) {
+    for inc in incoming {
+        let found: i64 = -1
+        if inc.instance_id != "" {
+            for i in 0..rows.len() {
+                if rows[i].instance_id == inc.instance_id { found = i.to_i64(); break }
+            }
+        }
+        if found < 0 {
+            rows.push(inc.clone())
+        } else {
+            let i = found.to_u64()
+            rows[i] = sp_merge_provider(rows[i].clone(), inc.clone())
+        }
+    }
+}
+
+priv fn sp_apply_provider_map(mut rows: Vec<ProviderSettingRow>, map: std.json.Cursor) {
+    let fields = map
+    loop {
+        let got: Option<Option<std.json.Field>> = try fields.next_field()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let f = match inner { .Some(v) => v, .None => break }
+        let key: Option<str> = try f.key_str()
+        let name = key ?? continue
+        if !sp_is_object(f.value) { continue }
+        let inc = sp_provider_row(f.value, name)
+        let id = inc.instance_id.clone()
+        let found: i64 = -1
+        if id != "" {
+            for i in 0..rows.len() {
+                if rows[i].instance_id == id { found = i.to_i64(); break }
+            }
+        }
+        if found < 0 {
+            rows.push(move inc)
+            continue
+        }
+        let i = found.to_u64()
+        let merged = sp_merge_provider(rows[i].clone(), move inc)
+        rows[i] = merged
+        let cfg = sp_field_obj(f.value, "config")
+        let explicit_off = sp_opt_bool(f.value, "enabled") is .Some(false)
+            || (cfg is .Some(cfg_c) && sp_opt_bool(cfg_c, "enabled") is .Some(false))
+            || sp_has_key(f.value, "usageLimitDisabled")
+        if explicit_off { rows[i].enabled = false }
+        if sp_opt_bool(f.value, "disableOnUsageLimit") is .Some(v) { rows[i].turn_off_at_usage_limit = v }
+        if sp_opt_bool(f.value, "turnOffAtUsageLimit") is .Some(v) { rows[i].turn_off_at_usage_limit = v }
+    }
+}
+
 /// Parse provider rows from a `providers` array, a settings `providerInstances`
-/// map, or a single provider object.
+/// map, a single provider object, or a full config snapshot whose status rows
+/// live at `config.providers` and settings rows at `config.settings.providers`
+/// or `config.settings.providerInstances`.
 pub fn parse_provider_setting_rows(text: str) -> Vec<ProviderSettingRow> {
     let rows: Vec<ProviderSettingRow> = []
     let root = sp_root(text) ?? return rows
-    if sp_is_object(root) {
-        if sp_opt_field(root, "providers") is .Some(list) {
-            if sp_is_array(list) { return sp_provider_array(list) }
-            if sp_is_object(list) { return sp_provider_map(list) }
-        }
-        if sp_opt_field(root, "providerInstances") is .Some(map) {
-            if sp_is_object(map) { return sp_provider_map(map) }
-        }
-        let doc = sp_doc(root)
-        if sp_opt_field(doc, "providers") is .Some(list) {
-            if sp_is_array(list) { return sp_provider_array(list) }
-            if sp_is_object(list) { return sp_provider_map(list) }
-        }
-        if sp_opt_field(doc, "providerInstances") is .Some(map) {
-            if sp_is_object(map) { return sp_provider_map(map) }
-        }
-        if sp_opt_str(root, "instanceId") is .Some(_) || sp_opt_str(root, "driver") is .Some(_) {
-            rows.push(sp_provider_row(root, ""))
-        }
+    if sp_is_array(root) { return sp_provider_array(root) }
+    if !sp_is_object(root) { return rows }
+    if sp_opt_str(root, "instanceId") is .Some(_) || sp_opt_str(root, "driver") is .Some(_) {
+        rows.push(sp_provider_row(root, ""))
         return rows
     }
-    if sp_is_array(root) { return sp_provider_array(root) }
+    let cfg = sp_config_root(root)
+    let doc = sp_doc(root)
+    let from_cfg = sp_provider_field_rows(cfg, "providers")
+    sp_merge_provider_rows(mut rows, from_cfg)
+    if doc.offset() != cfg.offset() {
+        let from_doc = sp_provider_field_rows(doc, "providers")
+        sp_merge_provider_rows(mut rows, from_doc)
+    }
+    if sp_field_obj(cfg, "providerInstances") is .Some(map) { sp_apply_provider_map(mut rows, map) }
+    if sp_field_obj(doc, "providerInstances") is .Some(map) { sp_apply_provider_map(mut rows, map) }
+    if sp_field_obj(doc, "providers") is .Some(map) { sp_apply_provider_map(mut rows, map) }
     rows
 }
 
-priv fn sp_mcp_row(c: std.json.Cursor, fallback_name: str) -> McpServerRow {
+priv fn sp_mcp_row(c: std.json.Cursor, fallback_name: str, force_failure: bool) -> McpServerRow {
     let row = McpServerRow {}
     row.name = sp_first_str(c, ["name", "server"], fallback_name)
     row.status = sp_str(c, "status", "")
@@ -692,7 +877,9 @@ priv fn sp_mcp_row(c: std.json.Cursor, fallback_name: str) -> McpServerRow {
     }
     let unsupported = sp_str(c, "unsupported", "")
     if row.status == "" {
-        if sp_opt_bool(c, "enabled") is .Some(false) || sp_opt_bool(c, "settingsEnabled") is .Some(false) {
+        if force_failure {
+            row.status = "error"
+        } else if sp_opt_bool(c, "enabled") is .Some(false) || sp_opt_bool(c, "settingsEnabled") is .Some(false) {
             row.status = "disabled"
         } else if unsupported != "" {
             row.status = "unsupported"
@@ -712,11 +899,11 @@ priv fn sp_mcp_row(c: std.json.Cursor, fallback_name: str) -> McpServerRow {
     }
     let status_low = std.text.ascii_lower_str(row.status)
     let bad_status = status_low is "error" | "failed" | "failing" | "unhealthy" | "unavailable" | "broken" | "offline"
-    row.failing = sp_first_bool(c, ["failing", "failed"], false) || bad_status || row.error_summary.trim().len > 0
+    row.failing = force_failure || sp_first_bool(c, ["failing", "failed"], false) || bad_status || row.error_summary.trim().len > 0
     row
 }
 
-priv fn sp_mcp_array(c: std.json.Cursor) -> Vec<McpServerRow> {
+priv fn sp_mcp_array(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRow> {
     let rows: Vec<McpServerRow> = []
     let it = c
     loop {
@@ -725,12 +912,12 @@ priv fn sp_mcp_array(c: std.json.Cursor) -> Vec<McpServerRow> {
         let inner = got ?? .None
         if inner is .None { break }
         let elem = match inner { .Some(v) => v, .None => break }
-        if sp_is_object(elem) { rows.push(sp_mcp_row(elem, "")) }
+        if sp_is_object(elem) { rows.push(sp_mcp_row(elem, "", force_failure)) }
     }
     rows
 }
 
-priv fn sp_mcp_map(c: std.json.Cursor) -> Vec<McpServerRow> {
+priv fn sp_mcp_map(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRow> {
     let rows: Vec<McpServerRow> = []
     let fields = c
     loop {
@@ -741,26 +928,77 @@ priv fn sp_mcp_map(c: std.json.Cursor) -> Vec<McpServerRow> {
         let f = match inner { .Some(v) => v, .None => break }
         let key: Option<str> = try f.key_str()
         if key is .Some(name) {
-            if sp_is_object(f.value) { rows.push(sp_mcp_row(f.value, name)) }
+            if sp_is_object(f.value) { rows.push(sp_mcp_row(f.value, name, force_failure)) }
         }
     }
     rows
 }
 
-/// Parse MCP rows from `tools.agentMcpServers`, `tools.list`, or a server map.
+priv fn sp_mcp_field(c: std.json.Cursor, key: str, force_failure: bool) -> Vec<McpServerRow> {
+    let val = sp_opt_field(c, key) ?? return []
+    if sp_is_array(val) { return sp_mcp_array(val, force_failure) }
+    if sp_is_object(val) { return sp_mcp_map(val, force_failure) }
+    []
+}
+
+priv fn sp_mcp_append(mut rows: Vec<McpServerRow>, incoming: Vec<McpServerRow>) {
+    for row in incoming { rows.push(row.clone()) }
+}
+
+priv fn sp_mcp_provider_failures(c: std.json.Cursor, key: str) -> Vec<McpServerRow> {
+    let rows: Vec<McpServerRow> = []
+    let val = sp_opt_field(c, key) ?? return rows
+    if sp_is_array(val) {
+        let it = val
+        loop {
+            let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+            if got is .None { break }
+            let inner = got ?? .None
+            if inner is .None { break }
+            let elem = match inner { .Some(v) => v, .None => break }
+            if sp_is_object(elem) {
+                sp_mcp_append(mut rows, sp_mcp_field(elem, "mcpStartupFailures", true))
+            }
+        }
+    } else if sp_is_object(val) {
+        let fields = val
+        loop {
+            let got: Option<Option<std.json.Field>> = try fields.next_field()
+            if got is .None { break }
+            let inner = got ?? .None
+            if inner is .None { break }
+            let f = match inner { .Some(v) => v, .None => break }
+            if sp_is_object(f.value) {
+                sp_mcp_append(mut rows, sp_mcp_field(f.value, "mcpStartupFailures", true))
+            }
+        }
+    }
+    rows
+}
+
+/// Parse MCP rows from `tools.agentMcpServers`, `tools.list`, a server map,
+/// or `<provider>.mcpStartupFailures` entries from `subscribeServerConfig`.
 pub fn parse_mcp_server_rows(text: str) -> Vec<McpServerRow> {
     let rows: Vec<McpServerRow> = []
     let root = sp_root(text) ?? return rows
-    if sp_is_array(root) { return sp_mcp_array(root) }
+    if sp_is_array(root) { return sp_mcp_array(root, false) }
     if !sp_is_object(root) { return rows }
-    for key in ["servers", "mcpServers", "mcpStartupFailures"] {
-        if sp_opt_field(root, key) is .Some(list) {
-            if sp_is_array(list) { return sp_mcp_array(list) }
-            if sp_is_object(list) { return sp_mcp_map(list) }
-        }
+    let cfg = sp_config_root(root)
+    let doc = sp_doc(root)
+    sp_mcp_append(mut rows, sp_mcp_field(cfg, "servers", false))
+    sp_mcp_append(mut rows, sp_mcp_field(cfg, "mcpServers", false))
+    sp_mcp_append(mut rows, sp_mcp_field(cfg, "mcpStartupFailures", true))
+    if doc.offset() != cfg.offset() {
+        sp_mcp_append(mut rows, sp_mcp_field(doc, "servers", false))
+        sp_mcp_append(mut rows, sp_mcp_field(doc, "mcpServers", false))
+        sp_mcp_append(mut rows, sp_mcp_field(doc, "mcpStartupFailures", true))
     }
-    if sp_opt_str(root, "name") is .Some(_) {
-        rows.push(sp_mcp_row(root, ""))
+    sp_mcp_append(mut rows, sp_mcp_provider_failures(cfg, "providers"))
+    if doc.offset() != cfg.offset() {
+        sp_mcp_append(mut rows, sp_mcp_provider_failures(doc, "providers"))
+    }
+    if rows.len() == 0 && sp_opt_str(root, "name") is .Some(_) {
+        rows.push(sp_mcp_row(root, "", false))
     }
     rows
 }
@@ -788,13 +1026,19 @@ pub fn parse_storage_cleanup_summary(text: str) -> StorageCleanupSummary {
     if summary.tool_output_bytes == 0 && storage is .Some(s) {
         summary.tool_output_bytes = sp_first_u64(s, ["toolOutputBytes", "toolOutputsBytes", "toolOutput", "toolOutputs"], 0)
     }
+    summary.bytes_freed = sp_first_u64(root, ["bytesFreed", "freedBytes"], 0)
+    if summary.bytes_freed == 0 && storage is .Some(s) {
+        summary.bytes_freed = sp_first_u64(s, ["bytesFreed", "freedBytes"], 0)
+    }
     let count = sp_first_u64(root, ["itemCount", "itemsCount", "count"], 0)
     if count > 0 {
         summary.item_count = count
     } else if sp_field_obj(root, "counts") is .Some(counts) {
-        summary.item_count = sp_u64(counts, "removed", 0) + sp_u64(counts, "kept", 0) + sp_u64(counts, "failed", 0) + sp_u64(root, "omittedCount", 0)
+        summary.item_count = sp_u64(counts, "removed", 0)
+            .saturating_add(sp_u64(counts, "kept", 0))
+            .saturating_add(sp_u64(counts, "failed", 0))
     } else {
-        summary.item_count = sp_array_len(root, "entries")
+        summary.item_count = sp_array_len(root, "entries").saturating_add(sp_first_u64(root, ["omittedCount"], 0))
     }
     summary
 }
@@ -835,20 +1079,32 @@ priv fn sp_last_array_f64(c: std.json.Cursor, key: str, field: str) -> f64 {
     out
 }
 
-priv fn sp_sum_array_field(c: std.json.Cursor, key: str, field: str) -> f64 {
-    let list = sp_opt_field(c, key) ?? return 0.0
-    if !sp_is_array(list) { return 0.0 }
-    let out: f64 = 0.0
-    let it = list
-    loop {
-        let got: Option<Option<std.json.Cursor>> = try it.next_elem()
-        if got is .None { break }
-        let inner = got ?? .None
-        if inner is .None { break }
-        let elem = match inner { .Some(v) => v, .None => break }
-        if sp_is_object(elem) && sp_opt_f64(elem, field) is .Some(v) { out += v }
+priv fn sp_process_exited(c: std.json.Cursor) -> bool {
+    if sp_opt_bool(c, "exited") is .Some(true) { return true }
+    if sp_opt_bool(c, "alive") is .Some(false) { return true }
+    let status = std.text.ascii_lower_str(sp_str(c, "status", "").trim())
+    status is "exited" | "exit" | "dead" | "zombie" | "terminated" | "stopped" | "stopping"
+}
+
+priv fn sp_sum_live_field(c: std.json.Cursor, keys: [str], field: str) -> Option<f64> {
+    for key in keys {
+        let list = sp_opt_field(c, key) ?? continue
+        if !sp_is_array(list) { continue }
+        let out: f64 = 0.0
+        let it = list
+        loop {
+            let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+            if got is .None { break }
+            let inner = got ?? .None
+            if inner is .None { break }
+            let elem = match inner { .Some(v) => v, .None => break }
+            if sp_is_object(elem) && !sp_process_exited(elem) {
+                if sp_opt_f64(elem, field) is .Some(v) { out += v }
+            }
+        }
+        return .Some(out)
     }
-    out
+    .None
 }
 
 pub fn parse_diagnostics_summary(text: str) -> DiagnosticsSummary {
@@ -878,11 +1134,11 @@ pub fn parse_diagnostics_summary(text: str) -> DiagnosticsSummary {
         if bytes == 0 {
             bytes = sp_last_array_field(root, "buckets", "maxRssBytes")
         }
-        if bytes == 0 {
-            let top = sp_sum_array_field(root, "topProcesses", "currentRssBytes")
-            if top > 0.0 { summary.memory_mb = top / 1_048_576.0 }
+        if bytes > 0 {
+            summary.memory_mb = bytes.to_f64() / 1_048_576.0
+        } else if sp_sum_live_field(root, ["topProcesses", "processes"], "currentRssBytes") is .Some(top) {
+            summary.memory_mb = top / 1_048_576.0
         }
-        if bytes > 0 { summary.memory_mb = bytes.to_f64() / 1_048_576.0 }
     }
 
     let direct_cpu = sp_first_f64(root, ["cpuPct", "cpuPercent", "totalCpuPercent", "cpu_pct"], -1.0)
@@ -893,12 +1149,12 @@ pub fn parse_diagnostics_summary(text: str) -> DiagnosticsSummary {
         if cpu < 0.0 && resource is .Some(r) {
             cpu = sp_first_f64(r, ["totalCpuPercent", "cpuPercent", "cpuPct"], -1.0)
         }
-        if cpu >= 0.0 {
+        if cpu >= 0.0 && std.f64.is_finite(cpu) {
             summary.cpu_pct = cpu
+        } else if sp_sum_live_field(root, ["topProcesses", "processes"], "currentCpuPercent") is .Some(top) {
+            summary.cpu_pct = top
         } else {
-            let top = sp_sum_array_field(root, "topProcesses", "currentCpuPercent")
-            if top > 0.0 { summary.cpu_pct = top }
-            else { summary.cpu_pct = sp_last_array_f64(root, "buckets", "avgCpuPercent") }
+            summary.cpu_pct = sp_last_array_f64(root, "buckets", "avgCpuPercent")
         }
     }
 
@@ -910,35 +1166,115 @@ pub fn parse_diagnostics_summary(text: str) -> DiagnosticsSummary {
         let ms = sp_first_u64(root, ["uptimeMs"], 0)
         if ms > 0 { summary.uptime_sec = ms / 1000 }
     }
+    if !std.f64.is_finite(summary.memory_mb) || summary.memory_mb < 0.0 { summary.memory_mb = 0.0 }
+    if !std.f64.is_finite(summary.cpu_pct) || summary.cpu_pct < 0.0 { summary.cpu_pct = 0.0 }
     summary
+}
+
+priv fn sp_remote_host(host: str) -> bool {
+    let low = std.text.ascii_lower_str(host.trim())
+    if low == "" || low == "localhost" || low == "::1" || low == "[::1]" || low.starts_with("127.") { return false }
+    true
+}
+
+priv fn sp_host_network_access(c: std.json.Cursor) -> Option<bool> {
+    for key in ["host", "bindHost", "listenHost"] {
+        if sp_opt_str(c, key) is .Some(host) && host.trim().len > 0 {
+            return .Some(sp_remote_host(host))
+        }
+    }
+    .None
+}
+
+priv fn sp_tunnel_active(c: std.json.Cursor) -> bool {
+    if sp_field_obj(c, "connectTunnel") is .Some(t) {
+        if sp_opt_str(t, "hostname") is .Some(host) && host.trim().len > 0 { return true }
+    }
+    if sp_opt_str(c, "tunnelHostname") is .Some(host) && host.trim().len > 0 { return true }
+    if sp_field_obj(c, "cloud") is .Some(cloud) {
+        if sp_opt_bool(cloud, "connected") is .Some(true) || sp_opt_bool(cloud, "linked") is .Some(true) { return true }
+        let status = std.text.ascii_lower_str(sp_str(cloud, "status", ""))
+        if status is "connected" | "linked" | "active" { return true }
+    }
+    false
 }
 
 pub fn parse_access_summary(text: str) -> AccessSummary {
     let summary = AccessSummary {}
     let root = sp_root(text) ?? return summary
     if !sp_is_object(root) { return summary }
-    let access = sp_field_obj(root, "access")
-    let env = sp_field_obj(root, "environment")
-    let auth = sp_field_obj(root, "auth")
+    let cfg = sp_config_root(root)
+    let doc = sp_doc(root)
+    let env = sp_field_obj(cfg, "environment")
+    if env is .None { env = sp_field_obj(root, "environment") }
+    let access = sp_first_obj(root, ["access", "payload"])
+    if access is .None { access = sp_first_obj(cfg, ["access", "payload"]) }
+    if access is .None { access = sp_first_obj(doc, ["access", "payload"]) }
+    let auth = sp_first_obj(root, ["auth"])
+    if auth is .None { auth = sp_first_obj(cfg, ["auth"]) }
+    let runtime = sp_first_obj(cfg, ["runtime", "server", "serverRuntime"])
+    if runtime is .None { runtime = sp_first_obj(root, ["runtime", "server", "serverRuntime"]) }
 
     summary.version = sp_first_str(root, ["version", "serverVersion"], "")
-    if summary.version == "" && env is .Some(e) {
-        summary.version = sp_first_str(e, ["serverVersion", "version"], "")
+    if summary.version == "" { summary.version = sp_first_str(cfg, ["serverVersion", "version"], "") }
+    if summary.version == "" && env is .Some(e) { summary.version = sp_first_str(e, ["serverVersion", "version"], "") }
+    if summary.version == "" && runtime is .Some(r) { summary.version = sp_first_str(r, ["serverVersion", "version"], "") }
+
+    let net_keys = ["networkAccess", "networkAccessEnabled", "allowNetworkAccess", "listenOnNetwork", "remoteAccess", "remoteClients"]
+    let net = sp_first_boolish_opt(root, net_keys)
+    if net is .None && access is .Some(a) { net = sp_first_boolish_opt(a, net_keys) }
+    if net is .None && env is .Some(e) { net = sp_first_boolish_opt(e, net_keys) }
+    if net is .None { net = sp_first_boolish_opt(cfg, net_keys) }
+    if net is .Some(v) {
+        summary.network_access = v
+    } else {
+        let host = sp_host_network_access(root)
+        if host is .Some(v) { summary.network_access = v }
+        else if access is .Some(a) && sp_host_network_access(a) is .Some(v) { summary.network_access = v }
+        else if sp_host_network_access(cfg) is .Some(v) { summary.network_access = v }
+        else if runtime is .Some(r) && sp_host_network_access(r) is .Some(v) { summary.network_access = v }
     }
-    summary.network_access = sp_first_bool(root, ["networkAccess", "networkAccessEnabled", "allowNetworkAccess", "listenOnNetwork"], false)
-    summary.hosted_connect = sp_first_bool(root, ["hostedConnect", "hostedConnectEnabled", "t3Connect", "cloudEnabled"], false)
-    summary.preview_tunnel = sp_first_bool(root, ["previewTunnel", "previewTunnelEnabled", "enablePreviewTunnel"], false)
-    if access is .Some(a) {
-        summary.network_access = sp_first_bool(a, ["networkAccess", "networkAccessEnabled"], summary.network_access)
-        summary.hosted_connect = sp_first_bool(a, ["hostedConnect", "hostedConnectEnabled"], summary.hosted_connect)
-        summary.preview_tunnel = sp_first_bool(a, ["previewTunnel", "previewTunnelEnabled"], summary.preview_tunnel)
+
+    let connect_keys = ["hostedConnect", "hostedConnectEnabled", "t3Connect", "cloudEnabled"]
+    let hosted = sp_first_boolish_opt(root, connect_keys)
+    if hosted is .None && access is .Some(a) { hosted = sp_first_boolish_opt(a, connect_keys) }
+    if hosted is .None { hosted = sp_first_boolish_opt(cfg, connect_keys) }
+    if hosted is .Some(v) {
+        summary.hosted_connect = v
+    } else {
+        summary.hosted_connect = sp_tunnel_active(root) || sp_tunnel_active(cfg) || (runtime is .Some(r) && sp_tunnel_active(r))
     }
+
+    let tunnel_keys = ["previewTunnel", "previewTunnelEnabled", "enablePreviewTunnel", "previewTunnelSetting"]
+    let tunnel = sp_first_boolish_opt(root, tunnel_keys)
+    if tunnel is .None && access is .Some(a) { tunnel = sp_first_boolish_opt(a, tunnel_keys) }
+    if tunnel is .None && env is .Some(e) { tunnel = sp_first_boolish_opt(e, tunnel_keys) }
+    if tunnel is .None { tunnel = sp_first_boolish_opt(cfg, tunnel_keys) }
+    if tunnel is .None { tunnel = sp_first_boolish_opt(doc, tunnel_keys) }
+    if tunnel is .None && env is .Some(e) && sp_field_obj(e, "capabilities") is .Some(caps) {
+        tunnel = sp_first_boolish_opt(caps, tunnel_keys)
+    }
+    if tunnel is .Some(v) { summary.preview_tunnel = v }
+
     summary.authorized_client_count = sp_first_u64(root, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0)
-    if summary.authorized_client_count == 0 {
-        summary.authorized_client_count = sp_array_len(root, "authorizedClients") + sp_array_len(root, "clients")
+    if summary.authorized_client_count == 0 { summary.authorized_client_count = sp_first_u64(cfg, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0) }
+    if summary.authorized_client_count == 0 && access is .Some(a) {
+        summary.authorized_client_count = sp_first_u64(a, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0)
     }
     if summary.authorized_client_count == 0 && auth is .Some(a) {
-        summary.authorized_client_count = sp_first_u64(a, ["authorizedClientCount", "clientCount"], sp_array_len(a, "clients") + sp_array_len(a, "authorizedClients"))
+        summary.authorized_client_count = sp_first_u64(a, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0)
+    }
+    let client_keys = ["authorizedClients", "clientSessions", "clients", "connectDevices", "pairingLinks"]
+    if summary.authorized_client_count == 0 {
+        if access is .Some(a) && sp_first_array_len(a, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        } else if sp_first_array_len(root, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        } else if sp_first_array_len(cfg, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        } else if auth is .Some(a) && sp_first_array_len(a, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        }
     }
     summary
 }
@@ -959,7 +1295,7 @@ test "settings projection parses populated getSettings payload and keybindings" 
         "thread":{"enabled":false,"showArchived":true},
         "threadGroupsEnabled":true,
         "sidebarAutoSettleOnMerge":false,
-        "sidebarAutoSettleAfterDays":14,
+        "sidebarAutoSettleAfterDays":17.5,
         "sidebarAutoSettleKeepPullRequests":true,
         "hideTaggedThreads":true,
         "worktree":{"cleanupMode":"custom","startFromOrigin":false,"submodules":"none","defaultEnvMode":"worktree"},
@@ -979,8 +1315,8 @@ test "settings projection parses populated getSettings payload and keybindings" 
         "agentFeedback":{"mode":"auto"},
         "environmentName":"Release — 日本語",
         "keybindings":[
-            {"key":"mod+shift+p","command":"thread.pin","when":"isDesktop"},
-            {"command":"chat.find","shortcut":{"key":" ","modKey":true,"shiftKey":true,"ctrlKey":true,"altKey":false,"metaKey":false}}
+            {"key":"mod+shift+p","command":"thread.pin","when":"isDesktop","whenAst":{"type":"identifier","name":"isDesktop"}},
+            {"command":"chat.find","shortcut":{"key":" ","modKey":true,"shiftKey":true,"ctrlKey":true,"altKey":false,"metaKey":false},"whenAst":{"type":"identifier","name":"!terminalFocus"}}
         ]
     }"#
     let s = parse_server_settings(json)
@@ -989,7 +1325,7 @@ test "settings projection parses populated getSettings payload and keybindings" 
     assert !s.confirmations.destructive_actions && s.confirmations.close_active_thread && !s.confirmations.quit_with_active_runs
     assert !s.chat.prompt_suggestions && s.chat.background_compaction && s.chat.compact_idle_threads && s.chat.streaming_mode == "turn" && s.chat.delete_old_tool_calls
     assert !s.diff.enabled && s.diff.auto_open && !s.diff.word_wrap && !s.diff.show_inline
-    assert !s.thread.enabled && s.thread.groups_enabled && !s.thread.auto_settle_on_merge && s.thread.auto_settle_after_days == 14
+    assert !s.thread.enabled && s.thread.groups_enabled && !s.thread.auto_settle_on_merge && s.thread.auto_settle_after_days == 17.5
     assert s.thread.keep_pull_requests && s.thread.show_archived && s.thread.hide_tagged
     assert s.worktree.cleanup_mode == "custom" && !s.worktree.start_from_origin && s.worktree.submodules == "none" && s.worktree.default_env_mode == "worktree"
     assert !s.browser.agent_access && !s.browser.preview_tunnel
@@ -998,16 +1334,27 @@ test "settings projection parses populated getSettings payload and keybindings" 
     assert s.labs.enabled && s.labs.mcp_gateway && s.labs.workflows && s.labs.model_aliases
     assert s.telemetry_tier == "full" && s.agent_feedback_mode == "auto" && s.environment_name == "Release — 日本語"
     assert s.keybindings.len() == 2 && s.keybindings[0].key == "mod+shift+p" && s.keybindings[0].command == "thread.pin"
-    assert s.keybindings[0].when == "isDesktop"
-    assert s.keybindings[1].key == "mod+ctrl+shift+ " && s.keybindings[1].command == "chat.find"
+    assert s.keybindings[0].when == "isDesktop" && s.keybindings[0].when_ast.contains("\"identifier\"")
+    assert s.keybindings[1].key == "mod+ctrl+shift+space" && s.keybindings[1].command == "chat.find"
+    assert s.keybindings[1].when_ast.contains("!terminalFocus")
 }
 
 test "settings projection treats absent, null, wrong-type and malformed JSON as defaults" {
     let empty = parse_server_settings("{}")
     assert !empty.notifications.enabled && empty.sidebar.density == "comfortable" && empty.keybindings.len() == 0
+    assert empty.thread.auto_settle_after_days == 7.0
     let nulls = parse_server_settings(r#"{"notifications":null,"sidebar":{"grouping":null,"density":null,"workingSection":null},"keybindings":null,"threadGroupsEnabled":null,"compactIdleThreads":null,"sidebarAutoSettleAfterDays":null}"#)
     assert !nulls.notifications.enabled && nulls.sidebar.grouping == "project" && nulls.sidebar.working_section && nulls.keybindings.len() == 0
-    assert !nulls.thread.groups_enabled && nulls.thread.auto_settle_after_days == 7
+    assert !nulls.thread.groups_enabled && nulls.thread.auto_settle_after_days == 0.0
+    let fraction = parse_server_settings(r#"{"sidebarAutoSettleAfterDays":17.5}"#)
+    assert fraction.thread.auto_settle_after_days == 17.5
+    let inherited = parse_server_settings(r#"{"worktreeCleanup":null,"storageCleanup":{"worktreeAfterDays":30}}"#)
+    assert inherited.worktree.cleanup_mode == "custom"
+    let explicit_off = parse_server_settings(r#"{"worktreeCleanup":{"mode":"off"},"storageCleanup":{"worktreeAfterDays":30}}"#)
+    assert explicit_off.worktree.cleanup_mode == "off"
+    let sparse_snapshot = parse_server_settings(r#"{"version":1,"type":"snapshot","config":{"sparseSettings":{"environmentName":"Sparse","promptSuggestionsEnabled":false},"keybindings":[{"key":"mod+k","command":"commandPalette.toggle"}]}}"#)
+    assert sparse_snapshot.environment_name == "Sparse" && !sparse_snapshot.chat.prompt_suggestions
+    assert sparse_snapshot.keybindings.len() == 1 && sparse_snapshot.keybindings[0].key == "mod+k"
     let wrong = parse_server_settings(r#"{"notifications":"yes","sidebar":[],"confirmations":7,"diff":false,"thread":"x","browser":null,"device":null,"voice":null,"labs":null,"keybindings":"bad"}"#)
     assert !wrong.notifications.enabled && wrong.sidebar.grouping == "project" && wrong.confirmations.destructive_actions
     assert wrong.diff.enabled && wrong.thread.enabled && wrong.browser.agent_access && wrong.keybindings.len() == 0
@@ -1039,7 +1386,7 @@ test "provider projection handles arrays, maps, nullable fields and UTF-8" {
     assert direct[0].auth_status == "authenticated" && direct[0].binary_path == "/opt/claude" && direct[0].home_path == "/home/a/.claude"
     assert direct[0].shadow_home_path == "" && direct[0].turn_off_at_usage_limit && direct[0].installed
     assert direct[1].instance_id == "bare" && direct[1].version == "" && direct[1].auth_status == "unknown"
-    assert direct[1].enabled && !direct[1].installed && !direct[1].turn_off_at_usage_limit && direct[1].status == "warning"
+    assert !direct[1].enabled && !direct[1].installed && !direct[1].turn_off_at_usage_limit && direct[1].status == "warning"
 
     let from_map = parse_provider_setting_rows(r#"{
         "providerInstances":{
@@ -1050,6 +1397,38 @@ test "provider projection handles arrays, maps, nullable fields and UTF-8" {
     assert from_map.len() == 1 && from_map[0].instance_id == "codex_custom" && from_map[0].driver == "codex"
     assert !from_map[0].enabled && from_map[0].status == "disabled" && from_map[0].turn_off_at_usage_limit
     assert from_map[0].binary_path == "/bin/codex" && from_map[0].home_path == "/home/c/.codex" && from_map[0].shadow_home_path == "/tmp/c-shadow"
+
+    let implicit = parse_provider_setting_rows(r#"{"providerInstances":{"codex":{"driver":"codex"}}}"#)
+    assert implicit.len() == 1 && !implicit[0].enabled && implicit[0].status == "disabled"
+
+    let snapshot = parse_provider_setting_rows(r#"{
+        "config":{
+            "providers":[{
+                "instanceId":"codex_custom","driver":"codex","displayName":"Codex Custom","version":"1.2.3",
+                "enabled":true,"installed":true,"status":"ready","auth":{"status":"authenticated"}
+            }],
+            "settings":{
+                "providerInstances":{
+                    "codex_custom":{"driver":"codex","enabled":false,"disableOnUsageLimit":true,
+                        "config":{"binaryPath":"/bin/codex","homePath":"/srv/codex","shadowHomePath":"/srv/codex-shadow"}}
+                },
+                "providers":{"backup":{"driver":"cursor","enabled":true,"config":{"binaryPath":"/bin/cursor"}}}
+            }
+        }
+    }"#)
+    assert snapshot.len() == 2
+    let primary = snapshot[0]
+    assert primary.instance_id == "codex_custom" && primary.display_name == "Codex Custom" && !primary.enabled
+    assert primary.status == "ready" && primary.auth_status == "authenticated"
+    assert primary.binary_path == "/bin/codex" && primary.home_path == "/srv/codex" && primary.shadow_home_path == "/srv/codex-shadow"
+    assert primary.turn_off_at_usage_limit
+    assert snapshot[1].instance_id == "backup" && snapshot[1].enabled && snapshot[1].binary_path == "/bin/cursor"
+
+    let settings_providers_array = parse_provider_setting_rows(r#"{
+        "config":{"settings":{"providers":[{"instanceId":"array_provider","driver":"codex","enabled":true,"config":{"binaryPath":"/bin/array"}}]}}
+    }"#)
+    assert settings_providers_array.len() == 1 && settings_providers_array[0].enabled
+    assert settings_providers_array[0].binary_path == "/bin/array"
 
     assert parse_provider_setting_rows("{\"providers\":null}").len() == 0
     assert parse_provider_setting_rows("[]").len() == 0
@@ -1087,6 +1466,12 @@ test "MCP projection derives failure badge from status, errors and explicit flag
     let map_rows = parse_mcp_server_rows(r#"{"mcpServers":{"disabled":{"enabled":false,"transport":{"type":"http"}},"bad":{"status":"unhealthy"}}}"#)
     assert map_rows.len() == 2 && map_rows[0].name == "disabled" && map_rows[0].status == "disabled" && !map_rows[0].failing
     assert map_rows[1].failing
+    let startup = parse_mcp_server_rows(r#"{"mcpStartupFailures":[{"name":"broken","canDisable":true,"definedBy":"settings"}]}"#)
+    assert startup.len() == 1 && startup[0].failing && startup[0].status == "error" && has_mcp_failures(startup)
+    let nested_failures = parse_mcp_server_rows(r#"{
+        "config":{"providers":[{"instanceId":"codex","mcpStartupFailures":[{"name":"nested","definedBy":"settings"}]}]}
+    }"#)
+    assert nested_failures.len() == 1 && nested_failures[0].failing && nested_failures[0].status == "error"
     assert parse_mcp_server_rows("null").len() == 0 && parse_mcp_server_rows("{bad").len() == 0
 }
 
@@ -1105,10 +1490,16 @@ test "storage, diagnostics and access projections tolerate nullable and malforme
     assert parse_storage_cleanup_summary("{bad").total_bytes == 0
 
     let report = parse_storage_cleanup_summary(r#"{
-        "counts":{"removed":2,"kept":3,"failed":1},"omittedCount":4,
+        "counts":{"removed":2,"kept":3,"failed":1},"omittedCount":4,"bytesFreed":12345,
         "entries":[{"kind":"worktree","bytes":100},{"kind":"logs","bytes":20}]
     }"#)
-    assert report.item_count == 10
+    assert report.item_count == 6 && report.bytes_freed == 12345
+    let omitted_entries = parse_storage_cleanup_summary(r#"{"entries":[{},{}],"omittedCount":5,"bytesFreed":42}"#)
+    assert omitted_entries.item_count == 7 && omitted_entries.bytes_freed == 42
+    let overflow_counts = parse_storage_cleanup_summary(r#"{"counts":{"removed":18446744073709551615,"kept":18446744073709551615,"failed":18446744073709551615},"omittedCount":18446744073709551615}"#)
+    assert overflow_counts.item_count == std.u64.MAX
+    let overflow_entries = parse_storage_cleanup_summary(r#"{"entries":[{},{}],"omittedCount":18446744073709551615}"#)
+    assert overflow_entries.item_count == std.u64.MAX
     let empty_storage = parse_storage_cleanup_summary("null")
     assert empty_storage.total_bytes == 0 && empty_storage.item_count == 0
     assert parse_storage_cleanup_summary("{bad").total_bytes == 0
@@ -1126,6 +1517,18 @@ test "storage, diagnostics and access projections tolerate nullable and malforme
     assert from_trace.memory_mb == 512.0 && from_trace.cpu_pct == 4.5
     let bucket_diag = parse_diagnostics_summary(r#"{"buckets":[{"avgCpuPercent":12.5,"maxRssBytes":1048576}]}"#)
     assert bucket_diag.memory_mb == 1.0 && bucket_diag.cpu_pct == 12.5
+    let live_only = parse_diagnostics_summary(r#"{"topProcesses":[
+        {"currentCpuPercent":50,"status":"Run"},
+        {"currentCpuPercent":25,"status":"Exited"},
+        {"currentCpuPercent":10,"exited":true},
+        {"currentCpuPercent":5,"alive":false}
+    ]}"#)
+    assert live_only.cpu_pct == 50.0
+    let infinite_sum = parse_diagnostics_summary(r#"{"topProcesses":[
+        {"currentCpuPercent":1e308},{"currentCpuPercent":1e308},
+        {"currentRssBytes":1e308},{"currentRssBytes":1e308}
+    ]}"#)
+    assert infinite_sum.cpu_pct == 0.0 && infinite_sum.memory_mb == 0.0
     let empty_diag = parse_diagnostics_summary(r#"{"traceCount":null,"errorCount":null,"memoryMb":null,"cpuPct":null,"uptimeSec":null}"#)
     assert empty_diag.trace_count == 0 && empty_diag.memory_mb == 0.0 && empty_diag.cpu_pct == 0.0
     assert parse_diagnostics_summary("[]").trace_count == 0
@@ -1139,6 +1542,18 @@ test "storage, diagnostics and access projections tolerate nullable and malforme
         "auth":{"clients":[{"id":"a"},{"id":"b"}]}
     }"#)
     assert wrapped.version == "2.0.0" && wrapped.network_access && !wrapped.hosted_connect && wrapped.preview_tunnel && wrapped.authorized_client_count == 2
+    let real_config = parse_access_summary(r#"{
+        "host":"0.0.0.0",
+        "environment":{"serverVersion":"3.1.0","capabilities":{"previewTunnelSetting":"true"}},
+        "connectTunnel":{"hostname":"env.example.ts.net"}
+    }"#)
+    assert real_config.version == "3.1.0" && real_config.network_access && real_config.hosted_connect && real_config.preview_tunnel
+    let local_config = parse_access_summary(r#"{"host":"127.0.0.1","environment":{"serverVersion":"3.1.0"}}"#)
+    assert !local_config.network_access
+    let access_snapshot = parse_access_summary(r#"{
+        "type":"snapshot","payload":{"clientSessions":[{"sessionId":"a"},{"sessionId":"b"}],"pairingLinks":[],"connectDevices":[{"id":"c"}]}
+    }"#)
+    assert access_snapshot.authorized_client_count == 2
     let empty_access = parse_access_summary("null")
     assert empty_access.version == "" && !empty_access.network_access && empty_access.authorized_client_count == 0
     assert parse_access_summary("{bad").authorized_client_count == 0

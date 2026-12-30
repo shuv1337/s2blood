@@ -29,7 +29,8 @@ priv fn json_object(text: str) -> Option<str> {
 priv fn with_string_field(object_json: str, key: str, value: str) -> Option<str> {
     if json_object(object_json) is .None { return .None }
     let c = std.json.Cursor.new(object_json)
-    let out = "{\"$key\":${enc(value)}"
+    let out = "{"
+    let first = true
     let fields = c
     loop {
         let next: Option<Option<std.json.Field>> = try fields.next_field()
@@ -40,11 +41,16 @@ priv fn with_string_field(object_json: str, key: str, value: str) -> Option<str>
         let raw: Option<[u8]> = try entry.value.raw()
         let bytes = raw ?? return .None
         let text = std.text.from_utf8_lossy(bytes)
-        out.push(",")
+        if !first { out.push(",") }
         out.push(enc(field_name))
         out.push(":")
         out.push(text)
+        first = false
     }
+    if !first { out.push(",") }
+    out.push(enc(key))
+    out.push(":")
+    out.push(enc(value))
     out.push("}")
     .Some(move out)
 }
@@ -76,59 +82,94 @@ pub fn Client.get_trace_diagnostics(mut c: Client) -> Key needs { Wire } fails {
     c.call("server.getTraceDiagnostics", "{}")?
 }
 
-/// Streams the one-hour resource history in one-minute buckets.
+/// Requests the one-hour resource history in one-minute buckets. The telemetry
+/// background job answers this unary call with one `Exit`, not streamed chunks.
 pub fn Client.get_resource_telemetry_history(mut c: Client) -> Key needs { Wire } fails { Error } {
-    c.call("server.getResourceTelemetryHistory", "{\"windowMs\":$TELEMETRY_WINDOW_MS,\"bucketMs\":$TELEMETRY_BUCKET_MS}", true)?
+    c.call("server.getResourceTelemetryHistory", "{\"windowMs\":$TELEMETRY_WINDOW_MS,\"bucketMs\":$TELEMETRY_BUCKET_MS}")?
 }
 
 // ---- Server-mutating methods
 
-pub fn Client.update_settings(mut c: Client, patch_json: str, read_only: bool = false) -> Key needs { Wire } fails { Error } {
+pub fn Client.update_settings(mut c: Client, patch_json: str, read_only: bool) -> Key needs { Wire } fails { Error } {
     guard_write(read_only)?
     let patch = json_object(patch_json) ?? fail Error.Protocol
     c.call("server.updateSettings", "{\"patch\":$patch}")?
 }
 
-pub fn Client.upsert_keybinding(mut c: Client, command: str, key: str, when: str, read_only: bool = false) -> Key needs { Wire } fails { Error } {
+/// Saves one shortcut. `when` is optional; when `old_key` names the rule being
+/// replaced, it is sent as the server's `replace` rule (with `old_command`
+/// falling back to `command` and optional `old_when`). Blood keeps defaulted
+/// parameters trailing, so the required `read_only` precedes them.
+pub fn Client.upsert_keybinding(
+    mut c: Client,
+    command: str,
+    key: str,
+    read_only: bool,
+    when: str = "",
+    old_key: str = "",
+    old_when: str = "",
+    old_command: str = "",
+) -> Key needs { Wire } fails { Error } {
     guard_write(read_only)?
+    if command.trim().len == 0 || key.trim().len == 0 { fail Error.Protocol }
+    let body = "\"command\":${enc(command)},\"key\":${enc(key)}"
+    if when.trim().len > 0 { body.push(",\"when\":${enc(when)}") }
+    if old_key.trim().len > 0 {
+        let old_cmd = if old_command.trim().len > 0 { old_command } else { command }
+        body.push(",\"replace\":{\"command\":${enc(old_cmd)},\"key\":${enc(old_key)}")
+        if old_when.trim().len > 0 { body.push(",\"when\":${enc(old_when)}") }
+        body.push("}")
+    }
+    c.call("server.upsertKeybinding", "{$body}")?
+}
+
+/// Removes the server rule identified by `command`, `key` and optional `when`.
+/// Blood keeps defaulted parameters trailing, so `read_only` precedes `when`.
+pub fn Client.remove_keybinding(mut c: Client, command: str, key: str, read_only: bool, when: str = "") -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    if command.trim().len == 0 || key.trim().len == 0 { fail Error.Protocol }
     let when_field = if when.trim().len > 0 { ",\"when\":${enc(when)}" } else { "" }
     let payload = "{\"command\":${enc(command)},\"key\":${enc(key)}$when_field}"
-    c.call("server.upsertKeybinding", payload)?
+    c.call("server.removeKeybinding", payload)?
 }
 
-/// The server removes the rule identified by command, key and optional `when`;
-/// callers that know the stored shortcut pass those fields. The command-only
-/// form encodes the required command for callers that do not carry a key yet.
-pub fn Client.remove_keybinding(mut c: Client, command: str, key: str = "", when: str = "", read_only: bool = false) -> Key needs { Wire } fails { Error } {
+/// Binary install/update RPC for a provider, matching the server schema
+/// `{provider, instanceId?, targetVersion?}`. Provider settings patches (display
+/// name, enabled, config paths, environment) go through `update_settings`.
+/// Blood keeps defaulted parameters trailing, so `read_only` precedes them.
+pub fn Client.update_provider(
+    mut c: Client,
+    provider: str,
+    read_only: bool,
+    instance_id: str = "",
+    target_version: str = "",
+) -> Key needs { Wire } fails { Error } {
     guard_write(read_only)?
-    let body = "\"command\":${enc(command)}${if key.len > 0 { ",\"key\":${enc(key)}" } else { "" }}${if when.trim().len > 0 { ",\"when\":${enc(when)}" } else { "" }}"
-    c.call("server.removeKeybinding", "{$body}")?
+    if provider.trim().len == 0 { fail Error.Protocol }
+    let body = "{\"provider\":${enc(provider)}}"
+    let body = if instance_id.trim().len > 0 {
+        with_string_field(body, "instanceId", instance_id) ?? fail Error.Protocol
+    } else { body }
+    let body = if target_version.trim().len > 0 {
+        with_string_field(body, "targetVersion", target_version) ?? fail Error.Protocol
+    } else { body }
+    c.call("server.updateProvider", body)?
 }
 
-pub fn Client.update_provider(mut c: Client, instance_id: str, patch_json: str, read_only: bool = false) -> Key needs { Wire } fails { Error } {
+/// Runs the real storage sweep unconditionally; the server takes `{}`.
+pub fn Client.run_storage_cleanup(mut c: Client, read_only: bool) -> Key needs { Wire } fails { Error } {
     guard_write(read_only)?
-    let patch = if instance_id.len > 0 {
-        with_string_field(patch_json, "instanceId", instance_id) ?? fail Error.Protocol
-    } else {
-        json_object(patch_json) ?? fail Error.Protocol
-    }
-    c.call("server.updateProvider", patch)?
+    c.call("server.runStorageCleanup", "{}")?
 }
 
-pub fn Client.run_storage_cleanup(mut c: Client, options_json: str, read_only: bool = false) -> Key needs { Wire } fails { Error } {
-    guard_write(read_only)?
-    let options = json_object(options_json) ?? fail Error.Protocol
-    c.call("server.runStorageCleanup", options)?
-}
-
-pub fn Client.reclaim_database_space(mut c: Client, read_only: bool = false) -> Key needs { Wire } fails { Error } {
+pub fn Client.reclaim_database_space(mut c: Client, read_only: bool) -> Key needs { Wire } fails { Error } {
     guard_write(read_only)?
     c.call("server.reclaimDatabaseSpace", "{}")?
 }
 
 /// `payload_json` is the complete `server.checkSecretSource` payload
 /// (`{"source":{"provider":"...","reference":"..."}}`).
-pub fn Client.check_secret_source(mut c: Client, payload_json: str, read_only: bool = false) -> Key needs { Wire } fails { Error } {
+pub fn Client.check_secret_source(mut c: Client, payload_json: str, read_only: bool) -> Key needs { Wire } fails { Error } {
     guard_write(read_only)?
     let payload = json_object(payload_json) ?? fail Error.Protocol
     c.call("server.checkSecretSource", payload)?
@@ -200,40 +241,45 @@ test "settings RPC wrappers emit exact method tags, payloads and stream flags" {
         let patch = r#"{"promptSuggestionsEnabled":true,"environmentName":"Quote \" and \\\\ slash"}"#
         let when = "focus == \"composer\" && note == \"a\\\\b\"\nline é"
         let source = r#"{"source":{"provider":"one_password","reference":"vault/item"}}"#
-        let cleanup = r#"{"dryRun":true,"reason":"before \"reset\""}"#
-        let provider_patch = r#"{"provider":"codex","targetVersion":"1.2.3","note":"a\"b\\c"}"#
+        let target = "1.2.3 \"beta\"\\é"
 
         let _ = m.clients[i].get_settings()?
-        let _ = m.clients[i].update_settings(patch)?
-        let _ = m.clients[i].upsert_keybinding("chat.new", "mod+shift+enter", when)?
-        let _ = m.clients[i].remove_keybinding("terminal.toggle")?
-        let _ = m.clients[i].remove_keybinding("thread.pin", "mod+shift+p", "isDesktop")?
-        let _ = m.clients[i].update_provider("codex_custom", provider_patch)?
+        let _ = m.clients[i].update_settings(patch, false)?
+        let _ = m.clients[i].upsert_keybinding("chat.new", "mod+shift+enter", false, when)?
+        let _ = m.clients[i].upsert_keybinding("thread.pin", "mod+shift+p", false, "isDesktop", "mod+p", "old", "")?
+        let _ = m.clients[i].remove_keybinding("terminal.toggle", "mod+shift+t", false)?
+        let _ = m.clients[i].remove_keybinding("thread.pin", "mod+shift+p", false, "isDesktop")?
+        let _ = m.clients[i].update_provider("codex", false, "codex_custom", target)?
         let _ = m.clients[i].refresh_providers()?
         let _ = m.clients[i].list_tools()?
         let _ = m.clients[i].agent_mcp_servers()?
         let _ = m.clients[i].get_storage_cleanup_report()?
-        let _ = m.clients[i].run_storage_cleanup(cleanup)?
-        let _ = m.clients[i].reclaim_database_space()?
+        let _ = m.clients[i].run_storage_cleanup(false)?
+        let _ = m.clients[i].reclaim_database_space(false)?
         let _ = m.clients[i].get_trace_diagnostics()?
         let _ = m.clients[i].get_resource_telemetry_history()?
-        let _ = m.clients[i].check_secret_source(source)?
+        let _ = m.clients[i].check_secret_source(source, false)?
 
+        let update = "{\"patch\":$patch}"
+        let upsert = "{\"command\":\"chat.new\",\"key\":\"mod+shift+enter\",\"when\":${std.json.encode(when)}}"
+        let replace = "{\"command\":\"thread.pin\",\"key\":\"mod+shift+p\",\"when\":\"isDesktop\",\"replace\":{\"command\":\"thread.pin\",\"key\":\"mod+p\",\"when\":\"old\"}}"
+        let provider = "{\"provider\":\"codex\",\"instanceId\":\"codex_custom\",\"targetVersion\":${std.json.encode(target)}}"
         let expected = [
             ("server.getSettings", "{}", false),
-            ("server.updateSettings", "{\"patch\":{\"promptSuggestionsEnabled\":true,\"environmentName\":\"Quote \\\" and \\\\\\\\ slash\"}}", false),
-            ("server.upsertKeybinding", "{\"command\":\"chat.new\",\"key\":\"mod+shift+enter\",\"when\":\"focus == \\\"composer\\\" && note == \\\"a\\\\\\\\b\\\"\\nline é\"}", false),
-            ("server.removeKeybinding", "{\"command\":\"terminal.toggle\"}", false),
+            ("server.updateSettings", update, false),
+            ("server.upsertKeybinding", upsert, false),
+            ("server.upsertKeybinding", replace, false),
+            ("server.removeKeybinding", "{\"command\":\"terminal.toggle\",\"key\":\"mod+shift+t\"}", false),
             ("server.removeKeybinding", "{\"command\":\"thread.pin\",\"key\":\"mod+shift+p\",\"when\":\"isDesktop\"}", false),
-            ("server.updateProvider", "{\"instanceId\":\"codex_custom\",\"provider\":\"codex\",\"targetVersion\":\"1.2.3\",\"note\":\"a\\\"b\\\\c\"}", false),
+            ("server.updateProvider", provider, false),
             ("server.refreshProviders", "{}", false),
             ("tools.list", "{}", false),
             ("tools.agentMcpServers", "{}", false),
             ("server.getStorageCleanupReport", "{}", true),
-            ("server.runStorageCleanup", "{\"dryRun\":true,\"reason\":\"before \\\"reset\\\"\"}", false),
+            ("server.runStorageCleanup", "{}", false),
             ("server.reclaimDatabaseSpace", "{}", false),
             ("server.getTraceDiagnostics", "{}", false),
-            ("server.getResourceTelemetryHistory", "{\"windowMs\":3600000,\"bucketMs\":60000}", true),
+            ("server.getResourceTelemetryHistory", "{\"windowMs\":3600000,\"bucketMs\":60000}", false),
             ("server.checkSecretSource", source, false),
         ]
 
@@ -285,13 +331,16 @@ test "settings RPC writes fail closed on read-only and reject malformed payloads
         assert (try m.clients[i].update_settings("{\"bad\":}", false)) is .Err(.Protocol)
         assert (try m.clients[i].update_settings("[]", false)) is .Err(.Protocol)
         assert (try m.clients[i].update_settings("{}", true)) is .Err(.Auth)
-        assert (try m.clients[i].upsert_keybinding("chat.new", "mod+n", "", true)) is .Err(.Auth)
-        assert (try m.clients[i].remove_keybinding("chat.new", "", "", true)) is .Err(.Auth)
-        assert (try m.clients[i].update_provider("codex", "{\"provider\":\"codex\"}", true)) is .Err(.Auth)
-        assert (try m.clients[i].update_provider("codex", "{broken", false)) is .Err(.Protocol)
-        assert (try m.clients[i].update_provider("codex", "\"text\"", false)) is .Err(.Protocol)
-        assert (try m.clients[i].run_storage_cleanup("{}", true)) is .Err(.Auth)
-        assert (try m.clients[i].run_storage_cleanup("[]", false)) is .Err(.Protocol)
+        assert (try m.clients[i].upsert_keybinding("", "mod+n", false)) is .Err(.Protocol)
+        assert (try m.clients[i].upsert_keybinding("chat.new", "", false)) is .Err(.Protocol)
+        assert (try m.clients[i].upsert_keybinding("chat.new", "mod+n", true)) is .Err(.Auth)
+        assert (try m.clients[i].remove_keybinding("", "mod+n", false)) is .Err(.Protocol)
+        assert (try m.clients[i].remove_keybinding("chat.new", "", false)) is .Err(.Protocol)
+        assert (try m.clients[i].remove_keybinding("chat.new", "mod+n", true)) is .Err(.Auth)
+        assert (try m.clients[i].update_provider("", false)) is .Err(.Protocol)
+        assert (try m.clients[i].update_provider("   ", false)) is .Err(.Protocol)
+        assert (try m.clients[i].update_provider("codex", true)) is .Err(.Auth)
+        assert (try m.clients[i].run_storage_cleanup(true)) is .Err(.Auth)
         assert (try m.clients[i].reclaim_database_space(true)) is .Err(.Auth)
         assert (try m.clients[i].check_secret_source("{}", true)) is .Err(.Auth)
         assert (try m.clients[i].check_secret_source("null", false)) is .Err(.Protocol)
