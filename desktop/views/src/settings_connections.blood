@@ -189,8 +189,8 @@ pub enum ConnectionsIntent {
     AddSecretProvider { id: str }
     SetSecretProviderEnabled { id: str, enabled: bool }
     RemoveSecretProvider { id: str }
-    SaveSecretCredential { provider_id: str, reference: str, secret: str }
-    CheckSecretSource { provider_id: str, reference: str }
+    SaveSecretCredential { provider_id: str, sequence: u64, reference: str, secret: str }
+    CheckSecretSource { provider_id: str, sequence: u64, reference: str }
     ClearStoredSecret { slot_id: str }
     // Lifecycle
     Close
@@ -239,11 +239,14 @@ pub struct ConnectionsSettings {
     pub authorized_client_count: u64 = 2
     // Secrets (server-scoped: strictly disabled when `read_only == true`)
     pub secret_providers: Vec<SecretProviderEntry> = []
+    pub credential_store_available: bool = true
     pub target_provider_index: u64 = 0
     priv secret_ref_field: ui.TextField = ui.TextField {}
     priv transient_secret_buf: str = ""
     priv transient_secret_field: ui.TextField = ui.TextField {}
     priv secret_feedback: str = ""
+    priv secret_sequence: u64 = 0
+    priv pending_save: Option<bool> = .None
     pub secret_feedback_ok: bool = true
     pub secret_slots: Vec<SecretSlotEntry> = []
     pub next_secret_provider_seq: u64 = 1
@@ -294,7 +297,13 @@ priv fn ConnectionsSettings.wipe_env_secret(mut s: ConnectionsSettings) {
     s.env_secret_field.set("")
 }
 
+priv fn ConnectionsSettings.invalidate_secret_request(mut s: ConnectionsSettings) {
+    s.pending_save = .None
+    s.secret_feedback = ""
+}
+
 priv fn ConnectionsSettings.wipe_transient_secret(mut s: ConnectionsSettings) {
+    s.invalidate_secret_request()
     s.transient_secret_buf = ""
     s.transient_secret_field.set("")
 }
@@ -303,6 +312,7 @@ priv fn ConnectionsSettings.wipe_transient_secret(mut s: ConnectionsSettings) {
 pub fn ConnectionsSettings.forget_secrets(mut s: ConnectionsSettings) {
     s.wipe_env_secret()
     s.wipe_transient_secret()
+    s.secret_ref_field.set("")
     s.env_problem = .None
 }
 
@@ -351,6 +361,7 @@ pub fn ConnectionsSettings.secret_reference(s: ConnectionsSettings) -> view str 
 /// client connected only to a read-only server (e.g. `:13773`) can still add or remove local
 /// connections, while `Sharing & access` and `Secrets` fail closed.
 pub fn ConnectionsSettings.set_read_only(mut s: ConnectionsSettings, read_only: bool) {
+    if s.read_only != read_only { s.forget_secrets() }
     s.read_only = read_only
     if read_only {
         s.wipe_transient_secret()
@@ -365,35 +376,26 @@ pub fn ConnectionsSettings.set_read_only(mut s: ConnectionsSettings, read_only: 
 /// Replace the secret provider list; if the currently targeted provider was removed or shifted
 /// in position, wipe any pending transient credential draft so it cannot target another provider.
 pub fn ConnectionsSettings.set_secret_providers(mut s: ConnectionsSettings, move providers: Vec<SecretProviderEntry>) {
-    let had_prev = s.target_provider_index < s.secret_providers.len()
-    let prev_id = if had_prev { s.secret_providers[s.target_provider_index].id.clone() } else { "" }
+    let prev_id = s.target_provider_id()
     let prev_index = s.target_provider_index
     s.secret_providers = move providers
-    if s.secret_providers.is_empty() || !had_prev {
-        s.target_provider_index = 0
-        s.wipe_transient_secret()
-        s.secret_feedback = ""
-        return
-    }
-    let found: Option<u64> = .None
+    s.target_provider_index = 0
     for i in 0..s.secret_providers.len() {
-        if s.secret_providers[i].id == prev_id {
-            found = .Some(i)
-            break
-        }
+        if s.secret_providers[i].id == prev_id { s.target_provider_index = i; break }
     }
-    match found {
-        .Some(new_idx) => {
-            s.target_provider_index = new_idx
-            if new_idx != prev_index {
-                s.wipe_transient_secret()
-                s.secret_feedback = ""
-            }
-        }
-        .None => {
-            s.target_provider_index = 0
-            s.wipe_transient_secret()
-            s.secret_feedback = ""
+    if s.target_provider_index != prev_index || s.target_provider_id() != prev_id || prev_id == "" {
+        s.wipe_transient_secret()
+    }
+    s.select_enabled_provider()
+}
+
+priv fn ConnectionsSettings.select_enabled_provider(mut s: ConnectionsSettings) {
+    if s.target_provider_id() != "" { return }
+    s.wipe_transient_secret()
+    for i in 0..s.secret_providers.len() {
+        if s.secret_providers[i].enabled && s.secret_providers[i].id.trim() != "" {
+            s.target_provider_index = i
+            return
         }
     }
 }
@@ -411,6 +413,7 @@ pub fn ConnectionsSettings.fill_environment(mut s: ConnectionsSettings, address:
 }
 
 pub fn ConnectionsSettings.fill_secret_input(mut s: ConnectionsSettings, reference: str, secret: str) {
+    s.invalidate_secret_request()
     if s.read_only {
         s.wipe_transient_secret()
         return
@@ -441,19 +444,26 @@ pub fn ConnectionsSettings.environment_failed(mut s: ConnectionsSettings, reason
     s.env_failure = move safe_msg
 }
 
-pub fn ConnectionsSettings.set_secret_check_result(mut s: ConnectionsSettings, ok: bool, message: str) {
+priv fn ConnectionsSettings.accept_secret_result(mut s: ConnectionsSettings, sequence: u64, provider_id: str, save: bool) -> bool {
+    if s.read_only || s.pending_save != .Some(save) || sequence != s.secret_sequence
+        || provider_id == "" || provider_id != s.target_provider_id() { return false }
+    s.pending_save = .None
+    true
+}
+
+pub fn ConnectionsSettings.set_secret_check_result(mut s: ConnectionsSettings, sequence: u64, provider_id: str, ok: bool, message: str) {
+    if !s.accept_secret_result(sequence, provider_id, false) { return }
     let safe_msg = if ok {
-        if message.trim().is_empty() { "" } else { "Secret source verified." }
+        "Secret source verified."
     } else {
         sanitize_connection_failure(message, true)
     }
-    s.wipe_transient_secret()
     s.secret_feedback_ok = ok
     s.secret_feedback = move safe_msg
 }
 
-pub fn ConnectionsSettings.secret_saved(mut s: ConnectionsSettings, ok: bool, message: str = "") {
-    s.wipe_transient_secret()
+pub fn ConnectionsSettings.secret_saved(mut s: ConnectionsSettings, sequence: u64, provider_id: str, ok: bool, message: str = "") {
+    if !s.accept_secret_result(sequence, provider_id, true) { return }
     s.secret_feedback_ok = ok
     s.secret_feedback = if ok { "Credential saved to secret store." } else { sanitize_connection_failure(message, true) }
 }
@@ -471,15 +481,14 @@ pub fn ConnectionsSettings.check_environment(s: ConnectionsSettings) -> Problem 
 }
 
 pub fn ConnectionsSettings.target_provider_id(s: ConnectionsSettings) -> str {
-    if s.secret_providers.is_empty() { return "local_store" }
-    let idx = if s.target_provider_index < s.secret_providers.len() { s.target_provider_index } else { 0 }
+    let idx = s.target_provider_index
+    if idx >= s.secret_providers.len() || !s.secret_providers[idx].enabled || s.secret_providers[idx].id.trim() == "" { return "" }
     s.secret_providers[idx].id.clone()
 }
 
 pub fn ConnectionsSettings.target_provider_name(s: ConnectionsSettings) -> str {
-    if s.secret_providers.is_empty() { return "Encrypted local store" }
-    let idx = if s.target_provider_index < s.secret_providers.len() { s.target_provider_index } else { 0 }
-    s.secret_providers[idx].name.clone()
+    if s.target_provider_id() == "" { return "No enabled provider" }
+    s.secret_providers[s.target_provider_index].name.clone()
 }
 
 pub fn ConnectionsSettings.filtered_environment_indices(s: ConnectionsSettings) -> Vec<u64> {
@@ -655,6 +664,7 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .AddSecretProvider => {
             if s.read_only { return .None }
+            if s.target_provider_id() == "" { s.wipe_transient_secret() }
             let seq = s.next_secret_provider_seq
             s.next_secret_provider_seq += 1
             let id = "vault_provider_$seq"
@@ -666,12 +676,15 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
                 enabled: true
                 removable: true
             })
+            s.select_enabled_provider()
             .AddSecretProvider { id }
         }
         .ToggleSecretProvider { index } => {
             if s.read_only || index >= s.secret_providers.len() { return .None }
             let next = !s.secret_providers[index].enabled
+            if index == s.target_provider_index { s.wipe_transient_secret() }
             s.secret_providers[index].enabled = next
+            s.select_enabled_provider()
             .SetSecretProviderEnabled { id: s.secret_providers[index].id.clone(), enabled: next }
         }
         .RemoveSecretProvider { id } => {
@@ -693,6 +706,7 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
                         s.wipe_transient_secret()
                         s.secret_feedback = ""
                     }
+                    s.select_enabled_provider()
                     return .RemoveSecretProvider { id }
                 }
             }
@@ -700,22 +714,25 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .CycleTargetSecretProvider => {
             if s.read_only || s.secret_providers.is_empty() { return .None }
-            let next_idx = (s.target_provider_index + 1) % s.secret_providers.len()
-            if next_idx != s.target_provider_index {
+            for step in 1..s.secret_providers.len() {
+                let next_idx = (s.target_provider_index + step) % s.secret_providers.len()
+                if !s.secret_providers[next_idx].enabled || s.secret_providers[next_idx].id.trim() == "" { continue }
                 s.target_provider_index = next_idx
                 s.wipe_transient_secret()
-                s.secret_feedback = ""
+                break
             }
             .None
         }
         .EditSecretReference { change } => {
             if s.read_only { return .None }
+            s.invalidate_secret_request()
             let _ = s.secret_ref_field.apply_change(change)
             s.secret_feedback = ""
             .None
         }
         .EditTransientSecret { change } => {
-            if s.read_only {
+            s.invalidate_secret_request()
+            if s.read_only || !s.credential_store_available {
                 s.wipe_transient_secret()
                 return .None
             }
@@ -724,7 +741,7 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
             .None
         }
         .SaveSecretCredential => {
-            if s.read_only {
+            if s.read_only || !s.credential_store_available || s.target_provider_id() == "" {
                 s.wipe_transient_secret()
                 return .None
             }
@@ -739,7 +756,10 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
             }
             s.secret_feedback_ok = true
             s.secret_feedback = "Saving credential…"
+            s.secret_sequence += 1
+            s.pending_save = .Some(true)
             .SaveSecretCredential {
+                sequence: s.secret_sequence
                 provider_id: s.target_provider_id()
                 reference
                 secret: move secret
@@ -752,7 +772,7 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .CheckSecretSource => {
             // `server.checkSecretSource` requires `settings:write` + `providers:manage`.
-            if s.read_only {
+            if s.read_only || s.target_provider_id() == "" {
                 s.wipe_transient_secret()
                 return .None
             }
@@ -765,7 +785,10 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
             }
             s.secret_feedback_ok = true
             s.secret_feedback = "Checking secret source…"
+            s.secret_sequence += 1
+            s.pending_save = .Some(false)
             .CheckSecretSource {
+                sequence: s.secret_sequence
                 provider_id: s.target_provider_id()
                 reference
             }
@@ -1150,6 +1173,7 @@ pub fn draw_access(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2
 
 pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2blood.views.Colors) {
     let state = cn_avail(s.read_only)
+    let can_submit = !s.read_only && s.target_provider_id() != ""
     v.col("secrets-panel", ui.Box { gap: 24.0 }) { mut v =>
         // Secret providers section
         v.col("providers-section", ui.Box { gap: 12.0 }) { mut v =>
@@ -1171,7 +1195,7 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
                         v.col("info", ui.Box { gap: 3.0 }) { mut v =>
                             v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                                 v.text("name", sp.name, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
-                                v.text("status", "· ${sp.status_label}",
+                                v.text("status", "· ${scrub_provider_text(sp.status_label)}",
                                     s2blood.views.ink(mut v, 11.5, ui.FACE_MEDIUM, if sp.enabled { p.ok } else { p.muted }))
                             }
                             v.text_box("kind", sp.kind_label, .Fill, .Hug,
@@ -1210,17 +1234,20 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
             s2blood.views.rule(mut v, "rule-val", p.border)
             v.col("value-block", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 6.0 }) { mut v =>
                 v.text("title", "Credential value (masked)", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
-                v.text_box("desc", "Plaintext is never shown and transient input is wiped immediately on save or close.",
+                let hint = if s.credential_store_available { "Plaintext is never shown and transient input is wiped immediately on save or close." }
+                    else { "Save credentials in your provider, then check the reference here." }
+                v.text_box("desc", hint,
                     .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
-                text_input(mut v, "secret-value-input", "Enter credential (stored masked)", s.transient_secret_field, true, state, p) { move change =>
+                text_input(mut v, "secret-value-input", "Enter credential (stored masked)", s.transient_secret_field, true,
+                    if s.credential_store_available { state } else { .Unavailable }, p) { move change =>
                     ConnectionsMsg.EditTransientSecret { change: move change }
                 }
             }
 
             v.row("secret-actions", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 10.0, align: .Center }) { mut v =>
-                s2blood.views.button(mut v, "save-secret", "Save credential", .Accent, !s.read_only, p, .SaveSecretCredential)
+                s2blood.views.button(mut v, "save-secret", "Save credential", .Accent, can_submit && s.credential_store_available, p, .SaveSecretCredential)
                 // Disabled in `read_only == true` because `server.checkSecretSource` requires `settings:write` + `providers:manage`.
-                s2blood.views.button(mut v, "check-secret-source", "Check secret source", .Outline, !s.read_only, p,
+                s2blood.views.button(mut v, "check-secret-source", "Check secret source", .Outline, can_submit, p,
                     .CheckSecretSource)
                 s2blood.views.button(mut v, "clear-input", "Clear", .Quiet, !s.read_only, p, .CancelSecretInput)
                 if !s.secret_feedback.is_empty() {

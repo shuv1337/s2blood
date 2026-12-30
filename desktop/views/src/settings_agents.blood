@@ -131,14 +131,28 @@ pub fn has_embedded_url_userinfo(text: str) -> bool {
     false
 }
 
+// A prefix inside an ordinary path component (e.g. task-runner) isn't a key.
+priv fn key_prefix(text: str, prefix: str) -> bool {
+    let bytes: [u8] = text
+    let start = 0u64
+    while start < text.len {
+        let .Ok(at) = (try text.find_from(prefix, start)) else { break }
+        if at == 0 { return true }
+        let prev = bytes[at - 1]
+        if !(prev >= 97u8 && prev <= 122u8 || prev >= 48u8 && prev <= 57u8) { return true }
+        start = at + prefix.len
+    }
+    false
+}
+
 /// Scrub accidental token/secret substrings and embedded URL userinfo from runtime
 /// argument or status text so provider fields never retain or echo credentials.
 pub fn scrub_provider_text(raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() { return "" }
     let lower = std.text.ascii_lower_str(trimmed)
-    if lower.contains("sk-")
-        || lower.contains("sk_")
+    if key_prefix(lower, "sk-")
+        || key_prefix(lower, "sk_")
         || lower.contains("ghp_")
         || lower.contains("gho_")
         || lower.contains("ghu_")
@@ -152,6 +166,10 @@ pub fn scrub_provider_text(raw: str) -> str {
         || lower.contains("apikey=")
         || lower.contains("--api-key ")
         || lower.contains("--apikey ")
+        || lower.contains("--token ")
+        || lower.contains("--secret ")
+        || lower.contains("--token\t")
+        || lower.contains("--secret\t")
         || lower.contains("token=")
         || lower.contains("secret=")
         || lower.contains("password=")
@@ -249,9 +267,9 @@ pub enum AgentsIntent {
     SaveProviderConfig {
         instance_id: str
         display_name: str
-        binary_path: str
-        home_path: str
-        shadow_home_path: str
+        binary_path: Option<str>
+        home_path: Option<str>
+        shadow_home_path: Option<str>
         launch_args: str
         update_launch_args: bool
     }
@@ -281,6 +299,8 @@ pub fn AgentsIntent.is_mutating(intent: AgentsIntent) -> bool {
 
 pub struct AgentsSettings {
     pub read_only: bool = false
+    /// Summary-only hosts lack the execution context required for a task upsert.
+    pub task_editor_available: bool = true
     // Providers
     pub providers: Vec<ProviderInstance> = []
     pub selected_provider: u64 = 0
@@ -363,7 +383,7 @@ pub fn AgentsSettings.sync_selected_provider_fields(mut s: AgentsSettings) {
     s.provider_binary_field.set(scrub_provider_text(cur.binary_path))
     s.provider_home_field.set(scrub_provider_text(cur.home_path))
     s.provider_shadow_field.set(scrub_provider_text(cur.shadow_home_path))
-    s.provider_args_field.set(scrub_provider_text(cur.launch_args))
+    s.provider_args_field.set(if cur.launch_args_redacted { "" } else { scrub_provider_text(cur.launch_args) })
 }
 
 pub fn AgentsSettings.set_providers(mut s: AgentsSettings, move providers: Vec<ProviderInstance>) {
@@ -383,7 +403,7 @@ pub fn AgentsSettings.set_providers(mut s: AgentsSettings, move providers: Vec<P
             binary_path: scrub_provider_text(p.binary_path)
             home_path: scrub_provider_text(p.home_path)
             shadow_home_path: scrub_provider_text(p.shadow_home_path)
-            launch_args: scrubbed_args
+            launch_args: if args_redacted { "" } else { scrubbed_args }
             launch_args_redacted: args_redacted
         })
     }
@@ -590,9 +610,9 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
             .SaveProviderConfig {
                 instance_id: s.providers[idx].instance_id.clone()
                 display_name
-                binary_path
-                home_path
-                shadow_home_path
+                binary_path: if binary_path == "[redacted]" { .None } else { .Some(binary_path) }
+                home_path: if home_path == "[redacted]" { .None } else { .Some(home_path) }
+                shadow_home_path: if shadow_home_path == "[redacted]" { .None } else { .Some(shadow_home_path) }
                 launch_args: emitted_args
                 update_launch_args
             }
@@ -690,7 +710,7 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
             .None
         }
         .OpenNewTask => {
-            if s.read_only { return .None }
+            if s.read_only || !s.task_editor_available { return .None }
             s.task_editor_open = true
             s.editing_task_id = ""
             s.task_error = ""
@@ -700,7 +720,7 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
             .None
         }
         .BeginEditTask { id } => {
-            if s.read_only { return .None }
+            if s.read_only || !s.task_editor_available { return .None }
             for task in s.scheduled_tasks {
                 if task.id == id {
                     s.task_editor_open = true
@@ -733,7 +753,7 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
             .None
         }
         .SaveTask => {
-            if s.read_only || !s.task_editor_open { return .None }
+            if s.read_only || !s.task_editor_available || !s.task_editor_open { return .None }
             let title = s.task_title_field.value.trim().clone()
             let schedule = s.task_schedule_field.value.trim().clone()
             let prompt = s.task_prompt_field.value.trim().clone()
@@ -762,7 +782,11 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
                     }
                 }
             }
-            if !updated {
+            if !creating_new && !updated {
+                s.task_error = "This task was deleted. Cancel and create a new task to save these changes."
+                return .None
+            }
+            if creating_new {
                 s.scheduled_tasks.push(ScheduledTaskItem {
                     id: id.clone()
                     title: title.clone()
@@ -835,34 +859,6 @@ priv fn ag_auth_color(tone: ProviderAuthTone, p: s2blood.views.Colors) -> ui.Col
         .Warning => p.warn
         .Unauthenticated => p.danger
         .Unknown => p.faint
-    }
-}
-
-priv fn ag_inline_input_row(
-    mut v: ui.View<AgentsMsg>,
-    key: str,
-    title: str,
-    description: str,
-    hint: str,
-    field: ui.TextField,
-    mono: bool,
-    state: Availability,
-    p: s2blood.views.Colors,
-    send: |move ui.FieldChange| -> AgentsMsg,
-) {
-    setting_row(mut v, key, title, description, state, p) { mut v =>
-        let shown = if state == .Editable {
-            field
-        } else {
-            let fitted = ui.TextField {}
-            let raw = if field.value.is_empty() { hint } else { field.value }
-            let font = ui.Font.sized(13.0, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR })
-            fitted.set(s2blood.views.fit_title(mut v, raw, font, 196.0))
-            fitted
-        }
-        v.col("field-wrap", ui.Box { w: .Fixed(220.0) }) { mut v =>
-            text_input(mut v, "input", hint, shown, mono, state, p) { move change => send(move change) }
-        }
     }
 }
 
@@ -990,7 +986,7 @@ pub fn draw_providers(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.v
                     }
 
                     s2blood.views.rule(mut v, "rule-name", p.border)
-                    ag_inline_input_row(mut v, "display-name", "Display name",
+                    ag_field_block(mut v, "display-name", "Display name",
                         "Label shown in the composer model picker and quota inspector.",
                         "Provider name", s.provider_name_field, false, state, p) { move change =>
                         AgentsMsg.EditProviderDisplayName { change: move change }
@@ -1009,27 +1005,28 @@ pub fn draw_providers(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.v
                         v.text("title", "Runtime", s2blood.views.ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text))
                         v.describe_heading()
                     }
-                    ag_inline_input_row(mut v, "binary-path", "Binary path",
+                    ag_field_block(mut v, "binary-path", "Binary path",
                         "Path to the provider CLI binary used by this instance.",
                         "codex", s.provider_binary_field, true, state, p) { move change =>
                         AgentsMsg.EditProviderBinaryPath { change: move change }
                     }
                     s2blood.views.rule(mut v, "rule-home", p.border)
-                    ag_inline_input_row(mut v, "home-path", "Home path",
+                    ag_field_block(mut v, "home-path", "Home path",
                         "Custom provider home and configuration directory.",
                         "~/.codex", s.provider_home_field, true, state, p) { move change =>
                         AgentsMsg.EditProviderHomePath { change: move change }
                     }
                     s2blood.views.rule(mut v, "rule-shadow", p.border)
-                    ag_inline_input_row(mut v, "shadow-home", "Shadow home path",
+                    ag_field_block(mut v, "shadow-home", "Shadow home path",
                         "Account-isolated home directory sharing base provider state.",
                         "~/.codex-s2/personal", s.provider_shadow_field, true, state, p) { move change =>
                         AgentsMsg.EditProviderShadowHomePath { change: move change }
                     }
                     s2blood.views.rule(mut v, "rule-args", p.border)
-                    ag_inline_input_row(mut v, "launch-args", "Launch arguments",
+                    ag_field_block(mut v, "launch-args", "Launch arguments",
                         "Additional CLI arguments passed to the provider on session start.",
-                        "--full-auto", s.provider_args_field, true, state, p) { move change =>
+                        if cur.launch_args_redacted { "(redacted — type new args to replace)" } else { "--full-auto" },
+                        s.provider_args_field, true, state, p) { move change =>
                         AgentsMsg.EditProviderLaunchArgs { change: move change }
                     }
 
@@ -1100,7 +1097,7 @@ pub fn draw_tools(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.views
                                 v.text("count", "· $tools_label", s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted))
                             }
                             if is_bad && !srv.error_summary.trim().is_empty() {
-                                v.text_box("error", srv.error_summary, .Fill, .Hug,
+                                v.text_box("error", scrub_provider_text(srv.error_summary), .Fill, .Hug,
                                     s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.danger))
                             }
                         }
@@ -1308,7 +1305,7 @@ pub fn draw_scheduled_tasks(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2b
             v.describe_heading()
             status_badge(mut v, "ro-badge", state, p)
             v.spacer("space", .Fill, .Fixed(1.0))
-            s2blood.views.button(mut v, "new-task", "+ New task", .Outline, !s.read_only, p, .OpenNewTask)
+            s2blood.views.button(mut v, "new-task", "+ New task", .Outline, !s.read_only && s.task_editor_available, p, .OpenNewTask)
         }
 
         if s.task_editor_open && !s.read_only {
@@ -1369,7 +1366,7 @@ pub fn draw_scheduled_tasks(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2b
                             .ToggleTaskEnabled { id: task.id.clone() })
                         s2blood.views.button(mut v, "run-now", "Run now", .Outline, !s.read_only && !task.running, p,
                             .RunTaskNow { id: task.id.clone() })
-                        s2blood.views.button(mut v, "edit", "Edit", .Quiet, !s.read_only, p,
+                        s2blood.views.button(mut v, "edit", "Edit", .Quiet, !s.read_only && s.task_editor_available, p,
                             .BeginEditTask { id: task.id.clone() })
                         s2blood.views.button(mut v, "delete", "Delete", .Danger, !s.read_only, p,
                             .DeleteTask { id: task.id.clone() })

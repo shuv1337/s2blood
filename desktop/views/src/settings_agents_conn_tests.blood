@@ -3,6 +3,75 @@
 /// secret security tests for Environments, Secrets, Providers, and Source control.
 namespace s2blood.views.settings
 
+test "settings S4: provider fields omit redactions, accept ordinary paths and guard removed tasks" {
+    for arg in ["--token sample", "--SECRET sample", "--token\tsample"] { assert scrub_provider_text(arg) == "[redacted]" }
+    for path in ["/opt/task-runner/bin", "/opt/task_runner", "workspace/task-runner"] { assert scrub_provider_text(path) == path }
+    let s = AgentsSettings {}
+    s.set_providers([ProviderInstance {
+        instance_id: "demo", display_name: "Demo", launch_args: "--secret sample",
+        binary_path: "/opt/task-runner", home_path: "https://user:sample@example.test", shadow_home_path: "token=sample"
+    }])
+    assert s.providers[0].launch_args_redacted && s.providers[0].launch_args == ""
+    assert s.update(.SaveProviderConfig) is .SaveProviderConfig {
+        binary_path: .Some("/opt/task-runner"), home_path: .None, shadow_home_path: .None, update_launch_args: false, ..
+    }
+    s.set_scheduled_tasks([ScheduledTaskItem { id: "old", title: "Review", prompt: "Review changes", schedule: "10:00" }])
+    let _ = s.update(.BeginEditTask { id: "old" })
+    s.set_scheduled_tasks([])
+    assert s.update(.SaveTask) is .None && s.scheduled_tasks.is_empty() && s.task_error != ""
+}
+
+test "settings S4: MCP, forge and provider status rows scrub credentials before display" {
+    for text in ["Failed https://u:fixture_value@example.test today", "Failed user:fixture_value@example.test today",
+        "Login password=fixture_value rejected", "Error PASSWD=fixture_value here"] {
+        assert !sanitize_forge_status(text).contains("fixture_value")
+    }
+    let s = Settings.new([])
+    s.agents.mcp_servers = [McpServerStatus { name: "Example", error_summary: "Failed --token fixture_value" }]
+    s.connections.set_secret_providers([SecretProviderEntry {
+        id: "vault", name: "Example", kind_label: "Vault", status_label: "Failed --secret fixture_value"
+    }])
+    let sh = ui.Window.headless(.Dark)
+    for section in [Section.Tools, Section.Secrets] {
+        let scene = ui.Scene.open<Msg>(2048, 1280.0, 800.0)
+        defer scene.close()
+        s.navigate(section)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dialog)
+        let text = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert text.contains("[redacted]") && !text.contains("fixture_value")
+    }
+}
+
+test "settings S4: empty, disabled and changed providers invalidate credential callbacks" {
+    let s = ConnectionsSettings {}
+    s.fill_secret_input("vault/item", "draft")
+    assert s.target_provider_id() == "" && s.update(.SaveSecretCredential) is .None && s.update(.CheckSecretSource) is .None
+    s.fill_secret_input("vault/item", "draft")
+    s.set_secret_providers([SecretProviderEntry { id: "vault", name: "Store", kind_label: "Vault", enabled: false }])
+    assert !s.has_pending_secret_input() && s.target_provider_id() == ""
+    s.fill_secret_input("vault/item", "draft")
+    assert s.update(.CheckSecretSource) is .None && s.update(.SaveSecretCredential) is .None
+    let _ = s.update(.ToggleSecretProvider { index: 0 })
+    let .CheckSecretSource { sequence, provider_id, .. } = s.update(.CheckSecretSource) else { assert false; return }
+    s.fill_secret_input("vault/item", "new draft")
+    s.set_secret_check_result(sequence, provider_id, true, "ok")
+    assert s.has_pending_secret_input() && s.secret_status_text() == ""
+    let .SaveSecretCredential { sequence: save, .. } = s.update(.SaveSecretCredential) else { assert false; return }
+    s.fill_secret_input("vault/item", "next draft")
+    s.secret_saved(save, provider_id, true)
+    assert s.has_pending_secret_input() && s.secret_status_text() == ""
+    let .CheckSecretSource { sequence: next, .. } = s.update(.CheckSecretSource) else { assert false; return }
+    s.set_secret_check_result(sequence, provider_id, true, "ok")
+    s.set_secret_check_result(next, "other", true, "ok")
+    assert s.secret_status_text() == "Checking secret source…"
+    s.set_secret_check_result(next, provider_id, true, "ok")
+    assert s.secret_status_text() == "Secret source verified."
+    let _ = s.update(.AddSecretProvider)
+    let _ = s.update(.CycleTargetSecretProvider)
+    s.set_secret_check_result(next, provider_id, true, "ok")
+    assert s.secret_status_text() == ""
+}
+
 priv struct AgentsSceneApp {
     state: AgentsSettings
     panel: u64
@@ -605,6 +674,7 @@ test "settings S3: writable controls emit typed intents and format Pacific 12h s
     let cn = sample_conn_state(false)
     assert update_connections(mut cn, .CheckSecretSource) == ConnectionsIntent.CheckSecretSource {
         provider_id: "local_store"
+        sequence: 1
         reference: "op://Engineering/Agent/credential"
     }
 }
@@ -679,14 +749,17 @@ test "settings S3: Environments and Secrets enforce zero secret retention and ne
     let save_intent = update_connections(mut app.state, .SaveSecretCredential)
     assert save_intent == ConnectionsIntent.SaveSecretCredential {
         provider_id: "local_store"
+        sequence: 1
         reference: "op://Vault/Item/key"
         secret: canary.clone()
     }
     assert !app.state.has_pending_secret_input()
     assert app.state.secret_status_text() == "Saving credential…"
-    app.state.secret_saved(false, "Vault rejected $canary")
+    app.state.secret_saved(1, "local_store", false, "Vault rejected $canary")
     assert !app.state.secret_feedback_ok && !app.state.secret_status_text().contains(canary)
-    app.state.secret_saved(true)
+    app.state.fill_secret_input("op://Vault/Item/key", canary)
+    let _ = update_connections(mut app.state, .SaveSecretCredential)
+    app.state.secret_saved(2, "local_store", true)
     assert app.state.secret_feedback_ok && app.state.secret_status_text() == "Credential saved to secret store."
 
     // Cancel, check error, read_only transition, and Close all wipe transient secret and scrub error text
@@ -695,7 +768,8 @@ test "settings S3: Environments and Secrets enforce zero secret retention and ne
     assert !app.state.has_pending_secret_input()
 
     app.state.fill_secret_input("op://Vault/Item/key", canary)
-    app.state.set_secret_check_result(false, "Failed resolving $canary from provider")
+    let _ = update_connections(mut app.state, .CheckSecretSource)
+    app.state.set_secret_check_result(3, "local_store", false, "Failed resolving $canary from provider")
     assert !app.state.has_pending_secret_input()
     assert !app.state.secret_status_text().contains(canary)
 
@@ -867,6 +941,7 @@ test "settings S3 R2: dynamic bullet mask preserves 1:1 cursor offsets for 16+ c
     let saved_sec = update_connections(mut sec_app.state, .SaveSecretCredential)
     assert saved_sec == ConnectionsIntent.SaveSecretCredential {
         provider_id: "local_store"
+        sequence: 1
         reference: "op://Engineering/Agent/credential"
         secret: "sec_value_123456789"
     }
@@ -886,6 +961,7 @@ test "settings S3 R2: dynamic bullet mask preserves 1:1 cursor offsets for 16+ c
     assert secret_char_count(cn.transient_secret_display_mask()) == 18
     assert update_connections(mut cn, .SaveSecretCredential) == ConnectionsIntent.SaveSecretCredential {
         provider_id: "local_store"
+        sequence: 1
         reference: "op://Engineering/Agent/utf8"
         secret: "sample__aaaaaaaaaa"
     }
@@ -973,7 +1049,7 @@ test "settings S3 R2: untouched redacted launch_args are preserved on save, URL 
             launch_args: "--endpoint https://user:secret_pass@proxy.example.test/v1"
         },
     ])
-    assert ag.providers[0].launch_args == "[redacted]" && ag.providers[0].launch_args_redacted
+    assert ag.providers[0].launch_args == "" && ag.providers[0].launch_args_redacted
     assert !ag.launch_args_dirty
 
     let _ = update_agents(mut ag, .EditProviderDisplayName {
@@ -987,9 +1063,9 @@ test "settings S3 R2: untouched redacted launch_args are preserved on save, URL 
     assert saved == AgentsIntent.SaveProviderConfig {
         instance_id: "codex-work"
         display_name: "Codex Work"
-        binary_path: ""
-        home_path: ""
-        shadow_home_path: ""
+        binary_path: .Some("")
+        home_path: .Some("")
+        shadow_home_path: .Some("")
         launch_args: ""
         update_launch_args: false
     }
@@ -1008,9 +1084,9 @@ test "settings S3 R2: untouched redacted launch_args are preserved on save, URL 
     assert saved_clean == AgentsIntent.SaveProviderConfig {
         instance_id: "codex-work"
         display_name: "Codex Work"
-        binary_path: ""
-        home_path: ""
-        shadow_home_path: ""
+        binary_path: .Some("")
+        home_path: .Some("")
+        shadow_home_path: .Some("")
         launch_args: "--model gpt-5.2-codex"
         update_launch_args: true
     }

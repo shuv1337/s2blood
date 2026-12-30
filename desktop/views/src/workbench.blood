@@ -23,6 +23,7 @@ pub enum Msg {
 /// settings page keeps the same environment indices. After `Remove`, the environment stays in
 /// both, marked as going, until the host answers with `Workbench.set_data`.
 pub enum Request {
+    Settings(s2blood.views.settings.Intent)
     NavBack
     NavForward
     Open { thread: u64 }
@@ -47,6 +48,7 @@ pub struct Workbench {
     pub composer: s2blood.views.composer.Composer
     pub search: s2blood.views.search.Search
     pub settings: s2blood.views.settings.Settings
+    pub settings_fallback: Option<u64> = .None
     pub page: Page = .Thread
     pub sidebar_open: bool = true
     pub inspector_open: bool = false
@@ -119,6 +121,18 @@ pub fn Workbench.sync_composer(mut w: Workbench) {
         .None => !w.sidebar.can_start()
     }
     if locked != w.composer.is_read_only() { w.composer.set_read_only(locked) }
+    let idx = w.settings_environment()
+    let envs = w.sidebar.environments()
+    w.settings.set_read_only(idx >= envs.len || envs[idx].read_only || !(envs[idx].link is .Online))
+}
+
+pub fn Workbench.settings_environment(w: Workbench) -> u64 {
+    if w.sidebar.environment() is .Some(i) { return i }
+    if w.sidebar.selected() is .Some(i) && i < w.sidebar.threads().len {
+        let project = w.sidebar.threads()[i].project
+        if project < w.sidebar.projects().len { return w.sidebar.projects()[project].environment }
+    }
+    w.settings_fallback ?? 0
 }
 
 /// Gives the palette every thread that is not archived, most recent first.
@@ -165,6 +179,7 @@ priv fn Workbench.show(mut w: Workbench, thread: u64) {
 }
 
 pub fn Workbench.open_settings(mut w: Workbench, section: s2blood.views.settings.Section) {
+    w.sync_composer()
     w.settings.navigate(section)
     w.page = .Settings
 }
@@ -282,6 +297,11 @@ priv fn route<Host>(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Host>) {
                 s2blood.views.settings.Intent.None => {}
                 s2blood.views.settings.Intent.FocusSearch => cmds.focus(s2blood.views.settings.query_id(ui.key("workbench").child("settings")))
                 s2blood.views.settings.Intent.Theme { theme } => w.set_theme(theme)
+                s2blood.views.settings.Intent.SwitchEnvironment { environment } => {
+                    if w.sidebar.environment() != .Some(environment) {
+                        let _ = s2blood.views.sidebar.update(mut w.sidebar, .PickEnvironment { environment })
+                    }
+                }
                 s2blood.views.settings.Intent.Pair { address, code } => w.requests.push(Request.Pair { address: move address, code: move code })
                 s2blood.views.settings.Intent.AddReadOnly { address, token } => w.requests.push(Request.AddReadOnly { address: move address, token: move token })
                 s2blood.views.settings.Intent.Reconnect { environment } => {
@@ -290,6 +310,7 @@ priv fn route<Host>(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Host>) {
                 }
                 s2blood.views.settings.Intent.Remove { environment } => w.requests.push(Request.Remove { environment })
                 s2blood.views.settings.Intent.Close => w.page = .Thread
+                intent => w.requests.push(.Settings(move intent))
             }
         }
         Msg.Run { command } => w.run(command)
@@ -417,7 +438,7 @@ pub fn draw(w: Workbench, mut v: ui.View<Msg>) {
             }
         }
         if w.page is .Settings {
-            v.scope("settings", wrap_settings) { mut v => s2blood.views.settings.draw(w.settings, mut v, w.sidebar.environment()) }
+            v.scope("settings", wrap_settings) { mut v => s2blood.views.settings.draw(w.settings, mut v, .Some(w.settings_environment())) }
         } else {
             v.scope("search", wrap_search) { mut v => s2blood.views.search.draw(w.search, mut v) }
         }

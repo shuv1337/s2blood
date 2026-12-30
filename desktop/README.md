@@ -73,6 +73,19 @@ environment tokens. Keep credential files private and out of version control.
 - `--light` and `--dark` select the initial theme. `--demo` opens the offline
   sample. With live endpoints, `--headless-shot` opens the first non-archived
   main thread and, on wide screens, its first available side chat. Captures include live data.
+- Add `--settings <section>` to a live or demo capture to open a specific
+  Settings panel. For example, `--demo --settings providers --headless-shot providers.png`
+  shows the offline provider panel. Use `connections` for Environments,
+  `snap-shot` for SnapShots, and `archived` for Archive.
+
+Settings uses the selected environment, falling back to the open thread or
+current project. Switch environments from the scope bar. Read-only connections
+use the server configuration for provider status and MCP startup failures.
+They skip active discovery and reject writes, including secret reference checks.
+On writable connections, save credentials in the secret provider and use
+Settings to verify the reference. The desktop can run, enable, disable and
+delete scheduled tasks; creating or editing one requires execution details
+that the task summary does not include.
 
 The client supports text submissions, approvals, single-choice questions and
 free-text answers. Uploads, branch changes and multi-select answers are

@@ -129,30 +129,14 @@ pub struct Card {
     pub removing: bool = false
 }
 
-/// A row of the shortcut reference.
-pub struct Shortcut {
-    pub keys: str
-    pub does: str
-}
-
-/// The shortcuts the views answer to. `Ctrl` is Cmd on a Mac.
-pub fn shortcuts() -> Vec<Shortcut> {
-    let out: Vec<Shortcut> = [
-        Shortcut { keys: "Ctrl K", does: "Search threads and commands" },
-        Shortcut { keys: "Enter", does: "Send, or queue while a turn runs" },
-        Shortcut { keys: "Shift Enter", does: "New line in the composer" },
-        Shortcut { keys: "Ctrl Enter", does: "Interrupt the turn and send now" },
-        Shortcut { keys: "@", does: "Mention a file" },
-        Shortcut { keys: "Esc", does: "Close the palette or a picker" },
-    ]
-    for c in s2blood.views.search.COMMANDS {
-        out.push(Shortcut { keys: c.keys(), does: c.title() })
-    }
-    out
-}
-
 pub enum Msg {
+    Prefs(PrefsMsg)
+    Agents(AgentsMsg)
+    Code(CodeMsg)
+    Connections(ConnectionsMsg)
+    More(MoreMsg)
     RestoreDefaults
+    SwitchEnvironment { environment: u64 }
     Navigate { section: Section }
     Find
     EditQuery { change: ui.FieldChange }
@@ -171,8 +155,14 @@ pub enum Msg {
 
 /// What the host should now do. `Pair` and `AddReadOnly` carry a secret: use it, do not log it.
 pub enum Intent {
+    Prefs(PrefsIntent)
+    Agents(AgentsIntent)
+    Code(CodeIntent)
+    Connections(ConnectionsIntent)
+    More(MoreIntent)
     None
     FocusSearch
+    SwitchEnvironment { environment: u64 }
     Theme { theme: ui.tokens.Theme }
     Pair { address: str, code: str }
     AddReadOnly { address: str, token: str }
@@ -190,28 +180,63 @@ pub struct Settings {
     priv cursor: u64 = 0
     priv navigating: bool = false
     priv reveal: bool = true
-    priv environments: Vec<Card> = []
-    priv access: Access = .Pairing
-    priv address: ui.TextField = ui.TextField {}
-    priv secret: ui.TextField = ui.TextField {}
-    priv problem: Problem = .None
-    /// What the host said went wrong, such as `Pairing code expired`.
-    priv failure: str = ""
-    /// A request is out; the form waits for `added` or `failed`.
-    priv waiting: bool = false
+    pub prefs: Prefs = Prefs {}
+    pub agents: AgentsSettings = AgentsSettings {}
+    pub code: CodeSettings = CodeSettings {}
+    pub connections: ConnectionsSettings = ConnectionsSettings {}
+    pub more: More = More {}
+    pub notice: str = ""
 }
 
-pub fn Settings.new(move environments: Vec<Card>) -> Settings { Settings { environments: move environments } }
+pub fn Settings.new(move environments: Vec<Card>) -> Settings {
+    Settings { connections: ConnectionsSettings { environments: move environments } }
+}
 
-pub fn Settings.environments(s: Settings) -> [Card] { s.environments }
-pub fn Settings.set_environments(mut s: Settings, move environments: Vec<Card>) { s.environments = move environments }
-pub fn Settings.access(s: Settings) -> Access { s.access }
-pub fn Settings.problem(s: Settings) -> Problem { s.problem }
-pub fn Settings.failure(s: Settings) -> view str { s.failure }
-pub fn Settings.is_waiting(s: Settings) -> bool { s.waiting }
-pub fn Settings.address(s: Settings) -> view str { s.address.value }
+pub fn Settings.environments(s: Settings) -> [Card] { s.connections.environments }
+pub fn Settings.set_environments(mut s: Settings, move environments: Vec<Card>) { s.connections.environments = move environments }
+pub fn Settings.access(s: Settings) -> Access { s.connections.env_access }
+pub fn Settings.problem(s: Settings) -> Problem { s.connections.env_problem }
+pub fn Settings.failure(s: Settings) -> view str { s.connections.environment_failure() }
+pub fn Settings.is_waiting(s: Settings) -> bool { s.connections.env_waiting }
+pub fn Settings.address(s: Settings) -> view str { s.connections.environment_address() }
 pub fn Settings.query(s: Settings) -> view str { s.query.value }
-priv fn Settings.device_changed(s: Settings) -> bool { (s.theme is .Dark) != (s.default_theme is .Dark) }
+priv fn Settings.device_changed(s: Settings) -> bool {
+    (s.theme is .Dark) != (s.default_theme is .Dark) || s.prefs.device_changed()
+}
+
+pub fn Settings.set_read_only(mut s: Settings, locked: bool) {
+    if s.connections.read_only != locked { s.forget_secret() }
+    s.prefs.read_only = locked
+    s.more.read_only = locked
+    s.agents.set_read_only(locked)
+    s.code.set_read_only(locked)
+    if s.connections.read_only != locked { s.connections.set_read_only(locked) }
+}
+
+/// Discard the previous environment's snapshots and edits, keeping the local
+/// connection directory, search/navigation and device appearance intact.
+pub fn Settings.reset_environment(mut s: Settings) {
+    s.forget_secret()
+    s.notice = ""
+    s.agents = AgentsSettings {}
+    s.code = CodeSettings {}
+    s.more = More {}
+    s.prefs.bindings = []
+    s.prefs.suggestions = true
+    s.prefs.streaming = true
+    let _ = s.prefs.update(.Cancel)
+    s.connections.set_secret_providers([])
+    s.connections.secret_slots.clear()
+    s.connections.server_url = ""
+    s.connections.host_name = "No environment"
+    s.connections.server_version = "Unknown"
+    s.connections.version_status = ""
+    s.connections.authorized_client_count = 0
+    s.connections.preview_tunnel = false
+    s.connections.network_access = false
+    s.connections.hosted_connect = false
+    s.set_read_only(true)
+}
 
 priv fn Settings.clear_search(mut s: Settings) {
     s.query.set("")
@@ -239,41 +264,24 @@ priv fn Settings.matches(s: Settings) -> Vec<Section> {
 
 /// Fills the form, as typing would.
 pub fn Settings.fill(mut s: Settings, address: str, secret: str) {
-    s.address.set(address)
-    s.secret.set(secret)
+    s.connections.fill_environment(address, secret)
 }
 
-/// Drops a code or token that was typed but not sent. The page does it on Close; a host that
-/// leaves the page some other way calls it too.
 pub fn Settings.forget_secret(mut s: Settings) {
-    s.secret.set("")
-    s.problem = .None
+    s.connections.forget_secrets()
+    s.agents.sync_selected_provider_fields()
 }
 
-/// The host connected the environment the form asked for.
-pub fn Settings.added(mut s: Settings, move card: Card) {
-    s.environments.push(move card)
-    s.address.set("")
-    s.waiting = false
-    s.failure = ""
-}
-
-/// The host removed the environment: its card goes, and the ones after it move up one. Call it
-/// only when the host's own list has dropped the same index.
+pub fn Settings.added(mut s: Settings, move card: Card) { s.connections.environment_added(move card) }
 pub fn Settings.removed(mut s: Settings, environment: u64) {
-    if environment < s.environments.len() { let _ = try s.environments.remove(environment) }
+    if environment < s.connections.environments.len() { let _ = try s.connections.environments.remove(environment) }
 }
 
-/// Changes one environment's connection state.
 pub fn Settings.set_link(mut s: Settings, environment: u64, link: s2blood.views.Link) {
-    if environment < s.environments.len() { s.environments[environment].environment.link = link }
+    if environment < s.connections.environments.len() { s.connections.environments[environment].environment.link = link }
 }
 
-/// The host could not connect. `reason` is shown under the form; the address stays to be fixed.
-pub fn Settings.failed(mut s: Settings, reason: str) {
-    s.waiting = false
-    s.failure = reason.clone()
-}
+pub fn Settings.failed(mut s: Settings, reason: str) { s.connections.environment_failed(reason) }
 
 /// The address without spaces around it or a slash at its end, for comparing two of them.
 pub fn normal_address(address: str) -> str {
@@ -314,22 +322,60 @@ pub fn is_token(token: str) -> bool {
 }
 
 /// What stops the form from being sent as it stands.
-pub fn Settings.check(s: Settings) -> Problem {
-    if !is_address(s.address.value) { return .Address }
-    let address = normal_address(s.address.value)
-    for c in s.environments {
-        if normal_address(c.environment.url) == address { return .Known }
-    }
-    match s.access {
-        Access.Pairing => if is_code(s.secret.value) { .None } else { .Code }
-        Access.ReadOnly => if is_token(s.secret.value) { .None } else { .Token }
+pub fn Settings.check(s: Settings) -> Problem { s.connections.check_environment() }
+
+priv fn Settings.connection_event(mut s: Settings, move msg: ConnectionsMsg) -> Intent {
+    match move s.connections.update(move msg) {
+        .None => .None
+        .PairEnvironment { address, code } => .Pair { address, code }
+        .AddReadOnlyEnvironment { address, token } => .AddReadOnly { address, token }
+        .ReconnectEnvironment { environment } => .Reconnect { environment }
+        .RemoveEnvironment { environment } => .Remove { environment }
+        .Close => { s.forget_secret(); .Close }
+        other => .Connections(move other)
     }
 }
 
 pub fn update(mut s: Settings, move msg: Msg) -> Intent {
     match move msg {
+        .Prefs(m) => match move s.prefs.update(move m) {
+            .None | .AutoAttach { .. } => .None
+            .SetFlag { flag, enabled } => {
+                if flag is .Suggestions | .Streaming { .Prefs(.SetFlag { flag, enabled }) } else { .None }
+            }
+            .SetChoice { .. } => .None
+            .AppearanceChanged => {
+                s.theme = match s.prefs.appearance.scheme {
+                    .Dark => .Dark
+                    .Light => .Light
+                    .System => s.default_theme
+                }
+                .Theme { theme: s.theme }
+            }
+            other => .Prefs(move other)
+        }
+        .More(m) => match move s.more.update(move m) {
+            .None => .None
+            .Navigate { section } => { s.navigate(section); .None }
+            other => .More(move other)
+        }
+        .Agents(m) => match move s.agents.update(move m) {
+            .None => .None
+            other => .Agents(move other)
+        }
+        .Code(m) => match move s.code.update(move m) {
+            .None => .None
+            other => .Code(move other)
+        }
+        .Connections(m) => s.connection_event(move m)
+        .SwitchEnvironment { environment } => {
+            if environment >= s.environments().len() { return .None }
+            s.forget_secret()
+            .SwitchEnvironment { environment }
+        }
         .RestoreDefaults => {
             if !s.device_changed() { return Intent.None }
+            s.prefs.restore_device()
             s.theme = s.default_theme
             Intent.Theme { theme: s.theme }
         }
@@ -363,142 +409,16 @@ pub fn update(mut s: Settings, move msg: Msg) -> Intent {
             s.theme = theme
             Intent.Theme { theme }
         }
-        Msg.SetAccess { access } => {
-            if !(s.access == access) {
-                s.access = access
-                s.secret.set("")
-                s.problem = .None
-                s.failure = ""
-            }
-            Intent.None
-        }
-        Msg.EditAddress { change } => {
-            let _ = s.address.apply_change(change)
-            s.problem = .None
-            s.failure = ""
-            Intent.None
-        }
-        Msg.EditSecret { change } => {
-            let _ = s.secret.apply_change(change)
-            s.problem = .None
-            s.failure = ""
-            Intent.None
-        }
-        Msg.Submit => {
-            if s.waiting { s.secret.set(""); return Intent.None }
-            s.problem = s.check()
-            s.failure = ""
-            if !(s.problem is Problem.None) { s.secret.set(""); return Intent.None }
-            let address = normal_address(s.address.value)
-            let secret = s.secret.value.trim()
-            // The secret leaves with the intent; the form keeps no copy.
-            s.secret.set("")
-            s.waiting = true
-            match s.access {
-                Access.Pairing => Intent.Pair { address, code: move secret }
-                Access.ReadOnly => Intent.AddReadOnly { address, token: move secret }
-            }
-        }
-        Msg.Reconnect { environment } => {
-            if environment >= s.environments.len() || s.environments[environment].removing { return Intent.None }
-            if s.environments[environment].environment.link is s2blood.views.Link.Online { return Intent.None }
-            s.environments[environment].environment.link = .Reconnecting
-            Intent.Reconnect { environment }
-        }
-        Msg.Remove { environment } => {
-            if environment >= s.environments.len() || s.environments[environment].removing { return Intent.None }
-            // The card stays where it is. Dropping it here would shift every later index away
-            // from the host's list, and the next Reconnect or Remove would hit the wrong one.
-            s.environments[environment].removing = true
-            Intent.Remove { environment }
-        }
+        Msg.SetAccess { access } => s.connection_event(.SetEnvironmentAccess { access })
+        Msg.EditAddress { change } => s.connection_event(.EditEnvironmentAddress { change })
+        Msg.EditSecret { change } => s.connection_event(.EditEnvironmentSecret { change })
+        Msg.Submit => s.connection_event(.SubmitEnvironment)
+        Msg.Reconnect { environment } => s.connection_event(.ReconnectEnvironment { environment })
+        Msg.Remove { environment } => s.connection_event(.RemoveEnvironment { environment })
         Msg.Close => {
             s.clear_search()
             s.forget_secret()
             Intent.Close
-        }
-    }
-}
-
-priv fn pick_theme(i: u64) -> Msg { Msg.SetTheme { theme: if i == 0 { .Dark } else { .Light } } }
-priv fn pick_access(i: u64) -> Msg { Msg.SetAccess { access: if i == 0 { .Pairing } else { .ReadOnly } } }
-
-priv fn connected(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let name = s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text)
-    let url = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted)
-    let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
-    if s.environments.is_empty() {
-        v.text("none", "No environment is connected yet. Add one below.", note)
-    }
-    for i in 0..s.environments.len() {
-        let c = s.environments[i]
-        let e = c.environment
-        if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
-        v.row_at("environment", i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            s2blood.views.dot(mut v, "link", 8.0, p.link(e.link))
-            v.col("about", ui.Box { gap: 3.0 }) { mut v =>
-                v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.text("name", s2blood.views.fit_title(mut v, e.name, ui.Font.sized(13.0, ui.FACE_MEDIUM), 240.0), name)
-                    let tone = if c.removing { p.faint } else { p.link(e.link) }
-                    s2blood.views.chip(mut v, "state", if c.removing { "Removing" } else { e.link.label() }, tone, tone.with_alpha(0.06))
-                    if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
-                }
-                if !e.url.is_empty() { v.text_box("url", e.url, .Fill, .Hug, url) }
-                if !c.detail.is_empty() { v.text_box("detail", c.detail, .Fill, .Hug, note) }
-            }
-            if !(e.link is s2blood.views.Link.Online) {
-                s2blood.views.button(mut v, "reconnect", "Reconnect", .Outline, e.link is s2blood.views.Link.Offline && !c.removing, p, Msg.Reconnect { environment: i })
-            }
-            s2blood.views.button(mut v, "remove", "Remove", .Quiet, !c.removing, p, Msg.Remove { environment: i })
-        }
-    }
-}
-
-priv fn add(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let label = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_MEDIUM, p.muted)
-    let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
-    let pairing = s.access is Access.Pairing
-    let state: Availability = if s.waiting { .Unavailable } else { .Editable }
-    v.text("transport", "Use local HTTP or a protected tunnel. Credentials are visible while typing.", note)
-    s2blood.views.segments(mut v, "access", ["Pairing code", "Read-only token"], if pairing { 0 } else { 1 }, !s.waiting, p, pick_access)
-    v.text("about", if pairing {
-        "Pair with a code from the server. You can read and change what the server allows."
-    } else {
-        "Connect with a read-only bearer token. Threads can be read; nothing can be sent or changed."
-    }, note)
-    v.col("address", ui.Box { gap: 4.0 }) { mut v =>
-        v.text("label", "Server address", label)
-        text_input(mut v, "field", "Server URL", s.address, true, state, p) { move change => Msg.EditAddress { change: move change } }
-        if !s.waiting { v.on_key(.Enter, ui.Mods {}, Msg.Submit) }
-    }
-    v.col("secret", ui.Box { gap: 4.0 }) { mut v =>
-        v.text("label", if pairing { "Pairing code" } else { "Read-only token" }, label)
-        text_input(mut v, "field", if pairing { "Pairing code" } else { "Bearer token" }, s.secret, true, state, p) { move change => Msg.EditSecret { change: move change } }
-        if !s.waiting { v.on_key(.Enter, ui.Mods {}, Msg.Submit) }
-    }
-    v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        let title = if s.waiting { "Connecting" } else if pairing { "Pair environment" } else { "Add read-only" }
-        s2blood.views.button(mut v, "go", title, .Accent, !s.waiting, p, Msg.Submit)
-        let wrong = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.danger)
-        if !(s.problem is Problem.None) {
-            v.text("problem", s.problem.text(), wrong)
-            v.describe_live_polite()
-        } else if !s.failure.is_empty() {
-            v.text("problem", s.failure, wrong)
-            v.describe_live_polite()
-        }
-    }
-}
-
-priv fn reference(mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let does = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.muted)
-    let keys = shortcuts()
-    for i in 0..keys.len() {
-        v.row_at("shortcut", i, ui.Box { h: .Fixed(22.0), gap: 10.0, align: .Center }) { mut v =>
-            v.row("keys", ui.Box { w: .Fixed(120.0), align: .Center }) { mut v =>
-                s2blood.views.keycap(mut v, "cap", keys[i].keys, p)
-            }
-            v.text("does", keys[i].does, does)
         }
     }
 }
@@ -649,67 +569,56 @@ priv fn header(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 
 priv fn scope_bar(s: Settings, mut v: ui.View<Msg>, environment: Option<u64>, p: s2blood.views.Colors) {
     let index = environment ?? 0
-    let name = if index < s.environments.len() { s2blood.views.sidebar.short_label(s.environments[index].environment.name) } else { "No environment" }
+    let name = if index < s.environments().len() { s2blood.views.sidebar.short_label(s.environments()[index].environment.name) } else { "No environment" }
     let label = s2blood.views.ink(mut v, 14.0, ui.FACE_REGULAR, p.muted)
     v.row("scope", ui.Box { pad: ui.Insets.xy(16.0, 0.0), gap: 6.0, align: .Center }) { mut v =>
         v.text("apply", "Applying settings for", label)
         select_pill(mut v, "project", "Project", "All projects", p, .None)
         v.text("on", "on", label)
-        select_pill(mut v, "environment", "Environment", name, p, .None)
+        let n = s.environments().len()
+        let action: Option<Msg> = if n > 1 { .Some(.SwitchEnvironment { environment: (index + 1) % n }) } else { .None }
+        select_pill(mut v, "environment", "Environment", name, p, move action)
     }
 }
 
 /// The shell owns scope and navigation; panel implementations only declare their content.
+priv fn wrap_prefs(move m: PrefsMsg) -> Msg { .Prefs(move m) }
+priv fn wrap_agents(move m: AgentsMsg) -> Msg { .Agents(move m) }
+priv fn wrap_code(move m: CodeMsg) -> Msg { .Code(move m) }
+priv fn wrap_connections(move m: ConnectionsMsg) -> Msg { .Connections(move m) }
+priv fn wrap_more(move m: MoreMsg) -> Msg { .More(move m) }
+
 priv fn panel(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    if s.notice != "" {
+        v.text_box("notice", s.notice, .Fill, .Hug, s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.warn))
+        v.describe_live_polite()
+    }
     match s.section {
-        .General => {
-            section_card(mut v, "notifications", "Notifications", p) { mut v =>
-                empty_state(mut v, "system", "Thread notifications", "System alerts when a thread finishes or needs your input.", p)
-                s2blood.views.rule(mut v, "separator", p.border)
-                empty_state(mut v, "in-app", "In-app notifications", "Alerts from other threads while this window has focus.", p)
-            }
-            section_card(mut v, "sidebar", "Sidebar", p) { mut v =>
-                empty_state(mut v, "grouping", "Project grouping", "Combine matching repositories across environments.", p)
-                s2blood.views.rule(mut v, "order-rule", p.border)
-                empty_state(mut v, "order", "Project order", "Choose how projects appear in the sidebar and command palette.", p)
-                s2blood.views.rule(mut v, "density-rule", p.border)
-                empty_state(mut v, "density", "Sidebar density", "Adjust the height of thread rows.", p)
-                s2blood.views.rule(mut v, "working-rule", p.border)
-                empty_state(mut v, "working", "Working section", "Group running threads above the inbox.", p)
-            }
-            section_card(mut v, "confirmations", "Confirmations", p) { mut v =>
-                empty_state(mut v, "unpin", "Unpin confirmation", "Ask before removing a pinned thread from the list.", p)
-                s2blood.views.rule(mut v, "separator", p.border)
-                empty_state(mut v, "archive", "Archive confirmation", "Ask before archiving a thread.", p)
-            }
-        }
-        .Appearance => section_card(mut v, "appearance", "Color scheme", p) { mut v =>
-            setting_row(mut v, "theme", "Theme", "Choose a color scheme for this window.", .Editable, p) { mut v =>
-                s2blood.views.segments(mut v, "pick", ["Dark", "Light"], if s.theme is .Dark { 0 } else { 1 }, true, p, pick_theme)
-            }
-        }
-        .Environments => {
-            section_card(mut v, "environments", "Environments", p) { mut v =>
-                v.col("list", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 10.0 }) { mut v => connected(s, mut v, p) }
-            }
-            section_card(mut v, "add", "Add environment", p) { mut v =>
-                v.col("form", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 10.0 }) { mut v => add(s, mut v, p) }
-            }
-        }
-        .Keybindings => section_card(mut v, "shortcuts", "Keyboard shortcuts", p) { mut v => reference(mut v, p) }
-        _ => {
-            let e = s.section.entry_for()
-            section_card(mut v, "initial", e.title, p) { mut v =>
-                empty_state(mut v, "state", e.topics, "These settings aren’t available in this build.", p)
-                if s.section is .Maintenance | .About {
-                    let detail: Section = if s.section is .Maintenance { .Diagnostics } else { .Licenses }
-                    s2blood.views.rule(mut v, "separator", p.border)
-                    v.row("details", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
-                        s2blood.views.button(mut v, "open", detail.entry_for().title, .Outline, true, p, Msg.Navigate { section: detail })
-                    }
-                }
-            }
-        }
+        .General => v.scope("prefs", wrap_prefs) { mut v => draw_general(s.prefs, mut v, s.theme) }
+        .Appearance => v.scope("prefs", wrap_prefs) { mut v => draw_appearance(s.prefs, mut v, s.theme) }
+        .Chat => v.scope("prefs", wrap_prefs) { mut v => draw_chat(s.prefs, mut v, s.theme) }
+        .Diffs => v.scope("prefs", wrap_prefs) { mut v => draw_diffs(s.prefs, mut v, s.theme) }
+        .Keybindings => v.scope("prefs", wrap_prefs) { mut v => draw_keybindings(s.prefs, mut v, s.theme) }
+        .Voice => v.scope("prefs", wrap_prefs) { mut v => draw_voice(s.prefs, mut v, s.theme) }
+        .SnapShots => v.scope("prefs", wrap_prefs) { mut v => draw_snapshots(s.prefs, mut v, s.theme) }
+        .Providers => v.scope("agents", wrap_agents) { mut v => draw_providers(s.agents, mut v, p) }
+        .Tools => v.scope("agents", wrap_agents) { mut v => draw_tools(s.agents, mut v, p) }
+        .Threads => v.scope("agents", wrap_agents) { mut v => draw_threads(s.agents, mut v, p) }
+        .Browser => v.scope("agents", wrap_agents) { mut v => draw_browser(s.agents, mut v, p) }
+        .Devices => v.scope("agents", wrap_agents) { mut v => draw_devices(s.agents, mut v, p) }
+        .ScheduledTasks => v.scope("agents", wrap_agents) { mut v => draw_scheduled_tasks(s.agents, mut v, p) }
+        .Projects => v.scope("code", wrap_code) { mut v => draw_projects(s.code, mut v, p) }
+        .SourceControl => v.scope("code", wrap_code) { mut v => draw_source_control(s.code, mut v, p) }
+        .Worktrees => v.scope("code", wrap_code) { mut v => draw_worktrees(s.code, mut v, p) }
+        .Environments => v.scope("connections", wrap_connections) { mut v => draw_environments(s.connections, mut v, p) }
+        .Access => v.scope("connections", wrap_connections) { mut v => draw_access(s.connections, mut v, p) }
+        .Secrets => v.scope("connections", wrap_connections) { mut v => draw_secrets(s.connections, mut v, p) }
+        .Maintenance => v.scope("more", wrap_more) { mut v => draw_maintenance(s.more, mut v, s.theme) }
+        .Diagnostics => v.scope("more", wrap_more) { mut v => draw_diagnostics(s.more, mut v, s.theme) }
+        .Labs => v.scope("more", wrap_more) { mut v => draw_labs(s.more, mut v, s.theme) }
+        .About => v.scope("more", wrap_more) { mut v => draw_about(s.more, mut v, s.theme) }
+        .Licenses => v.scope("more", wrap_more) { mut v => draw_licenses(s.more, mut v, s.theme) }
+        .Archive => v.scope("more", wrap_more) { mut v => draw_archive(s.more, mut v, s.theme) }
     }
 }
 
