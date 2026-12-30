@@ -1,0 +1,1381 @@
+/// Settings Agents slice (6 panels): Providers, Tools, Threads, Browser, Devices,
+/// and Scheduled tasks. Pure state + update + view drawers; all server-mutating
+/// controls fail closed and mark `ui.DISABLED` when `read_only` is true.
+namespace s2blood.views.settings
+
+@derive(Copy, Eq, Show)
+pub enum ProviderAuthTone {
+    Authenticated
+    Warning
+    Unauthenticated
+    Unknown
+}
+
+pub struct ProviderInstance {
+    pub instance_id: str
+    pub driver: str = ""
+    pub display_name: str
+    pub version: str = ""
+    pub enabled: bool = true
+    pub auth_tone: ProviderAuthTone = .Unknown
+    pub status_summary: str = "Not checked"
+    pub turn_off_at_usage_limit: bool = false
+    pub binary_path: str = ""
+    pub home_path: str = ""
+    pub shadow_home_path: str = ""
+    pub launch_args: str = ""
+    pub launch_args_redacted: bool = false
+}
+
+pub struct McpServerStatus {
+    pub name: str
+    pub status: str = "configured"
+    pub tool_count: u64 = 0
+    pub error_summary: str = ""
+    pub failing: bool = false
+    pub enabled: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettleInterval {
+    Off
+    Days3
+    Days7
+    Days14
+    Days30
+}
+
+pub fn SettleInterval.days(interval: SettleInterval) -> u64 {
+    match interval {
+        .Off => 0
+        .Days3 => 3
+        .Days7 => 7
+        .Days14 => 14
+        .Days30 => 30
+    }
+}
+
+pub fn SettleInterval.from_days(days: u64) -> SettleInterval {
+    if days == 0 { .Off }
+    else if days <= 3 { .Days3 }
+    else if days <= 7 { .Days7 }
+    else if days <= 14 { .Days14 }
+    else { .Days30 }
+}
+
+pub fn SettleInterval.index(interval: SettleInterval) -> u64 {
+    match interval {
+        .Off => 0
+        .Days3 => 1
+        .Days7 => 2
+        .Days14 => 3
+        .Days30 => 4
+    }
+}
+
+pub fn SettleInterval.from_index(index: u64) -> SettleInterval {
+    match index {
+        0 => .Off
+        1 => .Days3
+        2 => .Days7
+        3 => .Days14
+        _ => .Days30
+    }
+}
+
+pub fn SettleInterval.label(interval: SettleInterval) -> str {
+    match interval {
+        .Off => "Off"
+        .Days3 => "3d"
+        .Days7 => "7d"
+        .Days14 => "14d"
+        .Days30 => "30d"
+    }
+}
+
+pub struct DeviceSource {
+    pub id: str
+    pub name: str
+    pub detail: str = ""
+    pub status: str = "Ready"
+    pub removable: bool = false
+}
+
+pub struct ScheduledTaskItem {
+    pub id: str
+    pub title: str
+    pub schedule: str
+    pub prompt: str = ""
+    pub enabled: bool = true
+    pub running: bool = false
+}
+
+/// Detect embedded `scheme://user@host` or `scheme://user:pass@host` credentials anywhere in `text`.
+pub fn has_embedded_url_userinfo(text: str) -> bool {
+    let cursor: u64 = 0
+    while cursor < text.len {
+        let .Ok(rel) = (try text.find_from("://", cursor)) else { break }
+        let auth_start = rel + 3
+        let auth_end = text.len
+        for delim in ["/", "?", "#", " ", "\t", "\"", "'"] {
+            if (try text.find_from(delim, auth_start)) is .Ok(d) && d < auth_end {
+                auth_end = d
+            }
+        }
+        if auth_end > auth_start {
+            let authority = text[auth_start..auth_end]
+            if authority.contains("@") { return true }
+        }
+        cursor = auth_start
+    }
+    false
+}
+
+/// Scrub accidental token/secret substrings and embedded URL userinfo from runtime
+/// argument or status text so provider fields never retain or echo credentials.
+pub fn scrub_provider_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.contains("sk-")
+        || lower.contains("sk_")
+        || lower.contains("ghp_")
+        || lower.contains("gho_")
+        || lower.contains("ghu_")
+        || lower.contains("ghs_")
+        || lower.contains("github_pat_")
+        || lower.contains("glpat-")
+        || lower.contains("lin_api_")
+        || lower.contains("bearer ")
+        || lower.contains("api-key=")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("--api-key ")
+        || lower.contains("--apikey ")
+        || lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("password=")
+        || lower.contains("passwd=")
+        || lower.contains("--password ")
+        || lower.contains("--passwd ")
+        || has_embedded_url_userinfo(trimmed) {
+        return "[redacted]"
+    }
+    trimmed.clone()
+}
+
+/// Normalize a schedule specification to a 12-hour Pacific Time (`America/Los_Angeles`) label.
+pub fn format_pacific_schedule(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "Unscheduled (PT)" }
+    if t.len == 5 && t.byte(2) == ':' {
+        let converted = s2blood.tokens.format_24h_to_12h(t)
+        if converted != t { return "Daily, $converted PT" }
+    }
+    if t.starts_with("Weekdays ") && t.len == 14 {
+        let hhmm = t[9..14].clone()
+        let converted = s2blood.tokens.format_24h_to_12h(hhmm)
+        if converted != hhmm { return "Weekdays, $converted PT" }
+    }
+    if t.starts_with("Daily ") && t.len == 11 {
+        let hhmm = t[6..11].clone()
+        let converted = s2blood.tokens.format_24h_to_12h(hhmm)
+        if converted != hhmm { return "Daily, $converted PT" }
+    }
+    let once = s2blood.tokens.format_once_schedule(t)
+    if once != t { return "$once PT" }
+    if t.contains("PT") || t.contains("PST") || t.contains("PDT") {
+        return t.clone()
+    }
+    "$t PT"
+}
+
+pub enum AgentsMsg {
+    // Providers
+    SelectProvider { index: u64 }
+    RefreshProviders
+    AddProvider
+    ToggleProviderEnabled { index: u64 }
+    EditProviderDisplayName { change: ui.FieldChange }
+    ToggleProviderUsageLimit
+    EditProviderBinaryPath { change: ui.FieldChange }
+    EditProviderHomePath { change: ui.FieldChange }
+    EditProviderShadowHomePath { change: ui.FieldChange }
+    EditProviderLaunchArgs { change: ui.FieldChange }
+    SaveProviderConfig
+    // Tools
+    RefreshTools
+    ToggleMcpServer { index: u64 }
+    // Threads
+    EditThreadTitleInstructions { change: ui.FieldChange }
+    SaveThreadTitleInstructions
+    SetAutoSettleInterval { interval: SettleInterval }
+    ToggleAutoSettleOnMerge
+    ToggleBackgroundActivity
+    CycleTextGeneratorModel
+    // Browser
+    ToggleEmbeddedBrowser
+    ToggleHeadlessAutomation
+    ToggleAutoShowPreview
+    // Devices
+    ToggleDevicesEnabled
+    ToggleAgentDeviceAccess
+    ToggleConnectDeviceApproval
+    AddDeviceSource
+    RemoveDeviceSource { id: str }
+    // Scheduled tasks
+    OpenNewTask
+    BeginEditTask { id: str }
+    EditTaskTitle { change: ui.FieldChange }
+    EditTaskSchedule { change: ui.FieldChange }
+    EditTaskPrompt { change: ui.FieldChange }
+    SaveTask
+    CancelTaskEdit
+    ToggleTaskEnabled { id: str }
+    RunTaskNow { id: str }
+    DeleteTask { id: str }
+}
+
+@derive(Eq, Show)
+pub enum AgentsIntent {
+    None
+    // Read-only refreshes
+    RefreshProviders
+    RefreshTools
+    // Server mutations
+    AddProvider { instance_id: str }
+    SetProviderEnabled { instance_id: str, enabled: bool }
+    SetProviderUsageLimit { instance_id: str, turn_off: bool }
+    SaveProviderConfig {
+        instance_id: str
+        display_name: str
+        binary_path: str
+        home_path: str
+        shadow_home_path: str
+        launch_args: str
+        update_launch_args: bool
+    }
+    SetMcpServerEnabled { name: str, enabled: bool }
+    SaveThreadTitleInstructions { instructions: str }
+    SetAutoSettleInterval { days: u64 }
+    SetAutoSettleOnMerge { enabled: bool }
+    SetThreadBackgroundActivity { enabled: bool }
+    SetTextGeneratorModel { model: str }
+    SetEmbeddedBrowser { enabled: bool }
+    SetHeadlessAutomation { enabled: bool }
+    SetAutoShowPreview { enabled: bool }
+    SetDevicesEnabled { enabled: bool }
+    SetAgentDeviceAccess { enabled: bool }
+    SetConnectDeviceApproval { required: bool }
+    AddDeviceSource { id: str }
+    RemoveDeviceSource { id: str }
+    UpsertScheduledTask { id: str, title: str, schedule: str, prompt: str }
+    SetScheduledTaskEnabled { id: str, enabled: bool }
+    RunScheduledTaskNow { id: str }
+    DeleteScheduledTask { id: str }
+}
+
+pub fn AgentsIntent.is_mutating(intent: AgentsIntent) -> bool {
+    !(intent is .None | .RefreshProviders | .RefreshTools)
+}
+
+pub struct AgentsSettings {
+    pub read_only: bool = false
+    // Providers
+    pub providers: Vec<ProviderInstance> = []
+    pub selected_provider: u64 = 0
+    pub providers_checked_label: str = "Checked just now"
+    priv provider_name_field: ui.TextField = ui.TextField {}
+    priv provider_binary_field: ui.TextField = ui.TextField {}
+    priv provider_home_field: ui.TextField = ui.TextField {}
+    priv provider_shadow_field: ui.TextField = ui.TextField {}
+    priv provider_args_field: ui.TextField = ui.TextField {}
+    pub launch_args_dirty: bool = false
+    pub next_provider_seq: u64 = 1
+    // Tools
+    pub mcp_servers: Vec<McpServerStatus> = []
+    // Threads
+    pub thread_title_instructions: str = ""
+    priv thread_title_field: ui.TextField = ui.TextField {}
+    pub auto_settle_interval: SettleInterval = .Days7
+    pub auto_settle_on_merge: bool = true
+    pub background_activity: bool = true
+    pub text_generator_models: Vec<str> = [
+        "Auto (default)",
+        "Fast title generator",
+        "Balanced summary model",
+    ]
+    pub text_generator_index: u64 = 0
+    // Browser
+    pub native_webview_available: bool = false
+    pub embedded_browser: bool = true
+    pub headless_automation: bool = true
+    pub auto_show_preview: bool = true
+    pub allowed_origins_notice: str = "http://127.0.0.1:* and http://localhost:* (loopback dev servers only unless Preview tunnel is enabled)."
+    // Devices
+    pub devices_enabled: bool = false
+    pub agent_device_access: bool = false
+    pub connect_device_approval: bool = true
+    pub device_sources: Vec<DeviceSource> = []
+    pub next_device_seq: u64 = 1
+    // Scheduled tasks
+    pub scheduled_tasks: Vec<ScheduledTaskItem> = []
+    pub task_editor_open: bool = false
+    pub editing_task_id: str = ""
+    pub task_error: str = ""
+    pub next_task_seq: u64 = 1
+    priv task_title_field: ui.TextField = ui.TextField {}
+    priv task_schedule_field: ui.TextField = ui.TextField {}
+    priv task_prompt_field: ui.TextField = ui.TextField {}
+}
+
+pub fn AgentsSettings.new() -> AgentsSettings {
+    let s = AgentsSettings {
+        device_sources: [
+            DeviceSource {
+                id: "local-simulators"
+                name: "Local simulators"
+                detail: "Simulators and emulators installed on this environment's machine."
+                status: "Ready"
+                removable: false
+            },
+        ]
+    }
+    s
+}
+
+pub fn AgentsSettings.sync_selected_provider_fields(mut s: AgentsSettings) {
+    s.launch_args_dirty = false
+    if s.providers.is_empty() {
+        s.selected_provider = 0
+        s.provider_name_field.set("")
+        s.provider_binary_field.set("")
+        s.provider_home_field.set("")
+        s.provider_shadow_field.set("")
+        s.provider_args_field.set("")
+        return
+    }
+    if s.selected_provider >= s.providers.len() {
+        s.selected_provider = 0
+    }
+    let cur = s.providers[s.selected_provider]
+    s.provider_name_field.set(scrub_provider_text(cur.display_name))
+    s.provider_binary_field.set(scrub_provider_text(cur.binary_path))
+    s.provider_home_field.set(scrub_provider_text(cur.home_path))
+    s.provider_shadow_field.set(scrub_provider_text(cur.shadow_home_path))
+    s.provider_args_field.set(scrub_provider_text(cur.launch_args))
+}
+
+pub fn AgentsSettings.set_providers(mut s: AgentsSettings, move providers: Vec<ProviderInstance>) {
+    let cleaned: Vec<ProviderInstance> = []
+    for p in providers {
+        let scrubbed_args = scrub_provider_text(p.launch_args)
+        let args_redacted = p.launch_args_redacted || scrubbed_args == "[redacted]"
+        cleaned.push(ProviderInstance {
+            instance_id: p.instance_id.clone()
+            driver: p.driver.clone()
+            display_name: scrub_provider_text(p.display_name)
+            version: p.version.clone()
+            enabled: p.enabled
+            auth_tone: p.auth_tone
+            status_summary: scrub_provider_text(p.status_summary)
+            turn_off_at_usage_limit: p.turn_off_at_usage_limit
+            binary_path: scrub_provider_text(p.binary_path)
+            home_path: scrub_provider_text(p.home_path)
+            shadow_home_path: scrub_provider_text(p.shadow_home_path)
+            launch_args: scrubbed_args
+            launch_args_redacted: args_redacted
+        })
+    }
+    s.providers = move cleaned
+    if s.next_provider_seq == 0 { s.next_provider_seq = 1 }
+    for item in s.providers {
+        if (try item.instance_id.rfind("-instance-")) is .Ok(pos) {
+            if ag_parse_u64_decimal(item.instance_id[pos + 10..item.instance_id.len]) is .Some(n) && n >= s.next_provider_seq {
+                s.next_provider_seq = n + 1
+            }
+        }
+    }
+    s.sync_selected_provider_fields()
+}
+
+priv fn ag_parse_u64_decimal(suffix: str) -> Option<u64> {
+    let bytes: [u8] = suffix
+    if bytes.len == 0 { return .None }
+    let acc: u64 = 0
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let digit = (b - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_614u64 - digit) / 10u64 { return .None }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn ag_parse_task_seq(id: str) -> Option<u64> {
+    if !id.starts_with("task-") || id.len <= 5 { return .None }
+    ag_parse_u64_decimal(id[5..id.len])
+}
+
+priv fn AgentsSettings.has_task_id(s: AgentsSettings, candidate: str) -> bool {
+    for task in s.scheduled_tasks {
+        if task.id == candidate { return true }
+    }
+    false
+}
+
+pub fn AgentsSettings.advance_task_seq_past_existing(mut s: AgentsSettings) {
+    if s.next_task_seq == 0 { s.next_task_seq = 1 }
+    for task in s.scheduled_tasks {
+        if ag_parse_task_seq(task.id) is .Some(n) && n >= s.next_task_seq {
+            s.next_task_seq = n + 1
+        }
+    }
+    while s.has_task_id("task-${s.next_task_seq}") {
+        s.next_task_seq += 1
+    }
+}
+
+pub fn AgentsSettings.set_scheduled_tasks(mut s: AgentsSettings, move tasks: Vec<ScheduledTaskItem>) {
+    s.scheduled_tasks = move tasks
+    s.advance_task_seq_past_existing()
+}
+
+pub fn AgentsSettings.set_thread_title_instructions(mut s: AgentsSettings, text: str) {
+    s.thread_title_instructions = text.clone()
+    s.thread_title_field.set(text)
+}
+
+pub fn AgentsSettings.set_read_only(mut s: AgentsSettings, read_only: bool) {
+    s.read_only = read_only
+    if read_only {
+        s.task_editor_open = false
+        s.editing_task_id = ""
+        s.task_error = ""
+    }
+}
+
+pub fn AgentsSettings.fill_task_draft(mut s: AgentsSettings, title: str, schedule: str, prompt: str) {
+    if s.read_only { return }
+    s.task_title_field.set(title)
+    s.task_schedule_field.set(schedule)
+    s.task_prompt_field.set(prompt)
+}
+
+pub fn AgentsSettings.text_generator_label(s: AgentsSettings) -> str {
+    if s.text_generator_models.is_empty() { return "No providers available" }
+    let idx = if s.text_generator_index < s.text_generator_models.len() { s.text_generator_index } else { 0 }
+    s.text_generator_models[idx].clone()
+}
+
+pub fn AgentsSettings.failing_mcp_count(s: AgentsSettings) -> u64 {
+    let n: u64 = 0
+    for srv in s.mcp_servers {
+        if srv.failing || !srv.error_summary.trim().is_empty() { n += 1 }
+    }
+    n
+}
+
+priv fn ag_avail(read_only: bool) -> Availability {
+    if read_only { .ReadOnly } else { .Editable }
+}
+
+priv fn ag_pick_settle(index: u64) -> AgentsMsg {
+    AgentsMsg.SetAutoSettleInterval { interval: SettleInterval.from_index(index) }
+}
+
+pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent {
+    match move msg {
+        .SelectProvider { index } => {
+            if index < s.providers.len() && index != s.selected_provider {
+                s.selected_provider = index
+                s.sync_selected_provider_fields()
+            }
+            .None
+        }
+        .RefreshProviders => .RefreshProviders
+        .RefreshTools => .RefreshTools
+        .AddProvider => {
+            if s.read_only { return .None }
+            let seq = s.next_provider_seq
+            s.next_provider_seq += 1
+            let id = "codex-instance-$seq"
+            s.providers.push(ProviderInstance {
+                instance_id: id.clone()
+                driver: "codex"
+                display_name: "Codex $seq"
+                version: "v0.180.0"
+                enabled: true
+                auth_tone: .Unauthenticated
+                status_summary: "Not authenticated · Run login in terminal."
+                binary_path: "codex"
+                home_path: "~/.codex"
+                shadow_home_path: "~/.codex-s2/instance-$seq"
+            })
+            s.selected_provider = s.providers.len() - 1
+            s.sync_selected_provider_fields()
+            .AddProvider { instance_id: id }
+        }
+        .ToggleProviderEnabled { index } => {
+            if s.read_only || index >= s.providers.len() { return .None }
+            let next = !s.providers[index].enabled
+            s.providers[index].enabled = next
+            .SetProviderEnabled { instance_id: s.providers[index].instance_id.clone(), enabled: next }
+        }
+        .EditProviderDisplayName { change } => {
+            if s.read_only { return .None }
+            let _ = s.provider_name_field.apply_change(change)
+            .None
+        }
+        .ToggleProviderUsageLimit => {
+            if s.read_only || s.selected_provider >= s.providers.len() { return .None }
+            let idx = s.selected_provider
+            let next = !s.providers[idx].turn_off_at_usage_limit
+            s.providers[idx].turn_off_at_usage_limit = next
+            .SetProviderUsageLimit { instance_id: s.providers[idx].instance_id.clone(), turn_off: next }
+        }
+        .EditProviderBinaryPath { change } => {
+            if s.read_only { return .None }
+            let _ = s.provider_binary_field.apply_change(change)
+            .None
+        }
+        .EditProviderHomePath { change } => {
+            if s.read_only { return .None }
+            let _ = s.provider_home_field.apply_change(change)
+            .None
+        }
+        .EditProviderShadowHomePath { change } => {
+            if s.read_only { return .None }
+            let _ = s.provider_shadow_field.apply_change(change)
+            .None
+        }
+        .EditProviderLaunchArgs { change } => {
+            if s.read_only { return .None }
+            let before = s.provider_args_field.rev
+            let _ = s.provider_args_field.apply_change(change)
+            if s.provider_args_field.rev != before {
+                s.launch_args_dirty = true
+            }
+            .None
+        }
+        .SaveProviderConfig => {
+            if s.read_only || s.selected_provider >= s.providers.len() { return .None }
+            let idx = s.selected_provider
+            let name_clean = scrub_provider_text(s.provider_name_field.value)
+            let display_name = if name_clean.is_empty() || name_clean == "[redacted]" {
+                s.providers[idx].display_name.clone()
+            } else {
+                name_clean
+            }
+            let binary_path = scrub_provider_text(s.provider_binary_field.value)
+            let home_path = scrub_provider_text(s.provider_home_field.value)
+            let shadow_home_path = scrub_provider_text(s.provider_shadow_field.value)
+            let raw_args = s.provider_args_field.value.trim()
+            let scrubbed_args = scrub_provider_text(raw_args)
+            let was_redacted = s.providers[idx].launch_args_redacted || s.providers[idx].launch_args == "[redacted]"
+            // Never overwrite existing server launch arguments with `[redacted]`.
+            let preserve_existing_args = (!s.launch_args_dirty && was_redacted) || scrubbed_args == "[redacted]"
+            let update_launch_args = !preserve_existing_args
+            let emitted_args = if preserve_existing_args { "" } else { scrubbed_args.clone() }
+            s.providers[idx].display_name = display_name.clone()
+            s.providers[idx].binary_path = binary_path.clone()
+            s.providers[idx].home_path = home_path.clone()
+            s.providers[idx].shadow_home_path = shadow_home_path.clone()
+            if update_launch_args {
+                s.providers[idx].launch_args = emitted_args.clone()
+                s.providers[idx].launch_args_redacted = false
+            }
+            s.sync_selected_provider_fields()
+            .SaveProviderConfig {
+                instance_id: s.providers[idx].instance_id.clone()
+                display_name
+                binary_path
+                home_path
+                shadow_home_path
+                launch_args: emitted_args
+                update_launch_args
+            }
+        }
+        .ToggleMcpServer { index } => {
+            if s.read_only || index >= s.mcp_servers.len() { return .None }
+            let next = !s.mcp_servers[index].enabled
+            s.mcp_servers[index].enabled = next
+            .SetMcpServerEnabled { name: s.mcp_servers[index].name.clone(), enabled: next }
+        }
+        .EditThreadTitleInstructions { change } => {
+            if s.read_only { return .None }
+            let _ = s.thread_title_field.apply_change(change)
+            .None
+        }
+        .SaveThreadTitleInstructions => {
+            if s.read_only { return .None }
+            let cleaned = s.thread_title_field.value.trim().clone()
+            s.thread_title_instructions = cleaned.clone()
+            s.thread_title_field.set(cleaned)
+            .SaveThreadTitleInstructions { instructions: s.thread_title_instructions.clone() }
+        }
+        .SetAutoSettleInterval { interval } => {
+            if s.read_only || s.auto_settle_interval == interval { return .None }
+            s.auto_settle_interval = interval
+            .SetAutoSettleInterval { days: interval.days() }
+        }
+        .ToggleAutoSettleOnMerge => {
+            if s.read_only { return .None }
+            s.auto_settle_on_merge = !s.auto_settle_on_merge
+            .SetAutoSettleOnMerge { enabled: s.auto_settle_on_merge }
+        }
+        .ToggleBackgroundActivity => {
+            if s.read_only { return .None }
+            s.background_activity = !s.background_activity
+            .SetThreadBackgroundActivity { enabled: s.background_activity }
+        }
+        .CycleTextGeneratorModel => {
+            if s.read_only || s.text_generator_models.is_empty() { return .None }
+            s.text_generator_index = (s.text_generator_index + 1) % s.text_generator_models.len()
+            .SetTextGeneratorModel { model: s.text_generator_label() }
+        }
+        .ToggleEmbeddedBrowser => {
+            if s.read_only { return .None }
+            s.embedded_browser = !s.embedded_browser
+            .SetEmbeddedBrowser { enabled: s.embedded_browser }
+        }
+        .ToggleHeadlessAutomation => {
+            if s.read_only { return .None }
+            s.headless_automation = !s.headless_automation
+            .SetHeadlessAutomation { enabled: s.headless_automation }
+        }
+        .ToggleAutoShowPreview => {
+            if s.read_only { return .None }
+            s.auto_show_preview = !s.auto_show_preview
+            .SetAutoShowPreview { enabled: s.auto_show_preview }
+        }
+        .ToggleDevicesEnabled => {
+            if s.read_only { return .None }
+            s.devices_enabled = !s.devices_enabled
+            .SetDevicesEnabled { enabled: s.devices_enabled }
+        }
+        .ToggleAgentDeviceAccess => {
+            if s.read_only { return .None }
+            s.agent_device_access = !s.agent_device_access
+            .SetAgentDeviceAccess { enabled: s.agent_device_access }
+        }
+        .ToggleConnectDeviceApproval => {
+            if s.read_only { return .None }
+            s.connect_device_approval = !s.connect_device_approval
+            .SetConnectDeviceApproval { required: s.connect_device_approval }
+        }
+        .AddDeviceSource => {
+            if s.read_only { return .None }
+            let seq = s.next_device_seq
+            s.next_device_seq += 1
+            let id = "remote-sim-$seq"
+            s.device_sources.push(DeviceSource {
+                id: id.clone()
+                name: "Remote simulator host $seq"
+                detail: "SSH simulator bridge configured for device previews."
+                status: "Configured"
+                removable: true
+            })
+            .AddDeviceSource { id }
+        }
+        .RemoveDeviceSource { id } => {
+            if s.read_only { return .None }
+            for i in 0..s.device_sources.len() {
+                if s.device_sources[i].id == id && s.device_sources[i].removable {
+                    let _ = try s.device_sources.remove(i)
+                    return .RemoveDeviceSource { id }
+                }
+            }
+            .None
+        }
+        .OpenNewTask => {
+            if s.read_only { return .None }
+            s.task_editor_open = true
+            s.editing_task_id = ""
+            s.task_error = ""
+            s.task_title_field.set("")
+            s.task_schedule_field.set("09:00")
+            s.task_prompt_field.set("")
+            .None
+        }
+        .BeginEditTask { id } => {
+            if s.read_only { return .None }
+            for task in s.scheduled_tasks {
+                if task.id == id {
+                    s.task_editor_open = true
+                    s.editing_task_id = task.id.clone()
+                    s.task_error = ""
+                    s.task_title_field.set(task.title)
+                    s.task_schedule_field.set(task.schedule)
+                    s.task_prompt_field.set(task.prompt)
+                    break
+                }
+            }
+            .None
+        }
+        .EditTaskTitle { change } => {
+            if s.read_only { return .None }
+            let _ = s.task_title_field.apply_change(change)
+            s.task_error = ""
+            .None
+        }
+        .EditTaskSchedule { change } => {
+            if s.read_only { return .None }
+            let _ = s.task_schedule_field.apply_change(change)
+            s.task_error = ""
+            .None
+        }
+        .EditTaskPrompt { change } => {
+            if s.read_only { return .None }
+            let _ = s.task_prompt_field.apply_change(change)
+            s.task_error = ""
+            .None
+        }
+        .SaveTask => {
+            if s.read_only || !s.task_editor_open { return .None }
+            let title = s.task_title_field.value.trim().clone()
+            let schedule = s.task_schedule_field.value.trim().clone()
+            let prompt = s.task_prompt_field.value.trim().clone()
+            if title.is_empty() || schedule.is_empty() || prompt.is_empty() {
+                s.task_error = "Enter a task title, Pacific schedule, and prompt."
+                return .None
+            }
+            let creating_new = s.editing_task_id.is_empty()
+            let id = if creating_new {
+                s.advance_task_seq_past_existing()
+                let seq = s.next_task_seq
+                s.next_task_seq += 1
+                "task-$seq"
+            } else {
+                s.editing_task_id.clone()
+            }
+            let updated = false
+            if !creating_new {
+                for i in 0..s.scheduled_tasks.len() {
+                    if s.scheduled_tasks[i].id == id {
+                        s.scheduled_tasks[i].title = title.clone()
+                        s.scheduled_tasks[i].schedule = schedule.clone()
+                        s.scheduled_tasks[i].prompt = prompt.clone()
+                        updated = true
+                        break
+                    }
+                }
+            }
+            if !updated {
+                s.scheduled_tasks.push(ScheduledTaskItem {
+                    id: id.clone()
+                    title: title.clone()
+                    schedule: schedule.clone()
+                    prompt: prompt.clone()
+                    enabled: true
+                })
+            }
+            s.task_editor_open = false
+            s.editing_task_id = ""
+            s.task_error = ""
+            s.task_title_field.set("")
+            s.task_schedule_field.set("")
+            s.task_prompt_field.set("")
+            .UpsertScheduledTask { id, title, schedule, prompt }
+        }
+        .CancelTaskEdit => {
+            s.task_editor_open = false
+            s.editing_task_id = ""
+            s.task_error = ""
+            s.task_title_field.set("")
+            s.task_schedule_field.set("")
+            s.task_prompt_field.set("")
+            .None
+        }
+        .ToggleTaskEnabled { id } => {
+            if s.read_only { return .None }
+            for i in 0..s.scheduled_tasks.len() {
+                if s.scheduled_tasks[i].id == id {
+                    let next = !s.scheduled_tasks[i].enabled
+                    s.scheduled_tasks[i].enabled = next
+                    return .SetScheduledTaskEnabled { id, enabled: next }
+                }
+            }
+            .None
+        }
+        .RunTaskNow { id } => {
+            if s.read_only { return .None }
+            for task in s.scheduled_tasks {
+                if task.id == id && !task.running {
+                    return .RunScheduledTaskNow { id }
+                }
+            }
+            .None
+        }
+        .DeleteTask { id } => {
+            if s.read_only { return .None }
+            for i in 0..s.scheduled_tasks.len() {
+                if s.scheduled_tasks[i].id == id {
+                    let _ = try s.scheduled_tasks.remove(i)
+                    if s.editing_task_id == id {
+                        s.task_editor_open = false
+                        s.editing_task_id = ""
+                    }
+                    return .DeleteScheduledTask { id }
+                }
+            }
+            .None
+        }
+    }
+}
+
+pub fn AgentsSettings.update(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent {
+    update_agents(mut s, move msg)
+}
+
+priv fn ag_auth_color(tone: ProviderAuthTone, p: s2blood.views.Colors) -> ui.Color {
+    match tone {
+        .Authenticated => p.ok
+        .Warning => p.warn
+        .Unauthenticated => p.danger
+        .Unknown => p.faint
+    }
+}
+
+priv fn ag_inline_input_row(
+    mut v: ui.View<AgentsMsg>,
+    key: str,
+    title: str,
+    description: str,
+    hint: str,
+    field: ui.TextField,
+    mono: bool,
+    state: Availability,
+    p: s2blood.views.Colors,
+    send: |move ui.FieldChange| -> AgentsMsg,
+) {
+    setting_row(mut v, key, title, description, state, p) { mut v =>
+        let shown = if state == .Editable {
+            field
+        } else {
+            let fitted = ui.TextField {}
+            let raw = if field.value.is_empty() { hint } else { field.value }
+            let font = ui.Font.sized(13.0, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR })
+            fitted.set(s2blood.views.fit_title(mut v, raw, font, 196.0))
+            fitted
+        }
+        v.col("field-wrap", ui.Box { w: .Fixed(220.0) }) { mut v =>
+            text_input(mut v, "input", hint, shown, mono, state, p) { move change => send(move change) }
+        }
+    }
+}
+
+priv fn ag_field_block(
+    mut v: ui.View<AgentsMsg>,
+    key: str,
+    title: str,
+    description: str,
+    hint: str,
+    field: ui.TextField,
+    mono: bool,
+    state: Availability,
+    p: s2blood.views.Colors,
+    send: |move ui.FieldChange| -> AgentsMsg,
+) {
+    v.col(key, ui.Box { pad: ui.Insets.xy(0.0, 6.0), gap: 5.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", title, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+            v.spacer("space", .Fill, .Fixed(1.0))
+            status_badge(mut v, "status", state, p)
+        }
+        if description != "" {
+            v.text_box("description", description, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+        }
+        text_input(mut v, "input", hint, field, mono, state, p) { move change => send(move change) }
+    }
+}
+
+// ---- 1. Providers (`draw_providers`)
+
+pub fn draw_providers(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.views.Colors) {
+    let state = ag_avail(s.read_only)
+    v.col("providers-panel", ui.Box { gap: 16.0 }) { mut v =>
+        v.row("top-bar", ui.Box { pad: ui.Insets.xy(4.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+            v.text("heading", "Providers", s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+            v.describe_heading()
+            status_badge(mut v, "ro-badge", state, p)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            if s.providers_checked_label != "" {
+                v.text("checked", s.providers_checked_label, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+            }
+            s2blood.views.button(mut v, "refresh", "Refresh", .Outline, true, p, .RefreshProviders)
+        }
+
+        let shell_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
+        v.row("master-detail", ui.Box { style: shell_st, gap: 0.0 }) { mut v =>
+            // Left rail: provider instances + `+ Add provider`
+            v.col("rail", ui.Box { w: .Fixed(256.0), pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                if s.providers.is_empty() {
+                    v.text_box("empty-rail", "No providers installed.", .Fill, .Hug,
+                        s2blood.views.ink(mut v, 12.5, ui.FACE_REGULAR, p.muted))
+                }
+                for i in 0..s.providers.len() {
+                    let item = s.providers[i]
+                    let active = i == s.selected_provider
+                    let item_st = v.style(ui.Style {
+                        bg: .Some(if active { p.bg } else { p.surface })
+                        border: .Some(if active { p.accent } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                    })
+                    v.row_at("instance", i, ui.Box { style: item_st, pad: ui.Insets.xy(10.0, 8.0), gap: 8.0, align: .Center }) { mut v =>
+                        let sel_st = v.style(ui.Style {
+                            radius: 6.0
+                            hover_bg: .Some(p.hover)
+                            focus_for: v.scope_id().child("select")
+                        })
+                        v.col("select", ui.Box { style: sel_st, min_h: 38.0, pad: ui.Insets.xy(4.0, 2.0), gap: 4.0 }) { mut v =>
+                            v.on_click(.SelectProvider { index: i })
+                            v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                            v.describe_label("${item.display_name} ${item.version}")
+                            v.row("title-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                s2blood.views.draw_icon(mut v, "icon", .Bot, 14.0, p.text)
+                                let name_font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                                v.text("name", s2blood.views.fit_title(mut v, item.display_name, name_font, 98.0),
+                                    v.style(ui.Style { font: name_font, color: .Some(p.text) }))
+                                if item.version != "" {
+                                    let ver_font = ui.Font.sized(11.0, ui.FACE_MONO)
+                                    v.text("version", s2blood.views.fit_title(mut v, item.version, ver_font, 54.0),
+                                        v.style(ui.Style { font: ver_font, color: .Some(p.muted) }))
+                                }
+                            }
+                            v.row("auth-row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                s2blood.views.dot(mut v, "dot", 7.0, ag_auth_color(item.auth_tone, p))
+                                let sum_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+                                v.text("summary", s2blood.views.fit_title(mut v, item.status_summary, sum_font, 156.0),
+                                    v.style(ui.Style { font: sum_font, color: .Some(p.muted) }))
+                            }
+                        }
+                        toggle_switch(mut v, "enabled", "Enable ${item.display_name}", item.enabled, state, p,
+                            .ToggleProviderEnabled { index: i })
+                    }
+                }
+                v.row("add-row", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v =>
+                    s2blood.views.button(mut v, "add-provider", "+ Add provider", .Outline, !s.read_only, p, .AddProvider)
+                }
+            }
+
+            v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+            v.decorative()
+
+            // Right detail card
+            v.col("detail", ui.Box { pad: ui.Insets.all(16.0), gap: 8.0 }) { mut v =>
+                if s.providers.is_empty() || s.selected_provider >= s.providers.len() {
+                    empty_state(mut v, "empty-detail", "No provider selected",
+                        "Select or add a provider instance to inspect its status and runtime paths.", p)
+                } else {
+                    let cur = s.providers[s.selected_provider]
+                    v.row("detail-head", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+                        s2blood.views.draw_icon(mut v, "icon", .Provider, 16.0, p.text)
+                        v.text("name", cur.display_name, s2blood.views.ink(mut v, 15.0, ui.FACE_SEMIBOLD, p.text))
+                        v.spacer("space", .Fill, .Fixed(1.0))
+                        if cur.version != "" {
+                            v.text("version", cur.version, s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
+                        }
+                    }
+
+                    v.col("status-block", ui.Box { pad: ui.Insets.xy(0.0, 6.0), gap: 5.0 }) { mut v =>
+                        v.text("label", "Status", s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text))
+                        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            s2blood.views.dot(mut v, "dot", 8.0, ag_auth_color(cur.auth_tone, p))
+                            v.text_box("text", cur.status_summary, .Fill, .Hug,
+                                s2blood.views.ink(mut v, 12.5, ui.FACE_REGULAR, p.muted))
+                        }
+                    }
+
+                    s2blood.views.rule(mut v, "rule-name", p.border)
+                    ag_inline_input_row(mut v, "display-name", "Display name",
+                        "Label shown in the composer model picker and quota inspector.",
+                        "Provider name", s.provider_name_field, false, state, p) { move change =>
+                        AgentsMsg.EditProviderDisplayName { change: move change }
+                    }
+
+                    s2blood.views.rule(mut v, "rule-limit", p.border)
+                    setting_row(mut v, "usage-limit", "Turn off at usage limit",
+                        "Turns this instance off when quota is spent and shifts threads to another enabled instance.",
+                        state, p) { mut v =>
+                        toggle_switch(mut v, "toggle", "Turn off at usage limit", cur.turn_off_at_usage_limit, state, p,
+                            .ToggleProviderUsageLimit)
+                    }
+
+                    s2blood.views.rule(mut v, "rule-runtime", p.border)
+                    v.row("runtime-head", ui.Box { pad: ui.Insets { top: 4.0 }, align: .Center }) { mut v =>
+                        v.text("title", "Runtime", s2blood.views.ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text))
+                        v.describe_heading()
+                    }
+                    ag_inline_input_row(mut v, "binary-path", "Binary path",
+                        "Path to the provider CLI binary used by this instance.",
+                        "codex", s.provider_binary_field, true, state, p) { move change =>
+                        AgentsMsg.EditProviderBinaryPath { change: move change }
+                    }
+                    s2blood.views.rule(mut v, "rule-home", p.border)
+                    ag_inline_input_row(mut v, "home-path", "Home path",
+                        "Custom provider home and configuration directory.",
+                        "~/.codex", s.provider_home_field, true, state, p) { move change =>
+                        AgentsMsg.EditProviderHomePath { change: move change }
+                    }
+                    s2blood.views.rule(mut v, "rule-shadow", p.border)
+                    ag_inline_input_row(mut v, "shadow-home", "Shadow home path",
+                        "Account-isolated home directory sharing base provider state.",
+                        "~/.codex-s2/personal", s.provider_shadow_field, true, state, p) { move change =>
+                        AgentsMsg.EditProviderShadowHomePath { change: move change }
+                    }
+                    s2blood.views.rule(mut v, "rule-args", p.border)
+                    ag_inline_input_row(mut v, "launch-args", "Launch arguments",
+                        "Additional CLI arguments passed to the provider on session start.",
+                        "--full-auto", s.provider_args_field, true, state, p) { move change =>
+                        AgentsMsg.EditProviderLaunchArgs { change: move change }
+                    }
+
+                    v.row("save-row", ui.Box { pad: ui.Insets { top: 6.0 }, gap: 10.0, align: .Center }) { mut v =>
+                        s2blood.views.button(mut v, "save-provider", "Save runtime settings", .Accent, !s.read_only, p,
+                            .SaveProviderConfig)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 2. Tools (`draw_tools`)
+
+pub fn draw_tools(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.views.Colors) {
+    let state = ag_avail(s.read_only)
+    let failing = s.failing_mcp_count()
+    v.col("tools-panel", ui.Box { gap: 18.0 }) { mut v =>
+        v.row("top-bar", ui.Box { pad: ui.Insets.xy(4.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+            v.text("heading", "Agent MCP servers", s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+            v.describe_heading()
+            status_badge(mut v, "ro-badge", state, p)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            s2blood.views.button(mut v, "refresh-tools", "Refresh", .Outline, true, p, .RefreshTools)
+        }
+
+        if failing > 0 {
+            let banner_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border: .Some(p.danger)
+                border_w: 1.0
+                radius: 10.0
+            })
+            let label = if failing == 1 {
+                "1 MCP server reported a startup or transport error"
+            } else {
+                "$failing MCP servers reported startup or transport errors"
+            }
+            v.row("failure-banner", ui.Box { style: banner_st, pad: ui.Insets.xy(14.0, 12.0), gap: 10.0, align: .Center }) { mut v =>
+                s2blood.views.draw_icon(mut v, "icon", .Info, 16.0, p.danger)
+                v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("title", label, s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
+                    v.text_box("detail", "Inspect the error summaries below and refresh after restarting failing servers.",
+                        .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                }
+            }
+        }
+
+        section_card(mut v, "mcp-servers", "Configured servers", p) { mut v =>
+            if s.mcp_servers.is_empty() {
+                empty_state(mut v, "empty", "No MCP servers configured",
+                    "MCP tool servers registered for agent threads appear here.", p)
+            } else {
+                for i in 0..s.mcp_servers.len() {
+                    let srv = s.mcp_servers[i]
+                    let is_bad = srv.failing || !srv.error_summary.trim().is_empty()
+                    if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
+                    v.row_at("server", i, ui.Box { min_h: 56.0, pad: ui.Insets.xy(0.0, 8.0), gap: 12.0, align: .Center }) { mut v =>
+                        v.col("info", ui.Box { gap: 4.0 }) { mut v =>
+                            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                s2blood.views.draw_icon(mut v, "icon", .Plug, 14.0, if is_bad { p.danger } else { p.muted })
+                                v.text("name", srv.name, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                                let status_color = if is_bad { p.danger } else if !srv.enabled { p.muted } else { p.ok }
+                                s2blood.views.dot(mut v, "status-dot", 7.0, status_color)
+                                v.text("status", srv.status, s2blood.views.ink(mut v, 11.5, ui.FACE_MEDIUM, status_color))
+                                let tools_label = if srv.tool_count == 1 { "1 tool" } else { "${srv.tool_count} tools" }
+                                v.text("count", "· $tools_label", s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted))
+                            }
+                            if is_bad && !srv.error_summary.trim().is_empty() {
+                                v.text_box("error", srv.error_summary, .Fill, .Hug,
+                                    s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.danger))
+                            }
+                        }
+                        status_badge(mut v, "ro", state, p)
+                        toggle_switch(mut v, "enabled", "Enable ${srv.name}", srv.enabled, state, p,
+                            .ToggleMcpServer { index: i })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 3. Threads (`draw_threads`)
+
+pub fn draw_threads(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.views.Colors) {
+    let state = ag_avail(s.read_only)
+    v.col("threads-panel", ui.Box { gap: 24.0 }) { mut v =>
+        section_card(mut v, "titles", "Thread titles & text generation", p) { mut v =>
+            ag_field_block(mut v, "title-instructions", "Thread title instructions",
+                "Custom naming instructions applied when generating automatic titles for new threads.",
+                "Concise imperative summary under 8 words", s.thread_title_field, false, state, p) { move change =>
+                AgentsMsg.EditThreadTitleInstructions { change: move change }
+            }
+            v.row("save-title-row", ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+                s2blood.views.button(mut v, "save-title", "Save instructions", .Outline, !s.read_only, p,
+                    .SaveThreadTitleInstructions)
+            }
+            s2blood.views.rule(mut v, "rule-model", p.border)
+            setting_row(mut v, "text-model", "Text generator model",
+                "Model used for automatic thread titles, commit summaries, and background helpers.",
+                state, p) { mut v =>
+                let action: Option<AgentsMsg> = if s.read_only || s.text_generator_models.is_empty() {
+                    .None
+                } else {
+                    .Some(.CycleTextGeneratorModel)
+                }
+                select_pill(mut v, "model-pill", "Text generator model", s.text_generator_label(), p, move action)
+            }
+        }
+
+        section_card(mut v, "settlement", "Auto-settlement & background activity", p) { mut v =>
+            setting_row(mut v, "settle-interval", "Auto-settlement interval",
+                "Move inactive threads into Settled after the chosen quiet period.",
+                state, p) { mut v =>
+                s2blood.views.segments(mut v, "interval", ["Off", "3d", "7d", "14d", "30d"],
+                    s.auto_settle_interval.index(), !s.read_only, p, ag_pick_settle)
+            }
+            s2blood.views.rule(mut v, "rule-merge", p.border)
+            setting_row(mut v, "settle-merge", "Auto-settle on pull request merge",
+                "Automatically settle threads once their linked pull request merges.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Auto-settle on pull request merge", s.auto_settle_on_merge, state, p,
+                    .ToggleAutoSettleOnMerge)
+            }
+            s2blood.views.rule(mut v, "rule-bg", p.border)
+            setting_row(mut v, "background-activity", "Background activity",
+                "Allow idle compaction, prompt suggestions, and background status checks.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Background activity", s.background_activity, state, p,
+                    .ToggleBackgroundActivity)
+            }
+        }
+    }
+}
+
+// ---- 4. Browser (`draw_browser`)
+
+pub fn draw_browser(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.views.Colors) {
+    let state = ag_avail(s.read_only)
+    v.col("browser-panel", ui.Box { gap: 24.0 }) { mut v =>
+        let notice_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            border: .Some(if s.native_webview_available { p.ok } else { p.warn })
+            border_w: 1.0
+            radius: 10.0
+        })
+        v.row("availability-notice", ui.Box { style: notice_st, pad: ui.Insets.xy(14.0, 12.0), gap: 10.0, align: .Center }) { mut v =>
+            s2blood.views.draw_icon(mut v, "icon", .Globe, 16.0, if s.native_webview_available { p.ok } else { p.warn })
+            v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                let title = if s.native_webview_available {
+                    "Native embedded browser surface available"
+                } else {
+                    "External browser & CDP automation bridge (no bundled Chromium WebView)"
+                }
+                v.text("title", title, s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
+                let detail = if s.native_webview_available {
+                    "In-window embedded preview panes and headless automation are active on this host."
+                } else {
+                    "Blood Rune opens interactive previews in your system browser and runs agent checks over headless CDP."
+                }
+                v.text_box("detail", detail, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+            }
+        }
+
+        section_card(mut v, "agent-browser", "Browser & automation", p) { mut v =>
+            setting_row(mut v, "embedded", "Embedded browser previews",
+                "Allow agent preview tabs and local dev-server URLs to open through the desktop preview bridge.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Embedded browser previews", s.embedded_browser, state, p,
+                    .ToggleEmbeddedBrowser)
+            }
+            s2blood.views.rule(mut v, "rule-headless", p.border)
+            setting_row(mut v, "headless", "Headless browser automation",
+                "Allow agents to drive headless browser sessions for DOM inspection and rendered screenshots.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Headless browser automation", s.headless_automation, state, p,
+                    .ToggleHeadlessAutomation)
+            }
+            s2blood.views.rule(mut v, "rule-floating", p.border)
+            setting_row(mut v, "auto-show", "Auto-show floating preview",
+                "Show the preview window automatically when an agent opens a browser session.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Auto-show floating preview", s.auto_show_preview, state, p,
+                    .ToggleAutoShowPreview)
+            }
+        }
+
+        section_card(mut v, "origins", "Allowed origins", p) { mut v =>
+            v.col("notice", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 6.0 }) { mut v =>
+                v.text("title", "Permitted automation origins", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                v.text_box("summary", s.allowed_origins_notice, .Fill, .Hug,
+                    s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
+            }
+        }
+    }
+}
+
+// ---- 5. Devices (`draw_devices`)
+
+pub fn draw_devices(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.views.Colors) {
+    let state = ag_avail(s.read_only)
+    v.col("devices-panel", ui.Box { gap: 24.0 }) { mut v =>
+        section_card(mut v, "devices-config", "Devices", p) { mut v =>
+            setting_row(mut v, "use-devices", "Use devices",
+                "Open iOS simulators, Android emulators, and connected mobile devices in the Device panel.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Use devices", s.devices_enabled, state, p, .ToggleDevicesEnabled)
+            }
+            s2blood.views.rule(mut v, "rule-agent", p.border)
+            setting_row(mut v, "agent-devices", "Agents can use devices",
+                "Allow agent sessions to launch apps, capture screenshots, and send input to devices.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Agents can use devices", s.agent_device_access, state, p,
+                    .ToggleAgentDeviceAccess)
+            }
+            s2blood.views.rule(mut v, "rule-approval", p.border)
+            setting_row(mut v, "connect-approval", "Connect device approval",
+                "Require explicit confirmation before pairing or opening a remote or physical device host.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Connect device approval", s.connect_device_approval, state, p,
+                    .ToggleConnectDeviceApproval)
+            }
+        }
+
+        v.col("sources-section", ui.Box { gap: 12.0 }) { mut v =>
+            v.row("sources-head", ui.Box { pad: ui.Insets.xy(16.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+                v.text("title", "Device sources", s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+                v.describe_heading()
+                status_badge(mut v, "ro", state, p)
+                v.spacer("space", .Fill, .Fixed(1.0))
+                s2blood.views.button(mut v, "add-source", "+ Add source", .Outline, !s.read_only, p, .AddDeviceSource)
+            }
+
+            let card_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
+            v.col("sources-card", ui.Box { style: card_st, pad: ui.Insets.xy(16.0, 8.0), gap: 8.0 }) { mut v =>
+                if s.device_sources.is_empty() {
+                    empty_state(mut v, "empty", "No device sources",
+                        "Add a local or remote simulator host to inspect mobile targets.", p)
+                } else {
+                    for i in 0..s.device_sources.len() {
+                        let src = s.device_sources[i]
+                        if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
+                        v.row_at("source", i, ui.Box { min_h: 52.0, pad: ui.Insets.xy(0.0, 6.0), gap: 12.0, align: .Center }) { mut v =>
+                            s2blood.views.draw_icon(mut v, "icon", .Smartphone, 16.0, p.muted)
+                            v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                                v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("name", src.name, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                                    v.text("status", "· ${src.status}", s2blood.views.ink(mut v, 11.5, ui.FACE_MEDIUM, p.muted))
+                                }
+                                if src.detail != "" {
+                                    v.text_box("detail", src.detail, .Fill, .Hug,
+                                        s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                                }
+                            }
+                            if src.removable {
+                                s2blood.views.button(mut v, "remove", "Remove", .Quiet, !s.read_only, p,
+                                    .RemoveDeviceSource { id: src.id.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 6. Scheduled tasks (`draw_scheduled_tasks`)
+
+pub fn draw_scheduled_tasks(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2blood.views.Colors) {
+    let state = ag_avail(s.read_only)
+    v.col("scheduled-tasks-panel", ui.Box { gap: 18.0 }) { mut v =>
+        v.row("top-bar", ui.Box { pad: ui.Insets.xy(4.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+            v.text("heading", "Scheduled tasks", s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+            v.describe_heading()
+            status_badge(mut v, "ro-badge", state, p)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            s2blood.views.button(mut v, "new-task", "+ New task", .Outline, !s.read_only, p, .OpenNewTask)
+        }
+
+        if s.task_editor_open && !s.read_only {
+            let editor_title = if s.editing_task_id.is_empty() { "New scheduled task" } else { "Edit scheduled task" }
+            section_card(mut v, "task-editor", editor_title, p) { mut v =>
+                ag_field_block(mut v, "task-title", "Title", "Short display name shown in the sidebar and inspector.",
+                    "Morning test sweep", s.task_title_field, false, state, p) { move change =>
+                    AgentsMsg.EditTaskTitle { change: move change }
+                }
+                s2blood.views.rule(mut v, "rule-sched", p.border)
+                let preview = format_pacific_schedule(s.task_schedule_field.value)
+                ag_field_block(mut v, "task-schedule", "Schedule (Pacific Time)",
+                    "Normalized to 12-hour America/Los_Angeles time: $preview",
+                    "09:00 or Weekdays 09:00", s.task_schedule_field, true, state, p) { move change =>
+                    AgentsMsg.EditTaskSchedule { change: move change }
+                }
+                s2blood.views.rule(mut v, "rule-prompt", p.border)
+                ag_field_block(mut v, "task-prompt", "Prompt",
+                    "Instructions sent to the agent each time this task runs.",
+                    "Run the test suite and summarize any regressions.", s.task_prompt_field, false, state, p) { move change =>
+                    AgentsMsg.EditTaskPrompt { change: move change }
+                }
+                v.row("editor-actions", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 10.0, align: .Center }) { mut v =>
+                    s2blood.views.button(mut v, "save-task", "Save task", .Accent, !s.read_only, p, .SaveTask)
+                    s2blood.views.button(mut v, "cancel-task", "Cancel", .Quiet, true, p, .CancelTaskEdit)
+                    if s.task_error != "" {
+                        v.text("error", s.task_error, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.danger))
+                    }
+                }
+            }
+        }
+
+        let card_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
+        v.col("tasks-card", ui.Box { style: card_st, pad: ui.Insets.xy(16.0, 8.0), gap: 8.0 }) { mut v =>
+            if s.scheduled_tasks.is_empty() {
+                v.col("empty", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 4.0 }) { mut v =>
+                    v.text("title", "No scheduled tasks", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                    v.text("detail", "No tasks match this environment and project selection.",
+                        s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                }
+            } else {
+                for i in 0..s.scheduled_tasks.len() {
+                    let task = s.scheduled_tasks[i]
+                    if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
+                    v.row_at("task", i, ui.Box { min_h: 58.0, pad: ui.Insets.xy(0.0, 8.0), gap: 10.0, align: .Center }) { mut v =>
+                        s2blood.views.draw_icon(mut v, "icon", .CalendarClock, 16.0, if task.enabled { p.accent } else { p.muted })
+                        v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
+                            v.text("title", task.title, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                            v.text("schedule", format_pacific_schedule(task.schedule),
+                                s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                            if task.prompt != "" {
+                                let prompt_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+                                v.text("prompt", s2blood.views.fit_title(mut v, task.prompt, prompt_font, 320.0),
+                                    v.style(ui.Style { font: prompt_font, color: .Some(p.faint) }))
+                            }
+                        }
+                        toggle_switch(mut v, "enabled", "Enable ${task.title}", task.enabled, state, p,
+                            .ToggleTaskEnabled { id: task.id.clone() })
+                        s2blood.views.button(mut v, "run-now", "Run now", .Outline, !s.read_only && !task.running, p,
+                            .RunTaskNow { id: task.id.clone() })
+                        s2blood.views.button(mut v, "edit", "Edit", .Quiet, !s.read_only, p,
+                            .BeginEditTask { id: task.id.clone() })
+                        s2blood.views.button(mut v, "delete", "Delete", .Danger, !s.read_only, p,
+                            .DeleteTask { id: task.id.clone() })
+                    }
+                }
+            }
+        }
+    }
+}

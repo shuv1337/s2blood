@@ -1,0 +1,1083 @@
+/// Headless `ui.Scene` layout + AA contrast lint tests (Dark & Light at 1000x760),
+/// read-only mutation fence tests across all 11 server-scoped panels, and zero-retention
+/// secret security tests for Environments, Secrets, Providers, and Source control.
+namespace s2blood.views.settings
+
+priv struct AgentsSceneApp {
+    state: AgentsSettings
+    panel: u64
+    theme: ui.tokens.Theme
+    last: AgentsIntent = .None
+}
+
+priv struct CodeSceneApp {
+    state: CodeSettings
+    panel: u64
+    theme: ui.tokens.Theme
+    last: CodeIntent = .None
+}
+
+priv struct ConnSceneApp {
+    state: ConnectionsSettings
+    panel: u64
+    theme: ui.tokens.Theme
+    last: ConnectionsIntent = .None
+}
+
+priv fn draw_agents_scene(app: AgentsSceneApp, mut v: ui.View<AgentsMsg>) {
+    let p = colors(app.theme)
+    let outer = v.style(ui.Style { bg: .Some(p.scrim) })
+    let frame = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 16.0, clip_children: true })
+    v.col("outer", ui.Box { style: outer, w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.col("dialog", ui.Box { style: frame, w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("viewport", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0), gap: 24.0 }) { mut v =>
+                match app.panel {
+                    0 => draw_providers(app.state, mut v, p)
+                    1 => draw_tools(app.state, mut v, p)
+                    2 => draw_threads(app.state, mut v, p)
+                    3 => draw_browser(app.state, mut v, p)
+                    4 => draw_devices(app.state, mut v, p)
+                    _ => draw_scheduled_tasks(app.state, mut v, p)
+                }
+            }
+        }
+    }
+}
+
+priv fn on_agents_scene(
+    mut app: AgentsSceneApp,
+    move msg: AgentsMsg,
+    move cmds: ui.Cmds<AgentsMsg>,
+) -> ui.Cmds<AgentsMsg> {
+    app.last = update_agents(mut app.state, move msg)
+    move cmds
+}
+
+priv fn draw_code_scene(app: CodeSceneApp, mut v: ui.View<CodeMsg>) {
+    let p = colors(app.theme)
+    let outer = v.style(ui.Style { bg: .Some(p.scrim) })
+    let frame = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 16.0, clip_children: true })
+    v.col("outer", ui.Box { style: outer, w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.col("dialog", ui.Box { style: frame, w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("viewport", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0), gap: 24.0 }) { mut v =>
+                match app.panel {
+                    0 => draw_projects(app.state, mut v, p)
+                    1 => draw_source_control(app.state, mut v, p)
+                    _ => draw_worktrees(app.state, mut v, p)
+                }
+            }
+        }
+    }
+}
+
+priv fn on_code_scene(
+    mut app: CodeSceneApp,
+    move msg: CodeMsg,
+    move cmds: ui.Cmds<CodeMsg>,
+) -> ui.Cmds<CodeMsg> {
+    app.last = update_code(mut app.state, move msg)
+    move cmds
+}
+
+priv fn draw_conn_scene(app: ConnSceneApp, mut v: ui.View<ConnectionsMsg>) {
+    let p = colors(app.theme)
+    let outer = v.style(ui.Style { bg: .Some(p.scrim) })
+    let frame = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 16.0, clip_children: true })
+    v.col("outer", ui.Box { style: outer, w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.col("dialog", ui.Box { style: frame, w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("viewport", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0), gap: 24.0 }) { mut v =>
+                match app.panel {
+                    0 => draw_environments(app.state, mut v, p)
+                    1 => draw_access(app.state, mut v, p)
+                    _ => draw_secrets(app.state, mut v, p)
+                }
+            }
+        }
+    }
+}
+
+priv fn on_conn_scene(
+    mut app: ConnSceneApp,
+    move msg: ConnectionsMsg,
+    move cmds: ui.Cmds<ConnectionsMsg>,
+) -> ui.Cmds<ConnectionsMsg> {
+    app.last = update_connections(mut app.state, move msg)
+    move cmds
+}
+
+priv fn assert_scene_clean<M>(
+    scene: ui.Scene<M>,
+    vw: f32,
+    vh: f32,
+    theme: ui.tokens.Theme,
+    label: str,
+) {
+    let lcfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, vw, vh)
+        theme
+        check_viewport_read: true
+        check_text_below_6pt: true
+    }
+    let findings = ui.lint_layout(scene, lcfg)
+    for f in findings {
+        let _ = dbg("settings-s3 layout[$label]: ${f.rule.slug()} — ${f.detail} at (${f.rect.x},${f.rect.y},${f.rect.w}x${f.rect.h})")
+    }
+    assert findings.len() == 0
+
+    let contrast_findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut contrast_findings)
+    for cf in contrast_findings {
+        let _ = dbg("settings-s3 contrast[$label]: ${cf.rule.slug()} — ${cf.detail}")
+    }
+    assert contrast_findings.len() == 0
+}
+
+priv fn sample_agents_state(read_only: bool) -> AgentsSettings {
+    let s = AgentsSettings.new()
+    s.set_providers([
+        ProviderInstance {
+            instance_id: "codex"
+            driver: "codex"
+            display_name: "Codex"
+            version: "v0.180.0"
+            enabled: true
+            auth_tone: .Unauthenticated
+            status_summary: "Not authenticated · Run `codex login` and try again."
+            turn_off_at_usage_limit: false
+            binary_path: "codex"
+            home_path: "~/.codex"
+            shadow_home_path: "~/.codex-s2/personal"
+            launch_args: "--model gpt-5.2-codex"
+        },
+        ProviderInstance {
+            instance_id: "claude"
+            driver: "claudeAgent"
+            display_name: "Claude"
+            version: "v2.1.358"
+            enabled: true
+            auth_tone: .Authenticated
+            status_summary: "Authenticated · Ready"
+            turn_off_at_usage_limit: true
+            binary_path: "claude"
+            home_path: "~/.claude"
+            shadow_home_path: "~/.claude-s2/work"
+            launch_args: ""
+        },
+    ])
+    s.mcp_servers = [
+        McpServerStatus {
+            name: "filesystem"
+            status: "ready"
+            tool_count: 11
+            error_summary: ""
+            failing: false
+            enabled: true
+        },
+        McpServerStatus {
+            name: "legacy-sse"
+            status: "error"
+            tool_count: 0
+            error_summary: "Connection refused on local MCP transport."
+            failing: true
+            enabled: true
+        },
+    ]
+    s.set_thread_title_instructions("Summarize the goal in 6 words or fewer")
+    s.device_sources.push(DeviceSource {
+        id: "remote-mac"
+        name: "Studio simulator host"
+        detail: "Remote iOS Simulator bridge over SSH."
+        status: "Ready"
+        removable: true
+    })
+    s.scheduled_tasks = [
+        ScheduledTaskItem {
+            id: "task-morning"
+            title: "Morning suite check"
+            schedule: "Weekdays 08:30"
+            prompt: "Run blood test across packages and summarize failures."
+            enabled: true
+            running: false
+        },
+        ScheduledTaskItem {
+            id: "task-evening"
+            title: "Nightly storage sweep"
+            schedule: "21:15"
+            prompt: "Audit stale branches and report disk usage."
+            enabled: false
+            running: false
+        },
+    ]
+    s.set_read_only(read_only)
+    s
+}
+
+priv fn sample_code_state(read_only: bool) -> CodeSettings {
+    let s = CodeSettings.new()
+    s.set_projects([
+        ProjectConfigItem {
+            id: "proj-core"
+            name: "s2blood"
+            default_model: "Codex · GPT-5.2 Codex"
+            runtime_mode: .ApprovalRequired
+            default_branch: "main"
+            actions: [
+                ProjectActionItem { id: "act-check", label: "Typecheck views", command: "blood check" },
+                ProjectActionItem { id: "act-test", label: "Run headless tests", command: "blood test" },
+            ]
+            repositories: [
+                ProjectRepoItem {
+                    id: "repo-main"
+                    name: "s2blood"
+                    path: "~/workspace/s2blood"
+                    remote_url: "https://example.test/org/s2blood.git"
+                },
+            ]
+        },
+        ProjectConfigItem {
+            id: "proj-docs"
+            name: "handbook"
+            default_model: "Claude · Claude Sonnet 4.5"
+            runtime_mode: .FullAccess
+            default_branch: "trunk"
+        },
+    ])
+    s.set_read_only(read_only)
+    s
+}
+
+priv fn sample_conn_state(read_only: bool) -> ConnectionsSettings {
+    let cards: Vec<Card> = [
+        Card {
+            environment: s2blood.views.Environment {
+                name: "Workstation"
+                url: "https://workstation.example.test"
+                link: .Online
+                read_only: false
+            }
+            detail: "21.5G · 12 projects · 480 threads"
+        },
+        Card {
+            environment: s2blood.views.Environment {
+                name: "Archive Mirror"
+                url: "https://mirror.example.test"
+                link: .Offline
+                read_only: true
+            }
+            detail: "Read-only replica"
+        },
+    ]
+    let s = ConnectionsSettings.new(move cards)
+    s.set_read_only(read_only)
+    s
+}
+
+test "settings S3: all 12 panels pass ui.lint_layout and ui.lint_contrast in Dark and Light at 1000x760 and modal widths" {
+    let text = ui.OutlineText {}
+
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for (vw, vh) in [(1000.0f32, 760.0f32), (728.0f32, 760.0f32), (1000.0f32, 1200.0f32)] {
+            for read_only in [false, true] {
+                // 6 Agents panels (0..6)
+                for panel in 0..6u64 {
+                    let app = AgentsSceneApp { state: sample_agents_state(read_only), panel, theme }
+                    let sh = ui.Window.headless(theme)
+                    let scene = ui.Scene.open<AgentsMsg>(1024, vw, vh)
+                    defer scene.close()
+                    scene.prefer(.Instant)
+                    let _ = scene.step_with(app, mut sh, text, draw_agents_scene)
+                    scene.invalidate()
+                    let _ = scene.step_with(app, mut sh, text, draw_agents_scene)
+                    assert_scene_clean(scene, vw, vh, theme, "agents-$panel-ro-$read_only-${vw}x${vh}")
+                }
+
+                // 3 Code panels (0..3)
+                for panel in 0..3u64 {
+                    let app = CodeSceneApp { state: sample_code_state(read_only), panel, theme }
+                    let sh = ui.Window.headless(theme)
+                    let scene = ui.Scene.open<CodeMsg>(1024, vw, vh)
+                    defer scene.close()
+                    scene.prefer(.Instant)
+                    let _ = scene.step_with(app, mut sh, text, draw_code_scene)
+                    scene.invalidate()
+                    let _ = scene.step_with(app, mut sh, text, draw_code_scene)
+                    assert_scene_clean(scene, vw, vh, theme, "code-$panel-ro-$read_only-${vw}x${vh}")
+                }
+
+                // 3 Connections panels: Environments (Map + List + Add form), Access, Secrets
+                for mode in [EnvironmentsViewMode.Map, EnvironmentsViewMode.List] {
+                    let cstate = sample_conn_state(read_only)
+                    cstate.view_mode = mode
+                    cstate.add_open = !read_only
+                    let app = ConnSceneApp { state: move cstate, panel: 0, theme }
+                    let sh = ui.Window.headless(theme)
+                    let scene = ui.Scene.open<ConnectionsMsg>(1024, vw, vh)
+                    defer scene.close()
+                    scene.prefer(.Instant)
+                    let _ = scene.step_with(app, mut sh, text, draw_conn_scene)
+                    scene.invalidate()
+                    let _ = scene.step_with(app, mut sh, text, draw_conn_scene)
+                    assert_scene_clean(scene, vw, vh, theme, "environments-${mode.index()}-ro-$read_only-${vw}x${vh}")
+                }
+
+                for panel in [1u64, 2u64] {
+                    let cstate = sample_conn_state(read_only)
+                    if !read_only && panel == 2 {
+                        cstate.fill_secret_input("op://Engineering/API/token", "transient-canary-value")
+                    }
+                    let app = ConnSceneApp { state: move cstate, panel, theme }
+                    let sh = ui.Window.headless(theme)
+                    let scene = ui.Scene.open<ConnectionsMsg>(1024, vw, vh)
+                    defer scene.close()
+                    scene.prefer(.Instant)
+                    let _ = scene.step_with(app, mut sh, text, draw_conn_scene)
+                    scene.invalidate()
+                    let _ = scene.step_with(app, mut sh, text, draw_conn_scene)
+                    assert_scene_clean(scene, vw, vh, theme, "conn-$panel-ro-$read_only-${vw}x${vh}")
+                }
+            }
+        }
+
+        // Additional edge states at 1000x760: Scheduled tasks editor open, empty states, native browser available
+        let editor_state = sample_agents_state(false)
+        let _ = update_agents(mut editor_state, .OpenNewTask)
+        editor_state.fill_task_draft("Afternoon lint check", "14:45", "Verify zero UI lint findings.")
+        let editor_app = AgentsSceneApp { state: move editor_state, panel: 5, theme }
+        let sh_ed = ui.Window.headless(theme)
+        let scene_ed = ui.Scene.open<AgentsMsg>(1024, 1000.0, 760.0)
+        defer scene_ed.close()
+        let _ = scene_ed.step_with(editor_app, mut sh_ed, text, draw_agents_scene)
+        assert_scene_clean(scene_ed, 1000.0, 760.0, theme, "scheduled-tasks-editor-open")
+
+        let empty_agents = AgentsSettings {}
+        empty_agents.native_webview_available = true
+        for panel in 0..6u64 {
+            let app = AgentsSceneApp { state: empty_agents.clone(), panel, theme }
+            let sh = ui.Window.headless(theme)
+            let scene = ui.Scene.open<AgentsMsg>(512, 1000.0, 760.0)
+            defer scene.close()
+            let _ = scene.step_with(app, mut sh, text, draw_agents_scene)
+            assert_scene_clean(scene, 1000.0, 760.0, theme, "agents-empty-$panel")
+        }
+
+        let empty_proj = CodeSceneApp { state: CodeSettings.new(), panel: 0, theme }
+        let sh_ep = ui.Window.headless(theme)
+        let scene_ep = ui.Scene.open<CodeMsg>(512, 1000.0, 760.0)
+        defer scene_ep.close()
+        let _ = scene_ep.step_with(empty_proj, mut sh_ep, text, draw_code_scene)
+        assert_scene_clean(scene_ep, 1000.0, 760.0, theme, "projects-empty")
+
+        for mode in [EnvironmentsViewMode.Map, EnvironmentsViewMode.List] {
+            let empty_conn = ConnectionsSettings.new([])
+            empty_conn.view_mode = mode
+            let app = ConnSceneApp { state: move empty_conn, panel: 0, theme }
+            let sh = ui.Window.headless(theme)
+            let scene = ui.Scene.open<ConnectionsMsg>(512, 1000.0, 760.0)
+            defer scene.close()
+            let _ = scene.step_with(app, mut sh, text, draw_conn_scene)
+            assert_scene_clean(scene, 1000.0, 760.0, theme, "environments-empty-${mode.index()}")
+        }
+    }
+}
+
+test "settings S3: read-only mode blocks every server-mutating action across Agents, Code, Access, and Secrets" {
+    let change = ui.FieldChange {
+        operation: .Type
+        text: "mutated"
+        selection: .{ anchor: 0, caret: 0 }
+    }
+
+    // 1. Agents (Providers, Tools, Threads, Browser, Devices, Scheduled tasks)
+    let ag = sample_agents_state(true)
+    let ag_mutations: Vec<AgentsMsg> = [
+        .AddProvider,
+        .ToggleProviderEnabled { index: 0 },
+        .EditProviderDisplayName { change: change.clone() },
+        .ToggleProviderUsageLimit,
+        .EditProviderBinaryPath { change: change.clone() },
+        .EditProviderHomePath { change: change.clone() },
+        .EditProviderShadowHomePath { change: change.clone() },
+        .EditProviderLaunchArgs { change: change.clone() },
+        .SaveProviderConfig,
+        .ToggleMcpServer { index: 0 },
+        .EditThreadTitleInstructions { change: change.clone() },
+        .SaveThreadTitleInstructions,
+        .SetAutoSettleInterval { interval: .Days30 },
+        .ToggleAutoSettleOnMerge,
+        .ToggleBackgroundActivity,
+        .CycleTextGeneratorModel,
+        .ToggleEmbeddedBrowser,
+        .ToggleHeadlessAutomation,
+        .ToggleAutoShowPreview,
+        .ToggleDevicesEnabled,
+        .ToggleAgentDeviceAccess,
+        .ToggleConnectDeviceApproval,
+        .AddDeviceSource,
+        .RemoveDeviceSource { id: "remote-mac" },
+        .OpenNewTask,
+        .BeginEditTask { id: "task-morning" },
+        .EditTaskTitle { change: change.clone() },
+        .EditTaskSchedule { change: change.clone() },
+        .EditTaskPrompt { change: change.clone() },
+        .SaveTask,
+        .ToggleTaskEnabled { id: "task-morning" },
+        .RunTaskNow { id: "task-morning" },
+        .DeleteTask { id: "task-morning" },
+    ]
+    for msg in ag_mutations {
+        let intent = update_agents(mut ag, msg.clone())
+        assert !intent.is_mutating() && intent is .None
+    }
+    assert ag.providers.len() == 2 && ag.providers[0].enabled && !ag.providers[0].turn_off_at_usage_limit
+    assert ag.mcp_servers[0].enabled
+    assert ag.auto_settle_interval is .Days7 && ag.auto_settle_on_merge && ag.background_activity
+    assert ag.embedded_browser && ag.headless_automation && ag.auto_show_preview
+    assert !ag.devices_enabled && !ag.agent_device_access && ag.connect_device_approval
+    assert ag.device_sources.len() == 2 && ag.scheduled_tasks.len() == 2 && !ag.task_editor_open
+
+    // Local selection in Providers still works without mutating server config
+    assert update_agents(mut ag, .SelectProvider { index: 1 }) is .None
+    assert ag.selected_provider == 1
+
+    // 2. Code (Projects, Source control & issues, Worktrees)
+    let cd = sample_code_state(true)
+    let cd_mutations: Vec<CodeMsg> = [
+        .CycleProjectModel,
+        .SetProjectRuntimeMode { mode: .FullAccess },
+        .EditProjectDefaultBranch { change: change.clone() },
+        .SaveProjectDefaultBranch,
+        .AddProjectAction,
+        .RemoveProjectAction { id: "act-check" },
+        .AddProjectRepository,
+        .RemoveProjectRepository { id: "repo-main" },
+        .ToggleAutoPull,
+        .TogglePrWriting,
+        .TogglePrAutoLink,
+        .CycleMergeMethod,
+        .ToggleIssueTracker,
+        .ToggleForgeConnection { id: "github" },
+        .SetWorktreeLayoutMode { mode: .InRepository },
+        .ToggleStartFromRemote,
+        .ToggleFastCheckout,
+        .EditBranchTemplate { change: change.clone() },
+        .SaveBranchTemplate,
+        .CycleWorktreeCleanupRule,
+    ]
+    for msg in cd_mutations {
+        let intent = update_code(mut cd, msg.clone())
+        assert !intent.is_mutating() && intent is .None
+    }
+    assert cd.projects[0].runtime_mode is .ApprovalRequired && cd.projects[0].default_branch == "main"
+    assert cd.projects[0].actions.len() == 2 && cd.projects[0].repositories.len() == 1
+    assert !cd.auto_pull && cd.pr_writing_enabled && cd.pr_auto_link && cd.issue_tracker_enabled
+    assert cd.worktree_layout is .ManagedHome && cd.fast_checkout && cd.cleanup_rule is .InheritStorage
+
+    // 3. Connections (Sharing & access + Secrets, including `Check secret source`)
+    let cn = sample_conn_state(true)
+    let cn_mutations: Vec<ConnectionsMsg> = [
+        .ToggleNetworkAccess,
+        .TogglePreviewTunnel,
+        .RevokeOtherClients,
+        .CreateShareLink,
+        .AddSecretProvider,
+        .ToggleSecretProvider { index: 0 },
+        .RemoveSecretProvider { id: "one_password" },
+        .CycleTargetSecretProvider,
+        .EditSecretReference { change: change.clone() },
+        .EditTransientSecret { change: change.clone() },
+        .SaveSecretCredential,
+        .CheckSecretSource,
+        .ClearStoredSecret { slot_id: "provider-api-key" },
+    ]
+    for msg in cn_mutations {
+        let intent = update_connections(mut cn, msg.clone())
+        assert !intent.is_server_mutating() && intent is .None
+    }
+    assert !cn.network_access && cn.preview_tunnel && cn.authorized_client_count == 2
+    assert cn.secret_providers.len() == 2 && cn.secret_slots[0].configured
+    assert !cn.has_pending_secret_input()
+
+    // Verify rendered a11y DISABLED flags and zero intent emission when activating UI controls in RO scene
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let secrets_app = ConnSceneApp { state: sample_conn_state(true), panel: 2, theme: .Dark }
+    let scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 760.0)
+    defer scene.close()
+    let _ = scene.step_with(secrets_app, mut sh, text, draw_conn_scene)
+
+    let check_btn = ui.key("outer")
+        .child("dialog")
+        .child("viewport")
+        .child("secrets-panel")
+        .child("secret-input-card")
+        .child("card")
+        .child("secret-actions")
+        .child("check-secret-source")
+    let .Some(check_node) = scene.a11y.node(check_btn) else { assert false; return }
+    assert (check_node.flags & ui.DISABLED) != 0u8
+    scene.input_with(mut secrets_app, .Activate { id: check_btn }, draw_conn_scene, on_conn_scene)
+    assert secrets_app.last is .None
+
+    let access_app = ConnSceneApp { state: sample_conn_state(true), panel: 1, theme: .Dark }
+    let access_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 760.0)
+    defer access_scene.close()
+    let _ = access_scene.step_with(access_app, mut sh, text, draw_conn_scene)
+    let clients_row = ui.key("outer").child("dialog").child("viewport").child("access-panel").child("authorized-clients")
+    for btn_key in ["revoke-others", "create-link"] {
+        let btn_id = clients_row.child(btn_key)
+        let .Some(node) = access_scene.a11y.node(btn_id) else { assert false; return }
+        assert (node.flags & ui.DISABLED) != 0u8
+        access_scene.input_with(mut access_app, .Activate { id: btn_id }, draw_conn_scene, on_conn_scene)
+        assert access_app.last is .None
+    }
+
+    // Scene-level activation checks across Agents (Providers, Tools, Threads, Browser, Devices, Scheduled tasks) in RO
+    let ag_checks: Vec<(u64, ui.Id)> = [
+        (0u64, ui.key("outer").child("dialog").child("viewport").child("providers-panel").child("master-detail").child("rail").child("add-row").child("add-provider")),
+        (0u64, ui.key("outer").child("dialog").child("viewport").child("providers-panel").child("master-detail").child("detail").child("save-row").child("save-provider")),
+        (1u64, ui.key("outer").child("dialog").child("viewport").child("tools-panel").child("mcp-servers").child("card").child("server").index(0).child("enabled")),
+        (2u64, ui.key("outer").child("dialog").child("viewport").child("threads-panel").child("titles").child("card").child("save-title-row").child("save-title")),
+        (3u64, ui.key("outer").child("dialog").child("viewport").child("browser-panel").child("agent-browser").child("card").child("embedded").child("toggle")),
+        (4u64, ui.key("outer").child("dialog").child("viewport").child("devices-panel").child("sources-section").child("sources-head").child("add-source")),
+        (5u64, ui.key("outer").child("dialog").child("viewport").child("scheduled-tasks-panel").child("top-bar").child("new-task")),
+        (5u64, ui.key("outer").child("dialog").child("viewport").child("scheduled-tasks-panel").child("tasks-card").child("task").index(0).child("run-now")),
+    ]
+    for (panel_idx, ctl_id) in ag_checks {
+        let ag_app = AgentsSceneApp { state: sample_agents_state(true), panel: panel_idx, theme: .Dark }
+        let ag_scene = ui.Scene.open<AgentsMsg>(1024, 1000.0, 1100.0)
+        defer ag_scene.close()
+        let _ = ag_scene.step_with(ag_app, mut sh, text, draw_agents_scene)
+        let .Some(node) = ag_scene.a11y.node(ctl_id) else { assert false; return }
+        assert (node.flags & ui.DISABLED) != 0u8
+        ag_scene.input_with(mut ag_app, .Activate { id: ctl_id }, draw_agents_scene, on_agents_scene)
+        assert !ag_app.last.is_mutating() && ag_app.last is .None
+    }
+
+    // Scene-level activation checks across Code (Projects, Source control, Worktrees) in RO
+    let cd_checks: Vec<(u64, ui.Id)> = [
+        (0u64, ui.key("outer").child("dialog").child("viewport").child("projects-panel").child("project-defaults").child("card").child("default-model").child("model-pill")),
+        (0u64, ui.key("outer").child("dialog").child("viewport").child("projects-panel").child("actions-section").child("actions-head").child("add-action")),
+        (1u64, ui.key("outer").child("dialog").child("viewport").child("source-control-panel").child("repositories-prs").child("card").child("pr-writing").child("toggle")),
+        (1u64, ui.key("outer").child("dialog").child("viewport").child("source-control-panel").child("hosts-issues").child("card").child("forge-host").index(0).child("connect")),
+        (2u64, ui.key("outer").child("dialog").child("viewport").child("worktrees-panel").child("creation").child("card").child("fast-checkout").child("toggle")),
+        (2u64, ui.key("outer").child("dialog").child("viewport").child("worktrees-panel").child("cleanup").child("card").child("cleanup-rule").child("cleanup-pill")),
+    ]
+    for (panel_idx, ctl_id) in cd_checks {
+        let cd_app = CodeSceneApp { state: sample_code_state(true), panel: panel_idx, theme: .Dark }
+        let cd_scene = ui.Scene.open<CodeMsg>(1024, 1000.0, 1100.0)
+        defer cd_scene.close()
+        let _ = cd_scene.step_with(cd_app, mut sh, text, draw_code_scene)
+        let .Some(node) = cd_scene.a11y.node(ctl_id) else { assert false; return }
+        assert (node.flags & ui.DISABLED) != 0u8
+        cd_scene.input_with(mut cd_app, .Activate { id: ctl_id }, draw_code_scene, on_code_scene)
+        assert !cd_app.last.is_mutating() && cd_app.last is .None
+    }
+}
+
+test "settings S3: writable controls emit typed intents and format Pacific 12h schedules" {
+    assert format_pacific_schedule("09:00") == "Daily, 9:00 AM PT"
+    assert format_pacific_schedule("17:30") == "Daily, 5:30 PM PT"
+    assert format_pacific_schedule("Weekdays 08:05") == "Weekdays, 8:05 AM PT"
+    assert format_pacific_schedule("2026-07-15T20:30:00Z").contains("1:30 PM PT")
+
+    let ag = sample_agents_state(false)
+    assert update_agents(mut ag, .ToggleProviderUsageLimit) == AgentsIntent.SetProviderUsageLimit {
+        instance_id: "codex"
+        turn_off: true
+    }
+    assert update_agents(mut ag, .SetAutoSettleInterval { interval: .Days14 }) == AgentsIntent.SetAutoSettleInterval {
+        days: 14
+    }
+    let _ = update_agents(mut ag, .OpenNewTask)
+    ag.fill_task_draft("Weekly audit", "09:30", "Audit open branches")
+    assert update_agents(mut ag, .SaveTask) == AgentsIntent.UpsertScheduledTask {
+        id: "task-1"
+        title: "Weekly audit"
+        schedule: "09:30"
+        prompt: "Audit open branches"
+    }
+
+    let cd = sample_code_state(false)
+    assert update_code(mut cd, .CycleWorktreeCleanupRule) == CodeIntent.SetWorktreeCleanupRule {
+        rule: .OnThreadDelete
+    }
+
+    let cn = sample_conn_state(false)
+    assert update_connections(mut cn, .CheckSecretSource) == ConnectionsIntent.CheckSecretSource {
+        provider_id: "local_store"
+        reference: "op://Engineering/Agent/credential"
+    }
+}
+
+test "settings S3: Environments and Secrets enforce zero secret retention and never render or echo plaintext secrets" {
+    // 1. Environments: Pairing code wiped on valid submit, invalid submit, access switch, cancel, close, and failure
+    let cn = sample_conn_state(false)
+    cn.fill_environment("https://pair.example.test/", "PAIR-CODE-7788")
+    assert cn.has_pending_env_secret()
+    let pair_intent = update_connections(mut cn, .SubmitEnvironment)
+    assert pair_intent == ConnectionsIntent.PairEnvironment {
+        address: "https://pair.example.test"
+        code: "PAIR-CODE-7788"
+    }
+    assert !cn.has_pending_env_secret()
+
+    // Error callback scrubs any leaked secret/token text and wipes pending buffer
+    cn.env_waiting = true
+    cn.fill_environment("https://pair.example.test", "LEAKED-PAIR-SECRET-99")
+    cn.environment_failed("Server rejected LEAKED-PAIR-SECRET-99 during handshake")
+    assert !cn.has_pending_env_secret()
+    assert !cn.environment_failure().contains("LEAKED-PAIR-SECRET-99")
+
+    // Invalid address submit still wipes secret immediately
+    cn.fill_environment("not-a-url", "TEMP-CODE-1122")
+    assert update_connections(mut cn, .SubmitEnvironment) is .None
+    assert cn.env_problem is .Address
+    assert !cn.has_pending_env_secret()
+
+    // Switching Pairing -> ReadOnly wipes pending secret
+    cn.fill_environment("https://ro.example.test", "TEMP-CODE-3344")
+    assert cn.has_pending_env_secret()
+    assert update_connections(mut cn, .SetEnvironmentAccess { access: .ReadOnly }) is .None
+    assert !cn.has_pending_env_secret()
+
+    // Cancel and Close wipe pending secret
+    cn.fill_environment("https://ro.example.test", "READONLY-SECRET-TOKEN-9999")
+    assert update_connections(mut cn, .CancelAddEnvironment) is .None
+    assert !cn.has_pending_env_secret() && !cn.add_open
+
+    cn.fill_environment("https://ro.example.test", "READONLY-SECRET-TOKEN-8888")
+    assert update_connections(mut cn, .CloseConnections) is .Close
+    assert !cn.has_pending_env_secret() && !cn.add_open
+
+    // 2. Secrets: masked UI never renders canary plaintext; submit/cancel/close/failure wipe buffer
+    let canary = "CANARY_PLAINTEXT_CREDENTIAL_DO_NOT_RENDER_42"
+    cn.fill_secret_input("op://Vault/Item/key", canary)
+    assert cn.has_pending_secret_input()
+
+    let app = ConnSceneApp { state: cn, panel: 2, theme: .Dark }
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 760.0)
+    defer scene.close()
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, draw_conn_scene)
+
+    // Verify rendered text slab and a11y speech never contain the canary secret
+    let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert !decl.contains(canary)
+    assert decl.contains(bullet_mask_for(canary))
+    assert app.state.transient_secret_display_mask() == bullet_mask_for(canary)
+    let val_input = ui.key("outer")
+        .child("dialog")
+        .child("viewport")
+        .child("secrets-panel")
+        .child("secret-input-card")
+        .child("card")
+        .child("value-block")
+        .child("secret-value-input")
+    assert !scene.a11y.speak(val_input).contains(canary)
+
+    // Save wipes transient secret immediately after handing off intent
+    let save_intent = update_connections(mut app.state, .SaveSecretCredential)
+    assert save_intent == ConnectionsIntent.SaveSecretCredential {
+        provider_id: "local_store"
+        reference: "op://Vault/Item/key"
+        secret: canary.clone()
+    }
+    assert !app.state.has_pending_secret_input()
+    assert app.state.secret_status_text() == "Saving credential…"
+    app.state.secret_saved(false, "Vault rejected $canary")
+    assert !app.state.secret_feedback_ok && !app.state.secret_status_text().contains(canary)
+    app.state.secret_saved(true)
+    assert app.state.secret_feedback_ok && app.state.secret_status_text() == "Credential saved to secret store."
+
+    // Cancel, check error, read_only transition, and Close all wipe transient secret and scrub error text
+    app.state.fill_secret_input("op://Vault/Item/key", canary)
+    assert update_connections(mut app.state, .CancelSecretInput) is .None
+    assert !app.state.has_pending_secret_input()
+
+    app.state.fill_secret_input("op://Vault/Item/key", canary)
+    app.state.set_secret_check_result(false, "Failed resolving $canary from provider")
+    assert !app.state.has_pending_secret_input()
+    assert !app.state.secret_status_text().contains(canary)
+
+    app.state.fill_secret_input("op://Vault/Item/key", canary)
+    app.state.set_read_only(true)
+    assert !app.state.has_pending_secret_input()
+
+    // 3. Environments scene-level typing: secret typed via `edit_field_with` is never rendered in decl bytes
+    let env_canary = "ENV_RO_TOKEN_CANARY_NEVER_RENDER_123456"
+    let env_state = sample_conn_state(false)
+    env_state.add_open = true
+    let _ = update_connections(mut env_state, .SetEnvironmentAccess { access: .ReadOnly })
+    env_state.env_address_field.set("https://new-mirror.example.test")
+    let env_app = ConnSceneApp { state: move env_state, panel: 0, theme: .Dark }
+    let env_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 900.0)
+    defer env_scene.close()
+    let _ = env_scene.step_with(env_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    let env_secret_id = ui.key("outer")
+        .child("dialog")
+        .child("viewport")
+        .child("environments-panel")
+        .child("add-environment-card")
+        .child("card")
+        .child("form")
+        .child("secret-col")
+        .child("secret-input")
+    let env_change = ui.FieldChange {
+        operation: .Type
+        text: env_canary.clone()
+        selection: .{ anchor: 0, caret: 0 }
+    }
+    env_scene.input_with(mut env_app, .Focus { id: env_secret_id }, draw_conn_scene, on_conn_scene)
+    let _ = env_scene.step_with(env_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    assert env_scene.edit_field_with(mut env_app, env_secret_id, env_change, draw_conn_scene, on_conn_scene)
+    assert env_app.state.has_pending_env_secret()
+    let _ = env_scene.step_with(env_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    let env_decl = std.text.from_utf8_lossy(env_scene.slab.v.decl.bytes.view_of())
+    assert !env_decl.contains(env_canary)
+    assert env_decl.contains(bullet_mask_for(env_canary))
+    assert env_app.state.env_secret_display_mask() == bullet_mask_for(env_canary)
+    let ro_submit = update_connections(mut env_app.state, .SubmitEnvironment)
+    assert ro_submit == ConnectionsIntent.AddReadOnlyEnvironment {
+        address: "https://new-mirror.example.test"
+        token: env_canary
+    }
+    assert !env_app.state.has_pending_env_secret()
+    assert env_app.state.env_secret_display_mask() == ""
+
+    // 4. Source control & Providers scrub accidental raw tokens
+    assert !sanitize_forge_status("ghp_exampleRawTokenValue123456789").contains("ghp_")
+    assert !sanitize_forge_status("Bearer super_secret_token_value").contains("super_secret")
+    assert !scrub_provider_text("--api-key token=secret123").contains("secret123")
+}
+
+test "settings S3 R2: set_read_only(true) wipes env_secret_buf while keeping client-local Environments operable" {
+    let cn = sample_conn_state(false)
+    cn.fill_environment("https://pair.example.test", "PAIR-SECRET-XYZ")
+    cn.fill_secret_input("op://Vault/Item/key", "VAULT-SECRET-ABC")
+    assert cn.has_pending_env_secret() && cn.has_pending_secret_input()
+    assert cn.env_secret_display_mask() == bullet_mask_for("PAIR-SECRET-XYZ")
+
+    cn.set_read_only(true)
+    assert !cn.has_pending_env_secret()
+    assert !cn.has_pending_secret_input()
+    assert cn.env_secret_display_mask() == ""
+    assert cn.transient_secret_display_mask() == ""
+
+    // Even while connected to a read-only environment (e.g. :13773), local client connection
+    // management in Environments can still add/remove local connections.
+    cn.fill_environment("https://writable-peer.example.test", "PAIR-NEW-4455")
+    assert update_connections(mut cn, .SubmitEnvironment) == ConnectionsIntent.PairEnvironment {
+        address: "https://writable-peer.example.test"
+        code: "PAIR-NEW-4455"
+    }
+    assert !cn.has_pending_env_secret()
+}
+
+test "settings S3 R2: dynamic bullet mask preserves 1:1 cursor offsets for 16+ char incremental typing and backspace" {
+    let cn = sample_conn_state(false)
+    cn.add_open = true
+    let _ = update_connections(mut cn, .SetEnvironmentAccess { access: .ReadOnly })
+    cn.env_address_field.set("https://token-edit.example.test")
+
+    // Type a 22-character token incrementally in three chunks (> 8 and >= 16 chars)
+    for chunk in ["tok_alpha_", "012345", "6789XY"] {
+        let at = cn.env_secret_display_caret()
+        let _ = update_connections(mut cn, .EditEnvironmentSecret {
+            change: ui.FieldChange {
+                operation: .Type
+                text: chunk.clone()
+                selection: .{ anchor: at, caret: at }
+            }
+        })
+    }
+    assert secret_char_count(cn.env_secret_display_mask()) == 22
+    assert cn.env_secret_display_mask() == bullet_mask_for("tok_alpha_0123456789XY")
+
+    // Backspace the trailing two characters ("XY") using the display field's caret offset
+    for _ in 0..2 {
+        let at = cn.env_secret_display_caret()
+        let _ = update_connections(mut cn, .EditEnvironmentSecret {
+            change: ui.FieldChange {
+                operation: .Backspace
+                text: ""
+                selection: .{ anchor: at, caret: at }
+            }
+        })
+    }
+    assert secret_char_count(cn.env_secret_display_mask()) == 20
+    assert cn.env_secret_display_mask() == bullet_mask_for("tok_alpha_0123456789")
+
+    // Append "ZZ" at the updated caret -> exact 22-char token "tok_alpha_0123456789ZZ"
+    let caret_end = cn.env_secret_display_caret()
+    let _ = update_connections(mut cn, .EditEnvironmentSecret {
+        change: ui.FieldChange {
+            operation: .Type
+            text: "ZZ"
+            selection: .{ anchor: caret_end, caret: caret_end }
+        }
+    })
+    assert secret_char_count(cn.env_secret_display_mask()) == 22
+
+    let submitted = update_connections(mut cn, .SubmitEnvironment)
+    assert submitted == ConnectionsIntent.AddReadOnlyEnvironment {
+        address: "https://token-edit.example.test"
+        token: "tok_alpha_0123456789ZZ"
+    }
+    assert !cn.has_pending_env_secret() && cn.env_secret_display_mask() == ""
+
+    // Also verify live `ui.Scene` typing + `.Key { key: .Backspace }` on the Secrets masked field
+    let sec_app = ConnSceneApp { state: sample_conn_state(false), panel: 2, theme: .Dark }
+    let sh = ui.Window.headless(.Dark)
+    let sec_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 900.0)
+    defer sec_scene.close()
+    let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    let sec_field_id = ui.key("outer")
+        .child("dialog")
+        .child("viewport")
+        .child("secrets-panel")
+        .child("secret-input-card")
+        .child("card")
+        .child("value-block")
+        .child("secret-value-input")
+    sec_scene.input_with(mut sec_app, .Focus { id: sec_field_id }, draw_conn_scene, on_conn_scene)
+    let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    for part in ["sec_value_", "123456789X"] {
+        let pos = sec_app.state.transient_secret_display_caret()
+        assert sec_scene.edit_field_with(mut sec_app, sec_field_id, ui.FieldChange {
+            operation: .Type
+            text: part.clone()
+            selection: .{ anchor: pos, caret: pos }
+        }, draw_conn_scene, on_conn_scene)
+        let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    }
+    assert secret_char_count(sec_app.state.transient_secret_display_mask()) == 20
+    let decl_20 = std.text.from_utf8_lossy(sec_scene.slab.v.decl.bytes.view_of())
+    assert !decl_20.contains("sec_value_") && decl_20.contains(bullet_mask_for("sec_value_123456789X"))
+
+    let back_pos = sec_app.state.transient_secret_display_caret()
+    assert sec_scene.edit_field_with(mut sec_app, sec_field_id, ui.FieldChange {
+        operation: .Backspace
+        text: ""
+        selection: .{ anchor: back_pos, caret: back_pos }
+    }, draw_conn_scene, on_conn_scene)
+    let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    assert secret_char_count(sec_app.state.transient_secret_display_mask()) == 19
+    let decl_19 = std.text.from_utf8_lossy(sec_scene.slab.v.decl.bytes.view_of())
+    assert !decl_19.contains("sec_value_") && decl_19.contains(bullet_mask_for("sec_value_123456789"))
+    let saved_sec = update_connections(mut sec_app.state, .SaveSecretCredential)
+    assert saved_sec == ConnectionsIntent.SaveSecretCredential {
+        provider_id: "local_store"
+        reference: "op://Engineering/Agent/credential"
+        secret: "sec_value_123456789"
+    }
+    assert !sec_app.state.has_pending_secret_input() && sec_app.state.transient_secret_display_mask() == ""
+
+    // Verify mid-string backspace and multi-byte UTF-8 character 1:1 bullet mapping
+    cn.fill_secret_input("op://Engineering/Agent/utf8", "sample_é_aaaaaaaaaa")
+    assert secret_char_count(cn.transient_secret_display_mask()) == 19
+    // Delete character index 7 (`é`), where bullet #8 ends at byte offset `8 * 3 = 24`
+    let _ = update_connections(mut cn, .EditTransientSecret {
+        change: ui.FieldChange {
+            operation: .Backspace
+            text: ""
+            selection: .{ anchor: 24, caret: 24 }
+        }
+    })
+    assert secret_char_count(cn.transient_secret_display_mask()) == 18
+    assert update_connections(mut cn, .SaveSecretCredential) == ConnectionsIntent.SaveSecretCredential {
+        provider_id: "local_store"
+        reference: "op://Engineering/Agent/utf8"
+        secret: "sample__aaaaaaaaaa"
+    }
+}
+
+test "settings S3 R2: failed pairing never echoes submitted pairing code and Cancel resets waiting state" {
+    let cn = sample_conn_state(false)
+    let code = "PAIR-ECHO-CODE-9876"
+    cn.fill_environment("https://echo.example.test", code)
+    let intent = update_connections(mut cn, .SubmitEnvironment)
+    assert intent == ConnectionsIntent.PairEnvironment {
+        address: "https://echo.example.test"
+        code: code.clone()
+    }
+    assert cn.env_waiting && !cn.has_pending_env_secret()
+
+    // Even after `env_secret_buf` is wiped on submit, an untrusted server error echoing `code`
+    // must never expose `code` in `environment_failure()` or the rendered scene.
+    cn.environment_failed("Invalid pairing code $code rejected by host")
+    assert !cn.env_waiting
+    assert !cn.environment_failure().contains(code)
+    assert !cn.environment_failure().is_empty()
+
+    // If a connection attempt hangs (`env_waiting = true`), CancelAddEnvironment clears `env_waiting`.
+    cn.fill_environment("https://hanging.example.test", "PAIR-HANG-1111")
+    let _ = update_connections(mut cn, .SubmitEnvironment)
+    assert cn.env_waiting
+    assert update_connections(mut cn, .CancelAddEnvironment) is .None
+    assert !cn.env_waiting && !cn.add_open && !cn.has_pending_env_secret()
+}
+
+test "settings S3 R2: set_secret_providers removal or index shift wipes transient secret draft" {
+    let cn = sample_conn_state(false)
+    // Select index 1 (`one_password`) and type a pending secret draft
+    let _ = update_connections(mut cn, .CycleTargetSecretProvider)
+    assert cn.target_provider_id() == "one_password"
+    cn.fill_secret_input("op://Vault/Item/field", "pending-draft-aaaa")
+    assert cn.has_pending_secret_input()
+
+    // Shift `one_password` from index 1 to index 0 via `set_secret_providers` -> draft wiped
+    cn.set_secret_providers([
+        SecretProviderEntry {
+            id: "one_password"
+            name: "1Password CLI"
+            kind_label: "Vault references"
+            enabled: true
+            removable: true
+        },
+        SecretProviderEntry {
+            id: "local_store"
+            name: "Encrypted local store"
+            kind_label: "Local files"
+            enabled: true
+            removable: false
+        },
+    ])
+    assert cn.target_provider_index == 0 && cn.target_provider_id() == "one_password"
+    assert !cn.has_pending_secret_input() && cn.transient_secret_display_mask() == ""
+
+    // Remove `one_password` entirely via `set_secret_providers` -> resets target and wipes draft
+    cn.fill_secret_input("op://Vault/Item/field", "pending-draft-bbbb")
+    assert cn.has_pending_secret_input()
+    cn.set_secret_providers([
+        SecretProviderEntry {
+            id: "local_store"
+            name: "Encrypted local store"
+            kind_label: "Local files"
+            enabled: true
+            removable: false
+        },
+    ])
+    assert cn.target_provider_index == 0 && cn.target_provider_id() == "local_store"
+    assert !cn.has_pending_secret_input() && cn.transient_secret_display_mask() == ""
+}
+
+test "settings S3 R2: untouched redacted launch_args are preserved on save, URL userinfo is scrubbed, and task IDs never collide" {
+    // 1. Provider with redacted launch_args does NOT clobber server args with `[redacted]` when saving other fields
+    let ag = AgentsSettings.new()
+    ag.set_providers([
+        ProviderInstance {
+            instance_id: "codex-work"
+            driver: "codex"
+            display_name: "Codex"
+            version: "v0.180.0"
+            launch_args: "--endpoint https://user:secret_pass@proxy.example.test/v1"
+        },
+    ])
+    assert ag.providers[0].launch_args == "[redacted]" && ag.providers[0].launch_args_redacted
+    assert !ag.launch_args_dirty
+
+    let _ = update_agents(mut ag, .EditProviderDisplayName {
+        change: ui.FieldChange {
+            operation: .Type
+            text: " Work"
+            selection: .{ anchor: 5, caret: 5 }
+        }
+    })
+    let saved = update_agents(mut ag, .SaveProviderConfig)
+    assert saved == AgentsIntent.SaveProviderConfig {
+        instance_id: "codex-work"
+        display_name: "Codex Work"
+        binary_path: ""
+        home_path: ""
+        shadow_home_path: ""
+        launch_args: ""
+        update_launch_args: false
+    }
+
+    // Explicitly replacing launch_args with clean flags sets `update_launch_args: true`
+    let prev_len = ag.providers[0].launch_args.len
+    let _ = update_agents(mut ag, .EditProviderLaunchArgs {
+        change: ui.FieldChange {
+            operation: .Type
+            text: "--model gpt-5.2-codex"
+            selection: .{ anchor: 0, caret: prev_len }
+        }
+    })
+    assert ag.launch_args_dirty
+    let saved_clean = update_agents(mut ag, .SaveProviderConfig)
+    assert saved_clean == AgentsIntent.SaveProviderConfig {
+        instance_id: "codex-work"
+        display_name: "Codex Work"
+        binary_path: ""
+        home_path: ""
+        shadow_home_path: ""
+        launch_args: "--model gpt-5.2-codex"
+        update_launch_args: true
+    }
+
+    // Extended `scrub_provider_text` parity with `sanitize_forge_status` + URL userinfo
+    for sensitive in [
+        "gho_oauthTokenSample123",
+        "ghu_userTokenSample123",
+        "ghs_serverTokenSample123",
+        "lin_api_linearKeySample123",
+        "https://oauth2:secret_val@git.example.test/org/repo",
+        "--proxy http://tok_val@proxy.example.test:8080",
+        "--api-key=sample_flag_val",
+        "--api-key sample_space_val",
+        "passwd=sample_pw_val",
+    ] {
+        assert scrub_provider_text(sensitive) == "[redacted]"
+    }
+    assert scrub_provider_text("~/.codex-s2/personal") == "~/.codex-s2/personal"
+    ag.set_providers([ProviderInstance { instance_id: "codex-instance-4", display_name: "Codex 4" }])
+    assert ag.next_provider_seq == 5 && update_agents(mut ag, .AddProvider) == AgentsIntent.AddProvider { instance_id: "codex-instance-5" }
+
+    // 2. Repository `remote_url` strips embedded credentials before storing and rendering
+    assert sanitize_remote_url("https://builder:super_secret_pw@example.test/org/repo.git?token=abc")
+        == "https://example.test/org/repo.git"
+    let cd = CodeSettings.new()
+    cd.set_projects([
+        ProjectConfigItem {
+            id: "p1"
+            name: "core"
+            repositories: [
+                ProjectRepoItem {
+                    id: "r1"
+                    name: "core"
+                    path: "~/workspace/core"
+                    remote_url: "https://deploy_user:EMBEDDED_REPO_PASS_77@example.test/org/core.git"
+                },
+            ]
+        },
+    ])
+    assert cd.projects[0].repositories[0].remote_url == "https://example.test/org/core.git"
+    let cd_app = CodeSceneApp { state: move cd, panel: 0, theme: .Dark }
+    let sh = ui.Window.headless(.Dark)
+    let cd_scene = ui.Scene.open<CodeMsg>(1024, 1000.0, 900.0)
+    defer cd_scene.close()
+    let _ = cd_scene.step_with(cd_app, mut sh, ui.OutlineText {}, draw_code_scene)
+    let cd_decl = std.text.from_utf8_lossy(cd_scene.slab.v.decl.bytes.view_of())
+    assert !cd_decl.contains("EMBEDDED_REPO_PASS_77")
+    assert cd_decl.contains("https://example.test/org/core.git")
+
+    // 3. Scheduled task ID sequence advances strictly past existing `task-<N>` IDs
+    ag.set_scheduled_tasks([
+        ScheduledTaskItem { id: "task-1", title: "Existing one", schedule: "08:00", prompt: "Check A" },
+        ScheduledTaskItem { id: "task-9", title: "Existing nine", schedule: "18:00", prompt: "Check B" },
+    ])
+    assert ag.next_task_seq == 10
+    let _ = update_agents(mut ag, .OpenNewTask)
+    ag.fill_task_draft("Fresh ten", "10:15", "Check C")
+    let created_task = update_agents(mut ag, .SaveTask)
+    assert created_task == AgentsIntent.UpsertScheduledTask {
+        id: "task-10"
+        title: "Fresh ten"
+        schedule: "10:15"
+        prompt: "Check C"
+    }
+    assert ag.scheduled_tasks.len() == 3
+    assert ag.scheduled_tasks[0].title == "Existing one"
+    assert ag.scheduled_tasks[1].title == "Existing nine"
+    assert ag.scheduled_tasks[2].id == "task-10"
+}

@@ -1,0 +1,878 @@
+/// Settings Code slice (3 panels): Projects, Source control & issues, and Worktrees.
+/// Pure state + update + view drawers; all mutating controls fail closed and mark
+/// `ui.DISABLED` when `read_only` is true. Source control cards never render tokens.
+namespace s2blood.views.settings
+
+@derive(Copy, Eq, Show)
+pub enum ProjectRuntimeMode {
+    ApprovalRequired
+    FullAccess
+}
+
+pub fn ProjectRuntimeMode.index(mode: ProjectRuntimeMode) -> u64 {
+    match mode {
+        .ApprovalRequired => 0
+        .FullAccess => 1
+    }
+}
+
+pub fn ProjectRuntimeMode.from_index(index: u64) -> ProjectRuntimeMode {
+    if index == 0 { .ApprovalRequired } else { .FullAccess }
+}
+
+pub fn ProjectRuntimeMode.label(mode: ProjectRuntimeMode) -> str {
+    match mode {
+        .ApprovalRequired => "Approval required"
+        .FullAccess => "Full access"
+    }
+}
+
+pub struct ProjectActionItem {
+    pub id: str
+    pub label: str
+    pub command: str
+}
+
+pub struct ProjectRepoItem {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub remote_url: str = ""
+}
+
+pub struct ProjectConfigItem {
+    pub id: str
+    pub name: str
+    pub default_model: str = "Codex · GPT-5.2 Codex"
+    pub runtime_mode: ProjectRuntimeMode = .ApprovalRequired
+    pub default_branch: str = "main"
+    pub actions: Vec<ProjectActionItem> = []
+    pub repositories: Vec<ProjectRepoItem> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum MergeMethod {
+    LastSelected
+    Squash
+    MergeCommit
+    Rebase
+}
+
+pub fn MergeMethod.next(method: MergeMethod) -> MergeMethod {
+    match method {
+        .LastSelected => .Squash
+        .Squash => .MergeCommit
+        .MergeCommit => .Rebase
+        .Rebase => .LastSelected
+    }
+}
+
+pub fn MergeMethod.label(method: MergeMethod) -> str {
+    match method {
+        .LastSelected => "Last selected"
+        .Squash => "Squash and merge"
+        .MergeCommit => "Create merge commit"
+        .Rebase => "Rebase and merge"
+    }
+}
+
+pub struct ForgeHostAccount {
+    pub id: str
+    pub provider_name: str
+    pub host: str
+    pub status_label: str = "Not connected"
+    pub connected: bool = false
+}
+
+/// Strip embedded URL userinfo (`user:pass@` or `token@`), query credentials, and raw tokens
+/// from repository remote URLs before storing or rendering in Projects -> Repositories.
+pub fn sanitize_remote_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let base = trimmed.clone()
+    // Strip query string and fragment if present (`?token=...`) so URL tokens never display.
+    let cut_at = base.len
+    if (try base.find("?")) is .Ok(q) && q < cut_at { cut_at = q }
+    if (try base.find("#")) is .Ok(h) && h < cut_at { cut_at = h }
+    if cut_at < base.len {
+        base = base[0..cut_at].clone()
+    }
+
+    if (try base.find("://")) is .Ok(scheme_sep) {
+        let auth_start = scheme_sep + 3
+        let auth_end = if (try base.find_from("/", auth_start)) is .Ok(sl) { sl } else { base.len }
+        let authority = base[auth_start..auth_end]
+        if (try authority.rfind("@")) is .Ok(at_rel) {
+            let clean = base[0..auth_start].clone()
+            clean.push(base[auth_start + at_rel + 1..base.len])
+            base = move clean
+        }
+    } else if (try base.find("@")) is .Ok(at_pos) {
+        let slash_pos = if (try base.find("/")) is .Ok(sl) { sl } else { base.len }
+        if at_pos < slash_pos {
+            let userinfo = base[0..at_pos].clone()
+            let lower_user = std.text.ascii_lower_str(userinfo)
+            if userinfo.contains(":")
+                || lower_user.contains("ghp_")
+                || lower_user.contains("gho_")
+                || lower_user.contains("ghu_")
+                || lower_user.contains("ghs_")
+                || lower_user.contains("github_pat_")
+                || lower_user.contains("glpat-")
+                || lower_user.contains("token")
+                || lower_user.contains("oauth") {
+                base = base[at_pos + 1..base.len].clone()
+            }
+        }
+    }
+
+    let lower = std.text.ascii_lower_str(base)
+    if lower.contains("ghp_")
+        || lower.contains("gho_")
+        || lower.contains("ghu_")
+        || lower.contains("ghs_")
+        || lower.contains("github_pat_")
+        || lower.contains("glpat-")
+        || lower.contains("lin_api_")
+        || lower.contains("sk-")
+        || lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("password=") {
+        return "[redacted remote]"
+    }
+    base
+}
+
+/// Strip or replace any accidental token/secret material in forge or tracker status labels.
+pub fn sanitize_forge_status(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "Not connected" }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.contains("ghp_")
+        || lower.contains("gho_")
+        || lower.contains("ghu_")
+        || lower.contains("ghs_")
+        || lower.contains("github_pat_")
+        || lower.contains("glpat-")
+        || lower.contains("lin_api_")
+        || lower.contains("sk-")
+        || lower.contains("bearer ")
+        || lower.contains("token=")
+        || lower.contains("secret=") {
+        return "Authenticated (token hidden)"
+    }
+    // Any single unbroken opaque token of 24+ characters without spaces is treated as sensitive.
+    let bytes: [u8] = trimmed
+    if bytes.len >= 24 {
+        let has_space = false
+        for i in 0..bytes.len {
+            if bytes[i] == 32u8 { has_space = true; break }
+        }
+        if !has_space && !trimmed.starts_with("@") {
+            return "Authenticated (credential hidden)"
+        }
+    }
+    trimmed.clone()
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorktreeLayoutMode {
+    ManagedHome
+    SiblingFolder
+    InRepository
+}
+
+pub fn WorktreeLayoutMode.index(mode: WorktreeLayoutMode) -> u64 {
+    match mode {
+        .ManagedHome => 0
+        .SiblingFolder => 1
+        .InRepository => 2
+    }
+}
+
+pub fn WorktreeLayoutMode.from_index(index: u64) -> WorktreeLayoutMode {
+    match index {
+        0 => .ManagedHome
+        1 => .SiblingFolder
+        _ => .InRepository
+    }
+}
+
+pub fn WorktreeLayoutMode.label(mode: WorktreeLayoutMode) -> str {
+    match mode {
+        .ManagedHome => "Managed home"
+        .SiblingFolder => "Sibling folder"
+        .InRepository => "In-repo"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorktreeCleanupRule {
+    InheritStorage
+    OnThreadDelete
+    OnPullRequestMerge
+    After14InactiveDays
+    KeepWorktrees
+}
+
+pub fn WorktreeCleanupRule.next(rule: WorktreeCleanupRule) -> WorktreeCleanupRule {
+    match rule {
+        .InheritStorage => .OnThreadDelete
+        .OnThreadDelete => .OnPullRequestMerge
+        .OnPullRequestMerge => .After14InactiveDays
+        .After14InactiveDays => .KeepWorktrees
+        .KeepWorktrees => .InheritStorage
+    }
+}
+
+pub fn WorktreeCleanupRule.label(rule: WorktreeCleanupRule, inherited: str) -> str {
+    match rule {
+        .InheritStorage => {
+            let base = if inherited.trim().is_empty() { "30d auto-clean" } else { inherited.trim() }
+            "Inherit ($base)"
+        }
+        .OnThreadDelete => "When thread deleted"
+        .OnPullRequestMerge => "When PR merges"
+        .After14InactiveDays => "After 14d inactive"
+        .KeepWorktrees => "Keep worktrees"
+    }
+}
+
+pub enum CodeMsg {
+    // Projects
+    SelectProject { index: u64 }
+    CycleProjectModel
+    SetProjectRuntimeMode { mode: ProjectRuntimeMode }
+    EditProjectDefaultBranch { change: ui.FieldChange }
+    SaveProjectDefaultBranch
+    AddProjectAction
+    RemoveProjectAction { id: str }
+    AddProjectRepository
+    RemoveProjectRepository { id: str }
+    // Source control & issues
+    ToggleAutoPull
+    TogglePrWriting
+    TogglePrAutoLink
+    CycleMergeMethod
+    ToggleIssueTracker
+    ToggleForgeConnection { id: str }
+    // Worktrees
+    SetWorktreeLayoutMode { mode: WorktreeLayoutMode }
+    ToggleStartFromRemote
+    ToggleFastCheckout
+    EditBranchTemplate { change: ui.FieldChange }
+    SaveBranchTemplate
+    CycleWorktreeCleanupRule
+}
+
+@derive(Eq, Show)
+pub enum CodeIntent {
+    None
+    // Projects mutations
+    SetProjectDefaultModel { project_id: str, model: str }
+    SetProjectRuntimeMode { project_id: str, mode: ProjectRuntimeMode }
+    SetProjectDefaultBranch { project_id: str, branch: str }
+    AddProjectAction { project_id: str, action_id: str }
+    RemoveProjectAction { project_id: str, action_id: str }
+    AddProjectRepository { project_id: str, repo_id: str }
+    RemoveProjectRepository { project_id: str, repo_id: str }
+    // Source control & issues mutations
+    SetAutoPull { enabled: bool }
+    SetPrWriting { enabled: bool }
+    SetPrAutoLink { enabled: bool }
+    SetMergeMethod { method: MergeMethod }
+    SetIssueTrackerEnabled { enabled: bool }
+    SetForgeConnection { id: str, connect: bool }
+    // Worktrees mutations
+    SetWorktreeLayoutMode { mode: WorktreeLayoutMode }
+    SetStartFromRemote { enabled: bool }
+    SetFastCheckout { enabled: bool }
+    SetBranchTemplate { template: str }
+    SetWorktreeCleanupRule { rule: WorktreeCleanupRule }
+}
+
+pub fn CodeIntent.is_mutating(intent: CodeIntent) -> bool {
+    !(intent is .None)
+}
+
+pub struct CodeSettings {
+    pub read_only: bool = false
+    // Projects
+    pub projects: Vec<ProjectConfigItem> = []
+    pub selected_project: u64 = 0
+    pub model_choices: Vec<str> = [
+        "Codex · GPT-5.2 Codex",
+        "Claude · Claude Sonnet 4.5",
+        "OpenCode · Server default",
+    ]
+    priv project_branch_field: ui.TextField = ui.TextField {}
+    pub next_action_seq: u64 = 1
+    pub next_repo_seq: u64 = 1
+    // Source control & issues
+    pub auto_pull: bool = false
+    pub pr_writing_enabled: bool = true
+    pub pr_auto_link: bool = true
+    pub merge_method: MergeMethod = .LastSelected
+    pub issue_tracker_enabled: bool = true
+    pub forge_accounts: Vec<ForgeHostAccount> = []
+    // Worktrees
+    pub worktree_layout: WorktreeLayoutMode = .ManagedHome
+    pub start_from_remote: bool = true
+    pub fast_checkout: bool = true
+    pub branch_template: str = "s2/{slug}"
+    priv branch_template_field: ui.TextField = ui.TextField {}
+    pub cleanup_rule: WorktreeCleanupRule = .InheritStorage
+    pub inherited_storage_cleanup: str = "14d inactive"
+}
+
+pub fn CodeSettings.new() -> CodeSettings {
+    let s = CodeSettings {
+        forge_accounts: [
+            ForgeHostAccount {
+                id: "github"
+                provider_name: "GitHub"
+                host: "github.com"
+                status_label: "Connected via gh CLI"
+                connected: true
+            },
+            ForgeHostAccount {
+                id: "gitlab"
+                provider_name: "GitLab"
+                host: "gitlab.com"
+                status_label: "Not connected"
+                connected: false
+            },
+            ForgeHostAccount {
+                id: "linear"
+                provider_name: "Issue tracker (Linear / GitHub Issues)"
+                host: "linear.app"
+                status_label: "Status sync ready"
+                connected: true
+            },
+        ]
+    }
+    s.branch_template_field.set("s2/{slug}")
+    s
+}
+
+pub fn CodeSettings.sync_selected_project_fields(mut s: CodeSettings) {
+    if s.projects.is_empty() {
+        s.selected_project = 0
+        s.project_branch_field.set("")
+        return
+    }
+    if s.selected_project >= s.projects.len() {
+        s.selected_project = 0
+    }
+    s.project_branch_field.set(s.projects[s.selected_project].default_branch)
+}
+
+pub fn CodeSettings.set_projects(mut s: CodeSettings, move projects: Vec<ProjectConfigItem>) {
+    let cleaned: Vec<ProjectConfigItem> = []
+    for p in projects {
+        let repos: Vec<ProjectRepoItem> = []
+        for r in p.repositories {
+            repos.push(ProjectRepoItem {
+                id: r.id.clone()
+                name: r.name.clone()
+                path: r.path.clone()
+                remote_url: sanitize_remote_url(r.remote_url)
+            })
+        }
+        cleaned.push(ProjectConfigItem {
+            id: p.id.clone()
+            name: p.name.clone()
+            default_model: p.default_model.clone()
+            runtime_mode: p.runtime_mode
+            default_branch: p.default_branch.clone()
+            actions: p.actions.clone()
+            repositories: move repos
+        })
+    }
+    s.projects = move cleaned
+    s.sync_selected_project_fields()
+}
+
+pub fn CodeSettings.set_forge_accounts(mut s: CodeSettings, move accounts: Vec<ForgeHostAccount>) {
+    let cleaned: Vec<ForgeHostAccount> = []
+    for a in accounts {
+        cleaned.push(ForgeHostAccount {
+            id: a.id.clone()
+            provider_name: a.provider_name.clone()
+            host: a.host.clone()
+            status_label: sanitize_forge_status(a.status_label)
+            connected: a.connected
+        })
+    }
+    s.forge_accounts = move cleaned
+}
+
+pub fn CodeSettings.set_branch_template(mut s: CodeSettings, template: str) {
+    s.branch_template = template.clone()
+    s.branch_template_field.set(template)
+}
+
+pub fn CodeSettings.set_read_only(mut s: CodeSettings, read_only: bool) {
+    s.read_only = read_only
+}
+
+priv fn cd_avail(read_only: bool) -> Availability {
+    if read_only { .ReadOnly } else { .Editable }
+}
+
+priv fn cd_pick_runtime(index: u64) -> CodeMsg {
+    CodeMsg.SetProjectRuntimeMode { mode: ProjectRuntimeMode.from_index(index) }
+}
+
+priv fn cd_pick_layout(index: u64) -> CodeMsg {
+    CodeMsg.SetWorktreeLayoutMode { mode: WorktreeLayoutMode.from_index(index) }
+}
+
+pub fn update_code(mut s: CodeSettings, move msg: CodeMsg) -> CodeIntent {
+    match move msg {
+        .SelectProject { index } => {
+            if index < s.projects.len() && index != s.selected_project {
+                s.selected_project = index
+                s.sync_selected_project_fields()
+            }
+            .None
+        }
+        .CycleProjectModel => {
+            if s.read_only || s.projects.is_empty() || s.model_choices.is_empty() { return .None }
+            let idx = s.selected_project
+            let cur = s.projects[idx].default_model.clone()
+            let next_pos: u64 = 0
+            for i in 0..s.model_choices.len() {
+                if s.model_choices[i] == cur {
+                    next_pos = (i + 1) % s.model_choices.len()
+                    break
+                }
+            }
+            let chosen = s.model_choices[next_pos].clone()
+            s.projects[idx].default_model = chosen.clone()
+            .SetProjectDefaultModel { project_id: s.projects[idx].id.clone(), model: chosen }
+        }
+        .SetProjectRuntimeMode { mode } => {
+            if s.read_only || s.projects.is_empty() { return .None }
+            let idx = s.selected_project
+            if s.projects[idx].runtime_mode == mode { return .None }
+            s.projects[idx].runtime_mode = mode
+            .SetProjectRuntimeMode { project_id: s.projects[idx].id.clone(), mode }
+        }
+        .EditProjectDefaultBranch { change } => {
+            if s.read_only { return .None }
+            let _ = s.project_branch_field.apply_change(change)
+            .None
+        }
+        .SaveProjectDefaultBranch => {
+            if s.read_only || s.projects.is_empty() { return .None }
+            let idx = s.selected_project
+            let trimmed = s.project_branch_field.value.trim().clone()
+            let branch = if trimmed.is_empty() { "main".clone() } else { trimmed }
+            s.projects[idx].default_branch = branch.clone()
+            s.project_branch_field.set(branch)
+            .SetProjectDefaultBranch {
+                project_id: s.projects[idx].id.clone()
+                branch: s.projects[idx].default_branch.clone()
+            }
+        }
+        .AddProjectAction => {
+            if s.read_only || s.projects.is_empty() { return .None }
+            let idx = s.selected_project
+            let seq = s.next_action_seq
+            s.next_action_seq += 1
+            let action_id = "action-$seq"
+            s.projects[idx].actions.push(ProjectActionItem {
+                id: action_id.clone()
+                label: "Verify build $seq"
+                command: "blood check"
+            })
+            .AddProjectAction { project_id: s.projects[idx].id.clone(), action_id }
+        }
+        .RemoveProjectAction { id } => {
+            if s.read_only || s.projects.is_empty() { return .None }
+            let idx = s.selected_project
+            for i in 0..s.projects[idx].actions.len() {
+                if s.projects[idx].actions[i].id == id {
+                    let _ = try s.projects[idx].actions.remove(i)
+                    return .RemoveProjectAction { project_id: s.projects[idx].id.clone(), action_id: id }
+                }
+            }
+            .None
+        }
+        .AddProjectRepository => {
+            if s.read_only || s.projects.is_empty() { return .None }
+            let idx = s.selected_project
+            let seq = s.next_repo_seq
+            s.next_repo_seq += 1
+            let repo_id = "repo-$seq"
+            s.projects[idx].repositories.push(ProjectRepoItem {
+                id: repo_id.clone()
+                name: "module-$seq"
+                path: "~/workspace/module-$seq"
+                remote_url: "https://example.test/org/module-$seq.git"
+            })
+            .AddProjectRepository { project_id: s.projects[idx].id.clone(), repo_id }
+        }
+        .RemoveProjectRepository { id } => {
+            if s.read_only || s.projects.is_empty() { return .None }
+            let idx = s.selected_project
+            for i in 0..s.projects[idx].repositories.len() {
+                if s.projects[idx].repositories[i].id == id {
+                    let _ = try s.projects[idx].repositories.remove(i)
+                    return .RemoveProjectRepository { project_id: s.projects[idx].id.clone(), repo_id: id }
+                }
+            }
+            .None
+        }
+        .ToggleAutoPull => {
+            if s.read_only { return .None }
+            s.auto_pull = !s.auto_pull
+            .SetAutoPull { enabled: s.auto_pull }
+        }
+        .TogglePrWriting => {
+            if s.read_only { return .None }
+            s.pr_writing_enabled = !s.pr_writing_enabled
+            .SetPrWriting { enabled: s.pr_writing_enabled }
+        }
+        .TogglePrAutoLink => {
+            if s.read_only { return .None }
+            s.pr_auto_link = !s.pr_auto_link
+            .SetPrAutoLink { enabled: s.pr_auto_link }
+        }
+        .CycleMergeMethod => {
+            if s.read_only { return .None }
+            s.merge_method = s.merge_method.next()
+            .SetMergeMethod { method: s.merge_method }
+        }
+        .ToggleIssueTracker => {
+            if s.read_only { return .None }
+            s.issue_tracker_enabled = !s.issue_tracker_enabled
+            .SetIssueTrackerEnabled { enabled: s.issue_tracker_enabled }
+        }
+        .ToggleForgeConnection { id } => {
+            if s.read_only { return .None }
+            for i in 0..s.forge_accounts.len() {
+                if s.forge_accounts[i].id == id {
+                    let next = !s.forge_accounts[i].connected
+                    s.forge_accounts[i].connected = next
+                    s.forge_accounts[i].status_label = if next { "Authenticated" } else { "Not connected" }
+                    return .SetForgeConnection { id, connect: next }
+                }
+            }
+            .None
+        }
+        .SetWorktreeLayoutMode { mode } => {
+            if s.read_only || s.worktree_layout == mode { return .None }
+            s.worktree_layout = mode
+            .SetWorktreeLayoutMode { mode }
+        }
+        .ToggleStartFromRemote => {
+            if s.read_only { return .None }
+            s.start_from_remote = !s.start_from_remote
+            .SetStartFromRemote { enabled: s.start_from_remote }
+        }
+        .ToggleFastCheckout => {
+            if s.read_only { return .None }
+            s.fast_checkout = !s.fast_checkout
+            .SetFastCheckout { enabled: s.fast_checkout }
+        }
+        .EditBranchTemplate { change } => {
+            if s.read_only { return .None }
+            let _ = s.branch_template_field.apply_change(change)
+            .None
+        }
+        .SaveBranchTemplate => {
+            if s.read_only { return .None }
+            let cleaned = s.branch_template_field.value.trim().clone()
+            s.branch_template = cleaned.clone()
+            s.branch_template_field.set(cleaned)
+            .SetBranchTemplate { template: s.branch_template.clone() }
+        }
+        .CycleWorktreeCleanupRule => {
+            if s.read_only { return .None }
+            s.cleanup_rule = s.cleanup_rule.next()
+            .SetWorktreeCleanupRule { rule: s.cleanup_rule }
+        }
+    }
+}
+
+pub fn CodeSettings.update(mut s: CodeSettings, move msg: CodeMsg) -> CodeIntent {
+    update_code(mut s, move msg)
+}
+
+priv fn cd_field_block(
+    mut v: ui.View<CodeMsg>,
+    key: str,
+    title: str,
+    description: str,
+    hint: str,
+    field: ui.TextField,
+    mono: bool,
+    state: Availability,
+    p: s2blood.views.Colors,
+    send: |move ui.FieldChange| -> CodeMsg,
+) {
+    v.col(key, ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", title, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+            v.spacer("space", .Fill, .Fixed(1.0))
+            status_badge(mut v, "status", state, p)
+        }
+        if description != "" {
+            v.text_box("description", description, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+        }
+        text_input(mut v, "input", hint, field, mono, state, p) { move change => send(move change) }
+    }
+}
+
+// ---- 7. Projects (`draw_projects`)
+
+pub fn draw_projects(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.Colors) {
+    let state = cd_avail(s.read_only)
+    v.col("projects-panel", ui.Box { gap: 24.0 }) { mut v =>
+        section_card(mut v, "project-selector", "Projects", p) { mut v =>
+            if s.projects.is_empty() {
+                v.col("empty", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 4.0 }) { mut v =>
+                    v.text("hint", "Choose a project to manage its name, icon, checkouts and actions.",
+                        s2blood.views.ink(mut v, 13.0, ui.FACE_REGULAR, p.muted))
+                }
+            } else {
+                v.row("project-tabs", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 8.0, align: .Center }) { mut v =>
+                    for i in 0..s.projects.len() {
+                        let proj = s.projects[i]
+                        let active = i == s.selected_project
+                        let tab_st = v.style(ui.Style {
+                            bg: .Some(if active { p.bg } else { p.surface })
+                            border: .Some(if active { p.accent } else { p.border })
+                            border_w: 1.0
+                            radius: 8.0
+                            hover_bg: .Some(p.hover)
+                            focus_for: v.scope_id().child("proj-$i")
+                        })
+                        v.row("proj-$i", ui.Box { style: tab_st, h: .Fixed(32.0), pad: ui.Insets.xy(12.0, 0.0), gap: 6.0, align: .Center }) { mut v =>
+                            v.on_click(.SelectProject { index: i })
+                            v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                            v.describe_label(proj.name)
+                            s2blood.views.draw_icon(mut v, "icon", .Folder, 14.0, if active { p.accent } else { p.muted })
+                            v.text("name", proj.name, s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text))
+                        }
+                    }
+                }
+            }
+        }
+
+        if !s.projects.is_empty() && s.selected_project < s.projects.len() {
+            let proj = s.projects[s.selected_project]
+
+            section_card(mut v, "project-defaults", "Project defaults", p) { mut v =>
+                setting_row(mut v, "default-model", "Default provider & model",
+                    "Default model selected when starting new threads in ${proj.name}.",
+                    state, p) { mut v =>
+                    let action: Option<CodeMsg> = if s.read_only { .None } else { .Some(.CycleProjectModel) }
+                    select_pill(mut v, "model-pill", "Default model", proj.default_model, p, move action)
+                }
+                s2blood.views.rule(mut v, "rule-runtime", p.border)
+                setting_row(mut v, "runtime-mode", "Runtime mode",
+                    "Default tool and shell execution permission level for threads in this project.",
+                    state, p) { mut v =>
+                    s2blood.views.segments(mut v, "runtime-seg", ["Approval required", "Full access"],
+                        proj.runtime_mode.index(), !s.read_only, p, cd_pick_runtime)
+                }
+                s2blood.views.rule(mut v, "rule-branch", p.border)
+                cd_field_block(mut v, "default-branch", "Default branch",
+                    "Base branch used for new worktrees, diff comparisons, and pull requests.",
+                    "main", s.project_branch_field, true, state, p) { move change =>
+                    CodeMsg.EditProjectDefaultBranch { change: move change }
+                }
+                v.row("save-branch-row", ui.Box { pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+                    s2blood.views.button(mut v, "save-branch", "Save branch", .Outline, !s.read_only, p,
+                        .SaveProjectDefaultBranch)
+                }
+            }
+
+            v.col("actions-section", ui.Box { gap: 12.0 }) { mut v =>
+                v.row("actions-head", ui.Box { pad: ui.Insets.xy(16.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+                    v.text("title", "Project scripts & actions", s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+                    v.describe_heading()
+                    status_badge(mut v, "ro", state, p)
+                    v.spacer("space", .Fill, .Fixed(1.0))
+                    s2blood.views.button(mut v, "add-action", "+ Add action", .Outline, !s.read_only, p, .AddProjectAction)
+                }
+                let card_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
+                v.col("actions-card", ui.Box { style: card_st, pad: ui.Insets.xy(16.0, 8.0), gap: 8.0 }) { mut v =>
+                    if proj.actions.is_empty() {
+                        empty_state(mut v, "empty", "No project actions",
+                            "Add build, test, or lint scripts to run from the inspector.", p)
+                    } else {
+                        for i in 0..proj.actions.len() {
+                            let act = proj.actions[i]
+                            if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
+                            v.row_at("action", i, ui.Box { min_h: 48.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                                s2blood.views.draw_icon(mut v, "icon", .Play, 14.0, p.muted)
+                                v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+                                    v.text("label", act.label, s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
+                                    v.text_box("command", act.command, .Fill, .Hug,
+                                        s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted))
+                                }
+                                s2blood.views.button(mut v, "remove", "Remove", .Quiet, !s.read_only, p,
+                                    .RemoveProjectAction { id: act.id.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+
+            v.col("repos-section", ui.Box { gap: 12.0 }) { mut v =>
+                v.row("repos-head", ui.Box { pad: ui.Insets.xy(16.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+                    v.text("title", "Repositories", s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+                    v.describe_heading()
+                    status_badge(mut v, "ro", state, p)
+                    v.spacer("space", .Fill, .Fixed(1.0))
+                    s2blood.views.button(mut v, "add-repo", "+ Add repository", .Outline, !s.read_only, p, .AddProjectRepository)
+                }
+                let card_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
+                v.col("repos-card", ui.Box { style: card_st, pad: ui.Insets.xy(16.0, 8.0), gap: 8.0 }) { mut v =>
+                    if proj.repositories.is_empty() {
+                        empty_state(mut v, "empty", "No repositories linked",
+                            "Add local repository checkouts belonging to this project.", p)
+                    } else {
+                        for i in 0..proj.repositories.len() {
+                            let repo = proj.repositories[i]
+                            if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
+                            v.row_at("repo", i, ui.Box { min_h: 50.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                                s2blood.views.draw_icon(mut v, "icon", .GitBranch, 15.0, p.muted)
+                                v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+                                    v.text("name", repo.name, s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
+                                    let safe_remote = sanitize_remote_url(repo.remote_url)
+                                    let detail = if safe_remote.is_empty() { repo.path.clone() } else { "${repo.path} · $safe_remote" }
+                                    v.text_box("path", detail, .Fill, .Hug,
+                                        s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted))
+                                }
+                                s2blood.views.button(mut v, "remove", "Remove", .Quiet, !s.read_only, p,
+                                    .RemoveProjectRepository { id: repo.id.clone() })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 8. Source control & issues (`draw_source_control`)
+
+pub fn draw_source_control(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.Colors) {
+    let state = cd_avail(s.read_only)
+    v.col("source-control-panel", ui.Box { gap: 24.0 }) { mut v =>
+        section_card(mut v, "repositories-prs", "Repositories & pull requests", p) { mut v =>
+            setting_row(mut v, "auto-pull", "Automatically pull",
+                "Keep the default branch current when the checkout has no local changes or commits.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Automatically pull", s.auto_pull, state, p, .ToggleAutoPull)
+            }
+            s2blood.views.rule(mut v, "rule-pr-write", p.border)
+            setting_row(mut v, "pr-writing", "Pull request writing",
+                "Allow agent sessions to open pull requests, push branches, and publish review replies.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Pull request writing", s.pr_writing_enabled, state, p, .TogglePrWriting)
+            }
+            s2blood.views.rule(mut v, "rule-pr-link", p.border)
+            setting_row(mut v, "pr-autolink", "Auto-link pull requests",
+                "Automatically attach pull requests created or updated from a thread's branch.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Auto-link pull requests", s.pr_auto_link, state, p, .TogglePrAutoLink)
+            }
+            s2blood.views.rule(mut v, "rule-merge", p.border)
+            setting_row(mut v, "merge-method", "Default merge method",
+                "Pull requests start with this merge method on hosts that support it.",
+                state, p) { mut v =>
+                let action: Option<CodeMsg> = if s.read_only { .None } else { .Some(.CycleMergeMethod) }
+                select_pill(mut v, "method-pill", "Default merge method", s.merge_method.label(), p, move action)
+            }
+        }
+
+        section_card(mut v, "hosts-issues", "Source control & issue trackers", p) { mut v =>
+            setting_row(mut v, "issue-tracker", "Issue tracker integration",
+                "Enable issue lookup, linking, and status summaries in threads and the inspector.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Issue tracker integration", s.issue_tracker_enabled, state, p,
+                    .ToggleIssueTracker)
+            }
+            for i in 0..s.forge_accounts.len() {
+                let acct = s.forge_accounts[i]
+                let safe_status = sanitize_forge_status(acct.status_label)
+                s2blood.views.rule(mut v, "rule-host-$i", p.border)
+                v.row_at("forge-host", i, ui.Box { min_h: 56.0, pad: ui.Insets.xy(0.0, 8.0), gap: 12.0, align: .Center }) { mut v =>
+                    s2blood.views.dot(mut v, "dot", 8.0, if acct.connected { p.ok } else { p.faint })
+                    v.col("info", ui.Box { gap: 3.0 }) { mut v =>
+                        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("provider", acct.provider_name, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                            v.text("host", acct.host, s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted))
+                        }
+                        v.text("status", safe_status,
+                            s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, if acct.connected { p.ok } else { p.muted }))
+                    }
+                    status_badge(mut v, "ro", state, p)
+                    let btn_label = if acct.connected { "Disconnect" } else { "Connect" }
+                    s2blood.views.button(mut v, "connect", btn_label, .Outline, !s.read_only, p,
+                        .ToggleForgeConnection { id: acct.id.clone() })
+                }
+            }
+        }
+    }
+}
+
+// ---- 9. Worktrees (`draw_worktrees`)
+
+pub fn draw_worktrees(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.Colors) {
+    let state = cd_avail(s.read_only)
+    v.col("worktrees-panel", ui.Box { gap: 24.0 }) { mut v =>
+        section_card(mut v, "creation", "Creation & layout", p) { mut v =>
+            setting_row(mut v, "layout-mode", "Worktree layout mode",
+                "Where new worktrees are created on disk. Existing worktrees stay where they are.",
+                state, p) { mut v =>
+                s2blood.views.segments(mut v, "layout-seg", ["Managed home", "Sibling folder", "In-repo"],
+                    s.worktree_layout.index(), !s.read_only, p, cd_pick_layout)
+            }
+            s2blood.views.rule(mut v, "rule-remote", p.border)
+            setting_row(mut v, "start-remote", "Start from remote",
+                "Base new worktrees on the latest commit of the tracked remote branch when available.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Start from remote", s.start_from_remote, state, p,
+                    .ToggleStartFromRemote)
+            }
+            s2blood.views.rule(mut v, "rule-fast", p.border)
+            setting_row(mut v, "fast-checkout", "Fast checkout",
+                "Use shared object caches and copy-on-write filesystem clones when supported.",
+                state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Fast checkout", s.fast_checkout, state, p, .ToggleFastCheckout)
+            }
+        }
+
+        section_card(mut v, "branches", "Branches", p) { mut v =>
+            cd_field_block(mut v, "branch-template", "Branch naming template",
+                "Prefix or pattern used when naming new worktree branches (for example, s2/{slug}).",
+                "s2/{slug}", s.branch_template_field, true, state, p) { move change =>
+                CodeMsg.EditBranchTemplate { change: move change }
+            }
+            v.row("save-template-row", ui.Box { pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+                s2blood.views.button(mut v, "save-template", "Save template", .Outline, !s.read_only, p,
+                    .SaveBranchTemplate)
+            }
+        }
+
+        section_card(mut v, "cleanup", "Cleanup", p) { mut v =>
+            let desc = if s.cleanup_rule is .InheritStorage {
+                "Unset: inherits Maintenance storage cleanup (${s.inherited_storage_cleanup}). Worktrees with uncommitted edits are kept."
+            } else {
+                "Custom rule overriding Maintenance storage cleanup. Worktrees with uncommitted edits are always kept."
+            }
+            setting_row(mut v, "cleanup-rule", "Worktree cleanup rule", desc, state, p) { mut v =>
+                let action: Option<CodeMsg> = if s.read_only { .None } else { .Some(.CycleWorktreeCleanupRule) }
+                select_pill(mut v, "cleanup-pill", "Worktree cleanup rule",
+                    s.cleanup_rule.label(s.inherited_storage_cleanup), p, move action)
+            }
+        }
+    }
+}
