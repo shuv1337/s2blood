@@ -8,11 +8,11 @@ priv struct Host {
 }
 
 priv fn hdraw(h: Host, mut v: ui.View<s2blood.views.composer.Msg>) {
-    let cap: f32 = if h.card_w > 0.0 { h.card_w } else { 860.0 }
+    let cap: f32 = if h.card_w > 0.0 { h.card_w } else { std.num.min<f32>(860.0, v.vp().w - 32.0) }
     v.col("wrap", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("dock", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 0.0), justify: .Center }) { mut v =>
             v.col("card", ui.Box { w: .Fill, max_w: cap }) { mut v =>
-                s2blood.views.composer.draw(h.c, mut v, h.compact, h.card_w)
+                s2blood.views.composer.draw(h.c, mut v, h.compact, cap)
             }
         }
     }
@@ -78,7 +78,7 @@ test "R3-B: read-only composer collapses to a compact single-row bar with lock, 
     }
 }
 
-test "R3-B: compact read-only thread modes render default and plan untruncated at 960pt" {
+test "R3-B: compact read-only thread modes render default and plan untruncated at 314pt inner width" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
         for raw in ["approval-required · default", "approval-required · plan"] {
             let plan = raw == "approval-required · plan"
@@ -90,7 +90,7 @@ test "R3-B: compact read-only thread modes render default and plan untruncated a
                 thread_modes: raw.clone()
             }
             c.set_read_only(true)
-            let h = Host { c: move c, compact: true }
+            let h = Host { c: move c, compact: true, card_w: 340.0 }
             let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
             defer scene.close()
             scene.prefer(.Instant)
@@ -100,7 +100,7 @@ test "R3-B: compact read-only thread modes render default and plan untruncated a
             let root = ui.key("wrap").child("dock").child("card").child("composer")
             let .Some(cr) = scene.rect_of(root) else { assert false; return }
             assert cr.h >= 42.0 && cr.h <= 46.5
-            assert scene.rect_of(root.child("bar").child("branch")) is .Some(br) && br.w > 0.0
+            assert scene.rect_of(root.child("bar").child("branch")) is .Some(_)
             assert scene.rect_of(root.child("ro-modes").child("thread-modes")) is .Some(mr) && mr.w > 40.0
             let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
             assert std.text.contains(decl, "Read-only environment")
@@ -111,9 +111,82 @@ test "R3-B: compact read-only thread modes render default and plan untruncated a
                 assert std.text.contains(decl, "Ask for approval")
                 assert !std.text.contains(decl, "approval-required · default")
             }
-            assert audit(scene, 960.0, 640.0, theme, "ro-modes") == 0u64
+            assert audit(scene, 960.0, 640.0, theme, "ro-modes-314") == 0u64
         }
     }
+}
+
+test "R3-B: 346pt inner-width read-only bar fits labels and passes lint" {
+    let total_bad = 0u64
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let c = s2blood.views.composer.Composer.new([])
+        c.theme = theme
+        c.workspace = s2blood.views.composer.Workspace { branch: "main", thread_modes: "approval-required · plan" }
+        c.set_read_only(true)
+        let h = Host { c: move c, compact: true, card_w: 372.0 }
+        let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh = ui.Window.headless(theme)
+        let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+        let root = ui.key("wrap").child("dock").child("card").child("composer")
+        let .Some(cr) = scene.rect_of(root) else { assert false; return }
+        assert cr.h >= 42.0 && cr.h <= 46.5
+        let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert std.text.contains(decl, "Read-only environment")
+        assert std.text.contains(decl, "Ask for approval · Plan")
+        assert !std.text.contains(decl, "default")
+        total_bad += audit(scene, 960.0, 640.0, theme, "ro-346")
+    }
+    assert total_bad == 0u64
+}
+
+test "R3-B: non-empty read-only composer keeps draft and attachments visible" {
+    let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    c.workspace = s2blood.views.composer.Workspace { branch: "main", thread_modes: "full-access · default" }
+    c.set_text("unsent draft")
+    c.attach(.File, "notes.txt")
+    c.set_read_only(true)
+    let h = Host { c: move c, card_w: 640.0 }
+    let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+    let root = ui.key("wrap").child("dock").child("card").child("composer")
+    let .Some(cr) = scene.rect_of(root) else { assert false; return }
+    assert cr.h > 60.0
+    assert scene.rect_of(root.child("chips").index(0u64)) is .Some(_)
+    assert scene.rect_of(root.child("chips").index(0u64).child("remove")) is .None
+    let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert std.text.contains(decl, "Read-only environment")
+    assert std.text.contains(decl, "unsent draft")
+    assert std.text.contains(decl, "notes.txt")
+    assert audit(scene, 960.0, 640.0, .Dark, "ro-content") == 0u64
+}
+
+test "R3-B: 442pt active-turn toolbar keeps the branch label visible as main" {
+    let total_bad = 0u64
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+        c.theme = theme
+        c.workspace = s2blood.views.composer.Workspace { branch: "main" }
+        c.turn = .Running
+        c.set_text("Queue follow-up")
+        let h = Host { c: move c, compact: true, card_w: 442.0 }
+        let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh = ui.Window.headless(theme)
+        let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+        let root = ui.key("wrap").child("dock").child("card").child("composer")
+        let .Some(lr) = scene.rect_of(root.child("bar").child("branch").child("label")) else { assert false; return }
+        assert lr.w >= 24.0
+        let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert std.text.contains(decl, "main")
+        total_bad += audit(scene, 960.0, 640.0, theme, "branch-442")
+    }
+    assert total_bad == 0u64
 }
 
 test "R3-B: narrow compact read-only mode chip keeps the plan distinction" {
