@@ -19,6 +19,7 @@ enum SettingsRead {
     Archive
     Saved
     Provider(s2blood.views.settings.AgentsIntent)
+    ConfiguredMcp { name: str, enabled: bool }
     Project { id: str, field: str, value: std.json.Value }
     Checked { sequence: u64, provider: str }
 }
@@ -234,8 +235,11 @@ fn dispatch_settings(mut c: s2blood.net.Client, mut r: Route, epoch: u64, move r
         .Agents(.SetScheduledTaskEnabled { id, enabled }) => r.track_settings(epoch, c.set_scheduled_task_enabled(id, enabled)?, .Saved)
         .Agents(.RunScheduledTaskNow { id }) => r.track_settings(epoch, c.run_scheduled_task_now(id)?, .Saved)
         .Agents(.DeleteScheduledTask { id }) => r.track_settings(epoch, c.call("scheduledTasks.delete", "{\"id\":${std.json.encode(id)}}")?, .Saved)
+        .Agents(.SetConfiguredMcpServerEnabled { name, enabled }) => {
+            r.track_settings(epoch, c.get_settings()?, .ConfiguredMcp { name, enabled })
+        }
         .Code(.SetProjectRuntimeMode { project_id, mode }) => {
-            let value = if mode is .FullAccess { "full-access" } else { "approval-required" }
+            let value = runtime_value(mode)
             r.track_settings(epoch, c.get_settings()?, .Project { id: project_id, field: "defaultRuntimeMode", value: .Str(value) })
         }
         other => {
@@ -247,6 +251,15 @@ fn dispatch_settings(mut c: s2blood.net.Client, mut r: Route, epoch: u64, move r
             let patch = settings_patch(other) ?? fail s2blood.net.Error.Protocol
             r.track_settings(epoch, c.update_settings(patch, ro)?, .Saved)
         }
+    }
+}
+
+fn runtime_value(mode: s2blood.views.settings.ProjectRuntimeMode) -> str {
+    match mode {
+        .ApprovalRequired => "approval-required"
+        .AutoAcceptEdits => "auto-accept-edits"
+        .Auto => "auto"
+        .FullAccess => "full-access"
     }
 }
 
@@ -278,9 +291,14 @@ fn settings_patch(intent: s2blood.views.settings.Intent) -> Option<str> {
             let value = match rule {
                 .InheritStorage => "null"
                 .KeepWorktrees => r#"{"mode":"off"}"#
-                .OnThreadDelete => r#"{"mode":"custom","rules":{"worktreeOnDelete":true,"worktreeOnMerge":false,"worktreeAfterDays":null}}"#
-                .OnPullRequestMerge => r#"{"mode":"custom","rules":{"worktreeOnDelete":false,"worktreeOnMerge":true,"worktreeAfterDays":null}}"#
-                .After14InactiveDays => r#"{"mode":"custom","rules":{"worktreeOnDelete":false,"worktreeOnMerge":false,"worktreeAfterDays":14}}"#
+                .Custom => return .None
+                .OnThreadDelete | .OnPullRequestMerge | .After14InactiveDays => {
+                    let days = if rule is .After14InactiveDays { "14" } else { "null" }
+                    let delete = rule is .OnThreadDelete
+                    let merge = rule is .OnPullRequestMerge
+                    // Omitted triggers inherit the previous or storage cleanup rules.
+                    "{\"mode\":\"custom\",\"rules\":{\"worktreeOnDelete\":$delete,\"worktreeOnMerge\":$merge,\"worktreeAfterDays\":$days,\"worktreeSettledAfterDays\":null,\"worktreeUnchanged\":false}}"
+                }
             }
             .Some("{\"worktreeCleanup\":$value}")
         }
@@ -295,6 +313,18 @@ fn settings_patch(intent: s2blood.views.settings.Intent) -> Option<str> {
         }
         _ => .None
     }
+}
+
+// mcpServers patches replace one complete entry. Retrieve the current
+// transport on the worker; never project its headers or env into the view.
+fn configured_mcp_update(text: str, name: str, enabled: bool) -> Option<str> {
+    let root = std.json.Value.parse(text) ?? return .None
+    let servers = root.get("mcpServers") ?? return .None
+    let current = servers.get(name) ?? return .None
+    let transport = current.get("transport") ?? return .None
+    if !(transport is .Object { .. }) { return .None }
+    let entry = setting_field(current, "enabled", .Bool(enabled))
+    .Some("{\"mcpServers\":{${std.json.encode(name)}:${entry.encode()}}}")
 }
 
 // The server replaces a project's known overrides as a unit.
@@ -380,7 +410,7 @@ priv fn archive_rows(text: str) -> Vec<s2blood.views.settings.ArchivedThread> fa
     for row in shell.rows {
         rows.push(s2blood.views.settings.ArchivedThread {
             id: row.id.clone(), project: names.lookup(row.project) ?? "Project", project_id: row.project.clone(),
-            title: row.view.title.clone(), archived_at: ""
+            title: row.view.title.clone(), archived_at: s2blood.tokens.format_pacific_timestamp(row.archived_at)
         })
     }
     rows
@@ -408,7 +438,7 @@ fn settings_result(read: SettingsRead, text: str) -> SettingsResult fails { std.
         .Archive => .Archive(archive_rows(text)?)
         .Saved => .Saved
         .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: string_at(std.json.Cursor.new(text), "_tag") == "Resolved" }
-        .Project { .. } | .Provider(_) => .Failed
+        .Project { .. } | .Provider(_) | .ConfiguredMcp { .. } => .Failed
     }
 }
 
@@ -420,14 +450,19 @@ fn settings_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event,
         if e.kind is .Failure {
             let result: SettingsResult = match call.read {
                 .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: false }
-                .Saved | .Provider(_) | .Project { .. } => .Failed
+                .Saved | .Provider(_) | .Project { .. } | .ConfiguredMcp { .. } => .Failed
                 _ => .Unavailable
             }
             notify(out, r, .Settings { epoch, result })
             return true
         }
-        if call.read is .Project { id, field, value } {
-            if can_dispatch_write(r.read_only, .UpdateServerSettings) && project_update(e.json, id, field, value) is .Some(patch) {
+        if call.read is .Project { .. } | .ConfiguredMcp { .. } {
+            let update: Option<str> = match call.read {
+                .Project { id, field, value } => project_update(e.json, id, field, value)
+                .ConfiguredMcp { name, enabled } => configured_mcp_update(e.json, name, enabled)
+                _ => .None
+            }
+            if can_dispatch_write(r.read_only, .UpdateServerSettings) && update is .Some(patch) {
                 r.track_settings(epoch, c.update_settings(patch, r.read_only)?, .Saved)
             } else { notify(out, r, .Settings { epoch, result: .Failed }) }
             return true
@@ -466,16 +501,24 @@ fn Live.settings_mcp(mut s: Live) {
     let rows = s.configured_mcp.clone()
     for item in s.discovered_mcp { rows.push(item.clone()) }
     for row in move rows {
-        let enabled = row.status != "disabled" && !s.disabled_mcp.contains(row.name)
+        let enabled = row.status != "disabled" && (row.configured || !s.disabled_mcp.contains(row.name))
         let tool = s2blood.views.settings.McpServerStatus {
             name: s2blood.views.settings.scrub_provider_text(row.name), status: s2blood.views.settings.scrub_provider_text(row.status), tool_count: row.tool_count,
-            error_summary: s2blood.views.settings.scrub_provider_text(row.error_summary), failing: row.failing, enabled
+            error_summary: s2blood.views.settings.scrub_provider_text(row.error_summary), failing: row.failing, enabled, configured: row.configured
         }
         let found = false
         for i in 0..tools.len() {
             if tools[i].name != tool.name { continue }
             found = true
-            if tool.failing { tools[i] = tool.clone() }
+            if tool.configured {
+                tools[i].configured = true
+                tools[i].enabled = tool.enabled
+            }
+            if tool.failing {
+                tools[i].failing = true
+                tools[i].status = tool.status.clone()
+                tools[i].error_summary = tool.error_summary.clone()
+            }
             break
         }
         if !found { tools.push(move tool) }
@@ -494,7 +537,7 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
                     instance_id: row.instance_id, driver: row.driver, display_name: row.display_name, version: row.version,
                     enabled: row.enabled, turn_off_at_usage_limit: row.turn_off_at_usage_limit,
                     status_summary: row.status, binary_path: row.binary_path, home_path: row.home_path,
-                    shadow_home_path: row.shadow_home_path, launch_args: row.launch_args,
+                    shadow_home_path: row.shadow_home_path, launch_args_redacted: row.launch_args_redacted,
                     auth_tone: match row.auth_status {
                         "authenticated" => .Authenticated
                         "unauthenticated" => .Unauthenticated
@@ -524,7 +567,12 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
             for i in 0..s.desk.settings.code.projects.len() {
                 let id = s.desk.settings.code.projects[i].id
                 let mode = state.project_modes.lookup(id) ?? state.runtime_mode
-                s.desk.settings.code.projects[i].runtime_mode = if mode == "full-access" { .FullAccess } else { .ApprovalRequired }
+                s.desk.settings.code.projects[i].runtime_mode = match mode {
+                    "full-access" => .FullAccess
+                    "auto" => .Auto
+                    "auto-accept-edits" => .AutoAcceptEdits
+                    _ => .ApprovalRequired
+                }
                 s.desk.settings.code.projects[i].default_model = state.project_models.lookup(id) ?? state.default_model.clone()
             }
             s.desk.settings.connections.set_secret_providers(move sources)
@@ -557,7 +605,10 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
         }
         .Storage(report) => s.desk.settings.more.storage = report
         .Clients(count) => s.desk.settings.connections.authorized_client_count = count
-        .Archive(rows) => s.desk.settings.more.archived = move rows
+        .Archive(rows) => {
+            s.desk.settings.more.cancel_delete()
+            s.desk.settings.more.archived = move rows
+        }
         .Resources(data) | .Traces(data) => {
             let summary = s.desk.settings.more.resources ?? s2blood.views.settings.ResourceSummary {
                 cpu_percent: 0, memory_mb: 0, uptime_s: 0, traces: 0, errors: 0

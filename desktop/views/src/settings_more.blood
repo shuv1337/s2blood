@@ -62,6 +62,7 @@ pub struct More {
     pub channel: str = "Development"
     pub cli: str = "s2blood-desktop"
     pub archived: Vec<ArchivedThread> = []
+    priv pending_delete: str = ""
     priv query: ui.TextField = ui.TextField {}
 }
 
@@ -101,7 +102,10 @@ pub fn More.enabled(s: More, flag: Experiment) -> bool {
     }
 }
 
-pub fn More.update(mut s: More, move msg: MoreMsg) -> MoreIntent {
+pub fn More.cancel_delete(mut s: More) { s.pending_delete = "" }
+
+pub fn More.update(mut s: More, move msg: MoreMsg, confirm_delete: bool = true) -> MoreIntent {
+    let pending = std.mem.take(mut s.pending_delete)
     // Navigation, filtering and diagnostics never write to the environment.
     if s.read_only && !(msg is .Diagnostics | .Licenses | .Refresh | .Search { .. }) { return .None }
     match move msg {
@@ -128,6 +132,10 @@ pub fn More.update(mut s: More, move msg: MoreMsg) -> MoreIntent {
         }
         .Delete { id } => {
             if id == "" || !s.archived.any({ t => t.id == id }) { return .None }
+            if confirm_delete && pending != id {
+                s.pending_delete = id
+                return .None
+            }
             .DeleteThread { id }
         }
     }
@@ -326,7 +334,8 @@ priv fn archived_row(s: More, mut v: ui.View<MoreMsg>, t: ArchivedThread, theme:
         }
         status_badge(mut v, "status", s.access(), p)
         s2blood.views.button(mut v, "restore", "Restore", .Outline, enabled, p, MoreMsg.Restore { id: t.id.clone() })
-        s2blood.views.button(mut v, "delete", "Delete", .Danger, enabled, p, MoreMsg.Delete { id: t.id.clone() })
+        let label = if enabled && s.pending_delete == t.id { "Confirm delete" } else { "Delete" }
+        s2blood.views.button(mut v, "delete", label, .Danger, enabled, p, MoreMsg.Delete { id: t.id.clone() })
     }
 }
 

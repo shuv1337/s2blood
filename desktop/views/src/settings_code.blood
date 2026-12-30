@@ -6,23 +6,34 @@ namespace s2blood.views.settings
 @derive(Copy, Eq, Show)
 pub enum ProjectRuntimeMode {
     ApprovalRequired
+    AutoAcceptEdits
+    Auto
     FullAccess
 }
 
 pub fn ProjectRuntimeMode.index(mode: ProjectRuntimeMode) -> u64 {
     match mode {
         .ApprovalRequired => 0
-        .FullAccess => 1
+        .AutoAcceptEdits => 1
+        .Auto => 2
+        .FullAccess => 3
     }
 }
 
 pub fn ProjectRuntimeMode.from_index(index: u64) -> ProjectRuntimeMode {
-    if index == 0 { .ApprovalRequired } else { .FullAccess }
+    match index {
+        1 => .AutoAcceptEdits
+        2 => .Auto
+        3 => .FullAccess
+        _ => .ApprovalRequired
+    }
 }
 
 pub fn ProjectRuntimeMode.label(mode: ProjectRuntimeMode) -> str {
     match mode {
         .ApprovalRequired => "Approval required"
+        .AutoAcceptEdits => "Auto-accept edits"
+        .Auto => "Auto"
         .FullAccess => "Full access"
     }
 }
@@ -213,6 +224,7 @@ pub fn WorktreeLayoutMode.label(mode: WorktreeLayoutMode) -> str {
 @derive(Copy, Eq, Show)
 pub enum WorktreeCleanupRule {
     InheritStorage
+    Custom
     OnThreadDelete
     OnPullRequestMerge
     After14InactiveDays
@@ -222,6 +234,7 @@ pub enum WorktreeCleanupRule {
 pub fn WorktreeCleanupRule.next(rule: WorktreeCleanupRule) -> WorktreeCleanupRule {
     match rule {
         .InheritStorage => .OnThreadDelete
+        .Custom => .KeepWorktrees
         .OnThreadDelete => .OnPullRequestMerge
         .OnPullRequestMerge => .After14InactiveDays
         .After14InactiveDays => .KeepWorktrees
@@ -236,6 +249,7 @@ pub fn WorktreeCleanupRule.label(rule: WorktreeCleanupRule, inherited: str) -> s
             "Inherit ($base)"
         }
         .OnThreadDelete => "When thread deleted"
+        .Custom => "Custom rules"
         .OnPullRequestMerge => "When PR merges"
         .After14InactiveDays => "After 14d inactive"
         .KeepWorktrees => "Keep worktrees"
@@ -686,10 +700,11 @@ pub fn draw_projects(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.
                     select_pill(mut v, "model-pill", "Default model", proj.default_model, p, move action)
                 }
                 s2blood.views.rule(mut v, "rule-runtime", p.border)
-                setting_row(mut v, "runtime-mode", "Runtime mode",
-                    "Default tool and shell execution permission level for threads in this project.",
-                    state, p) { mut v =>
-                    s2blood.views.segments(mut v, "runtime-seg", ["Approval required", "Full access"],
+                v.col("runtime-mode", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                    setting_row(mut v, "heading", "Runtime mode",
+                        "Default tool and shell execution permission level for threads in this project.",
+                        state, p) { mut _v => }
+                    s2blood.views.segments(mut v, "runtime-seg", ["Approval required", "Auto-accept edits", "Auto", "Full access"],
                         proj.runtime_mode.index(), !s.read_only, p, cd_pick_runtime)
                 }
                 s2blood.views.rule(mut v, "rule-branch", p.border)
@@ -878,6 +893,8 @@ pub fn draw_worktrees(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views
         section_card(mut v, "cleanup", "Cleanup", p) { mut v =>
             let desc = if s.cleanup_rule is .InheritStorage {
                 "Unset: inherits Maintenance storage cleanup (${s.inherited_storage_cleanup}). Worktrees with uncommitted edits are kept."
+            } else if s.cleanup_rule is .Custom {
+                "The server uses custom cleanup rules. Choosing a preset replaces the current triggers."
             } else {
                 "Custom rule overriding Maintenance storage cleanup. Worktrees with uncommitted edits are always kept."
             }

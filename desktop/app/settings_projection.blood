@@ -137,12 +137,13 @@ pub struct ProviderSettingRow {
     pub binary_path: str = ""
     pub home_path: str = ""
     pub shadow_home_path: str = ""
-    pub launch_args: str = ""
+    pub launch_args_redacted: bool = false
     pub turn_off_at_usage_limit: bool = false
 }
 
 pub struct McpServerRow {
     pub name: str = ""
+    pub configured: bool = false
     pub status: str = "unknown"
     pub tool_count: u64 = 0
     pub error_summary: str = ""
@@ -616,10 +617,17 @@ priv fn sp_server_settings(doc: std.json.Cursor) -> ServerSettingsState {
     if sp_field_obj(doc, "worktreeCleanup") is .Some(wc) {
         cleanup_mode = sp_first_str(wc, ["mode"], cleanup_mode)
         if cleanup_mode == "off" { state.cleanup_rule = .KeepWorktrees }
-        else if sp_field_obj(wc, "rules") is .Some(rules) {
-            if sp_bool(rules, "worktreeOnDelete", false) { state.cleanup_rule = .OnThreadDelete }
-            else if sp_bool(rules, "worktreeOnMerge", false) { state.cleanup_rule = .OnPullRequestMerge }
-            else if sp_u64(rules, "worktreeAfterDays", 0) == 14 { state.cleanup_rule = .After14InactiveDays }
+        else if cleanup_mode == "custom" {
+            state.cleanup_rule = .Custom
+            if sp_field_obj(wc, "rules") is .Some(rules)
+                && !sp_bool(rules, "worktreeUnchanged", false) && sp_opt_u64(rules, "worktreeSettledAfterDays") is .None {
+                let delete = sp_bool(rules, "worktreeOnDelete", false)
+                let merge = sp_bool(rules, "worktreeOnMerge", false)
+                let days = sp_opt_u64(rules, "worktreeAfterDays")
+                if delete && !merge && days is .None { state.cleanup_rule = .OnThreadDelete }
+                if merge && !delete && days is .None { state.cleanup_rule = .OnPullRequestMerge }
+                if !delete && !merge && days == .Some(14) { state.cleanup_rule = .After14InactiveDays }
+            }
         }
     }
     worktree.enabled = sp_first_bool(doc, ["worktreeEnabled"], worktree.enabled)
@@ -783,11 +791,10 @@ priv fn sp_provider_row(c: std.json.Cursor, fallback_id: str) -> ProviderSetting
     if row.shadow_home_path == "" && cfg is .Some(cfg_c) { row.shadow_home_path = sp_first_str(cfg_c, ["shadowHomePath"], "") }
     if row.shadow_home_path == "" && runtime is .Some(rt) { row.shadow_home_path = sp_first_str(rt, ["shadowHomePath"], "") }
     row.turn_off_at_usage_limit = sp_first_bool(c, ["turnOffAtUsageLimit", "disableOnUsageLimit"], false)
-    row.launch_args = sp_str(c, "launchArgs", "")
-    if cfg is .Some(config) && sp_has_key(config, "launchArgs") {
-        row.launch_args = sp_str(config, "launchArgs", "[redacted]")
-    }
-    row.launch_args = s2blood.views.settings.scrub_provider_text(row.launch_args)
+    // Arguments are opaque to the desktop. Project presence only: even a
+    // positional argument can be a credential for an arbitrary provider.
+    row.launch_args_redacted = sp_has_key(c, "launchArgs")
+        || (cfg is .Some(config) && sp_has_key(config, "launchArgs"))
     row
 }
 
@@ -842,7 +849,7 @@ priv fn sp_merge_provider(move cur: ProviderSettingRow, move inc: ProviderSettin
     if out.binary_path == "" { out.binary_path = inc.binary_path.clone() }
     if out.home_path == "" { out.home_path = inc.home_path.clone() }
     if out.shadow_home_path == "" { out.shadow_home_path = inc.shadow_home_path.clone() }
-    if inc.launch_args != "" { out.launch_args = inc.launch_args.clone() }
+    if inc.launch_args_redacted { out.launch_args_redacted = true }
     if inc.turn_off_at_usage_limit { out.turn_off_at_usage_limit = true }
     out
 }
@@ -979,7 +986,7 @@ priv fn sp_mcp_array(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRo
     rows
 }
 
-priv fn sp_mcp_map(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRow> {
+priv fn sp_mcp_map(c: std.json.Cursor, force_failure: bool, configured: bool) -> Vec<McpServerRow> {
     let rows: Vec<McpServerRow> = []
     let fields = c
     loop {
@@ -990,7 +997,14 @@ priv fn sp_mcp_map(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRow>
         let f = match inner { .Some(v) => v, .None => break }
         let key: Option<str> = try f.key_str()
         if key is .Some(name) {
-            if sp_is_object(f.value) { rows.push(sp_mcp_row(f.value, name, force_failure)) }
+            if !sp_is_object(f.value) { continue }
+            let row = sp_mcp_row(f.value, name, force_failure)
+            if configured {
+                row.name = name.clone()
+                row.configured = true
+                if sp_opt_bool(f.value, "enabled") is .Some(false) { row.status = "disabled" }
+            }
+            rows.push(move row)
         }
     }
     rows
@@ -999,7 +1013,7 @@ priv fn sp_mcp_map(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRow>
 priv fn sp_mcp_field(c: std.json.Cursor, key: str, force_failure: bool) -> Vec<McpServerRow> {
     let val = sp_opt_field(c, key) ?? return []
     if sp_is_array(val) { return sp_mcp_array(val, force_failure) }
-    if sp_is_object(val) { return sp_mcp_map(val, force_failure) }
+    if sp_is_object(val) { return sp_mcp_map(val, force_failure, key == "mcpServers") }
     []
 }
 
