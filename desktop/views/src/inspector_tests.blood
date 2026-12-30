@@ -1,0 +1,137 @@
+namespace s2blood.views.inspector
+
+priv struct Fixture { panel: Inspector, last: Intent = .None }
+
+priv fn sample(theme: ui.tokens.Theme, width: f32, ro: bool) -> Fixture {
+    Fixture { panel: Inspector {
+        theme, width, read_only: ro, host: "Development", worktree: true
+        changes: .Some(Changes { branch: "feature/inspect-long-branch-name-with-a-suffix", base: "origin/main", insertions: 12, deletions: 3 })
+        automations: [
+            Automation { id: "a", title: "Daily build and integration report", schedule: "Daily at 17:00", enabled: true },
+            Automation { id: "b", title: "Release", schedule: "Once, Jan 1, 2027", enabled: false },
+            Automation { id: "c", title: "Tests", schedule: "Every 30 min", enabled: true, running: true },
+            Automation { id: "d", title: "Import", schedule: "Webhook", is_webhook: true, enabled: true, failed: true },
+        ]
+        lineage: [Thread { thread_id: "root", title: "Parent", run: .Running }]
+        side_chats: [Thread { thread_id: "s", title: "Review", run: .Done }]
+        providers: [
+            Provider { id: "first", label: "Antigravity", meters: [
+                Meter { label: "Session", remaining: 94.0 },
+                Meter { label: "Weekly", remaining: 81.0 },
+                Meter { label: "Claude and GPT session", remaining: 100.0 },
+                Meter { label: "Claude and GPT weekly", remaining: 18.0 },
+                Meter { label: "Monthly", remaining: 0.0 },
+            ] },
+            Provider { id: "other", label: "Other" },
+        ]
+        used_tokens: 474000, max_tokens: 1000000
+    } }
+}
+
+priv fn render(s: Fixture, mut v: ui.View<Msg>) { draw(s.panel, mut v) }
+
+priv fn handle(mut s: Fixture, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.last = update(mut s.panel, move msg)
+    cmds
+}
+
+priv fn audit(scene: ui.Scene<Msg>, theme: ui.tokens.Theme, w: f32, h: f32) {
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+        theme, viewport: ui.Rect.new(0.0, 0.0, w, h), check_viewport_read: true, check_text_below_6pt: true
+    })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+    for f in findings { let _ = dbg("${w}x${h}: ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} (${f.measured} vs ${f.limit})") }
+    assert findings.len() == 0
+}
+
+priv fn check_panel(theme: ui.tokens.Theme, w: f32, h: f32, ro: bool) {
+    let text = ui.OutlineText {}
+    let s = sample(theme, w, ro)
+    let sh = ui.Window.headless(theme)
+    let scene = ui.Scene.open<Msg>(512, w, h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut sh, text, render)
+    audit(scene, theme, w, h)
+    let body = ui.key("inspector").child("body")
+    let tasks = body.child("automations")
+    let toggle = tasks.child("task-a").child("switch")
+    let run = tasks.child("task-a").child("run")
+    let editor = body.child("workspace").child("editor")
+    assert scene.rect_of(toggle) is .Some(r) && r.w == 32.0 && r.h == 18.0
+    assert scene.a11y.node(toggle) is .Some(on) && (on.flags & ui.CHECKED) != 0u8
+    assert scene.a11y.node(tasks.child("task-b").child("switch")) is .Some(off) && (off.flags & ui.CHECKED) == 0u8
+    assert scene.a11y.node(tasks.child("task-c").child("run")) is .Some(busy) && (busy.flags & ui.DISABLED) != 0u8
+    let webhook = tasks.child("task-d").child("run")
+    assert scene.a11y.node(webhook) is .Some(hook) && (hook.flags & ui.DISABLED) != 0u8
+    scene.input_with(mut s, .Activate { id: webhook }, render, handle)
+    assert s.last is .None
+    for id in [toggle, run, editor] {
+        assert scene.a11y.node(id) is .Some(node) && ((node.flags & ui.DISABLED) != 0u8) == ro
+        scene.input_with(mut s, .Activate { id }, render, handle)
+        if ro { assert s.last is .None }
+        else if id == toggle { assert s.last == Intent.SetAutomationEnabled { id: "a", enabled: false } }
+        else if id == run { assert s.last == Intent.RunAutomation { id: "a" } }
+        else { assert s.last is .OpenInEditor }
+    }
+    assert (scene.rect_of(body.child("workspace").child("changes")) is .Some(_)) == !ro
+    scene.input_with(mut s, .Wheel { x: 120.0, y: 240.0, dy: 1000.0 }, render, handle)
+    let _ = scene.step_with(s, mut sh, text, render)
+    if h <= 620.0 { assert scene.scroll_of(body) > 0.0 }
+    audit(scene, theme, w, h)
+    assert scene.rect_of(body.child("context")) is .Some(c) && c.y + c.h <= h
+    let session = body.child("quota").child("pair").child("session").child("track")
+    let context = body.child("context").child("bar").child("track")
+    for (id, fraction) in [(session, 0.94f32), (context, 0.474f32)] {
+        let .Some(track) = scene.rect_of(id) else { assert false; return }
+        let .Some(fill) = scene.rect_of(id.child("fill")) else { assert false; return }
+        assert track.w > 0.0 && fill.w >= track.w * fraction - 1.0 && fill.w <= track.w * fraction + 1.0
+    }
+}
+
+test "inspector: layout, contrast, scrolling and read-only controls" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for (w, h) in [(280.0f32, 840.0f32), (260.0f32, 620.0f32), (240.0f32, 540.0f32)] {
+            for ro in [false, true] { check_panel(theme, w, h, ro) }
+        }
+    }
+}
+
+test "inspector: quota meters contrast with track and text at each severity" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let t = s2blood.tokens.S2Tokens.of(theme)
+        for left in [94.0f32, 20.0f32, 10.0f32, 0.0f32] {
+            let (fill, track, rim) = meter_colors(t, left)
+            assert ui.tokens.contrast_ratio(fill, track) >= 3.0
+            assert ui.tokens.contrast_ratio(t.text_primary, fill) >= 4.5
+            assert ui.tokens.contrast_ratio(t.text_primary, track) >= 4.5
+            assert rim != t.card_bg
+        }
+    }
+}
+
+test "inspector: navigate by stable ID, fold, select a provider and refresh it" {
+    let s = sample(.Dark, 280.0, false)
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(512, 280.0, 900.0)
+    defer scene.close()
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(s, mut sh, text, render)
+    let body = ui.key("inspector").child("body")
+    let chats = body.child("chats")
+    let quota = body.child("quota")
+    scene.input_with(mut s, .Activate { id: body.child("workspace").child("changes") }, render, handle)
+    assert s.last is .OpenDiffTab
+    scene.input_with(mut s, .Activate { id: chats.child("thread-s") }, render, handle)
+    assert s.last == Intent.OpenSideThread { thread_id: "s" }
+    scene.input_with(mut s, .Activate { id: chats.child("heading") }, render, handle)
+    let _ = scene.step_with(s, mut sh, text, render)
+    assert !s.panel.chats_open && s.panel.lineage_open && scene.rect_of(chats.child("thread-s")) is .None
+    scene.input_with(mut s, .Activate { id: quota.child("provider").child("pick") }, render, handle)
+    let _ = scene.step_with(s, mut sh, text, render)
+    scene.input_with(mut s, .Activate { id: quota.child("choose-other") }, render, handle)
+    let _ = scene.step_with(s, mut sh, text, render)
+    assert !s.panel.picking && s.panel.selected_provider == "other"
+    scene.input_with(mut s, .Activate { id: quota.child("provider").child("refresh") }, render, handle)
+    assert s.last == Intent.RefreshProvider { instance_id: "other" }
+}

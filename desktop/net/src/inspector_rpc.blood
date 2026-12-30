@@ -1,0 +1,123 @@
+namespace s2blood.net
+
+pub fn Client.subscribe_server_config(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("subscribeServerConfig", r#"{"usageLimitSources":true,"environmentThemes":true,"discoveryDeltas":true}"#, true)?
+}
+
+pub fn Client.refresh_provider_limits(mut c: Client, instance_id: str) -> Key needs { Wire } fails { Error } {
+    let instance = if instance_id == "" { "" } else { "\"instanceId\":${q(instance_id)}," }
+    c.call("server.refreshProviders", "{$instance\"limitsOnly\":true,\"fresh\":true}")?
+}
+
+pub fn Client.subscribe_vcs_status(mut c: Client, cwd: str, include_remote: bool, slim: bool) -> Key needs { Wire } fails { Error } {
+    c.call("subscribeVcsStatus", "{\"cwd\":${q(cwd)},\"includeRemote\":$include_remote,\"omitWorkingTreeFiles\":$slim}", true)?
+}
+
+pub fn Client.subscribe_scheduled_tasks(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("scheduledTasks.subscribe", "{}", true)?
+}
+
+pub fn Client.set_scheduled_task_enabled(mut c: Client, id: str, enabled: bool) -> Key needs { Wire } fails { Error } {
+    c.call("scheduledTasks.setEnabled", "{\"id\":${q(id)},\"enabled\":$enabled}")?
+}
+
+pub fn Client.run_scheduled_task_now(mut c: Client, id: str) -> Key needs { Wire } fails { Error } {
+    c.call("scheduledTasks.runNow", "{\"id\":${q(id)}}")?
+}
+
+pub fn Client.get_thread_family(mut c: Client, thread_id: str) -> Key needs { Wire } fails { Error } {
+    c.call("orchestration.getThreadFamily", "{\"threadId\":${q(thread_id)}}")?
+}
+
+pub fn Client.open_in_editor(mut c: Client, cwd: str, editor: str) -> Key needs { Wire } fails { Error } {
+    c.call("shell.openInEditor", "{\"cwd\":${q(cwd)},\"editor\":${q(editor)}}")?
+}
+
+/// Environment subscriptions outlive the selected thread. Replace these two
+/// thread-specific keys on navigation, cancelling the previous VCS stream.
+pub struct InspectorKeys {
+    pub family: Key
+    pub vcs: Option<Key> = .None
+}
+
+pub fn Client.inspect_thread(mut c: Client, thread_id: str, cwd: str, read_only: bool, prev_vcs: Option<Key> = .None) -> InspectorKeys needs { Wire } fails { Error } {
+    if prev_vcs is .Some(old) && c.pending(old) { c.cancel(old)? }
+    let keys = InspectorKeys { family: c.get_thread_family(thread_id)? }
+    if !read_only && cwd != "" { keys.vcs = .Some(c.subscribe_vcs_status(cwd, true, true)?) }
+    keys
+}
+
+test "inspector: Effect request envelopes and stream registration over loopback" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        // Start at the established socket boundary. The transport suite tests
+        // discovery, authentication and upgrade separately.
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?) }
+        let client_fd = dial(at, deadline(3000))?
+        let sockets = Vec.new_linear<WebSocket>()
+        sockets.push_linear(WebSocket {
+            fd: move client_fd, timeout_ms: 3000
+            rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new()
+        })
+        let m = Manager.new()
+        defer m.close()
+        m.clients.push_linear(Client {
+            at, descriptor: "", bearer: "", state: .Online, socket: move sockets
+            router: Router { env: "one", pending: [] }
+        })
+        let fd = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = m.clients[0].subscribe_server_config()?
+        let _ = m.clients[0].refresh_provider_limits("alpha")?
+        let old = m.clients[0].subscribe_vcs_status("a\"b", false, true)?
+        let _ = m.clients[0].subscribe_scheduled_tasks()?
+        let _ = m.clients[0].set_scheduled_task_enabled("task", false)?
+        let _ = m.clients[0].run_scheduled_task_now("task")?
+        let keys = m.clients[0].inspect_thread("child", "project", true)?
+        assert keys.vcs is .None && keys.family.id == 7
+        let _ = m.clients[0].open_in_editor("a\\b", "cursor")?
+        let _ = m.clients[0].refresh_provider_limits("")?
+        let expected = [
+            ("subscribeServerConfig", r#"{"usageLimitSources":true,"environmentThemes":true,"discoveryDeltas":true}"#, true),
+            ("server.refreshProviders", r#"{"instanceId":"alpha","limitsOnly":true,"fresh":true}"#, false),
+            ("subscribeVcsStatus", r#"{"cwd":"a\"b","includeRemote":false,"omitWorkingTreeFiles":true}"#, true),
+            ("scheduledTasks.subscribe", "{}", true),
+            ("scheduledTasks.setEnabled", r#"{"id":"task","enabled":false}"#, false),
+            ("scheduledTasks.runNow", r#"{"id":"task"}"#, false),
+            ("orchestration.getThreadFamily", r#"{"threadId":"child"}"#, false),
+            ("shell.openInEditor", r#"{"cwd":"a\\b","editor":"cursor"}"#, false),
+            ("server.refreshProviders", r#"{"limitsOnly":true,"fresh":true}"#, false),
+        ]
+        let messages: Vec<str> = []
+        let id: u64 = 0
+        for (tag, body, stream) in expected {
+            assert m.clients[0].router.pending[id].stream == stream
+            id += 1
+            messages.push("{\"_tag\":\"Request\",\"id\":\"$id\",\"tag\":\"$tag\",\"payload\":$body,\"headers\":[]}")
+        }
+        let next = m.clients[0].inspect_thread("next", "other", false, .Some(old.clone()))?
+        assert !m.clients[0].pending(old) && next.vcs is .Some(k) && m.clients[0].pending(k)
+        let ro = m.clients[0].inspect_thread("ro", "other", true, next.vcs)?
+        assert ro.vcs is .None
+        messages.push(r#"{"_tag":"Interrupt","requestId":"3","interruptors":[]}"#)
+        messages.push(r#"{"_tag":"Request","id":"10","tag":"orchestration.getThreadFamily","payload":{"threadId":"next"},"headers":[]}"#)
+        messages.push(r#"{"_tag":"Request","id":"11","tag":"subscribeVcsStatus","payload":{"cwd":"other","includeRemote":true,"omitWorkingTreeFiles":true},"headers":[]}"#)
+        messages.push(r#"{"_tag":"Interrupt","requestId":"11","interruptors":[]}"#)
+        messages.push(r#"{"_tag":"Request","id":"12","tag":"orchestration.getThreadFamily","payload":{"threadId":"ro"},"headers":[]}"#)
+        let bytes = std.bytes.Bytes.new()
+        let until = deadline(3000)
+        for msg in messages {
+            let mask: u64 = if msg.len < 126 { 2 } else { 4 }
+            let size = mask + 4 + msg.len
+            while bytes.len() < size { assert receive(fd, mut bytes, until)? }
+            let data = bytes.view_of()
+            assert data[0] == 129 && data[1] >= 128
+            if mask == 2 { assert data[1].to_u64() == 128 + msg.len }
+            else { assert data[1] == 254 && std.bytes.load_u16_be(data, 2).to_u64() == msg.len }
+            let plain: [u8] = msg
+            for i in 0..msg.len { assert (data[mask + 4 + i] ^ data[mask + i % 4]) == plain[i] }
+            bytes.consume(size)
+        }
+    }
+}

@@ -1,0 +1,357 @@
+/// Mount with v.scope(..., wrap) { mut v => draw(panel, mut v) }.
+/// Pass the allocated pane width, and route update's intents through the host.
+namespace s2blood.views.inspector
+
+pub struct Changes {
+    pub branch: str
+    pub base: str
+    pub insertions: u64
+    pub deletions: u64
+}
+
+pub struct Automation {
+    pub id: str
+    pub title: str
+    pub enabled: bool
+    pub schedule: str
+    pub is_webhook: bool = false
+    pub running: bool = false
+    pub failed: bool = false
+}
+
+pub struct Thread {
+    pub thread_id: str
+    pub title: str
+    pub run: s2blood.views.sidebar.Run = .Idle
+}
+
+pub struct Meter {
+    pub label: str
+    pub remaining: f32
+}
+
+pub struct Provider {
+    pub id: str
+    pub label: str
+    pub meters: Vec<Meter> = []
+}
+
+pub struct Script { pub id: str, pub title: str }
+
+pub struct Inspector {
+    pub theme: ui.tokens.Theme = .Dark
+    pub width: f32 = 280.0
+    pub read_only: bool = false
+    pub host: str = ""
+    pub worktree: bool = false
+    pub scripts: Vec<Script> = []
+    pub changes: Option<Changes> = .None
+    pub automations: Vec<Automation> = []
+    pub lineage: Vec<Thread> = []
+    pub side_chats: Vec<Thread> = []
+    pub providers: Vec<Provider> = []
+    pub selected_provider: str = ""
+    pub used_tokens: u64 = 0
+    pub max_tokens: u64 = 0
+    pub lineage_open: bool = true
+    pub chats_open: bool = true
+    pub picking: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Intent {
+    None
+    OpenInEditor
+    AddProjectScript
+    RunProjectScript { id: str }
+    OpenDiffTab
+    RunAutomation { id: str }
+    SetAutomationEnabled { id: str, enabled: bool }
+    OpenSideThread { thread_id: str }
+    RefreshProvider { instance_id: str }
+}
+
+pub enum Msg {
+    Request(Intent)
+    ToggleLineage
+    ToggleChats
+    ToggleProviders
+    Choose { id: str }
+}
+
+/// Keep mutations snapshot-driven: the switch reflects the last server value.
+pub fn update(mut m: Inspector, move msg: Msg) -> Intent {
+    match move msg {
+        .ToggleLineage => m.lineage_open = !m.lineage_open
+        .ToggleChats => m.chats_open = !m.chats_open
+        .ToggleProviders => m.picking = !m.picking
+        .Choose { id } => { m.selected_provider = id; m.picking = false }
+        .Request(action) => {
+            if m.read_only && !(action is .OpenSideThread { .. }) { return .None }
+            return action
+        }
+    }
+    .None
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn row(mut v: ui.View<Msg>, key: str, t: s2blood.tokens.S2Tokens, active: bool) -> ui.Box {
+    let st = if active {
+        let id = v.scope_id().child(key)
+        v.style(ui.Style { focus_for: id, radius: 6.0, hover_bg: .Some(rgb(t.hover_bg)), pressed_bg: .Some(rgb(t.pressed_bg)) })
+    } else { ui.StyleId.none() }
+    ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: st }
+}
+
+priv fn symbol(mut v: ui.View<Msg>, name: str, color: u32) {
+    v.system_symbol("icon", name, 15.0, 12.0, ui.FACE_REGULAR, .Color { color: rgb(color) })
+    v.decorative()
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, text: str, width: f32, color: u32, small: bool = false) {
+    let size: f32 = if small { 11.0 } else { 12.5 }
+    let fit = s2blood.views.fit_title(mut v, text, ui.Font.sized(size, ui.FACE_REGULAR), width)
+    let st = s2blood.views.ink(mut v, size, ui.FACE_REGULAR, rgb(color))
+    v.text_box(key, fit, .Fill, .Fixed(16.0), st)
+}
+
+priv fn action(mut v: ui.View<Msg>, enabled: bool, name: str, move msg: Msg) {
+    if enabled { v.on_click(move msg) } else { let _ = move msg; v.describe(ui.DISABLED, "") }
+    v.describe_label(name)
+}
+
+priv fn item(mut v: ui.View<Msg>, key: str, icon: str, text: str, width: f32, t: s2blood.tokens.S2Tokens,
+             enabled: bool = false, move intent: Intent = .None) {
+    let b = row(mut v, key, t, enabled)
+    v.row(key, b) { mut v =>
+        if !(intent is .None) { action(mut v, enabled, text, .Request(intent.clone())) }
+        symbol(mut v, icon, t.text_muted)
+        label(mut v, "text", text, width - 24.0, if enabled { t.text_primary } else { t.text_muted })
+    }
+}
+
+priv fn workspace(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32) {
+    item(mut v, "host", "rectangle.split.2x1.fill", if m.host == "" { "Host unavailable" } else { m.host }, width, t)
+    item(mut v, "checkout", "folder", if m.worktree { "Worktree" } else { "Local checkout" }, width, t)
+    item(mut v, "editor", "square.and.pencil", "Open in Editor", width, t, !m.read_only, .OpenInEditor)
+    for script in m.scripts {
+        item(mut v, "script-${script.id}", "terminal", script.title, width, t, !m.read_only, .RunProjectScript { id: script.id.clone() })
+    }
+    item(mut v, "add", "plus", "Add project script", width, t, !m.read_only, .AddProjectScript)
+    v.spacer("git-gap", .Fill, .Fixed(16.0))
+    if !m.read_only && m.changes is .Some(g) {
+        item(mut v, "branch", "⑂", g.branch, width, t)
+        let b = row(mut v, "changes", t, true)
+        v.row("changes", b) { mut v =>
+            action(mut v, true, "Changes vs ${g.base}, ${g.insertions} insertions, ${g.deletions} deletions", .Request(.OpenDiffTab))
+            symbol(mut v, "doc.text", t.text_muted)
+            let plus = "+${compact(g.insertions)}"
+            let minus = "−${compact(g.deletions)}"
+            let font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            let room = width - 41.0 - v.measure_text(plus, font) - v.measure_text(minus, font)
+            label(mut v, "base", "Changes vs ${g.base}", room, t.text_primary, true)
+            let added = s2blood.views.ink(mut v, 11.0, ui.FACE_MEDIUM, rgb(t.ok))
+            let removed = s2blood.views.ink(mut v, 11.0, ui.FACE_MEDIUM, rgb(t.danger))
+            v.text("added", plus, added)
+            v.text("removed", minus, removed)
+        }
+    } else {
+        item(mut v, "git", "⑂", if m.read_only { "Git · Read-only" } else { "Git · Unavailable" }, width, t)
+    }
+}
+
+priv fn orange_switch(mut v: ui.View<Msg>, a: Automation, enabled: bool, t: s2blood.tokens.S2Tokens) {
+    let checked = a.enabled
+    let id = v.scope_id().child("switch")
+    let st = v.style(ui.Style {
+        focus_for: if enabled { id } else { ui.NO_KEY }
+        opacity: if enabled { 1.0 } else { 0.55 }
+        radius: 9.0, bg: .Some(rgb(if checked { t.accent } else { t.switch_off_bg }))
+        hover_bg: if enabled && checked { .Some(rgb(t.accent_hover)) } else { .None }
+    })
+    v.row("switch", ui.Box { style: st, w: .Fixed(32.0), h: .Fixed(18.0), pad: ui.Insets.all(2.0), align: .Center }) { mut v =>
+        action(mut v, enabled, a.title, .Request(.SetAutomationEnabled { id: a.id.clone(), enabled: !checked }))
+        v.describe_switch(checked)
+        if checked { v.spacer("offset", .Fill, .Fill) }
+        s2blood.views.dot(mut v, "thumb", 14.0, rgb(if checked { t.switch_thumb } else { t.switch_off_thumb }))
+    }
+}
+
+priv fn icon_action(mut v: ui.View<Msg>, key: str, name: str, icon: str, enabled: bool, t: s2blood.tokens.S2Tokens, move intent: Intent) {
+    let b = row(mut v, key, t, enabled)
+    v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), justify: .Center, ..b }) { mut v =>
+        action(mut v, enabled, name, .Request(intent.clone()))
+        symbol(mut v, icon, if enabled { t.text_primary } else { t.text_faint })
+    }
+}
+
+priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32) {
+    v.row("tasks", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+        label(mut v, "heading", "Automations", width, t.text_muted, true)
+        v.describe_heading()
+    }
+    if m.automations.len() == 0 { label(mut v, "empty", "No automations", width, t.text_muted) }
+    for a in m.automations {
+        v.row("task-${a.id}", ui.Box { h: .Fixed(47.0), gap: 6.0, align: .Center }) { mut v =>
+            symbol(mut v, "calendar", if a.running { t.ok } else if a.failed { t.danger } else { t.text_muted })
+            v.col("summary", ui.Box { gap: 1.0 }) { mut v =>
+                label(mut v, "title", a.title, width - 94.0, t.text_primary)
+                label(mut v, "when", a.schedule, width - 94.0, t.text_muted, true)
+            }
+            icon_action(mut v, "run", "Run ${a.title} now", "▷", !m.read_only && !a.running && !a.is_webhook, t, .RunAutomation { id: a.id.clone() })
+            orange_switch(mut v, a, !m.read_only, t)
+        }
+    }
+}
+
+priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, title: str, open: bool, threads: Vec<Thread>, move toggle: Msg) {
+    let b = row(mut v, "heading", t, true)
+    v.row("heading", b) { mut v =>
+        action(mut v, true, title, toggle.clone())
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        label(mut v, "title", title, width - 24.0, t.text_muted, true)
+        symbol(mut v, if open { "chevron.down" } else { "chevron.right" }, t.text_muted)
+    }
+    if !open { return }
+    for thread in threads {
+        let key = "thread-${thread.thread_id}"
+        let entry = row(mut v, key, t, true)
+        v.row(key, entry) { mut v =>
+            action(mut v, true, thread.title, .Request(.OpenSideThread { thread_id: thread.thread_id.clone() }))
+            symbol(mut v, "💬", t.text_muted)
+            let status = match thread.run {
+                .Running => "Running"
+                .Waiting => "Waiting"
+                .Failed => "Failed"
+                .Done => "Done"
+                .Idle => "Idle"
+            }
+            let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+            label(mut v, "title", thread.title, width - 32.0 - v.measure_text(status, font), t.text_primary)
+            let ink = v.style(ui.Style { font, color: .Some(rgb(if thread.run is .Running { t.ok } else { t.text_muted })) })
+            v.text("status", status, ink)
+        }
+    }
+}
+
+priv fn compact(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let unit: u64 = if n >= 1_000_000 { 1_000_000 } else { 1000 }
+    let suffix = if unit == 1000 { "k" } else { "m" }
+    let tenths = (n % unit) / (unit / 10)
+    if tenths == 0 { "${n / unit}$suffix" } else { "${n / unit}.$tenths$suffix" }
+}
+
+priv fn bar(mut v: ui.View<Msg>, width: f32, ratio: f32, fg: ui.Color, bg: ui.Color, radius: f32, rim: Option<ui.Color> = .None) {
+    let track = v.style(ui.Style { bg: .Some(bg), radius, border: rim, border_w: if rim is .Some(_) { 1.0 } else { 0.0 } })
+    let fill = v.style(ui.Style { bg: .Some(fg), radius })
+    v.row("track", ui.Box { style: track, h: .Fill }) { mut v =>
+        v.decorative()
+        if ratio > 0.0 {
+            v.rect("fill", ui.Box { style: fill, w: .Fixed(width * std.num.min<f32>(1.0, ratio)), h: .Fill })
+            v.decorative()
+        }
+    }
+}
+
+priv fn meter_colors(t: s2blood.tokens.S2Tokens, left: f32) -> (u32, u32, u32) {
+    let (track, rim) = if left <= 10.0 { (t.danger_bg, t.danger) }
+        else if left <= 20.0 { (t.warn_bg, t.warn) }
+        else { (t.meter_track_bg, t.border_strong) }
+    // The dark warning background is too close to the fill. Keep the
+    // warning rim and use the regular track when the pair falls below 3:1.
+    let bg = if ui.tokens.contrast_ratio(t.meter_fill_bg, track) >= 3.0 { track } else { t.meter_track_bg }
+    (t.meter_fill_bg, bg, rim)
+}
+
+priv fn meter(mut v: ui.View<Msg>, key: str, t: s2blood.tokens.S2Tokens, width: f32, m: Meter) {
+    let left = std.num.clamp<f32>(m.remaining, 0.0, 100.0)
+    let value = "${(left + 0.5).to_u64()}%"
+    let (fill, track, rim) = meter_colors(t, left)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(31.0) }) { mut v =>
+        bar(mut v, width, left / 100.0, rgb(fill), rgb(track), 6.0, .Some(rgb(rim)))
+        v.row("legend", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(7.0, 0.0), gap: 3.0 }) { mut v =>
+            let font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            label(mut v, "name", m.label, width - 18.0 - v.measure_text(value, font), t.text_primary, true)
+            let st = v.style(ui.Style { font, color: .Some(rgb(t.text_primary)) })
+            v.text("value", value, st)
+        }
+    }
+}
+
+priv fn quota(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32) {
+    if m.providers.len() == 0 {
+        label(mut v, "missing", "Quota unavailable", width, t.text_muted)
+        return
+    }
+    let index: u64 = 0
+    for i in 0..m.providers.len() { if m.providers[i].id == m.selected_provider { index = i } }
+    let p = m.providers[index]
+    let can_pick = m.providers.len() > 1
+    v.row("provider", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+        let b = row(mut v, "pick", t, can_pick)
+        v.row("pick", b) { mut v =>
+            if can_pick {
+                action(mut v, true, "Choose provider: ${p.label}", .ToggleProviders)
+                v.describe(if m.picking { ui.EXPANDED } else { 0u8 }, "")
+            }
+            label(mut v, "name", p.label, width - 52.0, t.text_primary)
+            if can_pick { symbol(mut v, "chevron.down", t.text_muted) }
+        }
+        icon_action(mut v, "refresh", "Refresh ${p.label} quota", "arrow.clockwise", !m.read_only, t, .RefreshProvider { instance_id: p.id.clone() })
+    }
+    if can_pick && m.picking {
+        for choice in m.providers {
+            let key = "choose-${choice.id}"
+            let b = row(mut v, key, t, true)
+            v.row(key, b) { mut v =>
+                action(mut v, true, choice.label, .Choose { id: choice.id.clone() })
+                label(mut v, "name", choice.label, width - 24.0, t.text_primary)
+                if choice.id == p.id { symbol(mut v, "checkmark", t.ok) }
+            }
+        }
+    }
+    if p.meters.len() == 0 { label(mut v, "empty", "Quota unavailable", width, t.text_muted) }
+    let start: u64 = 0
+    if p.meters.len() >= 2 && p.meters[0].label == "Session" && p.meters[1].label == "Weekly" {
+        v.row("pair", ui.Box { h: .Fixed(31.0), gap: 8.0 }) { mut v =>
+            meter(mut v, "session", t, (width - 8.0) / 2.0, p.meters[0])
+            meter(mut v, "weekly", t, (width - 8.0) / 2.0, p.meters[1])
+        }
+        start = 2
+    }
+    for i in start..p.meters.len() { meter(mut v, "limit-$i", t, width, p.meters[i]) }
+}
+
+priv fn context(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32) {
+    let value = if m.max_tokens == 0 { "Unavailable" } else { "${compact(m.used_tokens)} / ${compact(m.max_tokens)}" }
+    let ratio = if m.max_tokens == 0 { 0.0f32 } else { m.used_tokens.to_f32() / m.max_tokens.to_f32() }
+    v.row("context", ui.Box { h: .Fixed(24.0), gap: 10.0, align: .Center }) { mut v =>
+        let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+        let muted = v.style(ui.Style { font, color: .Some(rgb(t.text_muted)) })
+        let st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(rgb(t.text_primary)) })
+        let room = std.num.max<f32>(0.0, width - 20.0 - v.measure_text("Context", font) - v.measure_text(value, font))
+        v.text("heading", "Context", muted)
+        v.stack("bar", ui.Box.fixed(room, 3.0)) { mut v =>
+            bar(mut v, room, ratio, rgb(t.text_muted), rgb(t.border_strong), 1.5)
+        }
+        v.text_box("tokens", value, .Fill, .Fixed(16.0), st)
+    }
+}
+
+pub fn draw(m: Inspector, mut v: ui.View<Msg>) {
+    let t = s2blood.tokens.S2Tokens.of(m.theme)
+    let card = v.style(ui.Style { radius: 14.0, bg: .Some(rgb(t.card_bg)), border: .Some(rgb(t.border_subtle)), border_w: 1.0 })
+    let width = m.width - 32.0
+    v.col("inspector", ui.Box { style: card, w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+        v.scroll("body", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+            v.col("workspace", ui.Box {}) { mut v => workspace(m, mut v, t, width) }
+            v.col("automations", ui.Box {}) { mut v => automations(m, mut v, t, width) }
+            v.col("lineage", ui.Box {}) { mut v => family(mut v, t, width, "Lineage", m.lineage_open, m.lineage, .ToggleLineage) }
+            v.col("chats", ui.Box {}) { mut v => family(mut v, t, width, "Side chats", m.chats_open, m.side_chats, .ToggleChats) }
+            v.col("quota", ui.Box { gap: 5.0 }) { mut v => quota(m, mut v, t, width) }
+            context(m, mut v, t, width)
+        }
+    }
+}
