@@ -5,6 +5,8 @@ struct Server {
     view: s2blood.views.Environment
     shell: LiveShell = LiveShell {}
     providers: Vec<s2blood.views.composer.Provider> = []
+    panel: s2blood.views.inspector.Inspector = s2blood.views.inspector.Inspector {}
+    hydrated: bool = false
     drafts: Map<str, str> = Map.new<str, str>()
 }
 
@@ -13,6 +15,22 @@ struct Target { slot: u64 = 0, id: str = "" }
 
 struct Live {
     desk: s2blood.views.workbench.Workbench
+    history: NavHistory = NavHistory {}
+    width: f32 = DEFAULT_WINDOW_WIDTH
+    height: f32 = DEFAULT_WINDOW_HEIGHT
+    inspector: s2blood.views.inspector.Inspector = s2blood.views.inspector.Inspector {}
+    provider_thread: str = ""
+    loaded: bool = false
+    side_open: bool = false
+    side: s2blood.views.side_chat.SideChatPane = s2blood.views.side_chat.SideChatPane {}
+    binding: SideStreamState = SideStreamState {}
+    side_timeline: s2blood.render.TimelineState
+    side_composer: s2blood.views.composer.Composer
+    side_run: str = ""
+    side_drafts: Map<str, str> = Map.new<str, str>()
+    file_lines: Map<str, u64> = Map.new<str, u64>()
+    preview: Vec<str> = []
+    first_line: u64 = 1
     servers: Vec<Server> = []
     next: u64 = 1
     projects: Vec<Target> = []
@@ -35,7 +53,12 @@ struct Live {
 enum LiveMsg {
     View(s2blood.views.workbench.Msg)
     Timeline(s2blood.render.TimelineAction)
-    Resize(f32)
+    Inspector(s2blood.views.inspector.Msg)
+    ToggleSide
+    Side(s2blood.views.side_chat.Msg)
+    SideTimeline(s2blood.render.TimelineAction)
+    SideComposer(s2blood.views.composer.Msg)
+    Resize { w: f32, h: f32 }
     ToggleFile(u64)
     Mode(s2blood.render.DiffMode)
     NextProject
@@ -46,7 +69,50 @@ fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
     desk.set_height(DEFAULT_WINDOW_HEIGHT)
     desk.set_theme(theme)
     desk.composer.set_providers([])
-    Live { desk, timeline: s2blood.render.TimelineState.new(theme, 600.0), diff: s2blood.render.parse_git_diff("") }
+    desk.inspector_open = DEFAULT_WINDOW_WIDTH >= 1360.0
+    let s = Live { desk, timeline: s2blood.render.TimelineState.new(theme, 600.0), diff: s2blood.render.parse_git_diff(""),
+        side_timeline: s2blood.render.TimelineState.new(theme, 600.0), side_composer: s2blood.views.composer.Composer.new([]) }
+    s.layout()
+    move s
+}
+
+fn Live.panes(s: Live, w: f32, h: f32) -> PaneLayout {
+    let thread = s.desk.page is .Thread && s.opened.slot != 0
+    resolve_panes(w, h, PaneWant { sidebar: s.desk.sidebar_open, inspector: thread && s.desk.inspector_open,
+        side_pane: thread && s.side_open, prefer_side: true })
+}
+
+fn Live.layout(mut s: Live) {
+    let panes = s.panes(s.width, s.height)
+    s.desk.sidebar.width = panes.sidebar_w
+    s.inspector.width = panes.inspector_w
+    s.side.set_width(panes.side_w)
+    s.timeline.set_content_width(panes.center_w - 32.0)
+    s.side_timeline.set_content_width(panes.side_w - 32.0)
+    s.timeline.theme = s.desk.theme()
+    s.side_timeline.theme = s.desk.theme()
+    s.side.theme = s.desk.theme()
+    s.inspector.theme = s.desk.theme()
+    s.side_composer.theme = s.desk.theme()
+}
+
+fn Live.resize(mut s: Live, w: f32, h: f32) {
+    if s.opened.slot == 0 && s.history.len() == 0 { s.desk.inspector_open = w >= 1360.0 }
+    s.width = w
+    s.height = h
+    s.desk.set_height(h)
+    s.layout()
+}
+
+fn Live.sync_access(mut s: Live) {
+    let locked = !s.writable(s.opened.slot)
+    s.timeline.read_only = locked
+    s.inspector.read_only = locked
+    s.side.set_read_only(locked)
+    s.side_timeline.read_only = locked
+    if s.side_composer.is_read_only() != locked { s.side_composer.set_read_only(locked) }
+    s.desk.sync_composer()
+    if locked && s.opened.slot != 0 && !s.desk.composer.is_read_only() { s.desk.composer.set_read_only(true) }
 }
 
 fn Live.index(s: Live, slot: u64) -> Option<u64> {
@@ -95,6 +161,16 @@ fn Live.choose_project(mut s: Live, start: u64) {
 }
 
 fn Live.reset_thread(mut s: Live) {
+    s.inspector = s2blood.views.inspector.Inspector {}
+    s.provider_thread = ""
+    s.side_open = false
+    s.side = s2blood.views.side_chat.SideChatPane {}
+    let _ = s.binding.clear()
+    s.side_drafts.clear()
+    s.file_lines.clear()
+    s.preview.clear()
+    s.side_timeline = s2blood.render.TimelineState.new(s.desk.theme(), s.height)
+    s.side_composer = s2blood.views.composer.Composer.new([])
     s.opened = Target {}
     s.choice = ModelChoice {}
     s.active = ""
@@ -107,19 +183,69 @@ fn Live.reset_thread(mut s: Live) {
     s.desk.composer.turn = .Idle
     s.desk.composer.queued = 0
     s.desk.sync_composer()
+    s.layout()
 }
 
 fn Live.select_thread(mut s: Live, i: u64) {
     if i >= s.threads.len() { return }
     s.reset_thread()
     s.opened = s.threads[i].clone()
+    s.desk.page = .Thread
+    s.history.push(s.opened.slot, s.opened.id)
+    s.sync_navigation()
     s.desk.composer.workspace.thread_modes = "Loading settings…"
     s.desk.sidebar.select(.Some(i))
     s.desk.sync_composer()
     s.catalog()
     s.desk.composer.turn = if s.desk.sidebar.threads()[i].run is .Running | .Waiting { .Running } else { .Idle }
     s.status = "Opening thread…"
-    s.pending.push(.Open { slot: s.opened.slot, thread: s.opened.id.clone() })
+    s.open_subscription(i)
+}
+
+fn Live.open_subscription(mut s: Live, j: u64) {
+    let i = s.index(s.opened.slot) ?? return
+    s.loaded = false
+    s.inspector = s.servers[i].panel.clone()
+    s.inspector.thread_id = s.opened.id.clone()
+    let project = s.desk.sidebar.threads()[j].project
+    let root = ""
+    for p in s.servers[i].shell.projects {
+        if p.id != s.projects[project].id { continue }
+        s.inspector.scripts = p.scripts.clone()
+        root = p.root.clone()
+        break
+    }
+    s.sync_access()
+    s.layout()
+    s.pending.push(.Open { slot: s.opened.slot, thread: s.opened.id.clone(), root })
+    if s.side_open { s.bind_side(true) }
+}
+
+fn Live.sync_navigation(mut s: Live) {
+    s.desk.sidebar.can_back = s.history.can_back()
+    s.desk.sidebar.can_forward = s.history.can_forward()
+}
+
+fn Live.find_thread(s: Live, slot: u64, id: str) -> Option<u64> {
+    for j in 0..s.threads.len() {
+        if s.threads[j].slot == slot && s.threads[j].id == id { return .Some(j) }
+    }
+    .None
+}
+
+fn Live.navigate(mut s: Live, forward: bool) {
+    let prior = s.history.clone()
+    loop {
+        let visit = if forward { s.history.forward() } else { s.history.back() }
+        let .Some(t) = visit else { break }
+        let j = s.find_thread(t.slot, t.thread_id) ?? continue
+        if s.desk.sidebar.threads()[j].archived { continue }
+        s.desk.sidebar.reveal(j)
+        s.select_thread(j)
+        return
+    }
+    s.history = move prior
+    s.sync_navigation()
 }
 
 /// Rebuild all three indices together; server thread IDs only have meaning
@@ -131,13 +257,15 @@ fn Live.reindex(mut s: Live) {
     let selected: Option<u64> = .None
     s.projects.clear()
     s.threads.clear()
+    s.desk.sidebar.older_settled = 0
     for i in 0..s.servers.len() {
         let server: view Server = s.servers[i]
         envs.push(server.view.clone())
+        s.desk.sidebar.older_settled += server.shell.older_settled
         let by_id = Map.new<str, u64>()
         for p in server.shell.projects {
             by_id.insert(p.id.clone(), projects.len())
-            projects.push(s2blood.views.sidebar.Project { name: p.name.clone(), environment: i })
+            projects.push(s2blood.views.sidebar.Project { id: p.id.clone(), name: p.name.clone(), environment: i })
             s.projects.push(Target { slot: server.slot, id: p.id.clone() })
         }
         for t in server.shell.rows {
@@ -155,7 +283,7 @@ fn Live.reindex(mut s: Live) {
         s.catalog()
         s.pending.push(.Clear)
     }
-    s.desk.sync_composer()
+    s.sync_access()
     if !s.projects.contains(s.project) || !s.writable(s.project.slot) { s.choose_project(0) }
     if s.creating != 0 && selected is .Some(j) { s.select_thread(j) }
 }
@@ -201,15 +329,41 @@ fn lock_card(mut entry: s2blood.render.TimelineEntry) {
     }
 }
 
-fn Live.entry(mut s: Live, move e: s2blood.render.TimelineEntry) {
-    if !s.writable(s.opened.slot) { lock_card(mut e) }
-    for j in 0..s.timeline.entries.len() {
-        if s.timeline.entries[j].id != e.id { continue }
-        if e.source_item_id != "" { s.timeline.entries[j].source_item_id = move e.source_item_id }
-        let _ = s.timeline.set_item(j, move e.item)
+fn put_entry(mut timeline: s2blood.render.TimelineState, move e: s2blood.render.TimelineEntry) {
+    if timeline.read_only { lock_card(mut e) }
+    for j in 0..timeline.entries.len() {
+        if timeline.entries[j].id != e.id { continue }
+        if merge_report(timeline.entries[j], e) is .Some(item) { e.item = move item }
+        if e.source_item_id != "" { timeline.entries[j].source_item_id = move e.source_item_id }
+        let _ = timeline.set_item(j, move e.item)
         return
     }
-    s.timeline.push_entry(move e)
+    timeline.push_entry(move e)
+}
+
+fn put_delta(mut timeline: s2blood.render.TimelineState, id: str, offset: u64, chunk: str, done: bool) {
+    if id == "" { return }
+    for j in 0..timeline.entries.len() {
+        let entry: view s2blood.render.TimelineEntry = timeline.entries[j]
+        if entry.id != id && entry.source_item_id != id { continue }
+        let length = match entry.item {
+            .AssistantMessage { text, .. } => text_units(text)
+            .ThinkingBlock { body, .. } => text_units(body)
+            _ => return
+        }
+        if offset != std.u64.MAX && offset != length { return }
+        let _ = timeline.append_streaming_delta(j, chunk)
+        if done { let _ = timeline.finish_streaming(j) }
+        break
+    }
+}
+
+fn set_snapshot(mut timeline: s2blood.render.TimelineState, move entries: Vec<s2blood.render.TimelineEntry>, locked: bool) {
+    if locked { for j in 0..entries.len() { lock_card(mut entries[j]) } }
+    let width = timeline.content_w
+    timeline = s2blood.render.TimelineState.from_entries(move entries, timeline.theme, timeline.viewport_h)
+    timeline.read_only = locked
+    timeline.set_content_width(width)
 }
 
 // Protocol 2 offsets count UTF-16 code units, including two for a non-BMP scalar.
@@ -221,6 +375,10 @@ fn text_units(text: str) -> u64 {
 
 fn Live.receive(mut s: Live, move n: Notice) {
     let i = s.index(n.slot) ?? return
+    if n.side_gen != 0 {
+        if s.binding.accepts_notice(n.slot, n.thread, n.side_gen) { s.receive_side(i, move n.change) }
+        return
+    }
     if n.change is .Created {
         if s.creating == n.slot {
             s.opened = Target { slot: n.slot, id: n.thread.clone() }
@@ -235,11 +393,13 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.desk.set_link(i, .Online)
             s.status = ""
             if s.project.slot == 0 { s.choose_project(0) }
-            if s.opened.slot == n.slot { s.pending.push(.Open { slot: n.slot, thread: s.opened.id.clone() }) }
+            if s.opened.slot == n.slot && s.desk.sidebar.selected() is .Some(j) { s.open_subscription(j) }
         }
         .Offline => {
             s.servers[i].view.link = .Offline
             s.desk.set_link(i, .Offline)
+            let _ = s.binding.on_slot_offline(n.slot)
+            s.sync_access()
             s.status = "Disconnected. Reconnect in Settings."
             if s.creating == n.slot { s.creating = 0 }
         }
@@ -257,12 +417,59 @@ fn Live.receive(mut s: Live, move n: Notice) {
         .Models(providers) => {
             s.servers[i].providers = move providers
             if n.slot == s.destination() { s.catalog() }
+            if n.slot == s.binding.slot { s.side_composer.set_providers(s.servers[i].providers.clone()) }
+        }
+        .Quotas { host, providers } => {
+            if host != "" { s.servers[i].panel.host = host }
+            s.servers[i].panel.providers = move providers
+            if s.opened.slot == n.slot {
+                s.inspector.host = s.servers[i].panel.host.clone()
+                s.inspector.providers = s.servers[i].panel.providers.clone()
+            }
+        }
+        .Tasks(tasks) => {
+            s.servers[i].panel.automations = move tasks
+            if s.opened.slot == n.slot { s.inspector.automations = s.servers[i].panel.automations.clone() }
+        }
+        .Family { lineage, chats } => {
+            s.inspector.lineage = move lineage
+            s.inspector.side_chats = move chats
+        }
+        .Vcs(changes) => { if s.writable(n.slot) { s.inspector.changes = move changes } }
+        .ProviderThread(id) => {
+            if id != s.provider_thread {
+                s.provider_thread = id
+                s.inspector.used_tokens = 0
+                s.inspector.max_tokens = 0
+            }
+        }
+        .Context { provider_thread, meter } => {
+            if provider_thread == s.provider_thread && provider_thread != "" {
+                s.inspector.used_tokens = meter.used_tokens
+                s.inspector.max_tokens = meter.max_tokens
+            }
+        }
+        .Forked(id) => { if s.writable(n.slot) { s.open_chat(id, true) } }
+        .File { path, contents } => {
+            if s.side.active_tab() is .Some(.File { path: active, .. }) && path == active {
+                let line = s.file_lines.lookup(path) ?? 0
+                let lines = std.text.split(contents, "\n")
+                let start = if line > 10 && line <= lines.len() { line - 10 } else { 0u64 }
+                s.preview.clear()
+                s.first_line = start + 1
+                for j in start..std.num.min<u64>(lines.len(), start + 160) { s.preview.push(lines[j].clone()) }
+            }
         }
         .Shell(data) => {
             s.servers[i].shell = move data
+            s.servers[i].hydrated = true
             s.reindex()
         }
         .Row(row) => {
+            if n.slot == s.opened.slot {
+                let _ = s.side.update_side_chat_title(row.id, row.view.title)
+                let _ = s.side.set_side_chat_done(row.id, row.view.run is .Done)
+            }
             if n.slot == s.opened.slot && row.id == s.opened.id { s.set_run(row.view.run, row.active) }
             for j in 0..s.servers[i].shell.rows.len() {
                 if s.servers[i].shell.rows[j].id != row.id { continue }
@@ -272,7 +479,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
                     for k in 0..s.threads.len() {
                         if s.threads[k].slot != n.slot || s.threads[k].id != row.id { continue }
                         let p = s.desk.sidebar.threads()[k].project
-                        s.desk.sidebar.set_thread(k, s2blood.views.sidebar.Thread { project: p, ..row.view.clone() })
+                        s.desk.sidebar.stage_thread(k, s2blood.views.sidebar.Thread { project: p, ..row.view.clone() })
                         s.servers[i].shell.rows[j] = move row
                         return
                     }
@@ -285,6 +492,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.reindex()
         }
         .Deleted(id) => {
+            if n.slot == s.opened.slot { s.remove_chat(id) }
             for j in 0..s.servers[i].shell.rows.len() {
                 if s.servers[i].shell.rows[j].id == id {
                     let _ = try s.servers[i].shell.rows.remove(j)
@@ -294,33 +502,20 @@ fn Live.receive(mut s: Live, move n: Notice) {
             }
         }
         .Snapshot(data) => {
+            s.loaded = true
             s.status = ""
-            let entries = move data.entries
-            if s.servers[i].view.read_only { for j in 0..entries.len() { lock_card(mut entries[j]) } }
-            s.timeline = s2blood.render.TimelineState.from_entries(move entries, s.desk.theme(), s.timeline.viewport_h)
+            s.sync_access()
+            set_snapshot(mut s.timeline, move data.entries, s.inspector.read_only)
+            s.provider_thread = move data.provider_thread
+            let meter = data.context_meter ?? ContextMeter { used_tokens: 0, max_tokens: 0 }
+            apply_workspace(mut s.inspector, s.opened.id, data.workspace.worktree, data.choice.provider, meter)
             s.choice = move data.choice
             s.desk.composer.choose(s.choice.provider, s.choice.model, s.choice.effort)
             s.desk.composer.workspace = move data.workspace
             s.set_run(if data.active != "" { .Running } else { .Idle }, data.active)
         }
-        .Entry(entry) => s.entry(move entry)
-        .Delta { id, offset, chunk, done } => {
-            if id == "" { return }
-            for j in 0..s.timeline.entries.len() {
-                let entry: view s2blood.render.TimelineEntry = s.timeline.entries[j]
-                if entry.id != id && entry.source_item_id != id { continue }
-                // A message and its mirrored turn item can arrive separately.
-                let length = match entry.item {
-                    .AssistantMessage { text, .. } => text_units(text)
-                    .ThinkingBlock { body, .. } => text_units(body)
-                    _ => return
-                }
-                if offset != std.u64.MAX && offset != length { return }
-                let _ = s.timeline.append_streaming_delta(j, chunk)
-                if done { let _ = s.timeline.finish_streaming(j) }
-                break
-            }
-        }
+        .Entry(entry) => put_entry(mut s.timeline, move entry)
+        .Delta { id, offset, chunk, done } => put_delta(mut s.timeline, id, offset, chunk, done)
         .Run { id, status } => s.set_run(status, id)
         .Diff(doc) => { s.diff = move doc; s.collapsed.clear() }
         .Created => {}
@@ -346,6 +541,8 @@ fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.
 
 fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
     match move request {
+        .NavBack => s.navigate(false)
+        .NavForward => s.navigate(true)
         .Open { thread } => s.select_thread(thread)
         .NewThread { project } => {
             s.reset_thread()
@@ -364,14 +561,23 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
         }
         .Reconnect { environment } => {
             s.servers[environment].view.link = .Reconnecting
+            s.sync_access()
             s.pending.push(.Reconnect(s.servers[environment].slot))
         }
         .Send { thread, submission } => s.submit(thread, move submission, false, false)
         .Queue { thread, submission } => s.submit(thread, move submission, true, false)
         .Interrupt { thread, submission } => s.submit(thread, move submission, false, true)
         .Stop { thread } => { if thread is .Some(j) { let t = s.threads[j].clone(); s.write(t, .Stop) } }
-        .Settle { thread, settled } => { let t = s.threads[thread].clone(); s.write(t, .Settle(settled)) }
-        .Pin { thread, pinned } => { let t = s.threads[thread].clone(); s.write(t, .Pin(pinned)) }
+        .Settle { thread, settled } => {
+            let t = s.threads[thread].clone()
+            if !s.writable(t.slot) { s.reindex(); return }
+            s.write(t, .Settle(settled))
+        }
+        .Pin { thread, pinned } => {
+            let t = s.threads[thread].clone()
+            if !s.writable(t.slot) { s.reindex(); return }
+            s.write(t, .Pin(pinned))
+        }
         .Archive { thread } => {
             let t = s.threads[thread].clone()
             // The sidebar optimistically hides the row before emitting its intent.
@@ -383,10 +589,16 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
     }
 }
 
-fn Live.respond(mut s: Live, j: u64, decision: Option<s2blood.render.ApprovalDecision>) {
-    if j >= s.timeline.entries.len() || !s.writable(s.opened.slot) { return }
+fn Live.timeline_write(mut s: Live, side: bool, move mutation: Mutation) {
+    if side { s.write_side(move mutation); return }
     let target = s.opened.clone()
-    match s.timeline.entries[j].item {
+    s.write(target, move mutation)
+}
+
+fn Live.respond(mut s: Live, side: bool, j: u64, decision: Option<s2blood.render.ApprovalDecision>) {
+    let timeline: view s2blood.render.TimelineState = if side { s.side_timeline } else { s.timeline }
+    if j >= timeline.entries.len() || !s.writable(s.opened.slot) { return }
+    match timeline.entries[j].item {
         .Approval { card } => {
             if card.decision != .Pending { return }
             let choice = decision ?? return
@@ -397,12 +609,12 @@ fn Live.respond(mut s: Live, j: u64, decision: Option<s2blood.render.ApprovalDec
                 .Pending => return
             }
             let id = card.request_id.clone()
-            s.write(target, .Respond { id, response: .Decision(answer) })
+            s.timeline_write(side, .Respond { id, response: .Decision(answer) })
         }
         .Question { card } => {
             if card.submitted || card.question_id == "" { return }
             let answers = std.json.object()
-            for entry in s.timeline.entries {
+            for entry in timeline.entries {
                 if entry.item is .Question { card: q } && q.request_id == card.request_id {
                     let value = if q.selected is .Some(k) && k < q.options.len() { q.options[k].id.clone() } else { q.answer.clone() }
                     if value.trim() == "" { s.status = "Answer each question before confirming."; return }
@@ -410,10 +622,31 @@ fn Live.respond(mut s: Live, j: u64, decision: Option<s2blood.render.ApprovalDec
                 }
             }
             let id = card.request_id.clone()
-            s.write(target, .Respond { id, response: .Answers(answers.finish()) })
+            s.timeline_write(side, .Respond { id, response: .Answers(answers.finish()) })
         }
         _ => {}
     }
+}
+
+fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.TimelineAction) {
+    if side && !s.binding.is_active() { return }
+    if a is .RespondApproval { entry_index, decision } { s.respond(side, entry_index, .Some(decision)); return }
+    if a is .SubmitAnswer { entry_index } { s.respond(side, entry_index, .None); return }
+    if a is .SelectAnswer { .. } | .EditAnswer { .. } | .ForkFromTurn { .. } && !s.writable(s.opened.slot) { return }
+    if a is .CopyCode { code, .. } { s.copy = code.clone() }
+    if a is .CopyTurnText { text, .. } { s.copy = text.clone() }
+    if a is .ForkFromTurn { .. } {
+        if side { s.write_side(.Fork) } else { s.fork_chat() }
+    }
+    if a is .OpenThreadChip { thread_id } { s.open_chat(thread_id); return }
+    if a is .OpenFileChip { path, line } && path != "" {
+        s.file_lines.insert(path.clone(), line)
+        let parts = std.text.split(path, "/")
+        s.open_tab(.File { path: path.clone(), title: parts[parts.len()-1].clone() })
+        return
+    }
+    if side { s2blood.render.timeline_update(mut s.side_timeline, move a) }
+    else { s2blood.render.timeline_update(mut s.timeline, move a) }
 }
 
 fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
@@ -424,16 +657,23 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
             if s.desk.sidebar.environment() != before { s.choose_project(0) }
             let requests = s.desk.take_requests()
             for req in move requests { s.request(move req) }
-            s.timeline.theme = s.desk.theme()
+            s.sync_access()
         }
-        .Timeline(a) => {
-            if a is .RespondApproval { entry_index, decision } { s.respond(entry_index, .Some(decision)); return }
-            if a is .SubmitAnswer { entry_index } { s.respond(entry_index, .None); return }
-            if a is .SelectAnswer { .. } | .EditAnswer { .. } && !s.writable(s.opened.slot) { return }
-            if a is .CopyCode { code, .. } { s.copy = code.clone() }
-            s2blood.render.timeline_update(mut s.timeline, move a)
+        .Timeline(a) => s.timeline_action(false, move a)
+        .SideTimeline(a) => s.timeline_action(true, move a)
+        .SideComposer(m) => s.compose_side(move m)
+        .Inspector(m) => s.inspect_action(move m)
+        .Side(m) => s.side_action(move m)
+        .ToggleSide => {
+            if s.side.is_empty() && !s.inspector.side_chats.is_empty() {
+                let id = s.inspector.side_chats[0].thread_id.clone()
+                s.open_chat(id)
+            } else {
+                s.side_open = !s.side_open
+                s.bind_side()
+            }
         }
-        .Resize(h) => s.desk.set_height(h)
+        .Resize { w, h } => s.resize(w, h)
         .ToggleFile(j) => {
             while s.collapsed.len() <= j { s.collapsed.push(false) }
             s.collapsed[j] = !s.collapsed[j]
@@ -443,6 +683,7 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
             for j in 0..s.projects.len() { if s.projects[j] == s.project { s.choose_project(j+1); break } }
         }
     }
+    s.layout()
 }
 
 fn command_msg(command: s2blood.views.search.Command) -> LiveMsg { .View(.Run { command }) }
@@ -455,15 +696,17 @@ fn timeline_msg(move msg: s2blood.render.TimelineAction) -> LiveMsg { .Timeline(
 fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
     let title = s2blood.views.ink(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
     let quiet = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
-    v.row("bar", ui.Box { pad: ui.Insets.xy(12.0, 8.0), align: .Center, gap: 6.0 }) { mut v =>
-        s2blood.views.button(mut v, "sidebar", "Threads", .Quiet, true, p, command_msg(.ToggleSidebar))
-        if s.desk.sidebar.selected() is .Some(i) {
-            // Reserve the three header buttons, gaps, padding and optional RO badge.
-            let room = width - (if s.desk.composer.is_read_only() { 290.0 } else { 252.0 })
-            let label = s2blood.views.fit_title(mut v, s.desk.sidebar.threads()[i].title, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), room)
-            v.text_box("title", label, .Fill, .Fixed(18.0), title)
-            if s.desk.composer.is_read_only() { s2blood.views.read_only_chip(mut v, "ro", p) }
-        } else {
+    if s.desk.sidebar.selected() is .Some(i) {
+        let parent_id = s.desk.sidebar.threads()[i].parent_thread_id
+        let parent = ""
+        if parent_id != "" && s.find_thread(s.opened.slot, parent_id) is .Some(j) { parent = s.desk.sidebar.threads()[j].title.clone() }
+        let h = Header.of(s.desk.sidebar, i, parent)
+        h.inspector_open = s.desk.inspector_open
+        h.side_chat_open = s.side_open
+        draw_conversation_header(mut v, h, s.desk.theme(), width, command_msg(.ToggleInspector), LiveMsg.ToggleSide)
+    } else {
+        v.row("bar", ui.Box { pad: ui.Insets.xy(12.0, 8.0), align: .Center, gap: 6.0 }) { mut v =>
+            s2blood.views.button(mut v, "sidebar", "Threads", .Quiet, true, p, command_msg(.ToggleSidebar))
             v.text_box("title", "New thread", .Fill, .Fixed(18.0), title)
             for j in 0..s.projects.len() {
                 if s.projects[j] != s.project { continue }
@@ -473,25 +716,38 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
                 s2blood.views.button(mut v, "project", label, .Outline, true, p, .NextProject)
                 break
             }
+            s2blood.views.button(mut v, "settings", "Settings", .Quiet, true, p, command_msg(.Settings))
         }
-        if s.opened.slot != 0 { s2blood.views.button(mut v, "diff", "Diff", .Quiet, true, p, command_msg(.ToggleInspector)) }
-        s2blood.views.button(mut v, "settings", "Settings", .Quiet, true, p, command_msg(.Settings))
     }
     s2blood.views.rule(mut v, "rule", p.border)
     if s.status != "" { v.text_box("status", s.status, .Fill, .Fixed(22.0), quiet) }
     v.scope("timeline", timeline_msg) { mut v => s2blood.render.draw_timeline(s.timeline, mut v) }
     v.row("dock", ui.Box { pad: ui.Insets.xy(16.0, 12.0), justify: .Center }) { mut v =>
         v.col("composer", ui.Box { max_w: 860.0 }) { mut v =>
-            v.scope("composer", composer_msg) { mut v => s2blood.views.composer.draw(s.desk.composer, mut v, width < 620.0) }
+            v.scope("composer", composer_msg) { mut v => s2blood.views.composer.draw(s.desk.composer, mut v, width < 620.0, std.num.min<f32>(860.0, width - 32.0)) }
         }
+    }
+}
+
+fn pane_rule(mut v: ui.View<LiveMsg>, key: str, p: s2blood.views.Colors) {
+    let st = v.style(ui.Style { bg: .Some(p.border) })
+    v.rect(key, ui.Box { style: st, w: .Fixed(1.0), h: .Fill })
+    v.decorative()
+}
+
+fn draw_inspector(s: Live, mut v: ui.View<LiveMsg>, width: f32, popover: bool = false) {
+    let pad = if popover { ui.Insets.all(0.0) } else { ui.Insets { top: HEADER_H + 6.0, bottom: 12.0 } }
+    v.col("card", ui.Box { w: .Fixed(width), h: .Fill, pad }) { mut v =>
+        // Consume background presses only inside the visible card. A blocking
+        // overlay would also take shortcuts away from the workbench.
+        if popover { v.on_click(.Inspector(.Request(.None))) }
+        v.scope("panel", inspector_msg) { mut v => s2blood.views.inspector.draw(s.inspector, mut v) }
     }
 }
 
 fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
     let p = s2blood.views.Colors.of(s.desk.theme())
-    let show_diff = s.desk.inspector_open && s.desk.page is .Thread && s.opened.slot != 0
-    let inspector_width: f32 = if v.vp().w < 1120.0 { 300.0 } else { 380.0 }
-    let width = v.vp().w - (if s.desk.sidebar_open { s.desk.sidebar.width } else { 0.0 }) - (if show_diff { inspector_width } else { 0.0 })
+    let layout = s.panes(v.vp().w, v.vp().h)
     let bg = v.style(ui.Style { bg: .Some(p.bg) })
     v.stack("workbench", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, command_msg(.NewThread))
@@ -501,17 +757,31 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
         v.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, command_msg(.ToggleTheme))
         v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, command_msg(.Settings))
         v.row("frame", ui.Box.fill()) { mut v =>
-            if s.desk.sidebar_open {
+            if layout.sidebar_w > 0.0 {
                 v.scope("sidebar", sidebar_msg) { mut v => s2blood.views.sidebar.draw(s.desk.sidebar, mut v) }
+                pane_rule(mut v, "sidebar-rule", p)
             }
             v.col("main", ui.Box.fill()) { mut v =>
                 if s.desk.page is .Settings {
                     let note = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
                     v.text_box("transport", "Use HTTP over loopback or a protected tunnel. Credentials are visible while typing.", .Fill, .Fixed(24.0), note)
                     v.scope("settings", settings_msg) { mut v => s2blood.views.settings.draw(s.desk.settings, mut v) }
-                } else { draw_conversation(s, mut v, p, width) }
+                } else { draw_conversation(s, mut v, p, layout.center_w) }
             }
-            if show_diff { draw_diff_drawer(s, mut v, p, inspector_width) }
+            if layout.inspector_mode is .Inline {
+                pane_rule(mut v, "inspector-rule", p)
+                draw_inspector(s, mut v, layout.inspector_w)
+            }
+            if layout.side_w > 0.0 {
+                pane_rule(mut v, "side-rule", p)
+                v.col("side", ui.Box { w: .Fixed(layout.side_w), h: .Fill }) { mut v => draw_side(s, mut v, p, layout.side_w) }
+            }
+        }
+        if layout.inspector_mode is .Popover {
+            let overlay = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.row("popover", ui.Box { style: overlay, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: HEADER_H + 6.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+                draw_inspector(s, mut v, layout.inspector_w, true)
+            }
         }
         v.scope("search", search_msg) { mut v => s2blood.views.search.draw(s.desk.search, mut v) }
     }
@@ -526,23 +796,43 @@ fn live_shell(s: Live, mut sh: ui.app.Shell<ui.app.Main, LiveMsg>) {
         theme: s.desk.theme()
         capacity: 4096
     })
-    sh.on_change({ info => .Resize(info.h) })
+    sh.on_change({ info => .Resize { w: info.w, h: info.h } })
 }
 
 fn live_draw(_id: ui.app.Main, s: Live, mut v: ui.View<LiveMsg>) { draw_live(s, mut v) }
 
-fn measure_live(mut s: Live, scene: ui.Scene<LiveMsg>) -> bool {
-    let root = ui.key("workbench").child("frame").child("main").child("timeline").child("timeline-root")
+fn measure_list(mut timeline: s2blood.render.TimelineState, scene: ui.Scene<LiveMsg>, pane: ui.Id) -> bool {
+    let root = pane.child("timeline").child("timeline-root")
     let index = scene.slab.v.decl.find(root) ?? return false
     let h = scene.slab.laid.target[index].h
-    let resized = h > 0.0 && h != s.timeline.viewport_h
-    if resized { s.timeline.set_viewport(h) }
-    s.timeline.reconcile_measured(scene, root) || resized
+    let resized = h > 0.0 && h != timeline.viewport_h
+    if resized { timeline.set_viewport(h) }
+    timeline.reconcile_measured(scene, root) || resized
+}
+
+fn measure_live(mut s: Live, scene: ui.Scene<LiveMsg>) -> bool {
+    let frame = ui.key("workbench").child("frame")
+    let main = measure_list(mut s.timeline, scene, frame.child("main"))
+    let side = measure_list(mut s.side_timeline, scene, frame.child("side").child("side-pane").child("body"))
+    main || side
 }
 
 fn flush_jobs(mut s: Live, jobs: std.sync.Channel<Job>) {
     let queue = std.mem.take(mut s.pending)
     for j in move queue { let _ = jobs.send(move j) }
+}
+
+fn Live.open_first(mut s: Live) -> bool {
+    if s.opened.slot != 0 || s.creating != 0 || s.desk.page is .Settings || s.desk.composer.text() != "" { return true }
+    for j in 0..s.threads.len() {
+        let row = s.desk.sidebar.threads()[j]
+        if row.archived || row.is_side_chat { continue }
+        let i = s.index(s.threads[j].slot) ?? continue
+        if !(s.servers[i].view.link is .Online) { continue }
+        s.select_thread(j)
+        return true
+    }
+    false
 }
 
 fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
@@ -551,6 +841,7 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
     runner.set_idle_wait_ms(24)
     let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
     if all.len() == 0 { s.desk.page = .Settings }
+    let opening = all.len() != 0
     for spec in move all { s.add(move spec) }
     flush_jobs(mut s, jobs)
     while runner.next(mut s, live_shell, live_draw, update_live) {
@@ -567,6 +858,8 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
             s.receive(move n)
             dirty = true
         }
+        let _ = s.desk.sidebar.flush_reindex()
+        if opening && dirty { opening = !s.open_first() }
         flush_jobs(mut s, jobs)
         if dirty { runner.invalidate_all(); runner.wake_now() }
     }
@@ -584,6 +877,8 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
 
     let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
     let expected = all.len()
+    s.desk.inspector_open = width_pt >= 1360.0
+    s.resize(width_pt, height_pt)
     if expected == 0 { s.desk.page = .Settings }
     for spec in move all { s.add(move spec) }
     flush_jobs(mut s, jobs)
@@ -598,14 +893,16 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
             s.receive(move n)
             got = true
         }
-        if !opened_first && s.threads.len() > 0 {
-            s.select_thread(0)
-            opened_first = true
+        let _ = s.desk.sidebar.flush_reindex()
+        if !opened_first { opened_first = s.open_first() }
+        if width_pt >= 1360.0 && !s.side_open && !s.inspector.side_chats.is_empty() {
+            let id = s.inspector.side_chats[0].thread_id.clone()
+            s.open_chat(id)
         }
         flush_jobs(mut s, jobs)
         let ready = 0u64
-        for srv in s.servers { if srv.shell.projects.len() > 0 || srv.shell.rows.len() > 0 { ready += 1 } }
-        if ready >= expected && (!opened_first || s.timeline.entries.len() > 0) {
+        for srv in s.servers { if srv.hydrated { ready += 1 } }
+        if ready >= expected && (!opened_first || s.loaded) {
             if !got { settle_ticks += 1 } else { settle_ticks = 0 }
             if settle_ticks >= 12 { break }
         }

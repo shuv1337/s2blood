@@ -197,10 +197,11 @@ pub fn inspector_context(snapshot: std.json.Cursor) -> ContextMeter fails { std.
     let meter = ContextMeter { used_tokens: 0, max_tokens: 0 }
     let thread = c.field("thread")?
     let active = string_at(thread, "activeProviderThreadId")
+    if active == "" { return meter }
     let turns = c.field("providerTurns") ?? return meter
     if !(turns.kind()? is .Array) { return meter }
     while turns.next_elem()? is .Some(turn) {
-        if active != "" && string_at(turn, "providerThreadId") != active { continue }
+        if string_at(turn, "providerThreadId") != active { continue }
         let usage = turn.field("tokenUsage") ?? continue
         if number_at(usage, "maxTokens") == 0 { continue }
         meter.used_tokens = number_at(usage, "usedTokens")
@@ -209,14 +210,7 @@ pub fn inspector_context(snapshot: std.json.Cursor) -> ContextMeter fails { std.
     meter
 }
 
-/// Select a checkout from the project and thread snapshot. The returned cwd
-/// is the same target for inspect_thread and open_in_editor. Only keep script
-/// identifiers and display names in the panel.
-pub fn inspector_workspace(mut panel: s2blood.views.inspector.Inspector, project: std.json.Cursor, snapshot: std.json.Cursor) -> str fails { std.json.Bad } {
-    let c = snapshot.field("projection") ?? snapshot
-    let thread = c.field("thread")?
-    let worktree = string_at(thread, "worktreePath")
-    let meter = inspector_context(c)?
+fn inspector_scripts(project: std.json.Cursor) -> Vec<s2blood.views.inspector.Script> fails { std.json.Bad } {
     let scripts: Vec<s2blood.views.inspector.Script> = []
     if (try project.field("scripts")) is .Ok(list) && list.kind()? is .Array {
         let items = list
@@ -224,24 +218,38 @@ pub fn inspector_workspace(mut panel: s2blood.views.inspector.Inspector, project
             scripts.push(s2blood.views.inspector.Script { id: s.field("id")?.as_str()?, title: s.field("name")?.as_str()? })
         }
     }
-    panel.scripts = move scripts
+    scripts
+}
+
+/// Select a checkout from the project and thread snapshot. The returned cwd
+/// is the same target for inspect_thread and open_in_editor.
+pub fn inspector_workspace(mut panel: s2blood.views.inspector.Inspector, project: std.json.Cursor, snapshot: std.json.Cursor) -> str fails { std.json.Bad } {
+    let c = snapshot.field("projection") ?? snapshot
+    let thread = c.field("thread")?
+    let worktree = string_at(thread, "worktreePath")
+    let meter = inspector_context(c)?
+    panel.scripts = inspector_scripts(project)?
+    let provider = string_at(thread, "providerInstanceId")
+    if (try thread.field("modelSelection")) is .Ok(model) { provider = string_at(model, "instanceId", provider) }
+    apply_workspace(mut panel, string_at(thread, "id"), worktree, provider, meter)
+    if panel.worktree { worktree } else { string_at(project, "workspaceRoot") }
+}
+
+fn apply_workspace(mut panel: s2blood.views.inspector.Inspector, id: str, worktree: str, provider_id: str, meter: ContextMeter) {
     panel.worktree = worktree != ""
-    panel.changes = .None
-    panel.lineage.clear()
-    panel.side_chats.clear()
+    if id == "" || panel.thread_id != id {
+        panel.thread_id = id.clone()
+        panel.changes = .None
+        panel.lineage.clear()
+        panel.side_chats.clear()
+    }
     panel.used_tokens = meter.used_tokens
     panel.max_tokens = meter.max_tokens
     let selected = false
     for provider in panel.providers {
         if provider.id == panel.selected_provider { selected = true; break }
     }
-    if !selected {
-        panel.selected_provider = string_at(thread, "providerInstanceId")
-        if (try thread.field("modelSelection")) is .Ok(model) {
-            panel.selected_provider = string_at(model, "instanceId", panel.selected_provider)
-        }
-    }
-    if panel.worktree { worktree } else { string_at(project, "workspaceRoot") }
+    if !selected { panel.selected_provider = provider_id.clone() }
 }
 
 test "inspector: branch comparison, working tree fallback, remote-only updates and missing repository" {
@@ -298,6 +306,18 @@ test "inspector: workspace selection follows the active provider turn and resets
     assert panel.selected_provider == "alpha" && panel.used_tokens == 474000 && panel.max_tokens == 1000000
     assert inspector_workspace(mut panel, project, std.json.Cursor.new(r#"{"thread":{"worktreePath":null}}"#))? == "project"
     assert !panel.worktree && panel.max_tokens == 0
+}
+
+test "inspector: refresh retains scoped data and ignores historical turns with no active provider thread" {
+    let panel = s2blood.views.inspector.Inspector { thread_id: "now" }
+    panel.changes = .Some(s2blood.views.inspector.Changes { branch: "topic", base: "main", insertions: 1, deletions: 0 })
+    let _ = inspector_family(std.json.Cursor.new(r#"{"threads":[{"id":"parent"},{"id":"child","lineage":{"sideChat":true}}]}"#), "env", "now", mut panel)?
+    let project = std.json.Cursor.new("{}")
+    let _ = inspector_workspace(mut panel, project, std.json.Cursor.new(r#"{"thread":{"id":"now","activeProviderThreadId":""},"providerTurns":[{"tokenUsage":{"usedTokens":22,"maxTokens":50}}]}"#))?
+    assert panel.changes is .Some(_) && panel.lineage.len() == 1 && panel.side_chats.len() == 1
+    assert panel.used_tokens == 0 && panel.max_tokens == 0
+    let _ = inspector_workspace(mut panel, project, std.json.Cursor.new(r#"{"thread":{"id":"next"}}"#))?
+    assert panel.changes is .None && panel.lineage.is_empty() && panel.side_chats.is_empty()
 }
 
 test "inspector: null optional arrays and missing working tree preserve usable rows" {

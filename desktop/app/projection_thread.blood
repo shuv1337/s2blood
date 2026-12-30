@@ -8,6 +8,7 @@ struct Transcript {
     choice: ModelChoice = ModelChoice {}
     workspace: s2blood.views.composer.Workspace = s2blood.views.composer.Workspace { thread_modes: "Server settings" }
     context_meter: Option<ContextMeter> = .None
+    provider_thread: str = ""
 }
 
 struct ModelChoice {
@@ -63,30 +64,15 @@ pub fn extract_context_meter(snapshot: std.json.Cursor, fallback_model: str = ""
         }
     }
     let turns = c.field("providerTurns") ?? return .None
+    let active = if (try c.field("thread")) is .Ok(thread) { string_at(thread, "activeProviderThreadId") } else { "" }
+    // Legacy snapshots omit both IDs. An explicitly cleared provider has no current usage.
+    if active == "" && (try c.field("thread")) is .Ok(t) && (try t.field("activeProviderThreadId")) is .Ok(_) { return .None }
     let best: Option<ContextMeter> = .None
     let best_ts = ""
     while (try turns.next_elem()) is .Ok(.Some(pt)) {
-        let pt_model = string_at(pt, "model", model_hint)
-        let .Ok(u) = (try pt.field("tokenUsage")) else { continue }
-        if !((try u.kind()) is .Ok(.Object)) { continue }
-        let raw_used = u.u64_or("usedTokens", std.u64.MAX) ?? std.u64.MAX
-        let raw_in = u.u64_or("inputTokens", std.u64.MAX) ?? std.u64.MAX
-        let raw_out = u.u64_or("outputTokens", std.u64.MAX) ?? std.u64.MAX
-        if raw_used == std.u64.MAX && raw_in == std.u64.MAX && raw_out == std.u64.MAX {
-            continue
-        }
-        let used_tokens: u64 = if raw_used != std.u64.MAX {
-            raw_used
-        } else {
-            (if raw_in != std.u64.MAX { raw_in } else { 0u64 })
-                + (if raw_out != std.u64.MAX { raw_out } else { 0u64 })
-        }
-        let raw_max = number_at(u, "maxTokens")
-        let max_tokens = if raw_max > 0u64 {
-            raw_max
-        } else {
-            fallback_context_tokens(pt_model, used_tokens)
-        }
+        if string_at(pt, "providerThreadId") != active { continue }
+        let u = pt.field("tokenUsage") ?? continue
+        let meter = turn_meter(u, string_at(pt, "model", model_hint)) ?? continue
         let ts = string_at(
             u,
             "updatedAt",
@@ -102,11 +88,24 @@ pub fn extract_context_meter(snapshot: std.json.Cursor, fallback_model: str = ""
             best_ts == ""
         }
         if take {
-            best = .Some(ContextMeter { used_tokens, max_tokens })
+            best = .Some(meter)
             if ts != "" { best_ts = move ts }
         }
     }
     best
+}
+
+fn turn_meter(u: std.json.Cursor, model: str) -> Option<ContextMeter> {
+    if !((try u.kind()) is .Ok(.Object)) { return .None }
+    let used = u.u64_or("usedTokens", std.u64.MAX) ?? std.u64.MAX
+    if used == std.u64.MAX {
+        let input = u.u64_or("inputTokens", std.u64.MAX) ?? std.u64.MAX
+        let output = u.u64_or("outputTokens", std.u64.MAX) ?? std.u64.MAX
+        if input == std.u64.MAX && output == std.u64.MAX { return .None }
+        used = (if input == std.u64.MAX { 0u64 } else { input }) + (if output == std.u64.MAX { 0u64 } else { output })
+    }
+    let max = number_at(u, "maxTokens")
+    .Some(ContextMeter { used_tokens: used, max_tokens: if max == 0 { fallback_context_tokens(model, used) } else { max } })
 }
 
 priv fn object_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
@@ -540,17 +539,33 @@ fn checkpoint_turn(c: std.json.Cursor) -> u64 {
     std.num.max<u64>(number_at(c, "appRunOrdinal"), number_at(c, "turnCount"))
 }
 
+// A notification owns the link and title, while its message mirror may be
+// the only record with a report body. Either can arrive first on a stream.
+fn merge_report(first: s2blood.render.TimelineEntry, second: s2blood.render.TimelineEntry) -> Option<s2blood.render.TimelineItem> {
+    if first.source_item_id == "" && second.source_item_id != "" { return merge_report(second, first) }
+    let .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } = first.item else { return .None }
+    let body = match second.item {
+        .SubagentReport { markdown: text, .. } | .UserMessage { text } => text.clone()
+        _ => return .None
+    }
+    if first.source_item_id == "" || second.source_item_id != "" { return .None }
+    .Some(.SubagentReport { child_thread_id: child_thread_id.clone(), child_title: child_title.clone(),
+        summary: summary.clone(), expanded, markdown: if markdown == summary && body != "" { body } else { markdown.clone() } })
+}
+
 fn transcript(snapshot: std.json.Cursor) -> Transcript fails { std.json.Bad } {
     let c = snapshot.field("projection") ?? snapshot
     let result = Transcript {}
     if (try c.field("thread")) is .Ok(t) {
+        result.provider_thread = string_at(t, "activeProviderThreadId")
+        result.choice.provider = string_at(t, "providerInstanceId")
         result.workspace.branch = string_at(t, "branch")
         result.workspace.worktree = string_at(t, "worktreePath")
         let runtime = string_at(t, "runtimeMode")
         let interaction = string_at(t, "interactionMode", "default")
         if runtime != "" { result.workspace.thread_modes = "$runtime · $interaction" }
         if (try t.field("modelSelection")) is .Ok(m) {
-            result.choice.provider = string_at(m, "instanceId")
+            result.choice.provider = string_at(m, "instanceId", result.choice.provider)
             result.choice.model = string_at(m, "model")
             if (try m.field("options")) is .Ok(values) {
                 let opts = values
@@ -578,14 +593,19 @@ fn transcript(snapshot: std.json.Cursor) -> Transcript fails { std.json.Bad } {
 
     // Turn items preserve interleaving. Messages and runtime requests may
     // also occur as mirrors of those items; retain one row per logical ID.
-    let seen = std.Set.new<str>()
+    let seen = Map.new<str, u64>()
     for (key, kind) in [("visibleTurnItems", ""), ("turnItems", ""), ("messages", "message"), ("runtimeRequests", "runtime"), ("toolCalls", "tool_call")] {
         let list = c.field(key) ?? continue
         while list.next_elem()? is .Some(row) {
             let record = if key == "visibleTurnItems" { row.field("item")? } else { row }
             let entries = timeline_records_with_catalog(record, kind, subagent_cat)
             for e in move entries {
-                if seen.insert(e.id.clone()) { result.entries.push(move e) }
+                if seen.lookup(e.id) is .Some(j) {
+                    if merge_report(result.entries[j], e) is .Some(item) { result.entries[j].item = move item }
+                } else {
+                    seen.insert(e.id.clone(), result.entries.len())
+                    result.entries.push(move e)
+                }
             }
         }
     }
@@ -754,7 +774,7 @@ test "projection handles multibyte UTF-8 at byte 14, ignores null delegatedCompl
         assert child_thread_id == "th-delegated-7"
         assert child_title == "Review math.ts"
         assert summary == "Delegated task \"Review math.ts\" finished"
-        assert std.text.contains(markdown, "math.ts")
+        assert markdown == "Checked **all** invariants in `math.ts`."
         assert !expanded
     } else { assert false }
 
@@ -763,7 +783,7 @@ test "projection handles multibyte UTF-8 at byte 14, ignores null delegatedCompl
     let live_rows = timeline_records(std.json.Cursor.new(live_notif), "")
     assert live_rows.len() == 1u64
     if live_rows[0u64].item is .SubagentReport { child_thread_id, child_title, summary, markdown, .. } {
-        assert child_thread_id == "th-live-9" && child_title == "Audit timeline" && summary != "" && markdown == "Zero findings across all viewports."
+        assert child_thread_id == "th-live-9" && child_title == "Audit timeline" && summary == "Delegated task \"Audit timeline\" finished" && markdown == "Zero findings across all viewports."
     } else { assert false }
 
     // Verify percent-encoded colon IDs (`item:message:msg%3A1` / `turn-item:message:msg%3A1` vs `msg:1`) dedup in snapshot and streaming
@@ -879,7 +899,7 @@ test "live workbench page with projected SubagentReport, 32-model open picker, i
                         s.desk.composer.workspace.thread_modes = ""
                     }
 
-                    s.desk.set_height(h)
+                    s.resize(w, h)
                     let sh = ui.Window.headless(theme)
                     defer sh.close()
                     let scene = ui.Scene.open<LiveMsg>(4096, w, h)
