@@ -1,0 +1,85 @@
+namespace s2blood.views.settings
+
+test "settings: unique routes, two details, nine device-only panels" {
+    let details = 0u64
+    let device = 0u64
+    for section in SECTIONS {
+        assert Section.from_slug(section.slug()) == .Some(section)
+        if section.parent() is .Some(_) { details += 1 }
+        if !section.scoped() { device += 1 }
+    }
+    assert details == 2 && device == 9
+    assert Section.from_slug("connections") == .Some(.Environments)
+    assert Section.from_slug("diagnostics") == .Some(.Diagnostics)
+    assert Section.from_slug("licenses") == .Some(.Licenses)
+    assert Section.from_slug("") is .None
+}
+
+test "settings: restore only changes a dirty device theme" {
+    let s = Settings.new([])
+    s.default_theme = .Light
+    s.theme = .Light
+    assert update(mut s, .RestoreDefaults) is .None
+    let _ = update(mut s, .SetTheme { theme: .Dark })
+    assert update(mut s, .RestoreDefaults) is .Theme { theme: .Light }
+    assert s.theme is .Light && update(mut s, .RestoreDefaults) is .None
+}
+
+test "settings: leaving Environments discards a pending credential but preserves the address" {
+    let s = Settings.new([])
+    s.navigate(.Environments)
+    s.fill("https://example.test", "sample-code")
+    assert s.check() is .None
+    s.navigate(.Access)
+    assert s.check() is .Code
+    let _ = update(mut s, .SetAccess { access: .ReadOnly })
+    s.fill("https://example.test", "sample-read-only")
+    assert s.check() is .None
+    assert update(mut s, .Dismiss) is .Close
+    assert s.check() is .Token
+}
+
+priv fn controls(theme: ui.tokens.Theme, mut v: ui.View<u64>) {
+    let p = colors(theme)
+    section_card(mut v, "card", "Settings", p) { mut v =>
+        for state in [Availability.Editable, Availability.ReadOnly, Availability.Unavailable] {
+            let key = if state == .Editable { "enabled" } else if state == .ReadOnly { "locked" } else { "missing" }
+            setting_row(mut v, key, "Option", "Description", state, p) { mut v =>
+                toggle_switch(mut v, "toggle", "Option", true, state, p, 1u64)
+                select_pill(mut v, "pick", "Choice", "First", p, if state == .Editable { .Some(2u64) } else { .None })
+            }
+        }
+        slider_row(mut v, "slider", "Size", "Adjust size", 0.5, "50%", ui.kit.SliderSpec {}, .Editable, theme) { value => (value * 100.0).to_u64() }
+        text_input(mut v, "field", "Value", ui.TextField {}, false, .ReadOnly, p) { move _change => 3u64 }
+    }
+}
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let l = 0.2126*a.r + 0.7152*a.g + 0.0722*a.b + 0.05
+    let r = 0.2126*b.r + 0.7152*b.g + 0.0722*b.b + 0.05
+    std.num.max(l, r) / std.num.min(l, r)
+}
+
+test "settings: shared widgets have accessible labels, disabled states and contrasting switches" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let p = colors(theme)
+        for track in [p.accent, p.muted] {
+            assert contrast(track, p.on_accent) >= 3.0 && contrast(track, p.surface) >= 3.0
+        }
+        let scene = ui.Scene.open<u64>(512, 640.0, 480.0)
+        defer scene.close()
+        let sh = ui.Window.headless(theme)
+        let _ = scene.step_with(theme, mut sh, ui.OutlineText {}, controls)
+        let card = ui.key("card").child("card")
+        for row in ["enabled", "locked", "missing"] {
+            for key in ["toggle", "pick"] {
+                let .Some(node) = scene.a11y.node(card.child(row).child(key)) else { assert false; return }
+                assert ((node.flags & ui.DISABLED) != 0u8) == (row != "enabled")
+            }
+        }
+        let findings = ui.lint_layout(scene, ui.LayoutLintConfig { theme, viewport: ui.Rect.new(0.0, 0.0, 640.0, 480.0) })
+        ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+        for f in findings { let _ = dbg("${f.rule.slug()} ${f.detail}") }
+        assert findings.len() == 0
+    }
+}

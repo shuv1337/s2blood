@@ -141,6 +141,19 @@ test "headless capture waits for Inspector snapshots and the selected side strea
     assert s.side_selected("side") && s.side.tabs.len() == 1 && s.pending.len() == 1
 }
 
+test "settings capture accepts both spellings and rejects unknown sections without echoing values" {
+    for section in s2blood.views.settings.SECTIONS {
+        let slug = section.slug()
+        let .Ok(live) = parse_cli_args(["--settings=$slug", "--headless-shot=out.png"]) else { assert false; return }
+        let .Ok(demo) = parse_cli_args(["--demo", "--settings", slug.clone(), "--headless-shot", "out.png"]) else { assert false; return }
+        assert live.settings_section == .Some(section) && demo.settings_section == .Some(section)
+    }
+    assert parse_cli_args(["--settings", "general"]) is .Err(_)
+    assert parse_cli_args(["--settings", "--headless-shot=out.png"]) is .Err(_)
+    assert parse_cli_args(["--settings=unrecognized", "--headless-shot=out.png"]) == .Err("unknown settings section")
+    assert parse_cli_args(["--settings", "unrecognized", "--headless-shot=out.png"]) == .Err("unknown settings section")
+}
+
 test "side-chat is a headless-only capture option" {
     assert parse_cli_args(["--side-chat"]) is .Err(_)
     assert parse_cli_args(["--headless-shot", "--side-chat"]) is .Err(_)
@@ -239,12 +252,29 @@ priv fn lint_live(mut s: Live, w: f32, h: f32, label: str) -> u64 needs { ui.Win
     for _ in 0..3 {
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
-        if !measure_live(mut s, scene) { break }
+        let changed = measure_live(mut s, scene)
+        if !reveal_settings(mut s, mut scene) && !changed { break }
     }
     let layout = s.panes(w, h)
     let root = ui.key("workbench")
     let frame = root.child("frame")
     assert scene.rect_of(frame.child("main")) is .Some(r) && r.w == layout.center_w
+    if s.desk.page is .Settings {
+        let dialog = root.child("settings").child("scrim").child("frame").child("dialog")
+        let .Some(rect) = scene.rect_of(dialog) else { assert false; return 1 }
+        assert rect.w == std.num.min(1280.0, w - 32.0) && rect.h == std.num.min(820.0, h - 32.0)
+        assert rect.x * 2.0 + rect.w == w && rect.y * 2.0 + rect.h == h
+        let section = s.desk.settings.section
+        let nav = dialog.child("rail").child("sections")
+        let .Some(rail) = scene.rect_of(nav) else { assert false; return 1 }
+        let .Some(item) = scene.rect_of(nav.child((section.parent() ?? section).slug())) else { assert false; return 1 }
+        assert item.y >= rail.y && item.y + item.h <= rail.y + rail.h
+        let main = dialog.child("main")
+        let page = main.child("center").child(section.slug())
+        assert scene.rect_of(page) is .Some(_)
+        assert (scene.rect_of(page.child("scope")) is .Some(_)) == section.scoped()
+        assert (scene.rect_of(main.child("head").child("parent")) is .Some(_)) == (section.parent() is .Some(_))
+    }
     if !(layout.inspector_mode is .Hidden) {
         let parent = if layout.inspector_mode is .Inline { frame } else { root.child("popover") }
         let panel = parent.child("card").child("panel").child("inspector")
@@ -374,6 +404,112 @@ test "draw_live inspector popover leaves header clicks and command shortcuts ava
         let _ = scene.step_host_with(s, mut sh, draw_live)
         scene.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods }, draw_live, scene_live_on)
         assert s.desk.search.is_open()
+    }
+}
+
+test "settings: every capture route passes layout and contrast in the live shell" {
+    provide { ui.WindowHost } {
+        let failures = 0u64
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            let s = live_fixture(theme, true)?
+            for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] {
+                for section in s2blood.views.settings.SECTIONS {
+                    s.desk.open_settings(section)
+                    failures += lint_live(mut s, w, h, section.slug())
+                }
+            }
+        }
+        assert failures == 0
+    }
+}
+
+test "settings: footer, search, keyboard navigation and detail breadcrumbs share the same route" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, true)?
+        s.resize(960.0, 640.0)
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let root = ui.key("workbench")
+        let settings = root.child("settings")
+        let dialog = settings.child("scrim").child("frame").child("dialog")
+        let field = s2blood.views.settings.query_id(settings)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, root.child("frame").child("sidebar").child("sidebar").child("footer").child("gift"))
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.desk.page is .Settings && s.desk.settings.section is .About
+        assert reveal_settings(mut s, mut scene)
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let nav = dialog.child("rail").child("sections")
+        assert scene.scroll_of(nav) > 0.0
+        click_live(mut scene, mut s, dialog.child("main").child("center").child("about").child("initial").child("card").child("details").child("open"))
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.desk.settings.section is .Licenses
+        click_live(mut scene, mut s, dialog.child("main").child("head").child("parent"))
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.desk.settings.section is .About
+        scene.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw_live, scene_live_on)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert scene.focused() == field
+        let change = ui.FieldChange { operation: .Type, text: "shortcuts", selection: .{ anchor: 0, caret: 0 } }
+        assert scene.edit_field_with(mut s, field, change, draw_live, scene_live_on)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        for key in [ui.KeyIn.Down, ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Enter] {
+            scene.input_with(mut s, .Key { key, mods: ui.Mods {} }, draw_live, scene_live_on)
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+        }
+        assert s.desk.settings.section is .SnapShots && s.desk.settings.query() == ""
+        let row = ui.FieldChange { operation: .Type, text: "GLASS OPACITY", selection: .{ anchor: 0, caret: 0 } }
+        assert scene.edit_field_with(mut s, field, row, draw_live, scene_live_on)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        scene.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw_live, scene_live_on)
+        assert s.desk.settings.section is .Appearance
+    }
+}
+
+test "settings: backdrop and Escape clear search before closing and never interrupt a running turn" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Dark, false)?
+        s.resize(1440.0, 900.0)
+        s.desk.composer.turn = .Running
+        s.desk.composer.set_text("Unsent draft")
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let root = ui.key("workbench")
+        let field = s2blood.views.settings.query_id(root.child("settings"))
+        let frame = root.child("frame")
+        let toggle = frame.child("sidebar").child("sidebar").child("top").child("toggle")
+        let jobs = s.pending.len()
+        for backdrop in [false, true] {
+            scene.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw_live, scene_live_on)
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            assert s.desk.page is .Settings
+            assert scene.rect_of(frame.child("main").child("timeline").child("timeline-root")) is .Some(_)
+            scene.input_with(mut s, .Key { key: .Char { ch: '/' }, mods: ui.Mods {} }, draw_live, scene_live_on)
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            assert scene.focused() == field
+            let change = ui.FieldChange { operation: .Type, text: "theme", selection: .{ anchor: 0, caret: 0 } }
+            assert scene.edit_field_with(mut s, field, change, draw_live, scene_live_on)
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            assert s.desk.settings.query() == "theme"
+            for closed in [false, true] {
+                if backdrop { click_live(mut scene, mut s, toggle) }
+                else { scene.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw_live, scene_live_on) }
+                let _ = scene.step_host_with(s, mut sh, draw_live)
+                assert s.desk.settings.query() == "" && (s.desk.page is .Thread) == closed
+                assert s.desk.sidebar_open && s.desk.composer.turn is .Running
+                assert s.pending.len() == jobs && s.desk.composer.text() == "Unsent draft"
+            }
+        }
+        scene.input_with(mut s, .Key { key: .Char { ch: 'e' }, mods: ui.Mods { cmd: true } }, draw_live, scene_live_on)
+        assert s.desk.sidebar.environment() == .Some(0)
     }
 }
 

@@ -164,6 +164,11 @@ priv fn Workbench.show(mut w: Workbench, thread: u64) {
     w.requests.push(Request.Open { thread })
 }
 
+pub fn Workbench.open_settings(mut w: Workbench, section: s2blood.views.settings.Section) {
+    w.settings.navigate(section)
+    w.page = .Settings
+}
+
 priv fn Workbench.run(mut w: Workbench, command: s2blood.views.search.Command) {
     match command {
         s2blood.views.search.Command.NewThread => {
@@ -190,7 +195,9 @@ priv fn Workbench.run(mut w: Workbench, command: s2blood.views.search.Command) {
         s2blood.views.search.Command.ToggleSidebar => w.sidebar_open = !w.sidebar_open
         s2blood.views.search.Command.ToggleInspector => w.inspector_open = !w.inspector_open
         s2blood.views.search.Command.ToggleTheme => w.set_theme(if w.theme is ui.tokens.Theme.Dark { .Light } else { .Dark })
-        s2blood.views.search.Command.Settings => w.page = if w.page is Page.Settings { .Thread } else { .Settings }
+        s2blood.views.search.Command.Settings => {
+            if w.page is .Settings { w.page = .Thread } else { w.open_settings(.General) }
+        }
     }
 }
 
@@ -208,7 +215,10 @@ pub fn update<Host>(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Host>) {
     let on_settings = w.page is Page.Settings
     route(mut w, move msg, mut cmds)
     // However the settings page was left, a code or token typed but not sent goes with it.
-    if on_settings && !(w.page is Page.Settings) { w.settings.forget_secret() }
+    if on_settings && !(w.page is Page.Settings) {
+        w.settings.forget_secret()
+        cmds.focus(composer_id())
+    }
     w.sync_composer()
 }
 
@@ -236,6 +246,7 @@ priv fn route<Host>(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Host>) {
                 s2blood.views.sidebar.Intent.NavForward => w.requests.push(.NavForward)
                 s2blood.views.sidebar.Intent.ToggleSidebar => w.run(.ToggleSidebar)
                 s2blood.views.sidebar.Intent.Settings => w.run(.Settings)
+                s2blood.views.sidebar.Intent.OpenSettings { section } => w.open_settings(section)
             }
         }
         Msg.Composer { msg } => {
@@ -269,6 +280,7 @@ priv fn route<Host>(mut w: Workbench, move msg: Msg, mut cmds: ui.Cmds<Host>) {
         Msg.Settings { msg } => {
             match s2blood.views.settings.update(mut w.settings, move msg) {
                 s2blood.views.settings.Intent.None => {}
+                s2blood.views.settings.Intent.FocusSearch => cmds.focus(s2blood.views.settings.query_id(ui.key("workbench").child("settings")))
                 s2blood.views.settings.Intent.Theme { theme } => w.set_theme(theme)
                 s2blood.views.settings.Intent.Pair { address, code } => w.requests.push(Request.Pair { address: move address, code: move code })
                 s2blood.views.settings.Intent.AddReadOnly { address, token } => w.requests.push(Request.AddReadOnly { address: move address, token: move token })
@@ -397,16 +409,17 @@ pub fn draw(w: Workbench, mut v: ui.View<Msg>) {
                 side_rule(mut v, "sidebar-rule", p)
             }
             v.col("main", ui.Box.fill()) { mut v =>
-                match w.page {
-                    Page.Thread => thread_page(w, mut v, p)
-                    Page.Settings => v.scope("settings", wrap_settings) { mut v => s2blood.views.settings.draw(w.settings, mut v) }
-                }
+                thread_page(w, mut v, p)
             }
             if w.inspector_open {
                 side_rule(mut v, "inspector-rule", p)
                 inspector(w, mut v, p)
             }
         }
-        v.scope("search", wrap_search) { mut v => s2blood.views.search.draw(w.search, mut v) }
+        if w.page is .Settings {
+            v.scope("settings", wrap_settings) { mut v => s2blood.views.settings.draw(w.settings, mut v, w.sidebar.environment()) }
+        } else {
+            v.scope("search", wrap_search) { mut v => s2blood.views.search.draw(w.search, mut v) }
+        }
     }
 }
