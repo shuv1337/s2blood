@@ -1,0 +1,526 @@
+/// Headless tests for the S2Code sidebar: the list's structure, the node bound that
+/// virtualization keeps at twelve thousand threads, layout and contrast lints at every sidebar
+/// width, and the chrome's intents. Nothing here opens a window or needs a GPU.
+namespace s2blood.views.sidebar_tests
+
+priv const NOW_S: u64 = 1_800_000_000
+
+priv const WORDS: [str; 12] = [
+    "Lead:", "websocket", "replay", "Port", "sidebar", "virtual", "Audit", "migration", "Review", "composer", "Trace", "latency",
+]
+
+priv const PROJECT_NAMES: [str; 8] = [
+    "Project Manager", "S2Blood", "Render Farm", "Design Studio", "web-client", "Home Automation", "game-studio", "Übersicht Dashboard",
+]
+
+/// The last name is longer than any sidebar is wide.
+priv const GROUP_NAMES: [str; 5] = ["Projects", "Idle", "Personal", "Clients", "Research and long-running experiments"]
+
+priv fn environments(n: u64) -> Vec<s2blood.views.Environment> {
+    let all: Vec<s2blood.views.Environment> = [
+        s2blood.views.Environment { name: "Live Sandbox", url: "https://sandbox.example.test" },
+        s2blood.views.Environment { name: "Real-DB 21.5G", url: "https://realdb.example.test", read_only: true },
+        s2blood.views.Environment { name: "Staging", url: "https://staging.example.test", link: .Reconnecting },
+        s2blood.views.Environment { name: "Archive", url: "https://archive.example.test", read_only: true, link: .Offline },
+    ]
+    all.truncate(n)
+    all
+}
+
+/// `n` projects, dealt over `environments_n` environments in turn.
+priv fn projects(n: u64, environments_n: u64) -> Vec<s2blood.views.sidebar.Project> {
+    let ps: Vec<s2blood.views.sidebar.Project> = []
+    for i in 0..n {
+        let name = if i < 8 { PROJECT_NAMES[i].clone() } else { "${PROJECT_NAMES[i % 8]} $i" }
+        ps.push(s2blood.views.sidebar.Project { name, environment: i % environments_n, id: "project-$i" })
+    }
+    ps
+}
+
+/// Thread `i` of a corpus, made from `i` alone so every run builds the same one: one in five is
+/// in a custom group, a quarter have pull requests, and most are settled.
+priv fn thread(i: u64, projects_n: u64) -> s2blood.views.sidebar.Thread {
+    let t = s2blood.views.sidebar.Thread {
+        title: "${WORDS[i % 12]} ${WORDS[(i / 12 + 5) % 12]} ${WORDS[(i / 144 + 9) % 12]} #$i"
+        project: i % projects_n
+        updated_s: NOW_S - (i * 37) % 400_000
+    }
+    if i % 97 == 0 { t.run = .Running }
+    else if i % 89 == 1 { t.run = .Waiting }
+    else if i % 53 == 5 { t.run = .Failed }
+    else if i % 7 == 3 { t.run = .Done }
+    t.pinned = i % 2003 == 11
+    t.unread = i % 211 == 7
+    t.settled = i % 10 >= 2 && t.run is s2blood.views.sidebar.Run.Idle | s2blood.views.sidebar.Run.Done
+    if i % 5 == 0 {
+        let g = (i / 5) % 5
+        t.group_id = "group-$g"
+        t.group_name = GROUP_NAMES[g].clone()
+    }
+    if i % 4 == 0 {
+        t.pr_count = i % 3 + 1
+        t.pr_number = 100 + i
+    } else if i % 6 == 1 { t.diff_adds = i % 4000 + 1 }
+    t.is_side_chat = i % 301 == 300
+    t
+}
+
+priv fn corpus(projects_n: u64, threads_n: u64, environments_n: u64) -> s2blood.views.sidebar.Sidebar {
+    let ts: Vec<s2blood.views.sidebar.Thread> = []
+    for i in 0..threads_n { ts.push(thread(i, projects_n)) }
+    s2blood.views.sidebar.Sidebar.new(environments(environments_n), projects(projects_n, environments_n), move ts, NOW_S)
+}
+
+/// A sidebar small enough to say exactly which rows it lists.
+priv fn small() -> s2blood.views.sidebar.Sidebar {
+    let ps: Vec<s2blood.views.sidebar.Project> = [
+        s2blood.views.sidebar.Project { name: "Project Manager", id: "pm" },
+        s2blood.views.sidebar.Project { name: "S2Blood", id: "s2" },
+        s2blood.views.sidebar.Project { name: "web-client", environment: 1, id: "re" },
+    ]
+    let ts: Vec<s2blood.views.sidebar.Thread> = [
+        s2blood.views.sidebar.Thread { title: "Lead: web-client", project: 1, run: .Running, group_id: "g1", group_name: "Projects", pr_count: 14, updated_s: NOW_S - 30 },
+        s2blood.views.sidebar.Thread { title: "PM: Project Manager", project: 0, pinned: true, updated_s: NOW_S - 720 },
+        s2blood.views.sidebar.Thread { title: "Approve the deploy plan", project: 1, run: .Waiting, updated_s: NOW_S - 100 },
+        s2blood.views.sidebar.Thread { title: "Unread result", project: 0, unread: true, diff_adds: 42, updated_s: NOW_S - 9100 },
+        s2blood.views.sidebar.Thread { title: "Systems inventory", project: 1, run: .Done, group_id: "g2", group_name: "Personal", updated_s: NOW_S - 4000 },
+        s2blood.views.sidebar.Thread { title: "Lead: Home Automation", project: 0, group_id: "g2", group_name: "Personal", pr_count: 1, pr_number: 19, updated_s: NOW_S - 5000 },
+        s2blood.views.sidebar.Thread { title: "Old idle thread", project: 0, run: .Done, settled: true, group_id: "g0", group_name: "Idle", pr_count: 50, updated_s: NOW_S - 70_000 },
+        s2blood.views.sidebar.Thread { title: "Ledger maintainer", project: 0, updated_s: NOW_S - 2640 },
+        s2blood.views.sidebar.Thread { title: "Lead: S2Blood", project: 1, run: .Done, pr_count: 19, updated_s: NOW_S - 800 },
+        s2blood.views.sidebar.Thread { title: "Side question", project: 0, is_side_chat: true, parent_thread_id: "thread-1", updated_s: NOW_S - 10 },
+        s2blood.views.sidebar.Thread { title: "Lead: web-client", project: 2, run: .Done, pr_count: 1, pr_number: 300, updated_s: NOW_S - 9000 },
+        s2blood.views.sidebar.Thread { title: "Idle follow-up", project: 1, run: .Done, group_id: "g0", group_name: "Idle", pr_count: 2, updated_s: NOW_S - 60_000 },
+    ]
+    s2blood.views.sidebar.Sidebar.new(environments(2), move ps, move ts, NOW_S)
+}
+
+priv struct Probe {
+    m: s2blood.views.sidebar.Sidebar
+    last: s2blood.views.sidebar.Intent = .None
+}
+
+priv fn probe_draw(s: Probe, mut v: ui.View<s2blood.views.sidebar.Msg>) { s2blood.views.sidebar.draw(s.m, mut v) }
+
+priv fn probe_on(mut s: Probe, move msg: s2blood.views.sidebar.Msg, move cmds: ui.Cmds<s2blood.views.sidebar.Msg>) -> ui.Cmds<s2blood.views.sidebar.Msg> {
+    s.last = s2blood.views.sidebar.update(mut s.m, move msg)
+    cmds
+}
+
+priv fn side() -> ui.Id { ui.key("sidebar") }
+priv fn list_id() -> ui.Id { side().child("rows").child("list") }
+
+priv fn thread_row(section: s2blood.views.sidebar.Section, thread: u64) -> s2blood.views.sidebar.Row {
+    s2blood.views.sidebar.Row.Thread { section, thread }
+}
+
+/// Draws the sidebar `w` by `h` in `theme` and counts what the layout and contrast lints find.
+priv fn lint(mut app: Probe, theme: ui.tokens.Theme, w: f32, h: f32, label: str) -> u64 {
+    app.m.theme = theme
+    app.m.width = w
+    app.m.set_height(h)
+    let scene = ui.Scene.open<s2blood.views.sidebar.Msg>(2048, w, h)
+    let sh = ui.Window.headless(theme)
+    let text = ui.OutlineText {}
+    for _ in 0..2 {
+        scene.invalidate()
+        let _ = scene.step_with(app, mut sh, text, probe_draw)
+    }
+    // The list is virtual, so it reads its viewport by design; every other layout rule is on.
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+        theme, viewport: ui.Rect.new(0.0, 0.0, w, h), check_viewport_read: false, check_text_below_6pt: true
+    })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+    let mode = if theme is .Dark { "dark" } else { "light" }
+    for f in findings {
+        let _ = dbg("$mode $label ${w}x${h}: ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} (${f.measured} vs ${f.limit})")
+    }
+    scene.close()
+    findings.len()
+}
+
+test "sidebar: Working, Inbox, groups and project folders list each thread once" {
+    let m = small()
+    let rows = m.rows()
+    // Groups go by name: Idle, Personal, Projects.
+    assert m.groups().len() == 3
+    assert m.groups()[0].name == "Idle" && m.groups()[1].name == "Personal" && m.groups()[2].name == "Projects"
+    let expect: Vec<s2blood.views.sidebar.Row> = [
+        s2blood.views.sidebar.Row.Section { section: .Working, count: 1 },
+        thread_row(.Working, 0),
+        s2blood.views.sidebar.Row.Inbox { count: 3 },
+        thread_row(.Pinned, 1),
+        thread_row(.Waiting, 2),
+        thread_row(.Unread, 3),
+        s2blood.views.sidebar.Row.Group { group: 0, count: 1 },
+        thread_row(.Active, 11),
+        s2blood.views.sidebar.Row.Group { group: 1, count: 2 },
+        thread_row(.Active, 4),
+        thread_row(.Active, 5),
+        // Ungrouped threads fall back to a folder for each project.
+        s2blood.views.sidebar.Row.Project { section: .Active, project: 0, count: 1 },
+        thread_row(.Active, 7),
+        s2blood.views.sidebar.Row.Project { section: .Active, project: 1, count: 1 },
+        thread_row(.Active, 8),
+        s2blood.views.sidebar.Row.Project { section: .Active, project: 2, count: 1 },
+        thread_row(.Active, 10),
+    ]
+    assert rows.len == expect.len()
+    for i in 0..expect.len() { assert rows[i] == expect[i] }
+
+    // The side chat is in no section, and the settled thread waits behind the drawer.
+    let total: u64 = 0
+    for s in s2blood.views.sidebar.SECTIONS { total += m.count(s) }
+    assert total == 11
+    assert m.count(.Settled) == 1 && !m.is_open(.Settled)
+    m.older_settled = 928
+    assert m.settled_total() == 929
+}
+
+test "sidebar: a group sums its pull requests and checks off when every member is done" {
+    let m = small()
+    // Idle: one settled and one done member, with 50 and 2 pull requests.
+    let idle = m.groups()[0]
+    assert idle.members == 2 && idle.open == 1 && idle.prs == 52 && idle.unfinished == 0
+    // Personal: one member is done and the other is not.
+    let personal = m.groups()[1]
+    assert personal.members == 2 && personal.open == 2 && personal.prs == 1 && personal.unfinished == 1
+    // Projects has its one thread in Working, so it has no row of its own.
+    assert m.groups()[2].members == 1 && m.groups()[2].open == 0
+
+    // Finishing the last member checks Personal off; the rows keep their places.
+    let before = m.rows().len
+    m.set_thread(5, s2blood.views.sidebar.Thread { run: .Done, ..m.threads()[5].clone() })
+    assert m.groups()[1].unfinished == 0
+    assert m.rows().len == before
+
+    // Folding the group hides its members and nothing else.
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleGroup { group: 1 })
+    assert !m.is_group_open(1)
+    assert m.rows().len == before - 2
+    assert m.rows()[8] == s2blood.views.sidebar.Row.Group { group: 1, count: 2 }
+    // The fold is kept by the group's ID, so it survives new data that reorders the groups.
+    m.set_thread(7, s2blood.views.sidebar.Thread { group_id: "g-a", group_name: "Alpha", ..m.threads()[7].clone() })
+    assert m.groups()[0].name == "Alpha" && m.groups()[2].name == "Personal"
+    assert !m.is_group_open(2) && m.is_group_open(0)
+    m.reveal(4)
+    assert m.is_group_open(2)
+}
+
+test "sidebar: Working and the Inbox fold, and the drawer opens Settled at the end" {
+    let m = small()
+    let all = m.rows().len
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleSection { section: .Working })
+    assert !m.is_open(.Working) && m.rows().len == all - 1
+    assert m.rows()[0] == s2blood.views.sidebar.Row.Section { section: .Working, count: 1 }
+    // Any Inbox section folds the whole Inbox.
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleSection { section: .Unread })
+    assert !m.is_open(.Pinned) && !m.is_open(.Waiting) && !m.is_open(.Unread)
+    assert m.rows().len == all - 4
+    assert m.rows()[1] == s2blood.views.sidebar.Row.Inbox { count: 3 }
+
+    let closed = m.rows().len
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleSection { section: .Settled })
+    assert m.is_open(.Settled)
+    // One project head and the one settled thread, after every other row.
+    assert m.rows().len == closed + 2
+    assert m.rows()[closed] == s2blood.views.sidebar.Row.Project { section: .Settled, project: 0, count: 1 }
+    assert m.rows()[closed + 1] == thread_row(.Settled, 6)
+
+    // Without folders, ungrouped threads are one list, newest first.
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleSection { section: .Settled })
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleFolders)
+    assert m.is_flat()
+    let n = m.rows().len
+    assert m.rows()[n - 3] == thread_row(.Active, 8)
+    assert m.rows()[n - 2] == thread_row(.Active, 7)
+    assert m.rows()[n - 1] == thread_row(.Active, 10)
+}
+
+test "sidebar: monogram initials and pull-request badges" {
+    assert s2blood.views.sidebar.initials("Project Manager") == "PM"
+    assert s2blood.views.sidebar.initials("S2Blood") == "S2"
+    assert s2blood.views.sidebar.initials("game-studio") == "GS"
+    assert s2blood.views.sidebar.initials("web-client") == "WC"
+    assert s2blood.views.sidebar.initials("x") == "X"
+    assert s2blood.views.sidebar.initials("  home   automation  hub") == "HA"
+    // A name with no ASCII letter or digit still gets a badge.
+    assert s2blood.views.sidebar.initials("") == "#"
+    assert s2blood.views.sidebar.initials("…") == "#"
+
+    let m = small()
+    assert m.threads()[0].badge() == "⎇ +14"
+    assert m.threads()[5].badge() == "⎇ 19"
+    assert m.threads()[3].badge() == "⎇ +42"
+    assert m.threads()[7].badge() == ""
+    assert (s2blood.views.sidebar.Thread { title: "t", pr_count: 1 }).badge() == "⎇ 1"
+}
+
+test "sidebar: 12,000 threads with groups and monograms draw one viewport of nodes" {
+    let small = Probe { m: corpus(6, 40, 3) }
+    let big = Probe { m: corpus(74, 12_000, 3) }
+    small.m.set_height(720.0)
+    big.m.set_height(720.0)
+    assert big.m.groups().len() == 5
+    // Open every fold, so the list holds a row for each of the 11,961 listed threads.
+    let _ = s2blood.views.sidebar.update(mut big.m, .ToggleSection { section: .Settled })
+    let listed: u64 = 0
+    for s in s2blood.views.sidebar.SECTIONS { listed += big.m.count(s) }
+    assert listed == 12_000 - 12_000 / 301
+    assert big.m.rows().len > listed
+    let _ = s2blood.views.sidebar.update(mut big.m, .Scroll { dy: 0.0 - 1_000_000.0 })
+
+    let ws = ui.Scene.open<s2blood.views.sidebar.Msg>(1024, 288.0, 720.0)
+    let wb = ui.Scene.open<s2blood.views.sidebar.Msg>(1024, 288.0, 720.0)
+    let shs = ui.Window.headless(.Dark)
+    let shb = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = ws.step_with(small, mut shs, text, probe_draw)
+    let _ = wb.step_with(big, mut shb, text, probe_draw)
+
+    // The window is the viewport plus overscan, whatever the corpus.
+    let most = (big.m.list_height() / s2blood.views.ROW_H).to_u64() + 2 + 2 * s2blood.views.sidebar.OVERSCAN
+    let w = big.m.window()
+    assert w.end - w.first <= most
+    // A thread row is at most 24 nodes with its monogram, badge, pill and hover actions.
+    assert wb.node_count() < 24 * most + 80
+    let near = if wb.node_count() > ws.node_count() { wb.node_count() - ws.node_count() } else { ws.node_count() - wb.node_count() }
+    assert near < 24 * most
+
+    // Every stop on the way down holds the same bound: group heads, folders, the settled tail.
+    let worst = wb.node_count()
+    for _ in 0..60 {
+        wb.input_with(mut big, .Wheel { x: 100.0, y: 400.0, dy: 5600.0 }, probe_draw, probe_on)
+        let _ = wb.step_with(big, mut shb, text, probe_draw)
+        if wb.node_count() > worst { worst = wb.node_count() }
+        assert big.m.window().end - big.m.window().first <= most
+    }
+    assert worst < 24 * most + 80
+    for _ in 0..4 {
+        wb.input_with(mut big, .Wheel { x: 100.0, y: 400.0, dy: 1_000_000.0 }, probe_draw, probe_on)
+        let _ = wb.step_with(big, mut shb, text, probe_draw)
+    }
+    assert big.m.window().end == big.m.rows().len
+    assert wb.node_count() < 24 * most + 80
+    ws.close()
+    wb.close()
+}
+
+test "sidebar: a streaming status or age change rebuilds no rows" {
+    let m = corpus(74, 12_000, 3)
+    let fresh: Vec<s2blood.views.sidebar.Row> = []
+    for r in m.rows() { fresh.push(r) }
+
+    // The first thread under the first folder is the newest there: a later time keeps its place.
+    let top = std.u64.MAX
+    for i in 0..fresh.len() {
+        if fresh[i] is s2blood.views.sidebar.Row.Thread { section, thread } && section is s2blood.views.sidebar.Section.Active && m.threads()[thread].group_name == "" {
+            top = thread
+            break
+        }
+    }
+    assert top != std.u64.MAX
+    let was = m.threads()[top].clone()
+    m.stage_thread(top, s2blood.views.sidebar.Thread { run: .Failed, updated_s: was.updated_s + 5, diff_adds: 12, ..was.clone() })
+    assert !m.is_dirty()
+    assert !m.flush_reindex()
+    assert m.threads()[top].updated_s == was.updated_s + 5 && m.threads()[top].diff_adds == 12
+
+    // A new section does move a row, and a batch of such changes pays for one rebuild.
+    m.stage_thread(top, s2blood.views.sidebar.Thread { run: .Running, ..was.clone() })
+    assert m.is_dirty()
+    m.stage_thread(top + 74, s2blood.views.sidebar.Thread { pinned: true, ..m.threads()[top + 74].clone() })
+    // Until the flush the rows are the old ones.
+    assert m.rows().len == fresh.len()
+    assert m.flush_reindex()
+    assert !m.is_dirty() && !m.flush_reindex()
+    assert m.threads()[top].section() is s2blood.views.sidebar.Section.Working
+
+    m.mark_dirty()
+    assert m.is_dirty() && m.flush_reindex()
+}
+
+test "sidebar: rows after in-place thread changes match a sidebar built from the same threads" {
+    let m = corpus(12, 600, 3)
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleSection { section: .Settled })
+    let runs: [s2blood.views.sidebar.Run; 5] = [.Idle, .Running, .Waiting, .Done, .Failed]
+    let seed: u64 = 20261229
+    for step in 0..400u64 {
+        // A 31-bit generator, so the product stays inside a u64.
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let i = (seed >> 8) % 600
+        let t = m.threads()[i].clone()
+        // Mostly what a live turn sends: a status and a newer time. Sometimes more.
+        t.run = runs[(seed >> 20) % 5]
+        t.updated_s = NOW_S - (seed >> 4) % 50_000
+        if step % 7 == 0 { t.unread = !t.unread }
+        if step % 11 == 0 { t.settled = !t.settled }
+        if step % 13 == 0 { t.pr_count = (seed >> 12) % 4 }
+        if step % 17 == 0 { t.group_name = if t.group_name == "" { "Personal" } else { "" } }
+        m.set_thread(i, move t)
+        if step % 40 != 39 { continue }
+
+        let ts: Vec<s2blood.views.sidebar.Thread> = []
+        for t in m.threads() { ts.push(t.clone()) }
+        let built = s2blood.views.sidebar.Sidebar.new(environments(3), projects(12, 3), move ts, NOW_S)
+        let _ = s2blood.views.sidebar.update(mut built, .ToggleSection { section: .Settled })
+        assert m.rows().len == built.rows().len
+        for r in 0..m.rows().len { assert m.rows()[r] == built.rows()[r] }
+        assert m.groups().len() == built.groups().len()
+        for g in 0..m.groups().len() {
+            assert m.groups()[g].name == built.groups()[g].name
+            assert m.groups()[g].prs == built.groups()[g].prs && m.groups()[g].unfinished == built.groups()[g].unfinished
+        }
+    }
+}
+
+test "sidebar: no layout or contrast findings in Dark and Light at 256, 236 and 200 points" {
+    let failures: u64 = 0
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for width in [256.0f32, 236.0f32, 200.0f32] {
+            for height in [720.0f32, 480.0f32] {
+                // Three environments, a selection, a group and a folder head in view.
+                let app = Probe { m: corpus(74, 12_000, 3) }
+                app.m.can_back = true
+                app.m.older_settled = 9281
+                app.m.select(.Some(11))
+                failures += lint(mut app, theme, width, height, "top")
+
+                // The longest group name, under a picked read-only environment.
+                let _ = s2blood.views.sidebar.update(mut app.m, .PickEnvironment { environment: 1 })
+                let _ = s2blood.views.sidebar.update(mut app.m, .Scroll { dy: 900.0 })
+                failures += lint(mut app, theme, width, height, "read-only environment")
+
+                // Settled open and scrolled into, without folders, with a filter typed.
+                let _ = s2blood.views.sidebar.update(mut app.m, .PickEnvironment { environment: 1 })
+                let _ = s2blood.views.sidebar.update(mut app.m, .ToggleFolders)
+                let _ = s2blood.views.sidebar.update(mut app.m, .ToggleSection { section: .Settled })
+                failures += lint(mut app, theme, width, height, "settled")
+                let _ = s2blood.views.sidebar.update(mut app.m, .Filter { text: "replay" })
+                failures += lint(mut app, theme, width, height, "filter")
+            }
+            // The small fixture shows every row kind at once; one and four environments fit too.
+            let few = Probe { m: small() }
+            few.m.can_forward = true
+            failures += lint(mut few, theme, width, 640.0, "small")
+            let one = Probe { m: corpus(6, 60, 1) }
+            failures += lint(mut one, theme, width, 640.0, "one environment")
+            let four = Probe { m: corpus(6, 60, 4) }
+            let _ = s2blood.views.sidebar.update(mut four.m, .PickEnvironment { environment: 3 })
+            failures += lint(mut four, theme, width, 640.0, "four environments")
+            let none = Probe { m: corpus(0, 0, 0) }
+            failures += lint(mut none, theme, width, 640.0, "empty")
+        }
+    }
+    assert failures == 0
+}
+
+test "sidebar: the brand bar sends back and forward only when there is somewhere to go" {
+    let app = Probe { m: small() }
+    app.m.set_height(640.0)
+    let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 256.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, probe_draw)
+    let top = side().child("top")
+
+    // With no history both are shown disabled and do nothing.
+    let .Some(back) = w.a11y.node(top.child("back")) else { assert false; return }
+    assert (back.flags & ui.DISABLED) != 0u8
+    w.input_with(mut app, .Activate { id: top.child("back") }, probe_draw, probe_on)
+    w.input_with(mut app, .Activate { id: top.child("forward") }, probe_draw, probe_on)
+    assert app.last == s2blood.views.sidebar.Intent.None
+    assert s2blood.views.sidebar.update(mut app.m, .NavBack) == s2blood.views.sidebar.Intent.None
+    assert s2blood.views.sidebar.update(mut app.m, .NavForward) == s2blood.views.sidebar.Intent.None
+
+    app.m.can_back = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, probe_draw)
+    let .Some(live) = w.a11y.node(top.child("back")) else { assert false; return }
+    assert (live.flags & ui.DISABLED) == 0u8
+    w.input_with(mut app, .Activate { id: top.child("back") }, probe_draw, probe_on)
+    assert app.last == s2blood.views.sidebar.Intent.NavBack
+    w.input_with(mut app, .Activate { id: top.child("forward") }, probe_draw, probe_on)
+    assert app.last == s2blood.views.sidebar.Intent.NavBack
+
+    app.m.can_forward = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, probe_draw)
+    w.input_with(mut app, .Activate { id: top.child("forward") }, probe_draw, probe_on)
+    assert app.last == s2blood.views.sidebar.Intent.NavForward
+
+    w.input_with(mut app, .Activate { id: top.child("toggle") }, probe_draw, probe_on)
+    assert app.last == s2blood.views.sidebar.Intent.ToggleSidebar
+    w.close()
+}
+
+test "sidebar: the bottom bar switches environments, keeps RO in view and opens Settings" {
+    for width in [256.0f32, 236.0f32, 200.0f32] {
+        let app = Probe { m: corpus(6, 60, 3) }
+        app.m.width = width
+        app.m.set_height(640.0)
+        let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, width, 640.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, probe_draw)
+        let bar = side().child("environment")
+
+        // The bar is the sidebar's last 36 points, and every environment has a pill in it.
+        let .Some(strip) = w.rect_of(bar) else { assert false; return }
+        assert strip.h == 36.0 && strip.y + strip.h == 640.0
+        for i in 0..3u64 {
+            let .Some(pill) = w.rect_of(bar.index(i)) else { assert false; return }
+            assert pill.x >= 0.0 && pill.x + pill.w <= width
+        }
+        // The read-only environment wears its badge inside its pill at every width.
+        let .Some(ro) = w.rect_of(bar.index(1).child("ro")) else { assert false; return }
+        let .Some(pill) = w.rect_of(bar.index(1)) else { assert false; return }
+        assert ro.w > 0.0 && ro.x >= pill.x && ro.x + ro.w <= pill.x + pill.w
+        assert w.rect_of(bar.index(0).child("ro")) is .None
+
+        w.input_with(mut app, .Activate { id: bar.index(1) }, probe_draw, probe_on)
+        assert app.last == s2blood.views.sidebar.Intent.Environment { environment: .Some(1) }
+        let _ = w.step_with(app, mut sh, text, probe_draw)
+        let .Some(picked) = w.a11y.node(bar.index(1)) else { assert false; return }
+        assert (picked.flags & ui.SELECTED) != 0u8
+        // Only that environment's threads are listed, and it cannot start a thread.
+        for r in app.m.rows() {
+            if r is s2blood.views.sidebar.Row.Thread { section: _, thread } { assert app.m.projects()[app.m.threads()[thread].project].environment == 1 }
+        }
+        app.last = .None
+        w.input_with(mut app, .Activate { id: side().child("tools").child("new") }, probe_draw, probe_on)
+        assert app.last == s2blood.views.sidebar.Intent.None
+
+        // Picking it again shows every environment.
+        w.input_with(mut app, .Activate { id: bar.index(1) }, probe_draw, probe_on)
+        assert app.last == s2blood.views.sidebar.Intent.Environment { environment: .None }
+
+        w.input_with(mut app, .Activate { id: bar.child("settings") }, probe_draw, probe_on)
+        assert app.last == s2blood.views.sidebar.Intent.Settings
+        w.close()
+    }
+}
+
+test "sidebar: the Settled drawer stays under the list and shows what the server kept back" {
+    let app = Probe { m: small() }
+    app.m.older_settled = 928
+    app.m.set_height(640.0)
+    let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 256.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, probe_draw)
+    let drawer = side().child("settled")
+    let .Some(r) = w.rect_of(drawer) else { assert false; return }
+    let .Some(rows) = w.rect_of(side().child("rows")) else { assert false; return }
+    assert r.y == rows.y + rows.h && r.y + r.h < 640.0 - 36.0 + 0.5
+    assert rows.h == app.m.list_height()
+    assert w.a11y.speak(drawer).contains("929")
+
+    w.input_with(mut app, .Activate { id: drawer }, probe_draw, probe_on)
+    assert app.m.is_open(.Settled)
+    let _ = w.step_with(app, mut sh, text, probe_draw)
+    let .Some(open) = w.a11y.node(drawer) else { assert false; return }
+    assert (open.flags & ui.EXPANDED) != 0u8
+    assert w.rect_of(list_id().child("thread").index(6)) is .Some(_)
+    w.close()
+}
