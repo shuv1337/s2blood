@@ -8,11 +8,11 @@ priv struct Host {
 }
 
 priv fn hdraw(h: Host, mut v: ui.View<s2blood.views.composer.Msg>) {
-    let cap: f32 = if h.card_w > 0.0 { h.card_w } else { std.num.min<f32>(860.0, v.vp().w - 32.0) }
+    let cap: f32 = if h.card_w > 0.0 { h.card_w } else { 340.0 }
     v.col("wrap", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("dock", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 0.0), justify: .Center }) { mut v =>
             v.col("card", ui.Box { w: .Fill, max_w: cap }) { mut v =>
-                s2blood.views.composer.draw(h.c, mut v, h.compact, cap)
+                s2blood.views.composer.draw(h.c, mut v, h.compact, h.card_w)
             }
         }
     }
@@ -141,13 +141,38 @@ test "R3-B: 346pt inner-width read-only bar fits labels and passes lint" {
     assert total_bad == 0u64
 }
 
+test "R3-B: implicit-width 960x640 narrow card read-only bar passes lint" {
+    let total_bad = 0u64
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let c = s2blood.views.composer.Composer.new([])
+        c.theme = theme
+        c.workspace = s2blood.views.composer.Workspace { branch: "feature/long-ro-branch", worktree: "wt-ro", thread_modes: "approval-required · plan" }
+        c.set_read_only(true)
+        let h = Host { c: move c, compact: false, card_w: 0.0 }
+        let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh = ui.Window.headless(theme)
+        let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+        let root = ui.key("wrap").child("dock").child("card").child("composer")
+        let .Some(cr) = scene.rect_of(root) else { assert false; return }
+        assert cr.h >= 42.0 && cr.h <= 46.5
+        let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert std.text.contains(decl, "Read-only environment")
+        assert std.text.contains(decl, "Ask for approval · Plan")
+        assert !std.text.contains(decl, "default")
+        total_bad += audit(scene, 960.0, 640.0, theme, "ro-implicit")
+    }
+    assert total_bad == 0u64
+}
+
 test "R3-B: non-empty read-only composer keeps draft and attachments visible" {
     let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
-    c.workspace = s2blood.views.composer.Workspace { branch: "main", thread_modes: "full-access · default" }
+    c.workspace = s2blood.views.composer.Workspace { branch: "main", thread_modes: "approval-required · plan" }
     c.set_text("unsent draft")
     c.attach(.File, "notes.txt")
     c.set_read_only(true)
-    let h = Host { c: move c, card_w: 640.0 }
+    let h = Host { c: move c, compact: true, card_w: 640.0 }
     let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
     defer scene.close()
     scene.prefer(.Instant)
@@ -158,10 +183,12 @@ test "R3-B: non-empty read-only composer keeps draft and attachments visible" {
     assert cr.h > 60.0
     assert scene.rect_of(root.child("chips").index(0u64)) is .Some(_)
     assert scene.rect_of(root.child("chips").index(0u64).child("remove")) is .None
+    assert scene.rect_of(root.child("ro-modes").child("thread-modes")) is .Some(_)
     let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
     assert std.text.contains(decl, "Read-only environment")
     assert std.text.contains(decl, "unsent draft")
     assert std.text.contains(decl, "notes.txt")
+    assert std.text.contains(decl, "Ask for approval · Plan")
     assert audit(scene, 960.0, 640.0, .Dark, "ro-content") == 0u64
 }
 
