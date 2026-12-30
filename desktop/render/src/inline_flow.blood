@@ -276,9 +276,30 @@ pub fn draw_inline_flow<Msg: std.Storable>(
         match sp.kind {
             .Code => {
                 let max_inner = std.num.max<f32>(24.0, budget_w - 14.0)
-                let shown = fit_inline_text(mut v, sp.text, code_font, max_inner)
-                let w = v.measure_text(shown, code_font) + 12.0
-                pieces.push(.CodePill { text: move shown, width: w })
+                let raw_w = v.measure_text(sp.text, code_font)
+                if raw_w <= max_inner {
+                    pieces.push(.CodePill { text: sp.text.clone(), width: raw_w + 12.0 })
+                } else {
+                    let start = 0u64
+                    let n = sp.text.len()
+                    while start < n {
+                        let cur = flow_next_char(sp.text, start)
+                        let last_fit = cur
+                        while cur < n {
+                            let nxt = flow_next_char(sp.text, cur)
+                            if v.measure_text(sp.text[start..nxt], code_font) <= max_inner {
+                                last_fit = nxt
+                                cur = nxt
+                            } else {
+                                break
+                            }
+                        }
+                        let slice = sp.text[start..last_fit].clone()
+                        let sw = v.measure_text(slice, code_font) + 12.0
+                        pieces.push(.CodePill { text: move slice, width: sw })
+                        start = last_fit
+                    }
+                }
             }
             .FileChip { label, path, line } => {
                 let glyph = file_chip_glyph(path)

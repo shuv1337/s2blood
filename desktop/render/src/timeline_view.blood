@@ -223,6 +223,7 @@ pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
 pub struct TimelineState {
     pub entries: Vec<TimelineEntry>
     pub theme: ui.tokens.Theme = .Dark
+    pub read_only: bool = false
     pub vlist: ui.VList
     pub vlist_cap: u64 = 128u64
     pub viewport_h: f32 = 640.0
@@ -488,14 +489,20 @@ pub fn timeline_update(mut s: TimelineState, move action: TimelineAction) {
             s.last_copied_code = move text
         }
         .ForkFromTurn { entry_id } => {
-            s.last_forked_entry = move entry_id
+            if !s.read_only {
+                s.last_forked_entry = move entry_id
+            }
         }
         .OpenFileChip { path, line } => {
-            s.last_opened_file = move path
-            s.last_opened_line = line
+            if path.len() > 0u64 {
+                s.last_opened_file = move path
+                s.last_opened_line = line
+            }
         }
         .OpenThreadChip { thread_id } => {
-            s.last_opened_thread = move thread_id
+            if thread_id.len() > 0u64 {
+                s.last_opened_thread = move thread_id
+            }
         }
         .ToggleEntry { index } => {
             if index >= s.entries.len() { return }
@@ -1056,12 +1063,19 @@ priv fn render_subagent_report_card(
         radius: 12.0
         pad: ui.Insets.xy(10.0, 7.0)
     })
-    let thread_chip_st = v.style(ui.Style {
+    let has_thread_target = child_thread_id.len() > 0u64
+    let thread_chip_btn_st = v.style(ui.Style {
         bg: .Some(p.chip_thread_bg)
         hover_bg: .Some(ui.Color.mix_srgb(p.chip_thread_bg, p.chip_thread_fg, 0.14))
         radius: 5.0
         pad: ui.Insets.xy(6.0, 2.0)
     })
+    let thread_chip_idle_st = v.style(ui.Style {
+        bg: .Some(p.chip_thread_bg)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let thread_chip_st = if has_thread_target { thread_chip_btn_st } else { thread_chip_idle_st }
     let chip_font = ui.Font.sized(11.5, ui.FACE_MEDIUM)
     let glyph_font = ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
     let thread_glyph_st = v.style(ui.Style { color: .Some(p.chip_thread_fg), font: glyph_font })
@@ -1108,7 +1122,9 @@ priv fn render_subagent_report_card(
                     align: .Center
                     style: thread_chip_st
                 }) { mut v =>
-                    v.on_click(.OpenThreadChip { thread_id: child_thread_id.clone() })
+                    if has_thread_target {
+                        v.on_click(.OpenThreadChip { thread_id: child_thread_id.clone() })
+                    }
                     v.text("g", "💬", thread_glyph_st)
                     v.decorative()
                     v.text("title", shown_title, thread_lbl_st)
@@ -1159,6 +1175,7 @@ priv fn render_timeline_entry(
     entry_index: u64,
     entry: TimelineEntry,
     copied_key: str,
+    read_only: bool,
     col_w: f32,
     p: RenderPalette
 ) {
@@ -1249,8 +1266,9 @@ priv fn render_timeline_entry(
                 }
             }
             .AssistantMessage { text, streaming, model_label } => {
-                let _ = model_label
                 let prose_w = std.num.max<f32>(96.0, col_w - 8.0)
+                let model_font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+                let model_st = v.style(ui.Style { color: .Some(p.text_faint), font: model_font })
                 v.col("assistant", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: assistant_card_st }) { mut v =>
                     let doc = parse_markdown(text)
                     render_markdown_flow(
@@ -1280,16 +1298,29 @@ priv fn render_timeline_entry(
                             copy_turn_st,
                             .CopyTurnText { entry_id: eid.clone(), text: text.clone() }
                         )
-                        v.button_box(
-                            "fork-turn",
-                            "Fork",
-                            .Hug,
-                            .Fixed(20.0),
-                            fork_turn_st,
-                            .ForkFromTurn { entry_id: eid.clone() }
-                        )
+                        if !read_only {
+                            v.button_box(
+                                "fork-turn",
+                                "Fork",
+                                .Hug,
+                                .Fixed(20.0),
+                                fork_turn_st,
+                                .ForkFromTurn { entry_id: eid.clone() }
+                            )
+                        }
                         if entry.timestamp.len() > 0u64 {
                             v.text("ts", entry.timestamp, time_st)
+                        }
+                        if model_label.len() > 0u64 {
+                            if entry.timestamp.len() > 0u64 {
+                                v.text("model-sep", "·", model_st)
+                                v.decorative()
+                            }
+                            let model_budget = std.num.max<f32>(48.0, prose_w - 160.0)
+                            let shown_model = fit_inline_text(mut v, model_label, model_font, model_budget)
+                            if shown_model.len() > 0u64 {
+                                v.text("model", shown_model, model_st)
+                            }
                         }
                     }
                 }
@@ -1417,7 +1448,7 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
 
             v.list("entries", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 14.0), style: list_st }, safe_at) { mut v =>
                 for idx in first_clamped..end_clamped {
-                    render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, effective_col_w, p)
+                    render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, s.read_only, effective_col_w, p)
                 }
             }
             v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {

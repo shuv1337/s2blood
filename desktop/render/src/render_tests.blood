@@ -1149,3 +1149,73 @@ test "ui.lint_layout == 0 and ui.lint_contrast == 0 in Dark and Light across 960
     }
     assert total_bad == 0u64
 }
+
+test "headless read_only hides and blocks Fork, empty child_thread_id is non-clickable, model_label renders, and table cells wrap without truncation" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "a-attr"
+        timestamp: "2:05 PM"
+        item: .AssistantMessage {
+            text: "| Key | Symbol |\n|:----|:-------|\n| `orchestration_v2_projection_provider_turns_token_usage` | super_long_unbroken_identifier_for_table_cell_wrapping_verification |"
+            model_label: "gemini-4-neon"
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "sr-empty-cid"
+        item: .SubagentReport {
+            child_thread_id: ""
+            child_title: "Standalone Audit"
+            summary: "[Agent report: Standalone Audit]"
+            markdown: "Checked standalone report."
+            expanded: false
+        }
+    })
+
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    state.scroll_to_top()
+    let scene = ui.Scene.open<TimelineAction>(2048u64, 420.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    let footer_id = ui.key("timeline-root").child("entries").child("entry-a-attr").child("assistant").child("footer")
+    let fork_id = footer_id.child("fork-turn")
+    let model_id = footer_id.child("model")
+
+    // 1. Model attribution is mounted next to timestamp and Fork is shown when writable
+    assert scene.rect_of(model_id) is .Some(_)
+    assert scene.rect_of(fork_id) is .Some(_)
+
+    // 2. Table cells wrap long identifiers across multiple rows instead of truncating with ellipsis
+    let tbl_id = ui.key("timeline-root").child("entries").child("entry-a-attr").child("assistant").child("md").child("tbl-0")
+    let td0_flow = tbl_id.child("tr-0").child("td-0").child("flow")
+    let td1_flow = tbl_id.child("tr-0").child("td-1").child("flow")
+    // At 420pt viewport (~170pt per column), both 55+ char identifiers wrap onto >= 2 rows (index 1 exists)
+    assert scene.rect_of(td0_flow.index(0u64)) is .Some(_)
+    assert scene.rect_of(td0_flow.index(1u64)) is .Some(_)
+    assert scene.rect_of(td1_flow.index(0u64)) is .Some(_)
+    assert scene.rect_of(td1_flow.index(1u64)) is .Some(_)
+
+    // 3. Empty child_thread_id SubagentReport header chip is non-clickable and preserves prior last_opened_thread
+    state.last_opened_thread = "th-prior"
+    let empty_chip = ui.key("timeline-root").child("entries").child("entry-sr-empty-cid").child("subagent-row").child("subagent-report").child("hdr").child("thread-chip")
+    assert scene.rect_of(empty_chip) is .Some(_)
+    scene.input_with(mut state, .Activate { id: empty_chip }, draw_timeline, timeline_on)
+    assert state.last_opened_thread == "th-prior"
+
+    // 4. Setting read_only = true hides fork-turn (keeping permanent 22pt footer height) and blocks ForkFromTurn
+    state.read_only = true
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(fork_id) is .None
+    let .Some(fr_ro) = scene.rect_of(footer_id) else { assert false; return }
+    assert fr_ro.h == 22.0
+    timeline_update(mut state, .ForkFromTurn { entry_id: "a-attr" })
+    assert state.last_forked_entry == ""
+
+    // 5. Verify zero layout & contrast findings on wrapped table + model attribution + read-only footer
+    assert audit_timeline_scene(mut state, 420.0, 640.0, .Dark) == 0u64
+    state.theme = .Light
+    assert audit_timeline_scene(mut state, 420.0, 640.0, .Light) == 0u64
+}

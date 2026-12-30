@@ -16,6 +16,17 @@ struct ModelChoice {
     effort: str = ""
 }
 
+priv struct SubagentMeta {
+    child_thread_id: str = ""
+    title: str = ""
+    result: str = ""
+}
+
+priv struct SubagentCatalog {
+    by_child: Map<str, SubagentMeta> = Map.new<str, SubagentMeta>()
+    by_task: Map<str, SubagentMeta> = Map.new<str, SubagentMeta>()
+}
+
 /// Client fallback context window capacity when `providerTurns[].tokenUsage.maxTokens == 0` or missing.
 pub fn fallback_context_tokens(model: str, used_tokens: u64 = 0u64) -> u64 {
     let lower = std.text.ascii_lower_str(std.text.trim(model))
@@ -57,6 +68,7 @@ pub fn extract_context_meter(snapshot: std.json.Cursor, fallback_model: str = ""
     while (try turns.next_elem()) is .Ok(.Some(pt)) {
         let pt_model = string_at(pt, "model", model_hint)
         let .Ok(u) = (try pt.field("tokenUsage")) else { continue }
+        if !((try u.kind()) is .Ok(.Object)) { continue }
         let raw_used = u.u64_or("usedTokens", std.u64.MAX) ?? std.u64.MAX
         let raw_in = u.u64_or("inputTokens", std.u64.MAX) ?? std.u64.MAX
         let raw_out = u.u64_or("outputTokens", std.u64.MAX) ?? std.u64.MAX
@@ -97,6 +109,11 @@ pub fn extract_context_meter(snapshot: std.json.Cursor, fallback_model: str = ""
     best
 }
 
+priv fn object_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let .Ok(sub) = (try c.field(key)) else { return .None }
+    if (try sub.kind()) is .Ok(.Object) { .Some(sub) } else { .None }
+}
+
 priv fn first_summary_line(s: str, max_bytes: u64 = 80u64) -> str {
     for raw_line in std.text.lines(s) {
         let line = std.text.trim(raw_line)
@@ -113,15 +130,24 @@ priv fn first_summary_line(s: str, max_bytes: u64 = 80u64) -> str {
     "Agent report"
 }
 
+priv fn ascii_fold_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
 /// Parses a leading `[Agent report: ...]` header line into `(bracket_summary, inner_title, body_markdown)`.
+/// Validates the 14-byte ASCII prefix byte-by-byte before slicing so multibyte UTF-8 strings never hit `utf8_boundary`.
 priv fn parse_agent_report_header(text: str) -> Option<(str, str, str)> {
     let trimmed = std.text.trim_start(text)
     if trimmed.len() < 15u64 { return .None }
-    let head_lower = std.text.ascii_lower_str(trimmed[0u64..14u64].clone())
-    if head_lower != "[agent report:" { return .None }
+    let want = "[agent report:"
+    for k in 0u64..14u64 {
+        if ascii_fold_byte(std.text.byte(trimmed, k)) != std.text.byte(want, k) {
+            return .None
+        }
+    }
 
     let line_end = trimmed.len()
-    for i in 0u64..trimmed.len() {
+    for i in 14u64..trimmed.len() {
         if std.text.byte(trimmed, i) == 10u8 {
             line_end = i
             break
@@ -142,46 +168,107 @@ priv fn parse_agent_report_header(text: str) -> Option<(str, str, str)> {
     .Some((move bracket_summary, move inner_title, move body))
 }
 
-priv fn sender_thread_info(c: std.json.Cursor) -> (str, str, str) {
+/// Extracts the first `"quoted"` title from a notification summary such as `Delegated task "Scan Scripts" finished`.
+priv fn extract_quoted_title(summary: str) -> str {
+    let n = summary.len()
+    let open_q: Option<u64> = .None
+    for i in 0u64..n {
+        if std.text.byte(summary, i) == 34u8 {
+            open_q = .Some(i)
+            break
+        }
+    }
+    let .Some(start_q) = open_q else { return "" }
+    for j in (start_q + 1u64)..n {
+        if std.text.byte(summary, j) == 34u8 {
+            if j > start_q + 1u64 {
+                return std.text.trim(summary[start_q + 1u64..j].clone())
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn first_task_id_from(src: std.json.Cursor) -> str {
+    let .Ok(arr) = (try src.field("taskIds")) else { return "" }
+    if !((try arr.kind()) is .Ok(.Array)) { return "" }
+    let list = arr
+    while (try list.next_elem()) is .Ok(.Some(el)) {
+        if (try el.as_str()) is .Ok(tid) && tid != "" {
+            return tid
+        }
+    }
+    ""
+}
+
+priv fn sender_thread_info(c: std.json.Cursor) -> (str, str, str, str) {
     let sid = string_at(c, "senderThreadId", string_at(c, "childThreadId"))
     let stitle = string_at(c, "senderTitle", string_at(c, "childTitle"))
     let nsum = ""
-    if (try c.field("linkedSender")) is .Ok(ls) {
+    let task_id = ""
+    if object_field(c, "linkedSender") is .Some(ls) {
         if sid == "" { sid = string_at(ls, "threadId") }
         if stitle == "" { stitle = string_at(ls, "title") }
     }
-    if (try c.field("notification")) is .Ok(nt) {
+    if object_field(c, "notification") is .Some(nt) {
         nsum = string_at(nt, "summary")
-        if (try nt.field("source")) is .Ok(src) {
+        if object_field(nt, "source") is .Some(src) {
             if sid == "" { sid = string_at(src, "childThreadId") }
             if stitle == "" { stitle = string_at(src, "label", string_at(src, "title")) }
+            if task_id == "" { task_id = first_task_id_from(src) }
         }
     }
-    if (try c.field("delegatedCompletion")) is .Ok(dc) {
+    if object_field(c, "delegatedCompletion") is .Some(dc) {
         if sid == "" { sid = string_at(dc, "childThreadId") }
+        if task_id == "" { task_id = first_task_id_from(dc) }
     }
-    (move sid, move stitle, move nsum)
+    (move sid, move stitle, move nsum, move task_id)
 }
 
-priv fn collect_subagent_titles(c: std.json.Cursor) -> Map<str, str> {
-    let out = Map.new<str, str>()
-    let .Ok(list) = (try c.field("subagents")) else { return move out }
+priv fn collect_subagent_catalog(c: std.json.Cursor) -> SubagentCatalog {
+    let cat = SubagentCatalog {}
+    let .Ok(list) = (try c.field("subagents")) else { return move cat }
+    if !((try list.kind()) is .Ok(.Array)) { return move cat }
     let items = list
     while (try items.next_elem()) is .Ok(.Some(sa)) {
+        let sid = string_at(sa, "id")
         let cid = string_at(sa, "childThreadId")
-        if cid == "" { continue }
         let raw_title = std.text.trim(string_at(sa, "title"))
-        let resolved = if raw_title != "" {
+        let resolved_title = if raw_title != "" {
             raw_title
         } else {
             let prompt = std.text.trim(string_at(sa, "prompt"))
             if prompt != "" { first_summary_line(prompt, 72u64) } else { "" }
         }
-        if resolved != "" {
-            out.insert(cid, move resolved)
+        let result = string_at(sa, "result")
+        let meta = SubagentMeta {
+            child_thread_id: cid.clone()
+            title: resolved_title
+            result
+        }
+        if cid != "" {
+            cat.by_child.insert(cid, meta.clone())
+        }
+        if sid != "" {
+            cat.by_task.insert(sid, move meta)
         }
     }
-    move out
+    move cat
+}
+
+priv fn lookup_subagent_meta(cat: SubagentCatalog, child_id: str, task_id: str) -> SubagentMeta {
+    if child_id != "" {
+        if cat.by_child.lookup(child_id) is .Some(m) {
+            return m.clone()
+        }
+    }
+    if task_id != "" {
+        if cat.by_task.lookup(task_id) is .Some(m) {
+            return m.clone()
+        }
+    }
+    SubagentMeta {}
 }
 
 fn tool_card(c: std.json.Cursor, kind: str) -> s2blood.render.TimelineItem {
@@ -225,40 +312,44 @@ fn question_records(c: std.json.Cursor) -> Vec<s2blood.render.TimelineEntry> {
 }
 
 fn timeline_records(c: std.json.Cursor, fallback: str) -> Vec<s2blood.render.TimelineEntry> {
-    let empty_titles = Map.new<str, str>()
-    timeline_records_with_titles(c, fallback, empty_titles)
+    let empty_cat = SubagentCatalog {}
+    timeline_records_with_catalog(c, fallback, empty_cat)
 }
 
-priv fn timeline_records_with_titles(c: std.json.Cursor, fallback: str, subagent_titles: Map<str, str>) -> Vec<s2blood.render.TimelineEntry> {
+priv fn timeline_records_with_catalog(c: std.json.Cursor, fallback: str, cat: SubagentCatalog) -> Vec<s2blood.render.TimelineEntry> {
     if string_at(c, "type") == "user_input_request" || string_at(c, "kind") == "user_input" { return question_records(c) }
-    let entry = timeline_record_with_titles(c, fallback, subagent_titles) ?? return []
+    let entry = timeline_record_with_catalog(c, fallback, cat) ?? return []
     [move entry]
 }
 
 fn timeline_record(c: std.json.Cursor, fallback: str) -> Option<s2blood.render.TimelineEntry> {
-    let empty_titles = Map.new<str, str>()
-    timeline_record_with_titles(c, fallback, empty_titles)
+    let empty_cat = SubagentCatalog {}
+    timeline_record_with_catalog(c, fallback, empty_cat)
 }
 
-priv fn classify_user_or_subagent_item(c: std.json.Cursor, text: str, subagent_titles: Map<str, str>) -> s2blood.render.TimelineItem {
-    let (sid, stitle, nsum) = sender_thread_info(c)
+priv fn classify_user_or_subagent_item(c: std.json.Cursor, text: str, cat: SubagentCatalog) -> s2blood.render.TimelineItem {
+    let (sid, stitle, nsum, task_id) = sender_thread_info(c)
     let parsed_hdr = parse_agent_report_header(text)
-    let has_delegated = (try c.field("delegatedCompletion")) is .Ok(_)
+    let has_delegated = object_field(c, "delegatedCompletion") is .Some(_)
 
     if sid != "" || parsed_hdr is .Some(_) || has_delegated {
-        let mapped_title = if sid != "" { subagent_titles.lookup(sid) ?? "" } else { "" }
+        let meta = lookup_subagent_meta(cat, sid, task_id)
+        let resolved_cid = if sid != "" { sid } else { meta.child_thread_id }
         let hdr_title = match parsed_hdr {
             .Some((_, inner, _)) => inner.clone()
             .None => ""
         }
-        let child_title = if mapped_title != "" {
-            mapped_title
+        let quoted_title = extract_quoted_title(nsum)
+        let child_title = if meta.title != "" {
+            meta.title
         } else if stitle != "" {
             stitle
         } else if hdr_title != "" {
             hdr_title
-        } else if sid != "" {
-            sid.clone()
+        } else if quoted_title != "" {
+            quoted_title
+        } else if resolved_cid != "" {
+            resolved_cid.clone()
         } else {
             "Subagent"
         }
@@ -266,11 +357,18 @@ priv fn classify_user_or_subagent_item(c: std.json.Cursor, text: str, subagent_t
             .Some((b_sum, _inner, body)) => (move b_sum, move body)
             .None => {
                 let sum = if nsum != "" { nsum } else { first_summary_line(text) }
-                (move sum, text.clone())
+                let body = if text != "" {
+                    text.clone()
+                } else if meta.result != "" {
+                    meta.result
+                } else {
+                    sum.clone()
+                }
+                (move sum, move body)
             }
         }
         return .SubagentReport {
-            child_thread_id: move sid
+            child_thread_id: move resolved_cid
             child_title: move child_title
             summary: move summary
             markdown: move markdown
@@ -280,7 +378,94 @@ priv fn classify_user_or_subagent_item(c: std.json.Cursor, text: str, subagent_t
     .UserMessage { text: text.clone() }
 }
 
-priv fn timeline_record_with_titles(c: std.json.Cursor, fallback: str, subagent_titles: Map<str, str>) -> Option<s2blood.render.TimelineEntry> {
+priv fn classify_notification_item(c: std.json.Cursor, cat: SubagentCatalog) -> Option<s2blood.render.TimelineItem> {
+    let src_kind = ""
+    let src_work = ""
+    let cid = string_at(c, "childThreadId")
+    let src_label = ""
+    let task_id = ""
+    if object_field(c, "source") is .Some(src) {
+        src_kind = string_at(src, "kind")
+        src_work = string_at(src, "work")
+        if cid == "" { cid = string_at(src, "childThreadId") }
+        src_label = string_at(src, "label", string_at(src, "title"))
+        task_id = first_task_id_from(src)
+    }
+    let summary_raw = string_at(c, "summary")
+    let detail_raw = string_at(c, "detail", string_at(c, "text", string_at(c, "markdown")))
+    let parsed_detail = parse_agent_report_header(detail_raw)
+    let parsed_summary = parse_agent_report_header(summary_raw)
+
+    let is_delegated_notice = src_kind == "delegated_task"
+        || src_kind == "subagent"
+        || src_work == "subagent"
+        || cid != ""
+        || task_id != ""
+        || parsed_detail is .Some(_)
+        || parsed_summary is .Some(_)
+    if !is_delegated_notice { return .None }
+
+    let meta = lookup_subagent_meta(cat, cid, task_id)
+    let resolved_cid = if cid != "" { cid } else { meta.child_thread_id }
+    let quoted_title = extract_quoted_title(summary_raw)
+    let hdr_title = match parsed_detail {
+        .Some((_, inner, _)) => inner.clone()
+        .None => match parsed_summary {
+            .Some((_, inner2, _)) => inner2.clone()
+            .None => ""
+        }
+    }
+    let explicit_title = string_at(c, "title")
+    let child_title = if meta.title != "" {
+        meta.title
+    } else if src_label != "" {
+        src_label
+    } else if explicit_title != "" {
+        explicit_title
+    } else if hdr_title != "" {
+        hdr_title
+    } else if quoted_title != "" {
+        quoted_title
+    } else if resolved_cid != "" {
+        resolved_cid.clone()
+    } else {
+        "Subagent"
+    }
+
+    let (summary, markdown) = match move parsed_detail {
+        .Some((b_sum, _inner, body)) => {
+            let chosen_sum = if summary_raw != "" { summary_raw } else { move b_sum }
+            (move chosen_sum, move body)
+        }
+        .None => {
+            let chosen_sum = if summary_raw != "" {
+                summary_raw
+            } else if detail_raw != "" {
+                first_summary_line(detail_raw)
+            } else {
+                "Delegated task finished"
+            }
+            let chosen_body = if detail_raw != "" {
+                detail_raw
+            } else if meta.result != "" {
+                meta.result
+            } else {
+                chosen_sum.clone()
+            }
+            (move chosen_sum, move chosen_body)
+        }
+    }
+
+    .Some(.SubagentReport {
+        child_thread_id: move resolved_cid
+        child_title: move child_title
+        summary: move summary
+        markdown: move markdown
+        expanded: false
+    })
+}
+
+priv fn timeline_record_with_catalog(c: std.json.Cursor, fallback: str, cat: SubagentCatalog) -> Option<s2blood.render.TimelineEntry> {
     let kind = string_at(c, "type", fallback)
     let id = string_at(c, "id")
     let text = string_at(c, "text", string_at(c, "markdown"))
@@ -289,10 +474,14 @@ priv fn timeline_record_with_titles(c: std.json.Cursor, fallback: str, subagent_
         "message" | "assistant_message" | "user_message" => {
             id = string_at(c, "messageId", id)
             if kind == "user_message" || string_at(c, "role") == "user" {
-                classify_user_or_subagent_item(c, text, subagent_titles)
+                classify_user_or_subagent_item(c, text, cat)
             } else {
                 .AssistantMessage { text, streaming, model_label: string_at(c, "model") }
             }
+        }
+        "notification" => {
+            id = string_at(c, "messageId", id)
+            classify_notification_item(c, cat)?
         }
         "reasoning" | "proposed_plan" => {
             id = string_at(c, "planId", id)
@@ -310,7 +499,8 @@ priv fn timeline_record_with_titles(c: std.json.Cursor, fallback: str, subagent_
     }
     if id == "" { return .None }
     let source_item_id = if fallback == "" { string_at(c, "id") } else { "" }
-    .Some(s2blood.render.TimelineEntry { id, source_item_id, item, timestamp: string_at(c, "createdAt") })
+    let ts = string_at(c, "createdAt", string_at(c, "completedAt", string_at(c, "startedAt")))
+    .Some(s2blood.render.TimelineEntry { id, source_item_id, item, timestamp: ts })
 }
 
 fn checkpoint_turn(c: std.json.Cursor) -> u64 {
@@ -351,7 +541,7 @@ fn transcript(snapshot: std.json.Cursor) -> Transcript fails { std.json.Bad } {
         if count > 0 { result.turns = count }
     }
     result.context_meter = extract_context_meter(c, result.choice.model)
-    let subagent_titles = collect_subagent_titles(c)
+    let subagent_cat = collect_subagent_catalog(c)
 
     // Turn items preserve interleaving. Messages and runtime requests may
     // also occur as mirrors of those items; retain one row per logical ID.
@@ -360,8 +550,11 @@ fn transcript(snapshot: std.json.Cursor) -> Transcript fails { std.json.Bad } {
         let list = c.field(key) ?? continue
         while list.next_elem()? is .Some(row) {
             let record = if key == "visibleTurnItems" { row.field("item")? } else { row }
-            let entries = timeline_records_with_titles(record, kind, subagent_titles)
+            let entries = timeline_records_with_catalog(record, kind, subagent_cat)
             for e in move entries {
+                if key == "messages" && seen.contains("turn-item:message:${e.id}") {
+                    continue
+                }
                 if seen.insert(e.id.clone()) { result.entries.push(move e) }
             }
         }
@@ -377,7 +570,12 @@ test "projection extracts latest ContextMeter with client fallback when maxToken
                 "modelSelection": { "instanceId": "antigravity", "model": "gemini-4-neon" }
             },
             "subagents": [
-                { "id": "sub-1", "childThreadId": "th-child-1", "title": "Blood Debloat: Scan Scripts & Daemons" }
+                {
+                    "id": "sub-1",
+                    "childThreadId": "th-child-1",
+                    "title": "Blood Debloat: Scan Scripts & Daemons",
+                    "result": "Subagent final markdown with `0` leaks."
+                }
             ],
             "providerTurns": [
                 {
@@ -456,7 +654,93 @@ test "projection extracts latest ContextMeter with client fallback when maxToken
     assert t.entries[4u64].item is .AssistantMessage { text: "Wave 1 is live.", .. }
 }
 
-test "live workbench page with projected SubagentReport, inline chips, and floating composer passes host layout and AA contrast across 960x640, 1024x768, and 1440x900" {
+test "projection handles multibyte UTF-8 at byte 14, ignores null delegatedCompletion, and projects type notification delegated reports" {
+    // 1. Regression: multibyte UTF-8 straddling byte 14 ("1234567890123🚀" and "aéééééééx") must never trap utf8_boundary,
+    //    and explicit null fields ("delegatedCompletion": null, "notification": null, "linkedSender": null) stay UserMessage.
+    let utf8_and_null_snap = r#"{
+        "projection": {
+            "subagents": [
+                {
+                    "id": "sub-task-7",
+                    "childThreadId": "th-delegated-7",
+                    "title": "Review math.ts",
+                    "result": "Checked **all** invariants in `math.ts`."
+                }
+            ],
+            "turnItems": [
+                {
+                    "id": "u-rocket",
+                    "type": "user_message",
+                    "delegatedCompletion": null,
+                    "notification": null,
+                    "linkedSender": null,
+                    "senderThreadId": null,
+                    "text": "1234567890123🚀"
+                },
+                {
+                    "id": "u-accents",
+                    "type": "user_message",
+                    "delegatedCompletion": null,
+                    "text": "aéééééééx"
+                },
+                {
+                    "id": "turn-item:message:m-wake-7",
+                    "type": "notification",
+                    "status": "completed",
+                    "completedAt": "2026-12-29T12:00:00Z",
+                    "source": {
+                        "kind": "delegated_task",
+                        "taskIds": ["sub-task-7"],
+                        "childThreadId": "th-delegated-7"
+                    },
+                    "outcome": "completed",
+                    "summary": "Delegated task \"Review math.ts\" finished"
+                },
+                {
+                    "id": "notif-system",
+                    "type": "notification",
+                    "status": "completed",
+                    "source": { "kind": "system" },
+                    "outcome": "unknown",
+                    "summary": "Steer delivery not confirmed"
+                }
+            ],
+            "messages": [
+                {
+                    "id": "m-wake-7",
+                    "role": "user",
+                    "delegatedCompletion": { "parentRunId": "run-1", "taskIds": ["sub-task-7"] },
+                    "text": "Checked **all** invariants in `math.ts`."
+                }
+            ]
+        }
+    }"#
+    let t = transcript(std.json.Cursor.new(utf8_and_null_snap))?
+    // System non-subagent notification is ignored and m-wake-7 mirror is deduplicated against turn-item:message:m-wake-7
+    assert t.entries.len() == 3u64
+    assert t.entries[0u64].item is .UserMessage { text: "1234567890123🚀" }
+    assert t.entries[1u64].item is .UserMessage { text: "aéééééééx" }
+    if t.entries[2u64].item is .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } {
+        assert child_thread_id == "th-delegated-7"
+        assert child_title == "Review math.ts"
+        assert summary == "Delegated task \"Review math.ts\" finished"
+        assert std.text.contains(markdown, "math.ts")
+        assert !expanded
+    } else { assert false }
+
+    // Also verify live streaming `timeline_records` on a standalone `type: "notification"` turn-item event
+    let live_notif = r#"{"id":"ti-live-notif","type":"notification","status":"completed","source":{"kind":"delegated_task","taskIds":["sub-9"],"childThreadId":"th-live-9"},"outcome":"completed","summary":"Delegated task \"Audit timeline\" finished","detail":"Zero findings across all viewports."}"#
+    let live_rows = timeline_records(std.json.Cursor.new(live_notif), "")
+    assert live_rows.len() == 1u64
+    if live_rows[0u64].item is .SubagentReport { child_thread_id, child_title, summary, markdown, .. } {
+        assert child_thread_id == "th-live-9"
+        assert child_title == "Audit timeline"
+        assert summary == "Delegated task \"Audit timeline\" finished"
+        assert markdown == "Zero findings across all viewports."
+    } else { assert false }
+}
+
+test "live workbench page with projected SubagentReport, 32-model open picker, inline chips, and floating composer passes host layout and AA contrast across 960x640, 1024x768, and 1440x900" {
     provide { ui.WindowHost } {
         let failures: u64 = 0u64
         for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
@@ -465,7 +749,18 @@ test "live workbench page with projected SubagentReport, inline chips, and float
             s.receive(Notice { slot: 1, change: .Online })
             let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"S2Blood"}],"threads":[{"id":"t","projectId":"p","title":"Parity P2 rich timeline and composer","status":"completed"}]}"#))?
             s.receive(Notice { slot: 1, change: .Shell(move shell) })
-            let models = catalog_from(std.json.Cursor.new(r#"{"providers":[{"instanceId":"antigravity","displayName":"Antigravity","models":[{"slug":"gemini-4-neon","name":"Neon","capabilities":{"optionDescriptors":[{"id":"reasoningEffort","options":[{"id":"low"},{"id":"high"}]}]}}]}]}"#))?
+
+            let models_json = std.bytes.Bytes.new()
+            models_json.push_str(r#"{"providers":[{"instanceId":"antigravity","displayName":"Antigravity","models":["#)
+            for mi in 0u64..34u64 {
+                if mi > 0u64 { models_json.push_byte(44u8) }
+                let slug = if mi == 0u64 { "gemini-4-neon" } else { "model-variant-${mi}" }
+                let mname = if mi == 0u64 { "Neon" } else { "Model Variant #${mi}" }
+                models_json.push_str("{\"slug\":\"$slug\",\"name\":\"$mname\",\"capabilities\":{\"optionDescriptors\":[{\"id\":\"reasoningEffort\",\"options\":[{\"id\":\"low\"},{\"id\":\"medium\"},{\"id\":\"high\"}]}]}}")
+            }
+            models_json.push_str("]}]}")
+            let models = catalog_from(std.json.Cursor.new(models_json.view_of()))?
+            assert models.len() == 1u64 && models[0u64].models.len() == 34u64
             s.receive(Notice { slot: 1, change: .Models(move models) })
             s.select_thread(0)
 
@@ -493,6 +788,7 @@ test "live workbench page with projected SubagentReport, inline chips, and float
                         {
                             "id": "a-1",
                             "type": "assistant_message",
+                            "model": "gemini-4-neon",
                             "createdAt": "1:21 AM",
                             "text": "Dispatched (`d1643d26`) to [Lead: s2code *](conversation://th-lead-01):\n\n- Check [md_parse.blood](file:///workspace/desktop/render/src/md_parse.blood#L42), [sync.sh](scripts/sync.sh:12), [client.ts](src/client.ts#L7), and [CUTOVER-RECEIPT.md](docs/CUTOVER-RECEIPT.md).\n- Follow [worker](t3-thread://th-worker-02) and [docs](https://example.test/spec)."
                         },
@@ -510,15 +806,25 @@ test "live workbench page with projected SubagentReport, inline chips, and float
             s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
 
             for (w, h) in [(1440.0f32, 900.0f32), (1024.0f32, 768.0f32), (960.0f32, 640.0f32)] {
-                for phase in 0u64..3u64 {
+                // Phase 0..3: collapsed, expanded+diff, running+queue+interrupt+stop, and 34-model picker open (both existing thread & new thread modes)
+                for phase in 0u64..5u64 {
                     let cmds = ui.Cmds.new<LiveMsg>()
                     if phase == 0u64 {
                         s.desk.inspector_open = false
                     } else if phase == 1u64 {
                         update_live(mut s, timeline_msg(.ToggleEntry { index: 2u64 }), mut cmds)
                         s.desk.inspector_open = true
-                    } else {
+                    } else if phase == 2u64 {
                         s.set_run(.Running, "run-p2")
+                        s.desk.composer.set_text("Queue follow-up check")
+                    } else if phase == 3u64 {
+                        s.set_run(.Idle, "")
+                        s.desk.composer.set_text("")
+                        update_live(mut s, composer_msg(.TogglePicker), mut cmds)
+                        assert s.desk.composer.is_picking()
+                    } else {
+                        // New-thread mode with 34-model picker open at compact & wide viewports
+                        s.desk.composer.workspace.thread_modes = ""
                     }
 
                     s.desk.set_height(h)
@@ -532,17 +838,44 @@ test "live workbench page with projected SubagentReport, inline chips, and float
                         let _ = scene.step_host_with(s, mut sh, draw_live)
                         if !measure_live(mut s, scene) { break }
                     }
+
+                    if phase == 2u64 {
+                        // Toolbar Queue button is mounted while running with a non-empty draft
+                        let comp_root = ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer")
+                        assert scene.rect_of(comp_root.child("bar").child("queue")) is .Some(_)
+                        assert scene.rect_of(comp_root.child("bar").child("interrupt")) is .Some(_)
+                        assert scene.rect_of(comp_root.child("bar").child("stop")) is .Some(_)
+                    }
+
+                    if phase >= 3u64 {
+                        let comp_root = ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer")
+                        let .Some(pr) = scene.rect_of(comp_root.child("picker").child("list")) else { assert false; return }
+                        assert pr.h <= 221.0
+                        let .Some(br) = scene.rect_of(comp_root.child("bar")) else { assert false; return }
+                        assert br.bottom() <= h
+                        assert scene.rect_of(comp_root.child("picker").child("modes")) is .Some(_)
+                        if phase == 3u64 {
+                            assert scene.rect_of(comp_root.child("picker").child("modes").child("current")) is .Some(_)
+                        } else {
+                            assert scene.rect_of(comp_root.child("picker").child("modes").child("runtime").child("Full access")) is .Some(_)
+                            assert scene.rect_of(comp_root.child("picker").child("modes").child("interaction").child("Plan")) is .Some(_)
+                        }
+                    }
+
                     let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
                         theme, viewport: ui.Rect.new(0.0, 0.0, w, h), check_viewport_read: true, check_text_below_6pt: true
                     })
                     ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
                     for f in findings {
                         if f.rule is .ViewportRead { continue }
+                        let th = if theme is .Dark { "dark" } else { "light" }
+                        let _ = dbg("p2_live[$th phase=$phase ${w}x${h}]: ${f.rule.slug()} — ${f.detail}")
                         failures += 1u64
                     }
 
-                    if phase == 2u64 {
-                        s.set_run(.Idle, "")
+                    if phase == 4u64 {
+                        s.desk.composer.workspace.thread_modes = "approval-required · default"
+                        update_live(mut s, composer_msg(.TogglePicker), mut cmds)
                         update_live(mut s, timeline_msg(.ToggleEntry { index: 2u64 }), mut cmds)
                     }
                 }
