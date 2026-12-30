@@ -683,6 +683,11 @@ test "settings S3: Environments and Secrets enforce zero secret retention and ne
         secret: canary.clone()
     }
     assert !app.state.has_pending_secret_input()
+    assert app.state.secret_status_text() == "Saving credential…"
+    app.state.secret_saved(false, "Vault rejected $canary")
+    assert !app.state.secret_feedback_ok && !app.state.secret_status_text().contains(canary)
+    app.state.secret_saved(true)
+    assert app.state.secret_feedback_ok && app.state.secret_status_text() == "Credential saved to secret store."
 
     // Cancel, check error, read_only transition, and Close all wipe transient secret and scrub error text
     app.state.fill_secret_input("op://Vault/Item/key", canary)
@@ -1018,10 +1023,15 @@ test "settings S3 R2: untouched redacted launch_args are preserved on save, URL 
         "lin_api_linearKeySample123",
         "https://oauth2:secret_val@git.example.test/org/repo",
         "--proxy http://tok_val@proxy.example.test:8080",
+        "--api-key=sample_flag_val",
+        "--api-key sample_space_val",
+        "passwd=sample_pw_val",
     ] {
         assert scrub_provider_text(sensitive) == "[redacted]"
     }
     assert scrub_provider_text("~/.codex-s2/personal") == "~/.codex-s2/personal"
+    ag.set_providers([ProviderInstance { instance_id: "codex-instance-4", display_name: "Codex 4" }])
+    assert ag.next_provider_seq == 5 && update_agents(mut ag, .AddProvider) == AgentsIntent.AddProvider { instance_id: "codex-instance-5" }
 
     // 2. Repository `remote_url` strips embedded credentials before storing and rendering
     assert sanitize_remote_url("https://builder:super_secret_pw@example.test/org/repo.git?token=abc")

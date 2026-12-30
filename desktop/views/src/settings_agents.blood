@@ -138,6 +138,7 @@ pub fn scrub_provider_text(raw: str) -> str {
     if trimmed.is_empty() { return "" }
     let lower = std.text.ascii_lower_str(trimmed)
     if lower.contains("sk-")
+        || lower.contains("sk_")
         || lower.contains("ghp_")
         || lower.contains("gho_")
         || lower.contains("ghu_")
@@ -146,11 +147,17 @@ pub fn scrub_provider_text(raw: str) -> str {
         || lower.contains("glpat-")
         || lower.contains("lin_api_")
         || lower.contains("bearer ")
+        || lower.contains("api-key=")
         || lower.contains("api_key=")
         || lower.contains("apikey=")
+        || lower.contains("--api-key ")
+        || lower.contains("--apikey ")
         || lower.contains("token=")
         || lower.contains("secret=")
         || lower.contains("password=")
+        || lower.contains("passwd=")
+        || lower.contains("--password ")
+        || lower.contains("--passwd ")
         || has_embedded_url_userinfo(trimmed) {
         return "[redacted]"
     }
@@ -381,13 +388,20 @@ pub fn AgentsSettings.set_providers(mut s: AgentsSettings, move providers: Vec<P
         })
     }
     s.providers = move cleaned
+    if s.next_provider_seq == 0 { s.next_provider_seq = 1 }
+    for item in s.providers {
+        if (try item.instance_id.rfind("-instance-")) is .Ok(pos) {
+            if ag_parse_u64_decimal(item.instance_id[pos + 10..item.instance_id.len]) is .Some(n) && n >= s.next_provider_seq {
+                s.next_provider_seq = n + 1
+            }
+        }
+    }
     s.sync_selected_provider_fields()
 }
 
-priv fn ag_parse_task_seq(id: str) -> Option<u64> {
-    if !id.starts_with("task-") || id.len <= 5 { return .None }
-    let suffix = id[5..id.len]
+priv fn ag_parse_u64_decimal(suffix: str) -> Option<u64> {
     let bytes: [u8] = suffix
+    if bytes.len == 0 { return .None }
     let acc: u64 = 0
     for i in 0..bytes.len {
         let b = bytes[i]
@@ -397,6 +411,11 @@ priv fn ag_parse_task_seq(id: str) -> Option<u64> {
         acc = acc * 10u64 + digit
     }
     .Some(acc)
+}
+
+priv fn ag_parse_task_seq(id: str) -> Option<u64> {
+    if !id.starts_with("task-") || id.len <= 5 { return .None }
+    ag_parse_u64_decimal(id[5..id.len])
 }
 
 priv fn AgentsSettings.has_task_id(s: AgentsSettings, candidate: str) -> bool {
