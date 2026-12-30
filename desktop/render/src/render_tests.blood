@@ -1328,3 +1328,140 @@ test "R2-C: 12-hour proportional timestamps, vector canvases without emoji fallb
     let decl_dated = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
     assert std.text.contains(decl_dated, "Sep 22, 9:58 PM")
 }
+
+// ---------------------------------------------------------------------------
+// 6. R3-B: inline `.md` backtick FileChips, tighter code pills/list rhythm,
+//    short-reply footer spacing, and 1280pt audit coverage
+// ---------------------------------------------------------------------------
+
+test "R3-B: backtick .md paths classify as FileChip links while code identifiers stay pills" {
+    let md = "Updated `.hermes/plans/opencode-v2-review-handoff.md`, `docs/guide.md`, `CUTOVER-RECEIPT.md`, `docs/notes.mdx`, `vitest.setup.ts`, `src/forms.ts`, `src/extension-kinds.ts`, `/abs/readme.md`, `../secret.md`, `~/notes.md`, `bad name.md`."
+    let spans = parse_inline(md)
+    let chips = 0u64
+    let codes = 0u64
+    for sp in spans {
+        match sp.kind {
+            .FileChip { label, path, line } => {
+                chips += 1u64
+                assert line == 0u64
+                if path == ".hermes/plans/opencode-v2-review-handoff.md" {
+                    assert label == "opencode-v2-review-handoff.md"
+                } else if path == "docs/guide.md" {
+                    assert label == "guide.md"
+                } else if path == "CUTOVER-RECEIPT.md" {
+                    assert label == "CUTOVER-RECEIPT.md"
+                } else {
+                    assert false
+                }
+            }
+            .Code => {
+                codes += 1u64
+                let known = sp.text == "docs/notes.mdx"
+                    || sp.text == "vitest.setup.ts"
+                    || sp.text == "src/forms.ts"
+                    || sp.text == "src/extension-kinds.ts"
+                    || sp.text == "/abs/readme.md"
+                    || sp.text == "../secret.md"
+                    || sp.text == "~/notes.md"
+                    || sp.text == "bad name.md"
+                assert known
+            }
+            _ => {}
+        }
+    }
+    assert chips == 3u64 && codes == 8u64
+}
+
+test "R3-B: inline .md chip opens file, code pills tighten, list gaps tighten, and short reply footer closes" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "r3b-rich"
+        timestamp: "2:53 AM"
+        item: .AssistantMessage {
+            text: "Updated `.hermes/plans/opencode-v2-review-handoff.md` with `src/forms.ts`.\n\n- First `vitest.setup.ts` item\n- Second `src/extension-kinds.ts` item"
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "r3b-short"
+        timestamp: "2:53 AM"
+        item: .AssistantMessage { text: "S2BLOOD_CODEX_OK" }
+    })
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    state.scroll_to_top()
+    let scene = ui.Scene.open<TimelineAction>(2048u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    let rich = ui.key("timeline-root").child("entries").child("entry-r3b-rich").child("assistant")
+    let p0 = rich.child("md").child("p-0")
+    let file_chip = p0.index(0u64).child("s-1")
+    let .Some(_fcr) = scene.rect_of(file_chip) else { assert false; return }
+    let .Some(lbl) = scene.rect_of(file_chip.child("lbl")) else { assert false; return }
+    assert lbl.w > 60.0
+    assert scene.rect_of(file_chip.child("g")) is .Some(_)
+
+    scene.input_with(mut state, .Activate { id: file_chip }, draw_timeline, timeline_on)
+    assert state.last_opened_file == ".hermes/plans/opencode-v2-review-handoff.md"
+    assert state.last_opened_line == 0u64
+
+    let code_pill = p0.index(0u64).child("s-3")
+    let .Some(pr) = scene.rect_of(code_pill) else { assert false; return }
+    let .Some(rowr) = scene.rect_of(p0.index(0u64)) else { assert false; return }
+    assert pr.h <= 16.5 && rowr.h <= 19.5
+    assert pr.h < rowr.h
+
+    let ul = rich.child("md").child("ul-1")
+    let .Some(r0) = scene.rect_of(ul.index(0u64)) else { assert false; return }
+    let .Some(r1) = scene.rect_of(ul.index(1u64)) else { assert false; return }
+    let gap = r1.y - r0.bottom()
+    assert gap >= 1.0 && gap <= 3.0
+
+    let short = ui.key("timeline-root").child("entries").child("entry-r3b-short").child("assistant")
+    let .Some(md_r) = scene.rect_of(short.child("md")) else { assert false; return }
+    let .Some(ft_r) = scene.rect_of(short.child("footer")) else { assert false; return }
+    let footer_gap = ft_r.y - md_r.bottom()
+    assert footer_gap >= 2.0 && footer_gap <= 5.0
+}
+
+priv fn build_r3b_fixture(theme: ui.tokens.Theme, viewport_h: f32) -> TimelineState {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "r3b-u"
+        timestamp: "2:52 AM"
+        item: .UserMessage { text: "Review the handoff notes and code paths." }
+    })
+    entries.push(TimelineEntry {
+        id: "r3b-a"
+        timestamp: "2:53 AM"
+        item: .AssistantMessage {
+            text: "I added an update section to `.hermes/plans/opencode-v2-review-handoff.md` with `vitest.setup.ts`, `src/forms.ts`, and `src/extension-kinds.ts`.\n\n- First `vitest.setup.ts` bullet\n- Second `src/forms.ts` bullet\n\nSee [CUTOVER-RECEIPT.md](docs/CUTOVER-RECEIPT.md) and [Lead: s2code](conversation://th-lead-01)."
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "r3b-short"
+        timestamp: "2:53 AM"
+        item: .AssistantMessage { text: "S2BLOOD_CODEX_OK" }
+    })
+    entries.push(TimelineEntry {
+        id: "r3b-pong"
+        timestamp: "3:09 AM"
+        item: .AssistantMessage { text: "pong" }
+    })
+    TimelineState.from_entries(move entries, theme, viewport_h)
+}
+
+test "R3-B: timeline with inline .md chips and tightened pills passes layout and contrast across viewports" {
+    let bad = 0u64
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for (vw, vh) in [(1440.0f32, 900.0f32), (1280.0f32, 800.0f32), (1024.0f32, 768.0f32), (960.0f32, 640.0f32)] {
+            let st_top = build_r3b_fixture(theme, vh)
+            st_top.scroll_to_top()
+            bad += audit_timeline_scene(mut st_top, vw, vh, theme)
+            let st_bot = build_r3b_fixture(theme, vh)
+            bad += audit_timeline_scene(mut st_bot, vw, vh, theme)
+        }
+    }
+    assert bad == 0u64
+}
