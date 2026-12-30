@@ -1,7 +1,7 @@
 /// The thread sidebar, laid out as S2Code lays out its own.
 ///
 /// Top to bottom: the brand bar with back and forward, the search row, the list, the Settled
-/// drawer and the footer with Settings and the environments. The list is Working, then Inbox
+/// drawer and the footer with Settings shortcuts. The list is Working, then Inbox
 /// (pinned, waiting on the person, unread), then the custom thread groups, then a folder for
 /// each project with ungrouped threads. Settled threads stay behind the drawer until it is
 /// opened.
@@ -185,6 +185,7 @@ pub enum Msg {
     NavForward
     ToggleSidebar
     Settings
+    OpenSettings { section: s2blood.views.settings.Section }
 }
 
 /// What the host should now do. The sidebar has already applied the change to its own rows,
@@ -204,6 +205,7 @@ pub enum Intent {
     NavForward
     ToggleSidebar
     Settings
+    OpenSettings { section: s2blood.views.settings.Section }
 }
 
 /// Rows kept beyond each edge of the viewport, so a small scroll never shows a gap.
@@ -218,7 +220,7 @@ pub const ROW_H: f32 = 32.0
 priv const TOP_H: f32 = 40.0
 priv const TOOLS_H: f32 = 34.0
 priv const DRAWER_H: f32 = 30.0
-priv const ENVIRONMENT_H: f32 = 36.0
+priv const FOOTER_H: f32 = 36.0
 priv const LIST_PAD: f32 = 4.0
 priv const INSET: f32 = 8.0
 /// Where a nested row's tree guide stands: under the middle of its head's chevron.
@@ -226,15 +228,6 @@ priv const GUIDE_AT: f32 = 13.5
 /// A nested row's indent: the guide, its one point and the gap after it.
 priv const NESTED: f32 = 22.5
 priv const AGE_W: f32 = 26.0
-/// Padding, link light, gap and at least 22 points for the name.
-priv const PILL_MIN: f32 = 46.0
-priv const RO_SPACE: f32 = 25.0
-priv const PILL_GAP: f32 = 4.0
-/// The least width of the `+N` pill for the environments that do not fit.
-priv const MORE_MIN: f32 = 28.0
-priv const GEAR: f32 = 24.0
-/// The footer's left inset, which puts the gear under the sidebar toggle's icon.
-priv const BAR_LEFT: f32 = 9.0
 /// The side of the marks drawn in a row: the check, the spinner, the pull-request mark, the pin.
 priv const CHECK: f32 = 14.0
 priv const MARK: f32 = 12.0
@@ -257,6 +250,7 @@ pub struct Sidebar {
     /// Whether the host has a thread to step back or forward to.
     pub can_back: bool = false
     pub can_forward: bool = false
+    pub settings_attention: bool = false
     /// Settled threads the server has not sent; the drawer adds them to its count.
     pub older_settled: u64 = 0
     priv environments: Vec<s2blood.views.Environment> = []
@@ -273,7 +267,6 @@ pub struct Sidebar {
     priv rows: Vec<Row> = []
     priv groups: Vec<Group> = []
     priv counts: [u64; 6] = [0, 0, 0, 0, 0, 0]
-    priv per_environment: Vec<u64> = []
     /// The row the Settled drawer's threads start at.
     priv settled_at: u64 = 0
     priv dirty: bool = false
@@ -455,7 +448,7 @@ pub fn Sidebar.can_start(m: Sidebar) -> bool {
     }
 }
 
-priv fn chrome_height() -> f32 { TOP_H + TOOLS_H + DRAWER_H + ENVIRONMENT_H }
+priv fn chrome_height() -> f32 { TOP_H + TOOLS_H + DRAWER_H + FOOTER_H }
 
 /// The height left for the list once the fixed parts are placed.
 pub fn Sidebar.list_height(m: Sidebar) -> f32 { ui.nonneg_f32(m.height - chrome_height()) }
@@ -527,14 +520,12 @@ priv fn Sidebar.reindex(mut m: Sidebar) {
     m.dirty = false
     let buckets: Vec<Vec<Key>> = [[], [], [], [], [], []]
     let needle = m.query.trim()
-    m.per_environment = Vec.filled(m.environments.len(), 0u64)
     let groups: Vec<Group> = []
     let found = Map.new<str, u64>()
     for i in 0..m.threads.len() {
         let t = m.threads[i]
         if t.archived || t.is_side_chat || t.project >= m.projects.len() { continue }
         let p = m.projects[t.project]
-        if p.environment < m.per_environment.len() { m.per_environment[p.environment] += 1 }
         if m.environment is .Some(e) && p.environment != e { continue }
         if !needle.is_empty() && !matches(t, p, needle) { continue }
         let s = t.section()
@@ -747,6 +738,7 @@ pub fn update(mut m: Sidebar, move msg: Msg) -> Intent {
         Msg.NavForward => if m.can_forward { Intent.NavForward } else { Intent.None }
         Msg.ToggleSidebar => Intent.ToggleSidebar
         Msg.Settings => Intent.Settings
+        Msg.OpenSettings { section } => Intent.OpenSettings { section }
     }
 }
 
@@ -1162,81 +1154,27 @@ priv fn drawer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     }
 }
 
-/// The footer: Settings, then the environments as a compact switcher. Each pill is a link
-/// light and a short name; picking one filters the list to it. As many as fit are shown, always
-/// with the picked one among them; when some do not fit, a `+N` pill steps to the next of those,
-/// so every environment can be reached. Reserve room for RO before shortening the name.
-priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    // The gear stands under the sidebar toggle's icon.
-    let pad = v.style(ui.Style { pad: ui.Insets { left: BAR_LEFT, right: INSET } })
-    v.row("environment", ui.Box { style: pad, h: .Fixed(ENVIRONMENT_H), gap: PILL_GAP, align: .Center }) { mut v =>
-        tool(mut v, "settings", "Settings", .Settings, GEAR, 14.0, false, p, .Some(Msg.Settings))
-        let n = m.environments.len()
-        let font = ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)
-        let room = ui.nonneg_f32(m.width - BAR_LEFT - INSET - GEAR - PILL_GAP)
-        let shown = std.num.min(n, std.num.max(1u64, ((room + PILL_GAP) / (PILL_MIN + PILL_GAP)).to_u64()))
-        // Reserve each visible badge before sharing space between names. As
-        // the window shrinks, keep the selected environment within it.
-        let more_w: f32 = 0.0
-        let selected = m.environment ?? 0
-        let first = 0u64
-        let share = 0.0f32
-        while shown > 0 {
-            if shown < n && more_w == 0.0 {
-                more_w = std.num.max(MORE_MIN, v.measure_text("+${n - 1}", font) + 12.0)
-                room = ui.nonneg_f32(room - more_w - PILL_GAP)
-            }
-            first = if selected >= shown { selected + 1 - shown } else { 0 }
-            let available = room - (shown - 1).to_f32() * PILL_GAP
-            for i in first..first + shown {
-                if m.environments[i].read_only { available -= RO_SPACE }
-            }
-            share = available / shown.to_f32()
-            if share >= PILL_MIN || shown == 1 { break }
-            shown -= 1
-        }
-        let space = share - 12.0 - 7.0 - 5.0
-        let name = v.style(ui.Style { font, color: .Some(p.muted) })
-        let picked = v.style(ui.Style { font, color: .Some(p.text) })
-        let rest = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, pad: ui.Insets.xy(6.0, 0.0) }
-        let off = v.style(rest)
-        let on = v.style(ui.Style { bg: .Some(p.selected), hover_bg: .Some(p.selected), ..rest })
-        for i in first..first + shown {
-            let e = m.environments[i]
-            let chosen = m.environment == .Some(i)
-            let pill_w = if e.read_only { share + RO_SPACE } else { share }
-            let short = short_label(e.name)
-            // Preserve the distinguishing port when the badge crowds a local name.
-            let display = if short.starts_with("Local :") && v.measure_text(short, font) > space {
-                short[6..short.len].clone()
-            } else { short.clone() }
-            let label = s2blood.views.fit_title(mut v, display, font, space)
-            v.row_ix(i, ui.Box { style: if chosen { on } else { off }, w: .Fixed(pill_w), h: .Fixed(24.0), gap: 5.0, align: .Center, justify: if label == "" { .Center } else { .Start } }) { mut v =>
-                v.on_click(Msg.PickEnvironment { environment: i })
-                let access = if e.read_only { ", read-only" } else { "" }
-                v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${e.link.label()}$access, ${s2blood.views.grouped(m.per_environment[i])} threads")
-                v.describe_label(short)
-                s2blood.views.dot(mut v, "link", 7.0, p.link(e.link))
-                if label != "" { v.text("name", label, if chosen { picked } else { name }) }
-                if e.read_only {
-                    let badge = v.style(ui.Style { bg: .Some(p.warn_bg), radius: 4.0 })
-                    v.row("ro", ui.Box { style: badge, w: .Fixed(20.0), h: .Fixed(14.0), justify: .Center, align: .Center }) { mut v =>
-                        v.text("label", "RO", s2blood.views.ink(mut v, 9.0, ui.FACE_SEMIBOLD, p.warn))
-                        v.decorative()
-                    }
+/// Shortcuts sit below Settled. Environment filtering stays on the command palette and Ctrl+E.
+priv fn footer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    v.row("footer", ui.Box { pad: ui.Insets.xy(10.0, 0.0), h: .Fixed(FOOTER_H), gap: 10.0, align: .Center }) { mut v =>
+        v.stack("gear", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v =>
+            tool(mut v, "settings", if m.settings_attention { "Settings, needs attention" } else { "Settings" }, .Settings, 24.0, 17.0, false, p, .Some(Msg.Settings))
+            if m.settings_attention {
+                v.row("badge", ui.Box { justify: .End }) { mut v =>
+                    s2blood.views.dot(mut v, "attention", 7.0, ui.Color.from_rgb(0xff9900, 1.0))
                 }
             }
         }
-        if shown < n {
-            // The environment after the last one shown, round to the first again.
-            let next = (first + shown) % n
-            v.row("more", ui.Box { style: off, w: .Fixed(more_w), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
-                v.on_click(Msg.PickEnvironment { environment: next })
-                v.describe_label("${n - shown} more environments, next: ${short_label(m.environments[next].name)}")
-                v.text("count", "+${n - shown}", name)
-            }
+        tool(mut v, "prs", "Pull Requests", .GitPr, 24.0, 17.0, false, p, .Some(.OpenSettings { section: .Diffs }))
+        tool(mut v, "issues", "Issues", .CircleDot, 24.0, 16.0, false, p, .Some(.OpenSettings { section: .SourceControl }))
+        tool(mut v, "gift", "What's New", .Gift, 24.0, 17.0, false, p, .Some(.OpenSettings { section: .About }))
+        v.spacer("space", .Fill, .Fixed(1.0))
+        let circle = v.style(ui.Style { bg: .Some(p.hover), corners: .Circle, hover_bg: .Some(p.pressed), pressed_bg: .Some(p.border), focus_for: v.scope_id().child("update") })
+        v.row("update", ui.Box { style: circle, w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.OpenSettings { section: .Maintenance })
+            v.describe_label("Auto-Update")
+            s2blood.views.draw_icon(mut v, "icon", .ArrowUpCircle, 16.0, p.text)
         }
-        if n == 0 { v.text_box("none", "Not connected", .Fill, .Fixed(14.0), v.style(ui.Style { font, color: .Some(p.faint) })) }
     }
 }
 
@@ -1250,6 +1188,6 @@ pub fn draw(m: Sidebar, mut v: ui.View<Msg>) {
         tools(m, mut v, p)
         list(m, mut v, p)
         drawer(m, mut v, p)
-        environments(m, mut v, p)
+        footer(m, mut v, p)
     }
 }

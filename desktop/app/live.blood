@@ -73,6 +73,7 @@ fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
     let desk = s2blood.views.workbench.Workbench.new([], [], [], now)
     desk.set_height(DEFAULT_WINDOW_HEIGHT)
     desk.set_theme(theme)
+    desk.settings.default_theme = theme
     desk.composer.set_providers([])
     desk.inspector_open = DEFAULT_WINDOW_WIDTH >= 1360.0
     let s = Live { now_s: now, desk, timeline: s2blood.render.TimelineState.new(theme, 600.0), diff: s2blood.render.parse_git_diff(""),
@@ -82,7 +83,7 @@ fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
 }
 
 fn Live.panes(s: Live, w: f32, h: f32) -> PaneLayout {
-    let thread = s.desk.page is .Thread && s.opened.slot != 0
+    let thread = s.opened.slot != 0
     resolve_panes(w, h, PaneWant { sidebar: s.desk.sidebar_open, inspector: thread && s.desk.inspector_open,
         side_pane: thread && s.side_open, prefer_side: true })
 }
@@ -203,7 +204,6 @@ fn Live.select_thread(mut s: Live, i: u64) {
     if i >= s.threads.len() { return }
     s.reset_thread()
     s.opened = s.threads[i].clone()
-    s.desk.page = .Thread
     s.history.push(s.opened.slot, s.opened.id)
     s.sync_navigation()
     s.desk.composer.workspace.thread_modes = "Loading settings…"
@@ -423,7 +423,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.forget(i)
             s.status = "Connection failed. Check the HTTP address and credentials."
             s.desk.settings.failed(s.status)
-            if s.servers.len() == 0 { s.desk.page = .Settings }
+            if s.servers.len() == 0 { s.desk.open_settings(.Environments) }
         }
         .Error => {
             s.status = "Request failed. Check the connection and permissions."
@@ -801,11 +801,7 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
                 pane_rule(mut v, "sidebar-rule", p)
             }
             v.col("main", ui.Box.fill()) { mut v =>
-                if s.desk.page is .Settings {
-                    let note = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
-                    v.text_box("transport", "Use HTTP over loopback or a protected tunnel. Credentials are visible while typing.", .Fill, .Fixed(24.0), note)
-                    v.scope("settings", settings_msg) { mut v => s2blood.views.settings.draw(s.desk.settings, mut v) }
-                } else { draw_conversation(s, mut v, p, layout.center_w) }
+                draw_conversation(s, mut v, p, layout.center_w)
             }
             if layout.inspector_mode is .Inline {
                 draw_inspector(s, mut v, layout.inspector_w)
@@ -824,7 +820,12 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
                 draw_inspector(s, mut v, layout.inspector_w, true)
             }
         }
-        v.scope("search", search_msg) { mut v => s2blood.views.search.draw(s.desk.search, mut v) }
+        if s.desk.page is .Settings {
+            let environment = s.desk.sidebar.environment() ?? (s.index(s.destination()) ?? 0)
+            v.scope("settings", settings_msg) { mut v => s2blood.views.settings.draw(s.desk.settings, mut v, .Some(environment)) }
+        } else {
+            v.scope("search", search_msg) { mut v => s2blood.views.search.draw(s.desk.search, mut v) }
+        }
     }
 }
 
@@ -874,6 +875,10 @@ fn measure_live(mut s: Live, scene: ui.Scene<LiveMsg>) -> bool {
     main || side
 }
 
+fn reveal_settings(mut s: Live, mut scene: ui.Scene<LiveMsg>) -> bool {
+    s.desk.page is .Settings && s.desk.settings.reveal_nav(mut scene, ui.key("workbench").child("settings"))
+}
+
 fn flush_jobs(mut s: Live, jobs: std.sync.Channel<Job>) {
     let queue = std.mem.take(mut s.pending)
     for j in move queue { let _ = jobs.send(move j) }
@@ -898,7 +903,7 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
     defer runner.close()
     runner.set_idle_wait_ms(24)
     let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
-    if all.len() == 0 { s.desk.page = .Settings }
+    if all.len() == 0 { s.desk.open_settings(.Environments) }
     let opening = all.len() != 0
     for spec in move all { s.add(move spec) }
     flush_jobs(mut s, jobs)
@@ -907,6 +912,7 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
         if runner.find_slot(ui.app.MAIN) is .Some(ix) {
             if move runner.take_slot(ix) is .Some(win) {
                 dirty = measure_live(mut s, win.session.scene)
+                if reveal_settings(mut s, mut win.session.scene) { dirty = true }
                 if s.copy != "" { let _ = win.sh.clipboard_write(s.copy); s.copy = "" }
                 runner.restore_slot(ix, move win)
             }
@@ -979,7 +985,7 @@ fn Live.demo_shot(mut s: Live) {
     }) })
 }
 
-fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, signed_width: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, signed_width: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>, settings: Option<SettingsCapture>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
     // Decode CliOptions.live_shot_size before passing dimensions to the UI.
     let four_panes = signed_width < 0.0
     let width_pt = std.f32.abs(signed_width)
@@ -996,7 +1002,8 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
     s.desk.inspector_open = width_pt >= 1360.0
     s.resize(width_pt, height_pt)
     if expected == 0 {
-        if four_panes { s.demo_shot() } else { s.desk.page = .Settings }
+        if four_panes || settings is .Some(SettingsCapture { demo: true, .. }) { s.demo_shot() }
+        else { s.desk.open_settings(.Environments) }
     }
     for spec in move all { s.add(move spec) }
     flush_jobs(mut s, jobs)
@@ -1024,10 +1031,12 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
     }
 
     if four_panes { s.preview_side_chat() }
+    if settings is .Some(capture) { s.desk.open_settings(capture.section) }
     for _ in 0..4 {
         scene.invalidate()
         let k = scene.step_host_with(s, mut sh, draw_live)
         let _ = measure_live(mut s, scene)
+        let _ = reveal_settings(mut s, mut scene)
         if !(k is .Idle) { let _ = sh.present_offscreen(mut scene, k, false) }
     }
     if sh.screenshot(shot_path) { 0u8 } else { 1u8 }

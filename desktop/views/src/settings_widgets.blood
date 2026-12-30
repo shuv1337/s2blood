@@ -1,0 +1,105 @@
+/// Shared Settings controls. Callers own values and decide which actions are available.
+namespace s2blood.views.settings
+
+@derive(Copy, Eq, Show)
+pub enum Availability { Editable, ReadOnly, Unavailable }
+
+pub fn section_card<M>(mut v: ui.View<M>, key: str, title: str, p: s2blood.views.Colors, body: |mut ui.View<M>| -> ()) {
+    v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+        v.row("heading", ui.Box { pad: ui.Insets.xy(16.0, 0.0), h: .Fixed(26.0), align: .Center }) { mut v =>
+            v.text("title", title, s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+            v.describe_heading()
+        }
+        let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
+        v.col("card", ui.Box { style: card, pad: ui.Insets.xy(16.0, 4.0), gap: 8.0 }) { mut v => body(mut v) }
+    }
+}
+
+pub fn status_badge<M>(mut v: ui.View<M>, key: str, state: Availability, p: s2blood.views.Colors) {
+    match state {
+        .Editable => {}
+        .ReadOnly => s2blood.views.chip(mut v, key, "Read-only", p.warn, p.warn_bg)
+        .Unavailable => s2blood.views.chip(mut v, key, "Unavailable", p.muted, p.hover)
+    }
+}
+
+@inline
+pub fn setting_row<M>(mut v: ui.View<M>, key: str, title: str, description: str, state: Availability,
+    p: s2blood.views.Colors, control: |mut ui.View<M>| -> ()) {
+    v.row(key, ui.Box { min_h: 58.0, pad: ui.Insets.xy(0.0, 8.0), gap: 16.0, align: .Center }) { mut v =>
+        v.col("copy", ui.Box { gap: 5.0 }) { mut v =>
+            v.text("title", title, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+            if description != "" {
+                v.text_box("description", description, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+            }
+        }
+        status_badge(mut v, "status", state, p)
+        control(mut v)
+    }
+}
+
+pub fn toggle_switch<M>(mut v: ui.View<M>, key: str, label: str, on: bool, state: Availability, p: s2blood.views.Colors, move msg: M) {
+    let enabled = state == .Editable
+    let track = if enabled && on { p.accent } else { p.muted }
+    let st = v.style(ui.Style { bg: .Some(track), corners: .Capsule, focus_for: v.scope_id().child(key) })
+    v.row(key, ui.Box { style: st, w: .Fixed(32.0), h: .Fixed(18.0), pad: ui.Insets.all(2.0),
+        align: .Center, justify: if on { .End } else { .Start } }) { mut v =>
+        s2blood.views.dot(mut v, "thumb", 14.0, p.on_accent)
+    }
+    v.describe_label(label)
+    let flags = if on { ui.CHECKED } else { 0u8 }
+    if enabled {
+        v.on_click(move msg)
+        v.describe(flags, "")
+    } else {
+        v.describe(flags | ui.DISABLED, "")
+    }
+}
+
+/// The button opens the caller's picker. A fixed scope or unavailable choice has no action.
+pub fn select_pill<M>(mut v: ui.View<M>, key: str, label: str, value: str, p: s2blood.views.Colors, move action: Option<M>) {
+    let enabled = action is .Some(_)
+    let st = v.style(ui.Style {
+        bg: .Some(p.hover), border: .Some(p.border), border_w: 1.0, radius: 7.0
+        hover_bg: if enabled { .Some(p.pressed) } else { .None }, focus_for: v.scope_id().child(key)
+    })
+    v.row(key, ui.Box { style: st, pad: ui.Insets.xy(10.0, 0.0), gap: 6.0, w: .Hug, h: .Fixed(28.0), align: .Center }) { mut v =>
+        let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+        let text = s2blood.views.fit_title(mut v, value, font, 164.0)
+        v.text("value", text, v.style(ui.Style { font, color: .Some(p.text) }))
+        s2blood.views.draw_icon(mut v, "chevron", .ChevronDown, 12.0, p.muted)
+    }
+    v.describe_label("$label: $value")
+    match move action {
+        .Some(msg) => v.on_click(move msg)
+        .None => v.describe(ui.DISABLED, "")
+    }
+}
+
+pub fn slider_row<M: std.Clone>(mut v: ui.View<M>, key: str, title: str, description: str, value: f32, display: str,
+    spec: ui.kit.SliderSpec, state: Availability, theme: ui.tokens.Theme, change: |f32| -> M) {
+    let p = colors(theme)
+    setting_row(mut v, key, title, description, state, p) { mut v =>
+        s2blood.views.keycap(mut v, "value", display, p)
+        ui.kit.slider(mut v, "slider", title, value, ui.kit.SliderSpec { disabled: spec.disabled || state != .Editable, ..spec }, theme) { next => change(next) }
+    }
+}
+
+pub fn text_input<M>(mut v: ui.View<M>, key: str, hint: str, f: ui.TextField, mono: bool, state: Availability,
+    p: s2blood.views.Colors, send: |move ui.FieldChange| -> M) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR })
+        pad: ui.Insets.xy(10.0, 4.0), radius: 6.0, bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0
+        color: .Some(if f.value.is_empty() { p.muted } else { p.text }), caret_ink: .Some(p.accent), focus_for: v.scope_id().child(key)
+    })
+    if state == .Editable {
+        v.text_field(key, hint, f, ui.FieldSpec { h: .Fixed(32.0), style: st }) { move change => send(move change) }
+    } else {
+        v.text_box(key, if f.value.is_empty() { hint } else { f.value }, .Fill, .Fixed(32.0), st)
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+pub fn empty_state<M>(mut v: ui.View<M>, key: str, title: str, description: str, p: s2blood.views.Colors) {
+    setting_row(mut v, key, title, description, .Unavailable, p) { mut _v => }
+}

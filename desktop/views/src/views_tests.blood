@@ -310,8 +310,7 @@ test "sidebar: a click opens a thread and its hover actions settle it" {
     w.input_with(mut app, .Activate { id: fresh }, side_draw, side_on)
     assert app.last == s2blood.views.sidebar.Intent.NewThread { project: .None }
 
-    let env = ui.key("sidebar").child("environment").index(1)
-    w.input_with(mut app, .Activate { id: env }, side_draw, side_on)
+    ui.dispatch_with(mut w, mut app, s2blood.views.sidebar.Msg.PickEnvironment { environment: 1 }, side_draw, side_on)
     assert app.m.environment() == .Some(1)
     let _ = w.step_with(app, mut sh, text, side_draw)
     // In the read-only environment New Thread is no longer a button.
@@ -909,36 +908,45 @@ test "settings: a read-only token adds a read-only environment" {
     assert s.environments()[0].environment.read_only
 }
 
-test "settings: the page renders in both themes and its controls answer" {
+test "settings: navigate between the shortcuts, theme and connected environments" {
     let app = Prefs { s: s2blood.views.settings.Settings.new(cards()) }
-    let w = ui.Scene.open<s2blood.views.settings.Msg>(512, 760.0, 900.0)
+    let w = ui.Scene.open<s2blood.views.settings.Msg>(512, 1440.0, 900.0)
     let sh = ui.Window.headless(.Dark)
     let text = ui.OutlineText {}
     let _ = w.step_with(app, mut sh, text, prefs_draw)
-    let body = ui.key("settings").child("body")
+    let dialog = ui.key("scrim").child("frame").child("dialog")
+    let nav = dialog.child("rail").child("sections")
+    let body = dialog.child("main").child("center")
+    w.input_with(mut app, .Activate { id: nav.child("keybindings") }, prefs_draw, prefs_on)
+    let _ = w.step_with(app, mut sh, text, prefs_draw)
     // Every shortcut has a row: the six fixed ones and one per command.
     let keys = s2blood.views.settings.shortcuts().len()
     assert keys == 12
-    assert w.rect_of(body.child("shortcuts").child("card").child("shortcut").index(keys - 1)) is .Some(_)
+    assert w.rect_of(body.child("keybindings").child("shortcuts").child("card").child("shortcut").index(keys - 1)) is .Some(_)
+
+    w.input_with(mut app, .Activate { id: nav.child("appearance") }, prefs_draw, prefs_on)
+    let _ = w.step_with(app, mut sh, text, prefs_draw)
+    let light = body.child("appearance").child("appearance").child("card").child("theme").child("pick").child("Light")
+    w.input_with(mut app, .Activate { id: light }, prefs_draw, prefs_on)
+    assert app.theme is ui.tokens.Theme.Light && app.s.theme is ui.tokens.Theme.Light
+    let wl = ui.Scene.open<s2blood.views.settings.Msg>(512, 1440.0, 900.0)
+    let shl = ui.Window.headless(.Light)
+    let _ = wl.step_with(app, mut shl, text, prefs_draw)
+    assert wl.node_count() == w.node_count()
+
+    w.input_with(mut app, .Activate { id: nav.child("connections") }, prefs_draw, prefs_on)
+    let _ = w.step_with(app, mut shl, text, prefs_draw)
     // The read-only database carries its badge; the sandbox does not.
-    let list = body.child("environments").child("card")
+    let list = body.child("connections").child("environments").child("card").child("list")
     assert w.rect_of(list.child("environment").index(1).child("about").child("head").child("ro")) is .Some(_)
     assert w.rect_of(list.child("environment").index(0).child("about").child("head").child("ro")) is .None
     // Only an environment that is not online offers Reconnect.
     assert w.rect_of(list.child("environment").index(0).child("reconnect")) is .None
     assert w.rect_of(list.child("environment").index(2).child("reconnect")) is .Some(_)
 
-    let light = body.child("appearance").child("card").child("theme").child("pick").child("Light")
-    w.input_with(mut app, .Activate { id: light }, prefs_draw, prefs_on)
-    assert app.theme is ui.tokens.Theme.Light && app.s.theme is ui.tokens.Theme.Light
-    let wl = ui.Scene.open<s2blood.views.settings.Msg>(512, 760.0, 900.0)
-    let shl = ui.Window.headless(.Light)
-    let _ = wl.step_with(app, mut shl, text, prefs_draw)
-    assert wl.node_count() == w.node_count()
-
     w.input_with(mut app, .Activate { id: list.child("environment").index(2).child("remove") }, prefs_draw, prefs_on)
     assert app.removed == 2
-    w.input_with(mut app, .Activate { id: ui.key("settings").child("head").child("close").child("action") }, prefs_draw, prefs_on)
+    w.input_with(mut app, .Activate { id: dialog.child("main").child("head").child("close") }, prefs_draw, prefs_on)
     assert app.closed
 }
 
@@ -1053,8 +1061,12 @@ test "workbench: one window over 74 projects and 11,568 threads" {
     assert app.search.theme is ui.tokens.Theme.Light && app.settings.theme is ui.tokens.Theme.Light
     chord(mut w, mut app, mut sh, .Char { ch: ',' }, ui.Mods { cmd: true })
     assert app.page is s2blood.views.workbench.Page.Settings
-    let settings = ui.key("workbench").child("frame").child("main").child("settings").child("settings")
-    assert w.rect_of(settings) is .Some(_)
+    let settings = ui.key("workbench").child("settings").child("scrim")
+    assert w.rect_of(settings) is .Some(_) && w.rect_of(dock) is .Some(_)
+    chord(mut w, mut app, mut sh, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert !app.search.is_open()
+    chord(mut w, mut app, mut sh, .Escape, ui.Mods {})
+    assert app.page is .Thread
 
     // The palette runs commands too: back to the dark theme, then a new thread.
     find(mut w, mut app, mut sh, "toggle theme")
@@ -1197,7 +1209,7 @@ test "workbench: leaving the settings page by any route forgets an unsent code" 
     let w = ui.Scene.open<s2blood.views.workbench.Msg>(1024, 1280.0, 800.0)
     let sh = ui.Window.headless(.Dark)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, bench_draw)
-    // Ctrl+, again; a thread opened from the sidebar; a new thread; the page's own Close.
+    // Ctrl+, again; a host opening a thread; Escape; the dialog's own Close.
     for route in 0..4u64 {
         chord(mut w, mut app, mut sh, .Char { ch: ',' }, ui.Mods { cmd: true })
         assert app.page is s2blood.views.workbench.Page.Settings
@@ -1208,11 +1220,12 @@ test "workbench: leaving the settings page by any route forgets an unsent code" 
         match route {
             0 => chord(mut w, mut app, mut sh, .Char { ch: ',' }, ui.Mods { cmd: true })
             1 => ui.dispatch_with(mut w, mut app, s2blood.views.workbench.Msg.Sidebar { msg: .Open { thread: 0 } }, bench_draw, bench_on)
-            2 => chord(mut w, mut app, mut sh, .Char { ch: 'n' }, ui.Mods { cmd: true })
+            2 => chord(mut w, mut app, mut sh, .Escape, ui.Mods {})
             _ => ui.dispatch_with(mut w, mut app, s2blood.views.workbench.Msg.Settings { msg: .Close }, bench_draw, bench_on)
         }
         assert app.page is s2blood.views.workbench.Page.Thread
         assert app.settings.address() == "https://other.example.test"
         assert app.settings.check() is s2blood.views.settings.Problem.Code
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, bench_draw)
     }
 }

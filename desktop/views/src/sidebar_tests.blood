@@ -398,10 +398,10 @@ test "sidebar: rows after in-place thread changes match a sidebar built from the
     }
 }
 
-test "sidebar: no layout or contrast findings in Dark and Light at 256, 236 and 200 points" {
+test "sidebar: no layout or contrast findings in Dark and Light at 200, 236, 256 and 300 points" {
     let failures: u64 = 0
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
-        for width in [256.0f32, 236.0f32, 200.0f32] {
+        for width in [256.0f32, 236.0f32, 200.0f32, 300.0f32] {
             for height in [720.0f32, 480.0f32] {
                 // Three environments, a selection, a group and a folder head in view.
                 let app = Probe { m: corpus(74, 12_000, 3) }
@@ -429,15 +429,15 @@ test "sidebar: no layout or contrast findings in Dark and Light at 256, 236 and 
             failures += lint(mut few, theme, width, 640.0, "small")
             let one = Probe { m: corpus(6, 60, 1) }
             failures += lint(mut one, theme, width, 640.0, "one environment")
-            // Four do not fit below 256 points: the `+N` pill takes the place of the rest.
             let four = Probe { m: corpus(6, 60, 4) }
             failures += lint(mut four, theme, width, 640.0, "four environments")
             let _ = s2blood.views.sidebar.update(mut four.m, .PickEnvironment { environment: 3 })
             failures += lint(mut four, theme, width, 640.0, "fourth environment")
             let none = Probe { m: corpus(0, 0, 0) }
             failures += lint(mut none, theme, width, 640.0, "empty")
-            // Servers named by their addresses, shown by their short labels.
+            // The attention badge never changes the geometry.
             let local = Probe { m: local_urls() }
+            local.m.settings_attention = true
             failures += lint(mut local, theme, width, 640.0, "local addresses")
             // The Inbox folded, which is when it shows a chevron.
             let _ = s2blood.views.sidebar.update(mut few.m, .ToggleSection { section: .Pinned })
@@ -489,57 +489,41 @@ test "sidebar: the brand bar sends back and forward only when there is somewhere
     w.close()
 }
 
-test "sidebar: the footer opens Settings, switches environments and marks read-only pills" {
-    for width in [256.0f32, 236.0f32, 200.0f32] {
+test "sidebar: five accessible footer actions stay below Settled regardless of environment count" {
+    for width in [200.0f32, 236.0f32, 256.0f32, 300.0f32] {
         let app = Probe { m: corpus(6, 60, 3) }
         app.m.width = width
         app.m.set_height(640.0)
+        app.m.settings_attention = width == 200.0
         let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, width, 640.0)
+        defer w.close()
         let sh = ui.Window.headless(.Dark)
-        let text = ui.OutlineText {}
-        let _ = w.step_with(app, mut sh, text, probe_draw)
-        let bar = side().child("environment")
-
-        // The footer is the sidebar's last 36 points, right under the drawer with no rule between.
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
+        let bar = side().child("footer")
         let .Some(strip) = w.rect_of(bar) else { assert false; return }
         let .Some(drawer) = w.rect_of(side().child("settled")) else { assert false; return }
-        assert strip.h == 36.0 && strip.y + strip.h == 640.0
-        assert strip.y == drawer.y + drawer.h
-        assert w.rect_of(side().child("rule")) is .None
-        // Settings leads; at the narrowest width the third pill moves to +1.
-        let .Some(gear) = w.rect_of(bar.child("settings")) else { assert false; return }
-        let shown = if width == 200.0 { 2u64 } else { 3u64 }
-        assert (w.rect_of(bar.child("more")) is .Some(_)) == (shown < 3)
-        for i in 0..shown {
-            let .Some(pill) = w.rect_of(bar.index(i)) else { assert false; return }
-            assert pill.x >= gear.x + gear.w && pill.x + pill.w <= width
-            assert w.rect_of(bar.index(i).child("name")) is .Some(label) && label.w > 0.0
-            assert (w.rect_of(bar.index(i).child("ro")) is .Some(_)) == (i == 1)
-        }
-        assert w.a11y.speak(bar.index(1)).contains("read-only")
-        assert !w.a11y.speak(bar.index(0)).contains("read-only")
-
-        w.input_with(mut app, .Activate { id: bar.index(1) }, probe_draw, probe_on)
-        assert app.last == s2blood.views.sidebar.Intent.Environment { environment: .Some(1) }
-        let _ = w.step_with(app, mut sh, text, probe_draw)
-        let .Some(picked) = w.a11y.node(bar.index(1)) else { assert false; return }
-        assert (picked.flags & ui.SELECTED) != 0u8
-        assert fill_of(w, side().child("tools").child("folders")) == .Some(s2blood.views.Colors.of(.Dark).selected)
-        // Only that environment's threads are listed, and it cannot start a thread.
-        for r in app.m.rows() {
-            if r is s2blood.views.sidebar.Row.Thread { section: _, thread } { assert app.m.projects()[app.m.threads()[thread].project].environment == 1 }
-        }
-        app.last = .None
-        w.input_with(mut app, .Activate { id: side().child("tools").child("new") }, probe_draw, probe_on)
-        assert app.last == s2blood.views.sidebar.Intent.None
-
-        // Picking it again shows every environment.
-        w.input_with(mut app, .Activate { id: bar.index(1) }, probe_draw, probe_on)
-        assert app.last == s2blood.views.sidebar.Intent.Environment { environment: .None }
-
-        w.input_with(mut app, .Activate { id: bar.child("settings") }, probe_draw, probe_on)
+        assert strip.h == 36.0 && strip.y + strip.h == 640.0 && strip.y == drawer.y + drawer.h
+        assert w.rect_of(side().child("environment")) is .None
+        assert (w.rect_of(bar.child("gear").child("badge")) is .Some(_)) == app.m.settings_attention
+        let gear = bar.child("gear").child("settings")
+        assert w.a11y.speak(gear).contains("Settings")
+        w.input_with(mut app, .Activate { id: gear }, probe_draw, probe_on)
         assert app.last == s2blood.views.sidebar.Intent.Settings
-        w.close()
+        let actions: Vec<(str, str, s2blood.views.settings.Section)> = [
+            ("prs", "Pull Requests", .Diffs), ("issues", "Issues", .SourceControl),
+            ("gift", "What's New", .About), ("update", "Auto-Update", .Maintenance)
+        ]
+        let right = 34.0f32
+        for (key, name, section) in actions {
+            let id = bar.child(key)
+            let .Some(r) = w.rect_of(id) else { assert false; return }
+            assert r.x >= right + 10.0 && r.x+r.w <= width
+            if key == "update" { assert r.w == 30.0 && r.x+r.w == width-10.0 }
+            right = r.x+r.w
+            assert drawn(w, id.child("icon")) && w.a11y.speak(id).contains(name)
+            w.input_with(mut app, .Activate { id }, probe_draw, probe_on)
+            assert app.last == s2blood.views.sidebar.Intent.OpenSettings { section }
+        }
     }
 }
 
@@ -646,93 +630,6 @@ test "sidebar: two environments with the same group ID have a group each" {
     assert !m.is_dirty()
 }
 
-test "sidebar: a 236 point footer keeps names and RO badges visible as +1 cycles" {
-    let envs = environments(3)
-    for i in 0..3u64 { envs[i].read_only = true }
-    let app = Probe { m: s2blood.views.sidebar.Sidebar.new(move envs, projects(3, 3), [], NOW_S) }
-    app.m.width = 236.0
-    app.m.set_height(640.0)
-    let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 236.0, 640.0)
-    defer w.close()
-    let sh = ui.Window.headless(.Dark)
-    let bar = side().child("environment")
-    let more = bar.child("more")
-    for first in [0u64, 1u64, 0u64] {
-        let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
-        let .Some(rest) = w.rect_of(more) else { assert false; return }
-        assert rest.x + rest.w <= 236.0 && w.a11y.speak(more).contains("1 more")
-        assert w.rect_of(bar.index((first + 2) % 3)) is .None
-        for i in first..first + 2 {
-            let .Some(label) = w.rect_of(bar.index(i).child("name")) else { assert false; return }
-            let .Some(badge) = w.rect_of(bar.index(i).child("ro")) else { assert false; return }
-            assert label.w > 12.0 && label.x + label.w <= badge.x
-            assert badge.w == 20.0 && badge.x + badge.w <= rest.x
-        }
-        w.input_with(mut app, .Activate { id: more }, probe_draw, probe_on)
-        assert app.m.environment() == .Some((first + 2) % 3)
-    }
-}
-
-test "sidebar: environments that do not fit are reached through the +N pill" {
-    for (width, fits) in [(200.0f32, 2u64), (236.0f32, 2u64), (256.0f32, 3u64), (300.0f32, 4u64)] {
-        let app = Probe { m: corpus(8, 80, 4) }
-        app.m.width = width
-        app.m.set_height(640.0)
-        let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, width, 640.0)
-        let sh = ui.Window.headless(.Dark)
-        let text = ui.OutlineText {}
-        let _ = w.step_with(app, mut sh, text, probe_draw)
-        let bar = side().child("environment")
-        let more = bar.child("more")
-
-        // The first pills that fit are shown, and the pill for the rest only when some are left.
-        for i in 0..4u64 { assert (w.rect_of(bar.index(i)) is .Some(_)) == (i < fits) }
-        if fits == 4 {
-            assert w.rect_of(more) is .None
-            w.close()
-            continue
-        }
-        let .Some(gear) = w.rect_of(bar.child("settings")) else { assert false; return }
-        let .Some(lead) = w.rect_of(bar.index(0)) else { assert false; return }
-        let .Some(pill) = w.rect_of(more) else { assert false; return }
-        assert gear.x + gear.w <= lead.x
-        assert pill.w >= 16.0 && pill.x + pill.w <= width
-        assert w.a11y.speak(more).contains("${4 - fits} more")
-
-        // Every environment can be picked from the bar as it first shows: by its own pill, or by
-        // pressing `+N` until its pill comes into view.
-        w.close()
-        for target in 0..4u64 {
-            let app = Probe { m: corpus(8, 80, 4) }
-            app.m.width = width
-            app.m.set_height(640.0)
-            let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, width, 640.0)
-            let _ = w.step_with(app, mut sh, text, probe_draw)
-            let presses: u64 = 0
-            while w.rect_of(bar.index(target)) is .None && presses < 4 {
-                w.input_with(mut app, .Activate { id: more }, probe_draw, probe_on)
-                // Each press picks the next environment out of view and brings its pill in.
-                let .Some(e) = app.m.environment() else { assert false; return }
-                assert app.last == s2blood.views.sidebar.Intent.Environment { environment: .Some(e) }
-                let _ = w.step_with(app, mut sh, text, probe_draw)
-                let .Some(at) = w.rect_of(bar.index(e)) else { assert false; return }
-                let .Some(rest) = w.rect_of(more) else { assert false; return }
-                assert at.x >= 0.0 && at.x + at.w <= rest.x
-                presses += 1
-            }
-            assert (presses == 0) == (target < fits)
-            if app.m.environment() != .Some(target) {
-                w.input_with(mut app, .Activate { id: bar.index(target) }, probe_draw, probe_on)
-                let _ = w.step_with(app, mut sh, text, probe_draw)
-            }
-            assert app.m.environment() == .Some(target)
-            let .Some(node) = w.a11y.node(bar.index(target)) else { assert false; return }
-            assert (node.flags & ui.SELECTED) != 0u8
-            w.close()
-        }
-    }
-}
-
 /// Characters that once stood in for icons. Every icon is drawn now, so no text holds one.
 priv const GLYPHS: [str; 10] = ["□", "◆", "⎇", "☰", "◫", "▾", "▸", "▼", "▶", "✓"]
 
@@ -807,14 +704,14 @@ test "sidebar: every icon is a drawn vector, with no system symbol and no icon g
 
         let top = side().child("top")
         let tools = side().child("tools")
-        let bar = side().child("environment")
+        let bar = side().child("footer").child("gear")
         let list = list_id()
         let folder = list.child("project").index(3u64 << 48)
         let icons: Vec<(ui.Id, f32)> = [
             // The brand bar, the search row and the footer.
             (top.child("toggle").child("icon"), 16.0), (top.child("back").child("icon"), 14.0), (top.child("forward").child("icon"), 14.0),
             (tools.child("search"), 14.0), (tools.child("folders").child("icon"), 14.0), (tools.child("new").child("icon"), 14.0),
-            (bar.child("settings").child("icon"), 14.0),
+            (bar.child("settings").child("icon"), 17.0),
             // Folds: Working, a group, a project folder and the Settled drawer.
             (list.child("section").index(1).child("in").child("fold"), 12.0),
             (list.child("group").index(0).child("in").child("fold"), 12.0),
@@ -883,10 +780,10 @@ test "sidebar: monogram tiles and tool buttons are containers that carry their o
         assert fill_of(w, top.child("toggle")) == .Some(ui.Color.clear())
         assert fill_of(w, top.child("back")) == .Some(ui.Color.clear())
         assert fill_of(w, tools.child("new")) == .Some(ui.Color.clear())
-        assert fill_of(w, side().child("environment").child("settings")) == .Some(ui.Color.clear())
+        assert fill_of(w, side().child("footer").child("gear").child("settings")) == .Some(ui.Color.clear())
         assert !app.m.is_flat()
         assert fill_of(w, tools.child("folders")) == .Some(ui.Color.clear())
-        for id in [top.child("toggle"), top.child("back"), tools.child("folders"), tools.child("new"), side().child("environment").child("settings")] {
+        for id in [top.child("toggle"), top.child("back"), tools.child("folders"), tools.child("new"), side().child("footer").child("gear").child("settings")] {
             assert radius_of(w, id) == 6.0
         }
         let .Some(on) = w.a11y.node(tools.child("folders")) else { assert false; return }
@@ -1029,20 +926,4 @@ test "sidebar: an environment named by its URL gets a short label" {
     assert s2blood.views.sidebar.short_label("http://someone:hidden@/path") == ""
     assert s2blood.views.sidebar.short_label("https://someone:hidden@:8443") == ":8443"
     assert s2blood.views.sidebar.short_label("") == ""
-
-    for width in [256.0f32, 236.0f32, 200.0f32] {
-        let app = Probe { m: local_urls() }
-        app.m.width = width
-        app.m.set_height(640.0)
-        let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, width, 640.0)
-        let sh = ui.Window.headless(.Dark)
-        let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
-        let bar = side().child("environment")
-        for (i, port) in [(0u64, "13773"), (1u64, "13774")] {
-            let said = w.a11y.speak(bar.index(i))
-            assert said.contains("Local :$port") && !said.contains("http") && !said.contains("127.0.0.1")
-            assert (w.rect_of(bar.index(i).child("ro")) is .Some(_)) == (i == 1)
-        }
-        w.close()
-    }
 }

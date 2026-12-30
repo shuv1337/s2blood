@@ -15,6 +15,7 @@ pub struct CliOptions {
     pub demo: bool = false
     pub ro_env_url: str = ""
     pub headless_shot: str = ""
+    pub settings_section: Option<s2blood.views.settings.Section> = .None
     pub side_chat: bool = false
     pub width: Option<f32> = .None
     pub height: Option<f32> = .None
@@ -27,8 +28,7 @@ fn CliOptions.shot_size(opts: CliOptions) -> ui.Size {
     ui.Size { w: opts.width ?? defaults.w, h: opts.height ?? defaults.h }
 }
 
-// The worker bridge forwards only two dimensions. Reserve the width sign for
-// the side-chat request; live_headless_shot restores it before opening a window.
+// Reserve the width sign for the side-chat request; live_headless_shot restores it.
 fn CliOptions.live_shot_size(opts: CliOptions) -> ui.Size {
     let size = opts.shot_size()
     ui.Size { w: if opts.side_chat { -size.w } else { size.w }, h: size.h }
@@ -102,6 +102,15 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
         } else if arg == "--side-chat" {
             opts.side_chat = true
             i += 1
+        } else if arg == "--settings" || arg.starts_with("--settings=") {
+            let raw = if arg == "--settings" {
+                if missing_flag_value(args, i + 1) { return .Err("missing settings section") }
+                i += 1
+                args[i]
+            } else { arg["--settings=".len()..arg.len] }
+            opts.settings_section = s2blood.views.settings.Section.from_slug(raw)
+            if opts.settings_section is .None { return .Err("unknown settings section") }
+            i += 1
         } else if arg == "--width" || arg == "--height" || arg.starts_with("--width=") || arg.starts_with("--height=") {
             let width = arg.starts_with("--width")
             let raw = if arg == "--width" || arg == "--height" {
@@ -140,6 +149,7 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
     let live = opts.env_url != "" || opts.ro_env_url != "" || opts.config != ""
     if live && opts.demo { return .Err("demo is offline only") }
     if opts.side_chat && opts.headless_shot == "" { return .Err("--side-chat requires --headless-shot") }
+    if opts.settings_section is .Some(_) && opts.headless_shot == "" { return .Err("--settings requires --headless-shot") }
     if opts.headless_shot == "" && (opts.width is .Some(_) || opts.height is .Some(_)) {
         return .Err("--width and --height require --headless-shot")
     }
@@ -150,7 +160,13 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
 }
 
 pub fn usage_text() -> str {
-    "Usage: s2blood-desktop [--env http://host:port [--token-file path | --pair-code code]] [--ro-env http://host:port [--ro-token-file path]] [--config path] [--dark|--light] [--headless-shot path [--side-chat] [--width pt] [--height pt]]\nCredentials: S2BLOOD_TOKEN and S2BLOOD_RO_TOKEN. Use --config to keep pairing codes off argv. Only use trusted local HTTP or a protected tunnel.\nOffline: --demo [--headless-shot path [--side-chat] [--width pt] [--height pt]]\n--side-chat: capture a side chat (default 1680x960 pt), using a local preview when there is no side chat.\nCapture size: --width 960–4096 pt, --height 640–4096 pt.\n"
+    "Usage: s2blood-desktop [--env http://host:port [--token-file path | --pair-code code]] [--ro-env http://host:port [--ro-token-file path]] [--config path] [--dark|--light] [--headless-shot path [--settings section] [--side-chat] [--width pt] [--height pt]]\nCredentials: S2BLOOD_TOKEN and S2BLOOD_RO_TOKEN. Use --config to keep pairing codes off argv. Only use trusted local HTTP or a protected tunnel.\nOffline: --demo [--headless-shot path [--settings section] [--side-chat] [--width pt] [--height pt]]\n--settings: capture a settings section, e.g. general, appearance or connections.\n--side-chat: capture a side chat (default 1680x960 pt), using a local preview when there is no side chat.\nCapture size: --width 960–4096 pt, --height 640–4096 pt.\n"
+}
+
+@derive(Copy)
+struct SettingsCapture {
+    section: s2blood.views.settings.Section
+    demo: bool
 }
 
 struct Connection {
@@ -274,14 +290,18 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
             let theme = opts.theme_override ?? ThemeMode.Dark
             provide { ui.WindowHost, std.tasks.PoolTasks } {
-                if !opts.demo || opts.side_chat {
+                if !opts.demo || opts.side_chat || opts.settings_section is .Some(_) {
                     let all = connections(opts) catch { _ => {
                         std.sys.Stdio.eprintln("s2blood-desktop: invalid configuration, HTTP URL or credential source")
                         return 2u8
                     } }
                     if opts.headless_shot != "" {
                         let size = opts.live_shot_size()
-                        let rc = run_live_headless_shot(move all, theme.to_ui_theme(), opts.headless_shot, size.w, size.h)
+                        let settings: Option<SettingsCapture> = match opts.settings_section {
+                            .Some(section) => .Some(SettingsCapture { section, demo: opts.demo })
+                            .None => .None
+                        }
+                        let rc = run_live_headless_shot(move all, theme.to_ui_theme(), opts.headless_shot, size.w, size.h, settings)
                         if rc == 2u8 {
                             std.sys.Stdio.eprintln("s2blood-desktop: headless GPU surface unavailable on this host build")
                         } else if rc != 0u8 {

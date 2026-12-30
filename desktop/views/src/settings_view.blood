@@ -1,4 +1,4 @@
-/// Settings: the theme, the paired environments, adding one, and the shortcut reference.
+/// Settings dialog: navigation, search and panel routing.
 ///
 /// An environment is added two ways: a pairing code from the server, which grants what the
 /// server allows, or a read-only bearer token, which can only look. The form checks what was
@@ -7,6 +7,100 @@
 ///
 /// Embed it with `v.scope("settings", wrap) { mut v => s2blood.views.settings.draw(s, mut v) }`.
 namespace s2blood.views.settings
+
+@derive(Copy, Eq, Show)
+pub enum Section {
+    General, Appearance, Chat, Diffs, Keybindings, Voice, SnapShots,
+    Providers, Tools, Threads, Browser, Devices, ScheduledTasks,
+    Projects, SourceControl, Worktrees,
+    Environments, Access, Secrets,
+    Maintenance, Diagnostics, Labs, About, Licenses, Archive,
+}
+
+/// Navigation order, including searchable details that have no rail button.
+pub const SECTIONS: [Section; 25] = [
+    .General, .Appearance, .Chat, .Diffs, .Keybindings, .Voice, .SnapShots,
+    .Providers, .Tools, .Threads, .Browser, .Devices, .ScheduledTasks,
+    .Projects, .SourceControl, .Worktrees, .Environments, .Access, .Secrets,
+    .Maintenance, .Diagnostics, .Labs, .About, .Licenses, .Archive,
+]
+
+priv struct Entry {
+    slug: str
+    title: str
+    icon: s2blood.views.S2Icon
+    topics: str
+}
+
+priv fn entry(move slug: str, move title: str, icon: s2blood.views.S2Icon, move topics: str) -> Entry {
+    Entry { slug: move slug, title: move title, icon, topics: move topics }
+}
+
+priv fn Section.entry_for(section: Section) -> Entry {
+    match section {
+        .General => entry("general", "General", .Sliders, "Notifications, sidebar density and confirmations")
+        .Appearance => entry("appearance", "Appearance", .Palette, "Theme, light and dark color scheme")
+        .Chat => entry("chat", "Chat", .MessageSquare, "Composer, messages and text size")
+        .Diffs => entry("diffs", "Diffs & pull requests", .FileDiff, "Diff layout and pull request reviews")
+        .Keybindings => entry("keybindings", "Keybindings", .Keyboard, "Keyboard shortcuts")
+        .Voice => entry("voice", "Voice", .Mic, "Microphone and dictation")
+        .SnapShots => entry("snap-shot", "SnapShots", .Camera, "Screenshot capture and shortcuts")
+        .Providers => entry("providers", "Providers", .Bot, "Agent models, runtime and usage limits")
+        .Tools => entry("tools", "Tools", .Plug, "MCP servers and agent tools")
+        .Threads => entry("threads", "Threads", .MessagesSquare, "Thread defaults and side chats")
+        .Browser => entry("browser", "Browser", .Globe, "Browser previews and automation")
+        .Devices => entry("devices", "Devices", .Smartphone, "Simulators and emulators")
+        .ScheduledTasks => entry("scheduled-tasks", "Scheduled tasks", .CalendarClock, "Recurring tasks and schedules")
+        .Projects => entry("projects", "Projects", .Folder, "Repositories and project defaults")
+        .SourceControl => entry("source-control", "Source control & issues", .GitBranch, "Git and issue trackers")
+        .Worktrees => entry("worktrees", "Worktrees", .FolderTree, "Worktree locations and setup")
+        .Environments => entry("connections", "Environments", .Server, "Server address, pairing code and read-only token")
+        .Access => entry("access", "Sharing & access", .ShieldCheck, "Sharing links and sessions")
+        .Secrets => entry("secrets", "Secrets", .KeyRound, "Secret sources and credentials")
+        .Maintenance => entry("maintenance", "Maintenance", .Wrench, "Storage cleanup and auto-update")
+        .Diagnostics => entry("diagnostics", "Diagnostics", .Monitor, "Resource telemetry and traces")
+        .Labs => entry("labs", "Labs", .FlaskConical, "Experimental features")
+        .About => entry("about", "About", .Info, "Version, changelog and what's new")
+        .Licenses => entry("licenses", "Open-source licenses", .Info, "Third-party software notices")
+        .Archive => entry("archived", "Archive", .Archive, "Archived threads and restore")
+    }
+}
+
+pub fn Section.slug(section: Section) -> str { section.entry_for().slug }
+pub fn Section.from_slug(s: str) -> Option<Section> {
+    for section in SECTIONS { if section.slug() == s { return .Some(section) } }
+    .None
+}
+
+pub fn Section.parent(section: Section) -> Option<Section> {
+    match section {
+        .Diagnostics => .Some(.Maintenance)
+        .Licenses => .Some(.About)
+        _ => .None
+    }
+}
+
+pub fn Section.scoped(section: Section) -> bool {
+    !(section is .General | .Appearance | .Chat | .Diffs | .SnapShots | .Environments | .Access | .About | .Licenses)
+}
+
+/// Additional row names used for search, even when the section title has no matching words.
+priv const ROWS: [(Section, str); 20] = [
+    (.General, "Thread notifications"), (.General, "In-app notifications"), (.General, "Project grouping"),
+    (.General, "Project order"), (.General, "Sidebar density"), (.General, "Working section"),
+    (.General, "Unpin confirmation"), (.General, "Archive confirmation"),
+    (.Appearance, "Color scheme"), (.Appearance, "Themes"), (.Appearance, "Contrast"), (.Appearance, "Glass opacity"),
+    (.Keybindings, "Keyboard shortcuts"), (.Providers, "Binary path"), (.Providers, "Launch arguments"),
+    (.Providers, "Turn off at usage limit"), (.Environments, "Add environment"), (.Environments, "Server address"),
+    (.Environments, "Pairing code"), (.Environments, "Read-only token"),
+]
+
+priv fn row_match(section: Section, needle: str) -> str {
+    for (target, label) in ROWS {
+        if section == target && s2blood.views.contains_folded(label, needle) { return label.clone() }
+    }
+    ""
+}
 
 /// How a new environment is added.
 @derive(Copy, Eq, Show)
@@ -58,6 +152,13 @@ pub fn shortcuts() -> Vec<Shortcut> {
 }
 
 pub enum Msg {
+    RestoreDefaults
+    Navigate { section: Section }
+    Find
+    EditQuery { change: ui.FieldChange }
+    Move { down: bool }
+    Accept
+    Dismiss
     SetTheme { theme: ui.tokens.Theme }
     SetAccess { access: Access }
     EditAddress { change: ui.FieldChange }
@@ -71,6 +172,7 @@ pub enum Msg {
 /// What the host should now do. `Pair` and `AddReadOnly` carry a secret: use it, do not log it.
 pub enum Intent {
     None
+    FocusSearch
     Theme { theme: ui.tokens.Theme }
     Pair { address: str, code: str }
     AddReadOnly { address: str, token: str }
@@ -81,6 +183,13 @@ pub enum Intent {
 
 pub struct Settings {
     pub theme: ui.tokens.Theme = .Dark
+    /// The launch theme is the only device default until persisted preferences are loaded.
+    pub default_theme: ui.tokens.Theme = .Dark
+    pub section: Section = .General
+    priv query: ui.TextField = ui.TextField {}
+    priv cursor: u64 = 0
+    priv navigating: bool = false
+    priv reveal: bool = true
     priv environments: Vec<Card> = []
     priv access: Access = .Pairing
     priv address: ui.TextField = ui.TextField {}
@@ -101,6 +210,32 @@ pub fn Settings.problem(s: Settings) -> Problem { s.problem }
 pub fn Settings.failure(s: Settings) -> view str { s.failure }
 pub fn Settings.is_waiting(s: Settings) -> bool { s.waiting }
 pub fn Settings.address(s: Settings) -> view str { s.address.value }
+pub fn Settings.query(s: Settings) -> view str { s.query.value }
+priv fn Settings.device_changed(s: Settings) -> bool { (s.theme is .Dark) != (s.default_theme is .Dark) }
+
+priv fn Settings.clear_search(mut s: Settings) {
+    s.query.set("")
+    s.cursor = 0
+    s.navigating = false
+    s.reveal = true
+}
+
+pub fn Settings.navigate(mut s: Settings, section: Section) {
+    if s.section != section { s.forget_secret() }
+    s.section = section
+    s.clear_search()
+}
+
+priv fn Settings.matches(s: Settings) -> Vec<Section> {
+    let results: Vec<Section> = []
+    let needle = s.query.value.trim()
+    for section in SECTIONS {
+        let e = section.entry_for()
+        if s2blood.views.contains_folded(e.title, needle) || s2blood.views.contains_folded(e.topics, needle)
+            || s2blood.views.contains_folded(e.slug, needle) || row_match(section, needle) != "" { results.push(section) }
+    }
+    results
+}
 
 /// Fills the form, as typing would.
 pub fn Settings.fill(mut s: Settings, address: str, secret: str) {
@@ -193,6 +328,37 @@ pub fn Settings.check(s: Settings) -> Problem {
 
 pub fn update(mut s: Settings, move msg: Msg) -> Intent {
     match move msg {
+        .RestoreDefaults => {
+            if !s.device_changed() { return Intent.None }
+            s.theme = s.default_theme
+            Intent.Theme { theme: s.theme }
+        }
+        .Navigate { section } => { s.navigate(section); Intent.None }
+        .Find => Intent.FocusSearch
+        .EditQuery { change } => {
+            let before = s.query.rev
+            let _ = s.query.apply_change(change)
+            if before != s.query.rev { s.cursor = 0; s.navigating = false; s.reveal = true }
+            Intent.None
+        }
+        .Move { down } => {
+            let n = s.matches().len()
+            s.navigating = true
+            s.reveal = true
+            if n > 0 { s.cursor = if down { (s.cursor + 1) % n } else { (s.cursor + n - 1) % n } }
+            Intent.None
+        }
+        .Accept => {
+            let hits = s.matches()
+            if s.cursor < hits.len() { s.navigate(hits[s.cursor]) }
+            Intent.None
+        }
+        .Dismiss => {
+            if !s.query.value.is_empty() { s.clear_search(); return Intent.FocusSearch }
+            s.clear_search()
+            s.forget_secret()
+            Intent.Close
+        }
         Msg.SetTheme { theme } => {
             s.theme = theme
             Intent.Theme { theme }
@@ -219,10 +385,10 @@ pub fn update(mut s: Settings, move msg: Msg) -> Intent {
             Intent.None
         }
         Msg.Submit => {
-            if s.waiting { return Intent.None }
+            if s.waiting { s.secret.set(""); return Intent.None }
             s.problem = s.check()
             s.failure = ""
-            if !(s.problem is Problem.None) { return Intent.None }
+            if !(s.problem is Problem.None) { s.secret.set(""); return Intent.None }
             let address = normal_address(s.address.value)
             let secret = s.secret.value.trim()
             // The secret leaves with the intent; the form keeps no copy.
@@ -247,17 +413,10 @@ pub fn update(mut s: Settings, move msg: Msg) -> Intent {
             Intent.Remove { environment }
         }
         Msg.Close => {
+            s.clear_search()
             s.forget_secret()
             Intent.Close
         }
-    }
-}
-
-priv fn section(mut v: ui.View<Msg>, key: str, title: str, p: s2blood.views.Colors, body: |mut ui.View<Msg>| -> ()) {
-    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
-        s2blood.views.caption(mut v, "title", title, p)
-        let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(12.0) })
-        v.col("card", ui.Box { style: card, gap: 10.0 }) { mut v => body(mut v) }
     }
 }
 
@@ -279,13 +438,13 @@ priv fn connected(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             s2blood.views.dot(mut v, "link", 8.0, p.link(e.link))
             v.col("about", ui.Box { gap: 3.0 }) { mut v =>
                 v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.text("name", e.name, name)
+                    v.text("name", s2blood.views.fit_title(mut v, e.name, ui.Font.sized(13.0, ui.FACE_MEDIUM), 240.0), name)
                     let tone = if c.removing { p.faint } else { p.link(e.link) }
                     s2blood.views.chip(mut v, "state", if c.removing { "Removing" } else { e.link.label() }, tone, tone.with_alpha(0.06))
                     if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
                 }
-                if !e.url.is_empty() { v.text("url", e.url, url) }
-                if !c.detail.is_empty() { v.text("detail", c.detail, note) }
+                if !e.url.is_empty() { v.text_box("url", e.url, .Fill, .Hug, url) }
+                if !c.detail.is_empty() { v.text_box("detail", c.detail, .Fill, .Hug, note) }
             }
             if !(e.link is s2blood.views.Link.Online) {
                 s2blood.views.button(mut v, "reconnect", "Reconnect", .Outline, e.link is s2blood.views.Link.Offline && !c.removing, p, Msg.Reconnect { environment: i })
@@ -295,21 +454,12 @@ priv fn connected(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     }
 }
 
-priv fn input(mut v: ui.View<Msg>, key: str, hint: str, f: ui.TextField, mono: bool, p: s2blood.views.Colors, send: |move ui.FieldChange| -> Msg) {
-    let id = v.scope_id().child(key)
-    let st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, if mono { ui.FACE_MONO } else { ui.FACE_REGULAR })
-        pad: ui.Insets.xy(10.0, 4.0), radius: 6.0, bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0
-        color: .Some(if f.value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.accent), focus_for: id
-    })
-    v.text_field(key, hint, f, ui.FieldSpec { h: .Fixed(32.0), style: st }) { move change => send(move change) }
-    v.on_key(.Enter, ui.Mods {}, Msg.Submit)
-}
-
 priv fn add(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     let label = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_MEDIUM, p.muted)
     let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
     let pairing = s.access is Access.Pairing
+    let state: Availability = if s.waiting { .Unavailable } else { .Editable }
+    v.text("transport", "Use local HTTP or a protected tunnel. Credentials are visible while typing.", note)
     s2blood.views.segments(mut v, "access", ["Pairing code", "Read-only token"], if pairing { 0 } else { 1 }, !s.waiting, p, pick_access)
     v.text("about", if pairing {
         "Pair with a code from the server. You can read and change what the server allows."
@@ -318,11 +468,13 @@ priv fn add(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     }, note)
     v.col("address", ui.Box { gap: 4.0 }) { mut v =>
         v.text("label", "Server address", label)
-        input(mut v, "field", "http://127.0.0.1:3773", s.address, true, p) { move change => Msg.EditAddress { change: move change } }
+        text_input(mut v, "field", "Server URL", s.address, true, state, p) { move change => Msg.EditAddress { change: move change } }
+        if !s.waiting { v.on_key(.Enter, ui.Mods {}, Msg.Submit) }
     }
     v.col("secret", ui.Box { gap: 4.0 }) { mut v =>
         v.text("label", if pairing { "Pairing code" } else { "Read-only token" }, label)
-        input(mut v, "field", if pairing { "ABCD-1234" } else { "Bearer token" }, s.secret, true, p) { move change => Msg.EditSecret { change: move change } }
+        text_input(mut v, "field", if pairing { "Pairing code" } else { "Bearer token" }, s.secret, true, state, p) { move change => Msg.EditSecret { change: move change } }
+        if !s.waiting { v.on_key(.Enter, ui.Mods {}, Msg.Submit) }
     }
     v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         let title = if s.waiting { "Connecting" } else if pairing { "Pair environment" } else { "Add read-only" }
@@ -351,33 +503,247 @@ priv fn reference(mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     }
 }
 
-/// Declares the settings page: a scrolling column of cards.
-pub fn draw(s: Settings, mut v: ui.View<Msg>) {
-    let p = s2blood.views.Colors.of(s.theme)
-    let page = v.style(ui.Style { bg: .Some(p.bg) })
-    v.col("settings", ui.Box { style: page, h: .Fill }) { mut v =>
-        let head = v.style(ui.Style { pad: ui.Insets { left: 20.0, right: 12.0 } })
-        v.row("head", ui.Box { style: head, h: .Fixed(44.0), align: .Center }) { mut v =>
-            let title = s2blood.views.ink(mut v, 15.0, ui.FACE_SEMIBOLD, p.text)
-            v.text("title", "Settings", title)
-            v.describe_heading()
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            s2blood.views.icon_button(mut v, "close", "Close settings", "xmark", 26.0, p, Msg.Close)
+/// Settings has a cool tinted rail and a quieter card surface than the workbench.
+pub fn colors(theme: ui.tokens.Theme) -> s2blood.views.Colors {
+    let base = s2blood.views.Colors.of(theme)
+    if theme is .Light { return base }
+    s2blood.views.Colors {
+        bg: ui.Color.from_rgb(0x18222d, 1.0), surface: ui.Color.from_rgb(0x16212b, 1.0)
+        well: ui.Color.from_rgb(0x1e2d3b, 1.0), selected: ui.Color.from_rgb(0x324f66, 1.0)
+        hover: ui.Color.from_rgb(0x273745, 1.0), border: ui.Color.from_rgb(0x354b5e, 1.0)
+        accent: ui.Color.from_rgb(0x57d0d6, 1.0), ..base
+    }
+}
+
+priv fn group_heading(mut v: ui.View<Msg>, title: str, p: s2blood.views.Colors) {
+    v.row(title, ui.Box { h: .Fixed(28.0), pad: ui.Insets { left: 8.0, top: 12.0 } }) { mut v =>
+        v.text("title", title, s2blood.views.ink(mut v, 12.0, ui.FACE_MEDIUM, p.muted))
+        v.describe_heading()
+    }
+}
+
+priv fn nav_item(mut v: ui.View<Msg>, section: Section, selected: bool, p: s2blood.views.Colors, match_label: str = "") {
+    let e = section.entry_for()
+    let st = v.style(ui.Style {
+        radius: 8.0, bg: .Some(if selected { p.selected } else { ui.Color.clear() })
+        hover_bg: .Some(if selected { p.selected } else { p.hover }), pressed_bg: .Some(p.pressed)
+        focus_for: v.scope_id().child(e.slug)
+    })
+    v.row(e.slug, ui.Box { style: st, h: .Fixed(if match_label == "" { 32.0 } else { 46.0 }), gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+        v.on_click(.Navigate { section })
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label(if match_label == "" { e.title } else { "${e.title}: $match_label" })
+        let ink = if selected { p.text } else { p.muted }
+        s2blood.views.draw_icon(mut v, "icon", e.icon, 16.0, ink)
+        v.col("name", ui.Box {}) { mut v =>
+            v.text_box("label", e.title, .Fill, .Fixed(20.0), s2blood.views.ink(mut v, 13.0, ui.FACE_REGULAR, ink))
+            if match_label != "" { v.text("row", match_label, s2blood.views.ink(mut v, 11.0, ui.FACE_REGULAR, ink)) }
         }
-        s2blood.views.rule(mut v, "rule", p.border)
-        let body = v.style(ui.Style { pad: ui.Insets { left: 20.0, right: 20.0, top: 16.0, bottom: 24.0 } })
-        v.scroll("body", ui.Box { style: body, h: .Fill, gap: 18.0, max_w: 720.0 }) { mut v =>
-            section(mut v, "appearance", "APPEARANCE", p) { mut v =>
-                v.row("theme", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                    let label = s2blood.views.ink(mut v, s2blood.views.TEXT_PT, ui.FACE_REGULAR, p.text)
-                    v.text("label", "Theme", label)
-                    v.spacer("gap", .Fill, .Fixed(1.0))
-                    s2blood.views.segments(mut v, "pick", ["Dark", "Light"], if s.theme is ui.tokens.Theme.Dark { 0 } else { 1 }, true, p, pick_theme)
+    }
+}
+
+pub fn query_id(root: ui.Id) -> ui.Id {
+    root.child("scrim").child("frame").child("dialog").child("rail").child("search").child("query")
+}
+
+/// Reveal an offscreen destination once, then leave the rail under the user's scroll control.
+pub fn Settings.reveal_nav<M>(mut s: Settings, mut scene: ui.Scene<M>, root: ui.Id) -> bool {
+    if !s.reveal { return false }
+    let filtered = s.navigating || !s.query.value.is_empty()
+    let rail = root.child("scrim").child("frame").child("dialog").child("rail")
+    let list = rail.child(if filtered { "results" } else { "sections" })
+    let viewport = scene.rect_of(list) ?? return false
+    s.reveal = false
+    let target = if filtered {
+        let hits = s.matches()
+        if s.cursor >= hits.len() { return false }
+        hits[s.cursor]
+    } else { s.section.parent() ?? s.section }
+    let row = scene.rect_of(list.child(target.slug())) ?? return false
+    let shift = if row.y < viewport.y { row.y - viewport.y }
+        else { ui.nonneg_f32(row.y + row.h - viewport.y - viewport.h + 8.0) }
+    if shift == 0.0 { return false }
+    let range = scene.scroll_range_of(list) ?? return false
+    scene.eph.scroll_by(list, shift, range.most, scene.now_ns)
+}
+
+priv fn rail(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    v.col("rail", ui.Box { w: .Fixed(239.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.well) }) }) { mut v =>
+        v.row("search", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(16.0, 0.0), gap: 8.0, align: .Center }) { mut v =>
+            s2blood.views.draw_icon(mut v, "icon", .Search, 16.0, p.muted)
+            let st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), font: ui.Font.sized(14.0, ui.FACE_REGULAR), pad: ui.Insets.zero()
+                color: .Some(if s.query.value == "" { p.muted } else { p.text }), caret_ink: .Some(p.accent)
+            })
+            v.text_field("query", "Search", s.query, ui.FieldSpec { style: st, h: .Fixed(24.0) }) { move change => Msg.EditQuery { change: move change } }
+            v.on_key(.Up, ui.Mods {}, Msg.Move { down: false })
+            v.on_key(.Down, ui.Mods {}, Msg.Move { down: true })
+            v.on_key(.Enter, ui.Mods {}, Msg.Accept)
+            s2blood.views.keycap(mut v, "hint", "/", p)
+        }
+        let filtered = s.navigating || !s.query.value.is_empty()
+        let pad = ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }
+        v.scroll(if filtered { "results" } else { "sections" }, ui.Box { h: .Fill, pad, gap: 4.0 }) { mut v =>
+            if filtered {
+                let hits = s.matches()
+                if hits.is_empty() { group_heading(mut v, "No matching settings", p) }
+                let needle = s.query.value.trim()
+                for i in 0..hits.len() {
+                    let label = if needle == "" { "" } else { row_match(hits[i], needle) }
+                    nav_item(mut v, hits[i], s.cursor == i, p, label)
+                }
+            } else {
+                let active = s.section.parent() ?? s.section
+                for section in SECTIONS {
+                    if section.parent() is .Some(_) { continue }
+                    match section {
+                        .Providers => group_heading(mut v, "Agents", p)
+                        .Projects => group_heading(mut v, "Code", p)
+                        .Environments => group_heading(mut v, "Connections", p)
+                        .Maintenance => v.spacer("more", .Fill, .Fixed(12.0))
+                        _ => {}
+                    }
+                    nav_item(mut v, section, active == section, p)
                 }
             }
-            section(mut v, "environments", "ENVIRONMENTS", p) { mut v => connected(s, mut v, p) }
-            section(mut v, "add", "ADD ENVIRONMENT", p) { mut v => add(s, mut v, p) }
-            section(mut v, "shortcuts", "KEYBOARD SHORTCUTS", p) { mut v => reference(mut v, p) }
+        }
+    }
+}
+
+priv fn header(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    let section = s.section
+    let text = s2blood.views.ink(mut v, 14.0, ui.FACE_REGULAR, p.muted)
+    v.row("head", ui.Box { h: .Fixed(47.0), pad: ui.Insets { left: 20.0, right: 8.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.text("settings", "Settings", text)
+        v.text("slash", "/", text)
+        if section.parent() is .Some(parent) {
+            let link = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 5.0,
+                color: .Some(p.muted), font: ui.Font.sized(14.0, ui.FACE_REGULAR), pad: ui.Insets.xy(4.0, 0.0) })
+            v.button_box("parent", parent.entry_for().title, .Hug, .Fixed(28.0), link, .Navigate { section: parent })
+            v.text("detail", "/", text)
+        }
+        v.text("title", section.entry_for().title, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+        v.describe_heading()
+        v.spacer("space", .Fill, .Fixed(1.0))
+        if section is .General {
+            let dirty = s.device_changed()
+            let ink = if dirty { p.text } else { p.muted }
+            let restore = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: if dirty { .Some(p.hover) } else { .None },
+                radius: 5.0, focus_for: v.scope_id().child("restore") })
+            v.row("restore", ui.Box { style: restore, w: .Hug, h: .Fixed(28.0), gap: 5.0, align: .Center }) { mut v =>
+                if dirty { v.on_click(.RestoreDefaults) } else { v.describe(ui.DISABLED, "") }
+                v.describe_label("Restore device defaults")
+                s2blood.views.draw_icon(mut v, "icon", .RotateCcw, 14.0, ink)
+                v.text("label", "Restore device defaults", s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, ink))
+            }
+        }
+        let close = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 6.0, focus_for: v.scope_id().child("close") })
+        v.row("close", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: close, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.Close)
+            v.describe_label("Close settings")
+            s2blood.views.draw_icon(mut v, "icon", .Close, 16.0, p.muted)
+        }
+    }
+    s2blood.views.rule(mut v, "rule", p.border)
+}
+
+priv fn scope_bar(s: Settings, mut v: ui.View<Msg>, environment: Option<u64>, p: s2blood.views.Colors) {
+    let index = environment ?? 0
+    let name = if index < s.environments.len() { s2blood.views.sidebar.short_label(s.environments[index].environment.name) } else { "No environment" }
+    let label = s2blood.views.ink(mut v, 14.0, ui.FACE_REGULAR, p.muted)
+    v.row("scope", ui.Box { pad: ui.Insets.xy(16.0, 0.0), gap: 6.0, align: .Center }) { mut v =>
+        v.text("apply", "Applying settings for", label)
+        select_pill(mut v, "project", "Project", "All projects", p, .None)
+        v.text("on", "on", label)
+        select_pill(mut v, "environment", "Environment", name, p, .None)
+    }
+}
+
+/// The shell owns scope and navigation; panel implementations only declare their content.
+priv fn panel(s: Settings, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
+    match s.section {
+        .General => {
+            section_card(mut v, "notifications", "Notifications", p) { mut v =>
+                empty_state(mut v, "system", "Thread notifications", "System alerts when a thread finishes or needs your input.", p)
+                s2blood.views.rule(mut v, "separator", p.border)
+                empty_state(mut v, "in-app", "In-app notifications", "Alerts from other threads while this window has focus.", p)
+            }
+            section_card(mut v, "sidebar", "Sidebar", p) { mut v =>
+                empty_state(mut v, "grouping", "Project grouping", "Combine matching repositories across environments.", p)
+                s2blood.views.rule(mut v, "order-rule", p.border)
+                empty_state(mut v, "order", "Project order", "Choose how projects appear in the sidebar and command palette.", p)
+                s2blood.views.rule(mut v, "density-rule", p.border)
+                empty_state(mut v, "density", "Sidebar density", "Adjust the height of thread rows.", p)
+                s2blood.views.rule(mut v, "working-rule", p.border)
+                empty_state(mut v, "working", "Working section", "Group running threads above the inbox.", p)
+            }
+            section_card(mut v, "confirmations", "Confirmations", p) { mut v =>
+                empty_state(mut v, "unpin", "Unpin confirmation", "Ask before removing a pinned thread from the list.", p)
+                s2blood.views.rule(mut v, "separator", p.border)
+                empty_state(mut v, "archive", "Archive confirmation", "Ask before archiving a thread.", p)
+            }
+        }
+        .Appearance => section_card(mut v, "appearance", "Color scheme", p) { mut v =>
+            setting_row(mut v, "theme", "Theme", "Choose a color scheme for this window.", .Editable, p) { mut v =>
+                s2blood.views.segments(mut v, "pick", ["Dark", "Light"], if s.theme is .Dark { 0 } else { 1 }, true, p, pick_theme)
+            }
+        }
+        .Environments => {
+            section_card(mut v, "environments", "Environments", p) { mut v =>
+                v.col("list", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 10.0 }) { mut v => connected(s, mut v, p) }
+            }
+            section_card(mut v, "add", "Add environment", p) { mut v =>
+                v.col("form", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 10.0 }) { mut v => add(s, mut v, p) }
+            }
+        }
+        .Keybindings => section_card(mut v, "shortcuts", "Keyboard shortcuts", p) { mut v => reference(mut v, p) }
+        _ => {
+            let e = s.section.entry_for()
+            section_card(mut v, "initial", e.title, p) { mut v =>
+                empty_state(mut v, "state", e.topics, "These settings aren’t available in this build.", p)
+                if s.section is .Maintenance | .About {
+                    let detail: Section = if s.section is .Maintenance { .Diagnostics } else { .Licenses }
+                    s2blood.views.rule(mut v, "separator", p.border)
+                    v.row("details", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                        s2blood.views.button(mut v, "open", detail.entry_for().title, .Outline, true, p, Msg.Navigate { section: detail })
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(s: Settings, mut v: ui.View<Msg>, environment: Option<u64> = .None) {
+    let p = colors(s.theme)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim) })
+    v.stack("scrim", ui.Box { style: scrim, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Dismiss)
+        v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, Msg.Close)
+        v.key(.Char { ch: '/' }, ui.Mods {}, Msg.Find)
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, Msg.Find)
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.Dismiss)
+        v.decorative()
+        v.row("frame", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), align: .Center, justify: .Center }) { mut v =>
+            let frame = v.style(ui.Style {
+                overlay: true, blocks_input: true, clip_children: true, radius: 16.0, bg: .Some(p.bg)
+                border: .Some(p.border), border_w: 1.0, shadow_blur: 30.0, shadow_dy: 12.0, shadow_alpha: 0.30
+            })
+            v.row("dialog", ui.Box { style: frame, h: .Fill, max_w: 1280.0, max_h: 820.0 }) { mut v =>
+                v.describe_dialog()
+                v.describe_label("Settings")
+                rail(s, mut v, p)
+                v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.border) }) })
+                v.col("main", ui.Box.fill()) { mut v =>
+                    header(s, mut v, p)
+                    v.row("center", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+                        v.scroll(s.section.slug(), ui.Box { h: .Fill, max_w: 896.0, pad: ui.Insets.all(24.0), gap: 32.0 }) { mut v =>
+                            if s.section.scoped() { scope_bar(s, mut v, environment, p) }
+                            panel(s, mut v, p)
+                        }
+                    }
+                }
+            }
         }
     }
 }
