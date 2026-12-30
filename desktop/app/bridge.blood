@@ -174,10 +174,22 @@ fn switch_side(mut c: s2blood.net.Client, mut r: Route, thread: str, generation:
     if !r.side.attach_stream(r.slot, thread, generation, key.clone()) { c.cancel(key)? }
 }
 
-fn request_file(mut c: s2blood.net.Client, mut r: Route, path: str) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
-    if r.cwd == "" || path == "" { fail .Protocol }
-    let prefix = "${r.cwd}/"
+fn preview_path(cwd: str, path: str) -> Option<str> {
+    if cwd == "" { return .None }
+    let prefix = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
     let relative = if path.starts_with(prefix) { path[prefix.len..path.len].clone() } else { path.clone() }
+    if relative == "" || relative.starts_with("/") || relative.starts_with("~") || relative.contains("\\") { return .None }
+    for c in relative.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return .None }
+    }
+    for part in std.text.split(relative, "/") {
+        if part == ".." { return .None }
+    }
+    .Some(move relative)
+}
+
+fn request_file(mut c: s2blood.net.Client, mut r: Route, path: str) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    let relative = preview_path(r.cwd, path) ?? fail s2blood.net.Error.Protocol
     r.path = path.clone()
     r.file = .Some(c.call("projects.readFile", "{\"cwd\":${std.json.encode(r.cwd)},\"relativePath\":${std.json.encode(relative)}}")?)
 }
@@ -253,8 +265,11 @@ fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out
                 "run.created" | "run.updated" => notify(out, r, .Run { id: string_at(p, "id"), status: run_state(string_at(p, "status")) }, true, side)
                 "checkpoint.captured" => { if !side { request_diff(mut c, mut r, checkpoint_turn(p))? } }
                 "provider-thread.updated" => {
-                    if !side && string_at(p, "status") != "not_loaded" {
-                        notify(out, r, .ProviderThread(string_at(p, "id")), true)
+                    // Snapshots set the initial provider. Cleanup from a previous
+                    // provider must not switch the inspector back to that thread.
+                    let id = string_at(p, "id")
+                    if !side && id != "" && string_at(p, "status") is "running" | "active" {
+                        notify(out, r, .ProviderThread(id), true)
                     }
                 }
                 "provider-turn.updated" => {
@@ -368,6 +383,8 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             }
             if routes[i].side.clear() is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             if routes[i].vcs is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
+            if routes[i].family is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
+            if routes[i].file is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             routes[i].vcs = .None
             routes[i].family = .None
             routes[i].file = .None

@@ -72,7 +72,7 @@ environment tokens. Keep credential files private and out of version control.
   VCS and diff requests and disable composers, runtime responses and mutations.
 - `--light` and `--dark` select the initial theme. `--demo` opens the offline
   sample. With live endpoints, `--headless-shot` opens the first non-archived
-  thread and, when available, its first side chat. Captures include live data.
+  main thread and, on wide screens, its first available side chat. Captures include live data.
 
 The client supports text submissions, approvals, single-choice questions and
 free-text answers. Uploads, branch changes and multi-select answers are

@@ -98,10 +98,14 @@ fn Live.receive_side(mut s: Live, i: u64, move change: Change) {
     }
 }
 
-fn Live.side_allowed(s: Live, thread: str) -> bool {
-    if !s.side_open || !s.binding.can_mutate(!s.writable(s.opened.slot), s.opened.slot, thread) { return false }
+fn Live.side_selected(s: Live, thread: str) -> bool {
+    if !s.side_open || !s.binding.is_active() || s.binding.slot != s.opened.slot || s.binding.thread_id != thread { return false }
     let t = s.side.active_tab() ?? return false
     t.thread_id() is .Some(id) && id == thread
+}
+
+fn Live.side_allowed(s: Live, thread: str) -> bool {
+    s.side_selected(thread) && s.writable(s.opened.slot)
 }
 
 fn Live.write_side(mut s: Live, move mutation: Mutation) {
@@ -139,7 +143,7 @@ fn Live.side_action(mut s: Live, move msg: s2blood.views.side_chat.Msg) {
         .ToggleInspector => s.desk.inspector_open = !s.desk.inspector_open
         .NewSideChat => s.fork_chat()
         .PromoteToMain { thread_id } => {
-            if !s.side_allowed(thread_id) { return }
+            if !s.side_selected(thread_id) { return }
             if s.find_thread(s.binding.slot, thread_id) is .Some(j) {
                 s.desk.sidebar.reveal(j)
                 s.select_thread(j)

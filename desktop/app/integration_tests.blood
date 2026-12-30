@@ -17,13 +17,59 @@ priv fn live_fixture(theme: ui.tokens.Theme, ro: bool) -> Live fails { std.json.
     move s
 }
 
-test "offline archive preserves the selected thread, timeline and sidebar row" {
+test "offline pin, settle and archive preserve the selected thread, timeline and sidebar row" {
     let s = live_fixture(.Light, false)?
     let cmds = ui.Cmds.new<LiveMsg>()
     s.receive(Notice { slot: 1, change: .Offline })
+    update_live(mut s, sidebar_msg(.Pin { thread: 0 }), mut cmds)
+    assert !s.desk.sidebar.threads()[0].pinned
+    update_live(mut s, sidebar_msg(.Settle { thread: 0 }), mut cmds)
+    assert !s.desk.sidebar.threads()[0].settled
     update_live(mut s, sidebar_msg(.Archive { thread: 0 }), mut cmds)
     assert s.pending.len() == 0 && s.opened.id == "t" && s.timeline.entries.len() == 4
     assert s.desk.sidebar.selected() == .Some(0) && !s.desk.sidebar.threads()[0].archived
+}
+
+test "file previews accept only workspace paths without traversal or control characters" {
+    let cwd = "/work/project"
+    for path in ["", "/etc/passwd", "~/secret", "~", "../secret", "a/../b", "$cwd/../secret", "$cwd/",
+                 "$cwd//etc/passwd", "/work/project-other/file", "a\\b", "a\u{0}b", "a\nb", "a\u{7f}b", "a\u{85}b"] {
+        assert preview_path(cwd, path) is .None
+    }
+    assert preview_path("", "guide.md") is .None
+    assert preview_path(cwd, "$cwd/docs/guide.md") == .Some("docs/guide.md")
+    assert preview_path(cwd, "docs/guide.md") == .Some("docs/guide.md")
+}
+
+test "navigation preserves the current visit when every candidate is missing or archived" {
+    let s = live_fixture(.Dark, false)?
+    s.receive(Notice { slot: 1, change: .Row(shell_row(std.json.Cursor.new(r#"{"id":"old","projectId":"p","archivedAt":"yesterday"}"#))?) })
+    s.history = NavHistory {}
+    s.history.push(1, "gone")
+    s.history.push(1, "old")
+    s.history.push(1, "t")
+    s.history.push(2, "t")
+    let _ = s.history.back()
+    for forward in [false, true] {
+        s.navigate(forward)
+        assert s.history.current() == .Some(Visit { slot: 1, thread_id: "t" })
+        assert s.desk.sidebar.can_back && s.desk.sidebar.can_forward
+        assert s.opened.id == "t" && s.pending.is_empty()
+    }
+}
+
+test "read-only side chat can be promoted without allowing writes" {
+    let s = live_fixture(.Dark, true)?
+    s.receive(Notice { slot: 1, change: .Row(shell_row(std.json.Cursor.new(r#"{"id":"chat","projectId":"p","title":"Review","lineage":{"sideChat":true}}"#))?) })
+    s.open_chat("chat")
+    assert s.side.read_only && !s.side_allowed("chat")
+    s.side_action(.AddToMainChat)
+    s.side_action(.DeleteActive)
+    assert s.desk.composer.text() == ""
+    s.side_action(.PromoteToMain)
+    assert s.opened.id == "chat" && !s.side_open && !s.binding.is_active()
+    assert s.desk.composer.is_read_only()
+    for job in s.pending { assert !(job is .Write { .. }) }
 }
 
 test "side tabs fence delayed data, keep drafts and promote only the selected thread" {
@@ -47,10 +93,10 @@ test "side tabs fence delayed data, keep drafts and promote only the selected th
     assert s.opened.slot == 1 && s.opened.id == "chat" && !s.side_open && !s.binding.is_active()
 }
 
-test "startup skips archived threads and scoped context resets on provider switch" {
+test "startup skips archived and side threads and scoped context resets on provider switch" {
     let s = Live.new(.Dark, 0)
     s.add(Connection { url: "http://localhost", label: "Example", read_only: true })
-    s.receive(Notice { slot: 1, change: .Shell(shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Sample"}],"threads":[{"id":"old","projectId":"p","archivedAt":"yesterday"},{"id":"t","projectId":"p","title":"First"}]}"#))?) })
+    s.receive(Notice { slot: 1, change: .Shell(shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Sample"}],"threads":[{"id":"old","projectId":"p","archivedAt":"yesterday"},{"id":"side","projectId":"p","lineage":{"sideChat":true,"parentThreadId":"t"}},{"id":"t","projectId":"p","title":"First"}]}"#))?) })
     assert !s.open_first()
     s.receive(Notice { slot: 1, change: .Online })
     assert s.open_first() && s.opened.id == "t" && s.desk.inspector_open
@@ -146,6 +192,61 @@ priv fn populate_panes(mut s: Live) {
     s.receive(Notice { slot: 1, thread: "chat", side_gen: s.binding.generation, change: .Snapshot(Transcript {
         entries: [s2blood.render.TimelineEntry { id: "report", item: .AssistantMessage { text: "Review [client.ts](src/client.ts#L7) and **send** the summary." } }]
     }) })
+}
+
+priv fn scene_live_on(mut s: Live, move msg: LiveMsg, move cmds: ui.Cmds<LiveMsg>) -> ui.Cmds<LiveMsg> {
+    update_live(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn click_live(mut scene: ui.Scene<LiveMsg>, mut s: Live, id: ui.Id) {
+    let r = scene.rect_of(id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert r.w > 0.0 && r.h > 0.0
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, draw_live, scene_live_on)
+    scene.input_with(mut s, .Up { x, y }, draw_live, scene_live_on)
+}
+
+test "draw_live inspector popover leaves header clicks and command shortcuts available" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Dark, false)?
+        s.resize(1280.0, 800.0)
+        populate_panes(mut s)
+        assert s.panes(s.width, s.height).inspector_mode is .Popover
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let frame = ui.key("workbench").child("frame")
+        let add = frame.child("side").child("side-pane").child("header").child("sub-header").child("add-to-chat")
+        let button = scene.rect_of(add) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let panel = ui.key("workbench").child("popover").child("card").child("panel").child("inspector")
+        let px = button.x + button.w * 0.5
+        let py = button.y + button.h * 0.5
+        assert scene.rect_of(panel) is .Some(box) && px >= box.x && py >= box.y && px < box.x + box.w && py < box.y + box.h
+        click_live(mut scene, mut s, add)
+        assert s.desk.composer.text() == ""
+        s.pending.clear()
+        click_live(mut scene, mut s, panel.child("body").child("workspace").child("editor"))
+        assert s.pending.len() == 1 && s.pending[0] is .Write { mutation: .Inspector(.OpenInEditor), .. }
+        click_live(mut scene, mut s, frame.child("main").child("header").child("inspector"))
+        assert !s.desk.inspector_open
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, add)
+        assert s.desk.composer.text().contains("conversation://chat")
+        let mods = ui.Mods { cmd: true }
+        for open in [true, false, true] {
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            scene.input_with(mut s, .Key { key: .Char { ch: 'i' }, mods }, draw_live, scene_live_on)
+            assert s.desk.inspector_open == open
+        }
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        scene.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods }, draw_live, scene_live_on)
+        assert s.desk.search.is_open()
+    }
 }
 
 test "draw_live layout and AA contrast across live views, themes and window sizes" {
@@ -384,7 +485,9 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         let child = string_at(fork_payload, "targetThreadId")
         assert child != ""
         frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$fork_id\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
-        assert frame_in(ws)?.contains("orchestration.getThreadFamily")
+        let refresh = frame_in(ws)?
+        assert refresh.contains("orchestration.getThreadFamily")
+        let refresh_id = std.num.parse_u64(string_at(std.json.Cursor.new(refresh), "id")) ?? 0
         let child_stream = frame_in(ws)?
         assert child_stream.contains("orchestration.subscribeThread") && child_stream.contains(child)
         let child_id = string_at(std.json.Cursor.new(child_stream), "id")
@@ -400,7 +503,8 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         // Ignore the identity-only snapshot, then process the next row in the same batch.
         frame_out(ws, r#"{"_tag":"Chunk","requestId":"2","values":[{"kind":"snapshot","snapshot":{"projects":[{"id":"p","title":"Partial"}],"threads":[]},"resolvedRepositoryIdentityRoots":["example"]},{"kind":"thread.updated","thread":{"id":"t","projectId":"p","title":"Shared ID","status":"running","activeRunId":"next"}}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(2)
-        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"plan.updated","payload":{"kind":"todo_list","id":"todo"}}},{"kind":"event","event":{"type":"provider-turn.updated","payload":{"providerThreadId":"p1","tokenUsage":{"usedTokens":27,"maxTokens":200}}}}]}"#)?
+        // A late idle event and token report from the old provider must not replace p2.
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"plan.updated","payload":{"kind":"todo_list","id":"todo"}}},{"kind":"event","event":{"type":"provider-thread.updated","payload":{"id":"p2","status":"running"}}},{"kind":"event","event":{"type":"provider-turn.updated","payload":{"providerThreadId":"p2","tokenUsage":{"usedTokens":27,"maxTokens":200}}}},{"kind":"event","event":{"type":"provider-thread.updated","payload":{"id":"p1","status":"idle"}}},{"kind":"event","event":{"type":"provider-turn.updated","payload":{"providerThreadId":"p1","tokenUsage":{"usedTokens":99,"maxTokens":200}}}}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(5)
         frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"message.updated","payload":{"role":"assistant","id":"a","text":"Hi","streaming":true}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"assistant_message","id":"mirror-a","messageId":"a","text":"Hi","streaming":true}}},{"kind":"text-delta","id":"a","target":"message","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" there","offset":5,"done":true}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(5)
@@ -422,8 +526,13 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         assert frame_in(ws)?.contains("thread.stop")
         assert frame_in(ws)?.contains("thread.pin")
         assert frame_in(ws)?.contains("thread.settle")
+        let preview = frame_in(ws)?
+        assert preview.contains("projects.readFile")
+        let preview_id = std.num.parse_u64(string_at(std.json.Cursor.new(preview), "id")) ?? 0
         assert frame_in(ws)? == s2blood.net.interrupt(5)
         assert frame_in(ws)? == s2blood.net.interrupt(7)
+        assert frame_in(ws)? == s2blood.net.interrupt(refresh_id)
+        assert frame_in(ws)? == s2blood.net.interrupt(preview_id)
         let create = frame_in(ws)?
         let command = std.json.Cursor.new(create)
         let id = string_at(command, "id")
@@ -440,10 +549,13 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
                 else { r#"{"projection":{"messages":[{"id":"new","role":"user","text":"Fresh"}]}}"# }
             mock_http(listener, "GET /api/orchestration/threads/$target?limit=50", name, body)?
             assert frame_in(ws)?.contains("orchestration.subscribeThread")
-            assert frame_in(ws)?.contains("orchestration.getThreadFamily")
+            let family = frame_in(ws)?
+            assert family.contains("orchestration.getThreadFamily")
+            let family_id = std.num.parse_u64(string_at(std.json.Cursor.new(family), "id")) ?? 0
             assert frame_in(ws)?.contains("subscribeVcsStatus")
             assert frame_in(ws)?.contains("Interrupt")
             assert frame_in(ws)?.contains("Interrupt")
+            assert frame_in(ws)? == s2blood.net.interrupt(family_id)
         }
         assert frame_in(ws)?.contains("thread.archive")
     }
@@ -537,6 +649,10 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, side_composer_msg(.Send), mut cmds)
             update_live(mut s, side_msg(.CloseTab { index: 0 }), mut cmds)
             inspector_writes(mut s, mut cmds)
+            update_live(mut s, timeline_msg(.OpenFileChip { path: "../secret", line: 1 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.preview.len() == 1 && x.preview[0] == "File unavailable." })
+            update_live(mut s, side_msg(.CloseTab { index: 0 }), mut cmds)
             update_live(mut s, timeline_msg(.OpenFileChip { path: "workspace/guide.md", line: 2 }), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.preview.len() == 2 })
@@ -555,7 +671,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.timeline.entries.len() == 2 && x.timeline.entries[1].item is .AssistantMessage { streaming: false, .. } })
             assert s.timeline.entries[1].item is .AssistantMessage { text: "Hi 👋 there", .. }
-            assert s.inspector.used_tokens == 27
+            assert s.provider_thread == "p2" && s.inspector.used_tokens == 27
             update_live(mut s, timeline_msg(.CopyTurnText { entry_id: "a", text: "Hi 👋 there" }), mut cmds)
             assert s.copy == "Hi 👋 there"
             assert s.opened.id == "t" && s.threads.len() == 2 && s.desk.sidebar.projects()[0].name == "Example"
@@ -583,6 +699,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, composer_msg(.Stop), mut cmds)
             update_live(mut s, sidebar_msg(.Pin { thread: 0 }), mut cmds)
             update_live(mut s, sidebar_msg(.Settle { thread: 0 }), mut cmds)
+            update_live(mut s, timeline_msg(.OpenFileChip { path: "pending.md", line: 1 }), mut cmds)
             update_live(mut s, command_msg(.NewThread), mut cmds)
             s.desk.composer.set_text("Fresh")
             update_live(mut s, composer_msg(.Send), mut cmds)

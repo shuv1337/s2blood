@@ -234,6 +234,7 @@ fn Live.find_thread(s: Live, slot: u64, id: str) -> Option<u64> {
 }
 
 fn Live.navigate(mut s: Live, forward: bool) {
+    let prior = s.history.clone()
     loop {
         let visit = if forward { s.history.forward() } else { s.history.back() }
         let .Some(t) = visit else { break }
@@ -241,8 +242,9 @@ fn Live.navigate(mut s: Live, forward: bool) {
         if s.desk.sidebar.threads()[j].archived { continue }
         s.desk.sidebar.reveal(j)
         s.select_thread(j)
-        break
+        return
     }
+    s.history = move prior
     s.sync_navigation()
 }
 
@@ -566,8 +568,16 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
         .Queue { thread, submission } => s.submit(thread, move submission, true, false)
         .Interrupt { thread, submission } => s.submit(thread, move submission, false, true)
         .Stop { thread } => { if thread is .Some(j) { let t = s.threads[j].clone(); s.write(t, .Stop) } }
-        .Settle { thread, settled } => { let t = s.threads[thread].clone(); s.write(t, .Settle(settled)) }
-        .Pin { thread, pinned } => { let t = s.threads[thread].clone(); s.write(t, .Pin(pinned)) }
+        .Settle { thread, settled } => {
+            let t = s.threads[thread].clone()
+            if !s.writable(t.slot) { s.reindex(); return }
+            s.write(t, .Settle(settled))
+        }
+        .Pin { thread, pinned } => {
+            let t = s.threads[thread].clone()
+            if !s.writable(t.slot) { s.reindex(); return }
+            s.write(t, .Pin(pinned))
+        }
         .Archive { thread } => {
             let t = s.threads[thread].clone()
             // The sidebar optimistically hides the row before emitting its intent.
@@ -725,8 +735,12 @@ fn pane_rule(mut v: ui.View<LiveMsg>, key: str, p: s2blood.views.Colors) {
     v.decorative()
 }
 
-fn draw_inspector(s: Live, mut v: ui.View<LiveMsg>, width: f32) {
-    v.col("card", ui.Box { w: .Fixed(width), h: .Fill, pad: ui.Insets { top: HEADER_H + 6.0, bottom: 12.0 } }) { mut v =>
+fn draw_inspector(s: Live, mut v: ui.View<LiveMsg>, width: f32, popover: bool = false) {
+    let pad = if popover { ui.Insets.all(0.0) } else { ui.Insets { top: HEADER_H + 6.0, bottom: 12.0 } }
+    v.col("card", ui.Box { w: .Fixed(width), h: .Fill, pad }) { mut v =>
+        // Consume background presses only inside the visible card. A blocking
+        // overlay would also take shortcuts away from the workbench.
+        if popover { v.on_click(.Inspector(.Request(.None))) }
         v.scope("panel", inspector_msg) { mut v => s2blood.views.inspector.draw(s.inspector, mut v) }
     }
 }
@@ -764,9 +778,9 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
             }
         }
         if layout.inspector_mode is .Popover {
-            let overlay = v.style(ui.Style { overlay: true })
-            v.row("popover", ui.Box { style: overlay, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
-                draw_inspector(s, mut v, layout.inspector_w)
+            let overlay = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.row("popover", ui.Box { style: overlay, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: HEADER_H + 6.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+                draw_inspector(s, mut v, layout.inspector_w, true)
             }
         }
         v.scope("search", search_msg) { mut v => s2blood.views.search.draw(s.desk.search, mut v) }
@@ -811,7 +825,8 @@ fn flush_jobs(mut s: Live, jobs: std.sync.Channel<Job>) {
 fn Live.open_first(mut s: Live) -> bool {
     if s.opened.slot != 0 || s.creating != 0 || s.desk.page is .Settings || s.desk.composer.text() != "" { return true }
     for j in 0..s.threads.len() {
-        if s.desk.sidebar.threads()[j].archived { continue }
+        let row = s.desk.sidebar.threads()[j]
+        if row.archived || row.is_side_chat { continue }
         let i = s.index(s.threads[j].slot) ?? continue
         if !(s.servers[i].view.link is .Online) { continue }
         s.select_thread(j)
