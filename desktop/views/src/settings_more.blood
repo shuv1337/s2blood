@@ -1,0 +1,354 @@
+/// Host snapshots are optional: an absent reading is different from a measured zero.
+/// Drawers share the parent Settings scroll view and return all effects to the host.
+namespace s2blood.views.settings
+
+@derive(Copy)
+pub struct StorageSummary {
+    pub database_bytes: u64
+    pub tool_bytes: u64
+    pub reclaimable_bytes: u64
+}
+
+@derive(Copy)
+pub struct ResourceSummary {
+    pub cpu_percent: u64
+    pub memory_mb: u64
+    pub uptime_s: u64
+    pub traces: u64
+    pub errors: u64
+}
+
+pub struct DiagnosticNotice {
+    pub title: str
+    pub detail: str
+    pub time: str
+}
+
+pub struct ArchivedThread {
+    pub id: str
+    pub project: str
+    pub project_id: str = ""
+    pub title: str
+    /// Display timestamp, including the time zone, formatted by the host.
+    pub archived_at: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Experiment { BoringSidebar, FastCheckout, AgentFeedback, Orchestration }
+
+@derive(Copy, Eq, Show)
+pub enum OutputCap { Unlimited, KiB64, KiB16, KiB8 }
+
+pub fn OutputCap.bytes(cap: OutputCap) -> Option<u64> {
+    match cap {
+        .Unlimited => .None
+        .KiB64 => .Some(65536)
+        .KiB16 => .Some(16384)
+        .KiB8 => .Some(8192)
+    }
+}
+
+pub struct More {
+    pub read_only: bool = false
+    pub storage: Option<StorageSummary> = .None
+    pub cap: OutputCap = .Unlimited
+    pub resources: Option<ResourceSummary> = .None
+    pub notices: Vec<DiagnosticNotice> = []
+    pub boring_sidebar: bool = false
+    pub fast_checkout: bool = false
+    pub agent_feedback: bool = false
+    pub orchestration: bool = false
+    pub version: str = "0.1.0"
+    pub channel: str = "Development"
+    pub cli: str = "s2blood-desktop"
+    pub archived: Vec<ArchivedThread> = []
+    priv query: ui.TextField = ui.TextField {}
+}
+
+pub enum MoreMsg {
+    Cleanup
+    Reclaim
+    SetCap { cap: OutputCap }
+    Diagnostics
+    Refresh
+    Toggle { flag: Experiment }
+    Licenses
+    Search { change: ui.FieldChange }
+    Restore { id: str }
+    Delete { id: str }
+}
+
+pub enum MoreIntent {
+    None
+    RunStorageCleanup
+    ReclaimDatabaseSpace
+    SetOutputCap { bytes: Option<u64> }
+    Navigate { section: Section }
+    RefreshDiagnostics
+    SetExperiment { flag: Experiment, enabled: bool }
+    RestoreThread { id: str }
+    DeleteThread { id: str }
+}
+
+priv fn More.access(s: More) -> Availability { if s.read_only { .ReadOnly } else { .Editable } }
+
+pub fn More.enabled(s: More, flag: Experiment) -> bool {
+    match flag {
+        .BoringSidebar => s.boring_sidebar
+        .FastCheckout => s.fast_checkout
+        .AgentFeedback => s.agent_feedback
+        .Orchestration => s.orchestration
+    }
+}
+
+pub fn More.update(mut s: More, move msg: MoreMsg) -> MoreIntent {
+    // Navigation, filtering and diagnostics never write to the environment.
+    if s.read_only && !(msg is .Diagnostics | .Licenses | .Refresh | .Search { .. }) { return .None }
+    match move msg {
+        .Cleanup => .RunStorageCleanup
+        .Reclaim => .ReclaimDatabaseSpace
+        .SetCap { cap } => { s.cap = cap; .SetOutputCap { bytes: cap.bytes() } }
+        .Diagnostics => .Navigate { section: .Diagnostics }
+        .Refresh => .RefreshDiagnostics
+        .Licenses => .Navigate { section: .Licenses }
+        .Toggle { flag } => {
+            let enabled = !s.enabled(flag)
+            match flag {
+                .BoringSidebar => s.boring_sidebar = enabled
+                .FastCheckout => s.fast_checkout = enabled
+                .AgentFeedback => s.agent_feedback = enabled
+                .Orchestration => s.orchestration = enabled
+            }
+            .SetExperiment { flag, enabled }
+        }
+        .Search { change } => { let _ = s.query.apply_change(change); .None }
+        .Restore { id } => {
+            if id == "" || !s.archived.any({ t => t.id == id }) { return .None }
+            .RestoreThread { id }
+        }
+        .Delete { id } => {
+            if id == "" || !s.archived.any({ t => t.id == id }) { return .None }
+            .DeleteThread { id }
+        }
+    }
+}
+
+priv fn metric(mut v: ui.View<MoreMsg>, label: str, value: str, p: s2blood.views.Colors) {
+    v.col(label, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 14.0) }) { mut v =>
+        v.text("label", label, s2blood.views.ink(mut v, 12.0, ui.FACE_MEDIUM, p.muted))
+        v.text_box("value", value, .Fill, .Hug, s2blood.views.ink(mut v, 19.0, ui.FACE_MONO, p.text))
+    }
+}
+
+priv fn storage_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit = if bytes >= 1073741824 { 1073741824u64 } else if bytes >= 1048576 { 1048576u64 } else { 1024u64 }
+    let label = if unit == 1073741824 { "GiB" } else if unit == 1048576 { "MiB" } else { "KiB" }
+    "${bytes / unit}.${bytes % unit * 10 / unit} $label"
+}
+
+priv const OUTPUT_CAPS: [OutputCap; 4] = [.Unlimited, .KiB64, .KiB16, .KiB8]
+
+pub fn draw_maintenance(s: More, mut v: ui.View<MoreMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "storage", "Storage usage", p) { mut v =>
+        if s.storage is .Some(data) {
+            v.row("summary", ui.Box { gap: 16.0 }) { mut v =>
+                metric(mut v, "Database", storage_size(data.database_bytes), p)
+                metric(mut v, "Tool outputs", storage_size(data.tool_bytes), p)
+                metric(mut v, "Reclaimable", storage_size(data.reclaimable_bytes), p)
+            }
+        } else {
+            empty_state(mut v, "missing", "Storage report", "No storage figures have been received from this environment.", p)
+        }
+        s2blood.views.rule(mut v, "cleanup-rule", p.border)
+        setting_row(mut v, "cleanup", "Storage cleanup", "Remove artifacts and logs covered by the server’s retention policy.", s.access(), p) { mut v =>
+            s2blood.views.button(mut v, "run", "Run storage cleanup", .Outline, !s.read_only, p, MoreMsg.Cleanup)
+        }
+        s2blood.views.rule(mut v, "reclaim-rule", p.border)
+        setting_row(mut v, "reclaim", "Database space", "Return unused database pages to the file system.", s.access(), p) { mut v =>
+            s2blood.views.button(mut v, "run", "Reclaim database space", .Outline, !s.read_only, p, MoreMsg.Reclaim)
+        }
+        s2blood.views.rule(mut v, "cap-rule", p.border)
+        setting_row(mut v, "cap", "Tool output storage cap", "Limit the amount saved for each tool result.", s.access(), p) { mut v =>
+            let selected = 0u64
+            for i in 0..4 { if OUTPUT_CAPS[i] == s.cap { selected = i } }
+            s2blood.views.segments(mut v, "limits", ["Unlimited", "64 KiB", "16 KiB", "8 KiB"], selected, !s.read_only, p) { i =>
+                MoreMsg.SetCap { cap: OUTPUT_CAPS[i] }
+            }
+        }
+    }
+    section_card(mut v, "diagnostics", "Diagnostics", p) { mut v =>
+        setting_row(mut v, "detail", "Resource monitor", "Inspect resource use, traces, and recent errors.", .Editable, p) { mut v =>
+            s2blood.views.button(mut v, "open", "Open Diagnostics", .Outline, true, p, MoreMsg.Diagnostics)
+        }
+    }
+}
+
+pub fn draw_diagnostics(s: More, mut v: ui.View<MoreMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "resources", "Resource monitor", p) { mut v =>
+        setting_row(mut v, "telemetry", "Resource telemetry", if s.resources is .None {
+            "No readings yet. Refresh to request a sample from the server."
+        } else { "Latest sample from this environment." }, .Editable, p) { mut v =>
+            s2blood.views.button(mut v, "refresh", "Refresh", .Outline, true, p, MoreMsg.Refresh)
+        }
+        if s.resources is .Some(data) {
+            s2blood.views.rule(mut v, "separator", p.border)
+            v.row("system", ui.Box { gap: 16.0 }) { mut v =>
+                metric(mut v, "CPU", "${data.cpu_percent}%", p)
+                metric(mut v, "Resident memory", "${s2blood.views.grouped(data.memory_mb)} MB", p)
+                metric(mut v, "Uptime", "${data.uptime_s / 3600}h ${data.uptime_s / 60 % 60}m", p)
+            }
+            s2blood.views.rule(mut v, "trace-rule", p.border)
+            v.row("counts", ui.Box { gap: 16.0 }) { mut v =>
+                metric(mut v, "Traces", s2blood.views.grouped(data.traces), p)
+                metric(mut v, "Errors", s2blood.views.grouped(data.errors), p)
+            }
+        }
+    }
+    section_card(mut v, "notices", "Recent notices", p) { mut v =>
+        if s.notices.is_empty() {
+            setting_row(mut v, "empty", "No recent notices", "", .Editable, p) { mut _v => }
+        }
+        for i in 0..s.notices.len() {
+            let notice = s.notices[i]
+            if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
+            let title = s2blood.views.fit_title(mut v, notice.title, ui.Font.sized(14.0, ui.FACE_MEDIUM), 400.0)
+            setting_row(mut v, "notice-$i", title, notice.detail, .Editable, p) { mut v =>
+                v.text("time", notice.time, s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
+            }
+        }
+    }
+}
+
+priv fn lab_switch(s: More, mut v: ui.View<MoreMsg>, flag: Experiment, label: str, description: str, p: s2blood.views.Colors) {
+    setting_row(mut v, label, label, description, s.access(), p) { mut v =>
+        toggle_switch(mut v, "toggle", label, s.enabled(flag), s.access(), p, MoreMsg.Toggle { flag })
+    }
+}
+
+pub fn draw_labs(s: More, mut v: ui.View<MoreMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "beta", "Beta", p) { mut v =>
+        lab_switch(s, mut v, .BoringSidebar, "Boring sidebar", "Group threads in project folders and keep pinned threads at the top.", p)
+        s2blood.views.rule(mut v, "checkout-rule", p.border)
+        lab_switch(s, mut v, .FastCheckout, "Fast worktree checkout", "Use the experimental checkout path when creating a worktree.", p)
+        s2blood.views.rule(mut v, "feedback-rule", p.border)
+        lab_switch(s, mut v, .AgentFeedback, "Agent feedback", "Allow agents to send feedback when you request it.", p)
+        s2blood.views.rule(mut v, "orchestration-rule", p.border)
+        lab_switch(s, mut v, .Orchestration, "Project orchestration", "Coordinate work across threads in a project.", p)
+    }
+}
+
+pub fn draw_about(s: More, mut v: ui.View<MoreMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "app", "App", p) { mut v =>
+        setting_row(mut v, "version", "Version", "S2Blood desktop", .Editable, p) { mut v =>
+            v.text("number", s.version, s2blood.views.ink(mut v, 13.0, ui.FACE_MONO, p.text))
+            s2blood.views.chip(mut v, "channel", s.channel, p.text, p.hover)
+        }
+        s2blood.views.rule(mut v, "cli-rule", p.border)
+        setting_row(mut v, "cli", "CLI command", "Launch the desktop app from a terminal.", .Editable, p) { mut v =>
+            s2blood.views.keycap(mut v, "command", s.cli, p)
+        }
+        s2blood.views.rule(mut v, "mobile-rule", p.border)
+        setting_row(mut v, "mobile", "Mobile companion", "Pair the mobile app with the same server to follow your threads on your phone.", .Editable, p) { mut v =>
+            s2blood.views.draw_icon(mut v, "phone", .Smartphone, 18.0, p.muted)
+        }
+    }
+    section_card(mut v, "legal", "Legal", p) { mut v =>
+        setting_row(mut v, "licenses", "Open-source licenses", "Third-party software and icon credits.", .Editable, p) { mut v =>
+            s2blood.views.button(mut v, "open", "View licenses", .Outline, true, p, MoreMsg.Licenses)
+        }
+    }
+}
+
+priv const MIT_NOTICE: str = """
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+    """
+
+priv const ISC_NOTICE: str = """
+    Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+    """
+
+priv struct Attribution {
+    name: str
+    credit: str
+    license: str
+    notice: str
+}
+
+priv fn attribution(mut v: ui.View<MoreMsg>, p: s2blood.views.Colors, item: Attribution) {
+    section_card(mut v, item.name, item.name, p) { mut v =>
+        v.row("credit", ui.Box { gap: 16.0, pad: ui.Insets { top: 12.0 }, align: .Center }) { mut v =>
+            v.text_box("copyright", item.credit, .Fill, .Hug, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+            s2blood.views.chip(mut v, "license", item.license, p.text, p.hover)
+        }
+        v.col("terms", ui.Box { pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+            v.text_box("notice", item.notice, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+        }
+    }
+}
+
+pub fn draw_licenses(_s: More, mut v: ui.View<MoreMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    attribution(mut v, p, Attribution {
+        name: "Blood", credit: "Copyright © 2026 Anomaly", license: "MIT", notice: MIT_NOTICE
+    })
+    attribution(mut v, p, Attribution {
+        name: "wgpu-native", credit: "The gfx-rs developers", license: "MIT OR Apache-2.0", notice: MIT_NOTICE
+    })
+    attribution(mut v, p, Attribution {
+        name: "Wayland", license: "MIT"
+        credit: "Copyright © 2008–2012 Kristian Høgsberg, © 2010–2012 Intel Corporation, © 2011 Benjamin Franzke, © 2012 Collabora, Ltd."
+        notice: MIT_NOTICE.replace("this permission notice shall", "this permission notice (including the next paragraph) shall")
+    })
+    attribution(mut v, p, Attribution {
+        name: "Lucide icons", credit: "Copyright © 2026 Lucide Icons and Contributors", license: "ISC and MIT"
+        notice: "$ISC_NOTICE\n\nFeather-derived icons · MIT · Copyright © 2013–present Cole Bemis\n\n$MIT_NOTICE"
+    })
+}
+
+priv fn archived_row(s: More, mut v: ui.View<MoreMsg>, t: ArchivedThread, theme: ui.tokens.Theme, p: s2blood.views.Colors) {
+    let enabled = !s.read_only && t.id != ""
+    v.row("thread-${t.id}", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+        s2blood.views.sidebar.monogram(mut v, "project-icon", t.project, t.project_id, theme)
+        v.col("copy", ui.Box { gap: 4.0 }) { mut v =>
+            v.text_box("title", if t.title == "" { "Untitled thread" } else { t.title }, .Fill, .Hug, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+            v.text_box("detail", "${t.project} · Archived ${t.archived_at}", .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+        }
+        status_badge(mut v, "status", s.access(), p)
+        s2blood.views.button(mut v, "restore", "Restore", .Outline, enabled, p, MoreMsg.Restore { id: t.id.clone() })
+        s2blood.views.button(mut v, "delete", "Delete", .Danger, enabled, p, MoreMsg.Delete { id: t.id.clone() })
+    }
+}
+
+pub fn draw_archive(s: More, mut v: ui.View<MoreMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    let needle = s.query.value.trim()
+    section_card(mut v, "archived", "Archived threads", p) { mut v =>
+        v.row("filter", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 8.0, align: .Center }) { mut v =>
+            s2blood.views.draw_icon(mut v, "icon", .Search, 16.0, p.muted)
+            text_input(mut v, "query", "Search archived threads", s.query, false, .Editable, p) { move change => MoreMsg.Search { change: move change } }
+        }
+        let found = false
+        for t in s.archived {
+            if !s2blood.views.contains_folded(t.project, needle) && !s2blood.views.contains_folded(t.title, needle) { continue }
+            s2blood.views.rule(mut v, "rule-${t.id}", p.border)
+            archived_row(s, mut v, t, theme, p)
+            found = true
+        }
+        if !found {
+            setting_row(mut v, "empty", if needle == "" { "No archived threads" } else { "No matching threads" },
+                if needle == "" { "Archived threads will appear here." } else { "Try a different project or thread title." },
+                .Editable, p) { mut _v => }
+        }
+    }
+}
