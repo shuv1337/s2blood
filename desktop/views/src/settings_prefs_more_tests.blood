@@ -1,0 +1,318 @@
+namespace s2blood.views.settings
+
+priv enum PanelEvent { Preferences { msg: PrefsMsg }, More { msg: MoreMsg } }
+
+priv struct PanelFixture {
+    section: Section
+    theme: ui.tokens.Theme
+    prefs: Prefs
+    more: More
+    pref_intent: PrefsIntent = .None
+    more_intent: MoreIntent = .None
+    deliveries: u64 = 0
+}
+
+priv fn panel_fixture(section: Section, theme: ui.tokens.Theme, ro: bool) -> PanelFixture {
+    let prefs = Prefs { read_only: ro, audio_available: true, capture_available: true, capture_shortcut: "Ctrl Shift 4" }
+    prefs.appearance.scheme = if theme is .Dark { .Dark } else { .Light }
+    prefs.appearance.preset = if theme is .Dark { .Ocean } else { .S2Code }
+    prefs.bindings[0].overridden = true
+    prefs.bindings[0].key = "mod+shift+k"
+    PanelFixture { section, theme, prefs: move prefs, more: More {
+        read_only: ro
+        storage: .Some(StorageSummary { database_bytes: 1243648000, tool_bytes: 65536, reclaimable_bytes: 16384 })
+        resources: .Some(ResourceSummary { cpu_percent: 8, memory_mb: 448, uptime_s: 7201, traces: 1256, errors: 1 })
+        notices: [
+            DiagnosticNotice { title: "Connection restored", detail: "The server is online again.", time: "10:36 AM PST" },
+            DiagnosticNotice { title: "Trace interrupted", detail: "The connection closed while reading a trace.", time: "10:35 AM PST" },
+        ]
+        archived: [
+            ArchivedThread { id: "alpha", project: "Garden", title: "Update the plant index", archived_at: "Dec 8, 2026 · 3:15 PM PST" },
+            ArchivedThread { id: "beta", project: "Workbench", title: "Check the release build", archived_at: "Jul 2, 2026 · 8:14 AM PDT" },
+        ]
+    } }
+}
+
+priv fn panel_pref(move msg: PrefsMsg) -> PanelEvent { .Preferences { msg: move msg } }
+priv fn panel_more(move msg: MoreMsg) -> PanelEvent { .More { msg: move msg } }
+
+priv fn render_panel(f: PanelFixture, mut v: ui.View<PanelEvent>) {
+    let p = colors(f.theme)
+    v.row("center", ui.Box { h: .Fill, justify: .Center, style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+        v.scroll("content", ui.Box { h: .Fill, max_w: 896.0, pad: ui.Insets.all(24.0), gap: 32.0 }) { mut v =>
+            match f.section {
+                .General | .Appearance | .Chat | .Diffs | .Keybindings | .Voice | .SnapShots => {
+                    v.scope("prefs", panel_pref) { mut v =>
+                        match f.section {
+                            .General => draw_general(f.prefs, mut v, f.theme)
+                            .Appearance => draw_appearance(f.prefs, mut v, f.theme)
+                            .Chat => draw_chat(f.prefs, mut v, f.theme)
+                            .Diffs => draw_diffs(f.prefs, mut v, f.theme)
+                            .Keybindings => draw_keybindings(f.prefs, mut v, f.theme)
+                            .Voice => draw_voice(f.prefs, mut v, f.theme)
+                            .SnapShots => draw_snapshots(f.prefs, mut v, f.theme)
+                            _ => assert false
+                        }
+                    }
+                }
+                _ => v.scope("more", panel_more) { mut v =>
+                    match f.section {
+                        .Maintenance => draw_maintenance(f.more, mut v, f.theme)
+                        .Diagnostics => draw_diagnostics(f.more, mut v, f.theme)
+                        .Labs => draw_labs(f.more, mut v, f.theme)
+                        .About => draw_about(f.more, mut v, f.theme)
+                        .Licenses => draw_licenses(f.more, mut v, f.theme)
+                        .Archive => draw_archive(f.more, mut v, f.theme)
+                        _ => assert false
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn receive_panel(mut f: PanelFixture, move event: PanelEvent, move cmds: ui.Cmds<PanelEvent>) -> ui.Cmds<PanelEvent> {
+    f.deliveries += 1
+    match move event {
+        .Preferences { msg } => f.pref_intent = f.prefs.update(move msg)
+        .More { msg } => f.more_intent = f.more.update(move msg)
+    }
+    cmds
+}
+
+priv fn audit_panel(scene: ui.Scene<PanelEvent>, f: PanelFixture) {
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+        theme: f.theme, viewport: ui.Rect.new(0.0, 0.0, 1000.0, 760.0), check_viewport_read: true, check_text_below_6pt: true
+    })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme: f.theme }, mut findings)
+    for hit in findings {
+        let _ = dbg("${f.section.slug()} ro=${f.more.read_only}: ${hit.rule.slug()} ${hit.detail} at ${hit.rect.x},${hit.rect.y} (${hit.measured} vs ${hit.limit})")
+    }
+    assert findings.len() == 0
+}
+
+priv fn locked_controls(section: Section) -> Vec<ui.Id> {
+    let body = ui.key("center").child("content")
+    let prefs = body.child("prefs")
+    let more = body.child("more")
+    let controls: Vec<ui.Id> = []
+    match section {
+        .General => {
+            let notifications = prefs.child("notifications").child("card")
+            controls.push(notifications.child("Thread notifications").child("pick"))
+            controls.push(notifications.child("In-app notifications").child("toggle"))
+            let sidebar = prefs.child("sidebar").child("card")
+            for name in ["Project order", "Sidebar density"] { controls.push(sidebar.child(name).child("pick")) }
+            for name in ["Project grouping", "Working section"] { controls.push(sidebar.child(name).child("toggle")) }
+            for name in ["Unpin confirmation", "Archive confirmation", "Delete confirmation"] {
+                controls.push(prefs.child("confirmations").child("card").child(name).child("toggle"))
+            }
+        }
+        .Chat => {
+            let composer = prefs.child("composer").child("card")
+            controls.push(composer.child("Send shortcut").child("pick"))
+            controls.push(composer.child("Prompt suggestions").child("toggle"))
+            for name in ["Streaming Markdown", "Wrap code", "Auto-scroll on reply"] {
+                controls.push(prefs.child("messages").child("card").child(name).child("toggle"))
+            }
+        }
+        .Diffs => {
+            let diffs = prefs.child("diffs").child("card")
+            for name in ["Default diff view", "Context lines"] { controls.push(diffs.child(name).child("pick")) }
+            controls.push(diffs.child("Show whitespace").child("toggle"))
+            controls.push(prefs.child("pull-requests").child("card").child("Auto-watch created PRs").child("toggle"))
+        }
+        .Keybindings => {
+            let row = prefs.child("group-Navigation").child("card").child("binding-0")
+            controls.push(row.child("edit"))
+            controls.push(row.child("reset"))
+        }
+        .Voice => {
+            controls.push(prefs.child("input").child("card").child("Speech-to-text").child("toggle"))
+            for name in ["Provider", "Language"] { controls.push(prefs.child("transcription").child("card").child(name).child("pick")) }
+        }
+        .Maintenance => {
+            let storage = more.child("storage").child("card")
+            for key in ["cleanup", "reclaim"] { controls.push(storage.child(key).child("run")) }
+            for key in ["Unlimited", "64 KiB", "16 KiB", "8 KiB"] { controls.push(storage.child("cap").child("limits").child(key)) }
+        }
+        .Labs => {
+            for name in ["Boring sidebar", "Fast worktree checkout", "Agent feedback", "Project orchestration"] {
+                controls.push(more.child("beta").child("card").child(name).child("toggle"))
+            }
+        }
+        .Archive => {
+            for thread in ["alpha", "beta"] {
+                let row = more.child("archived").child("card").child("thread-$thread")
+                controls.push(row.child("restore"))
+                controls.push(row.child("delete"))
+            }
+        }
+        _ => {}
+    }
+    controls
+}
+
+test "settings panels: all thirteen drawers lint clean in both themes at 1000x760 and read-only controls never dispatch" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for ro in [true, false] {
+            for section in [Section.General, .Appearance, .Chat, .Diffs, .Keybindings, .Voice, .SnapShots,
+                .Maintenance, .Diagnostics, .Labs, .About, .Licenses, .Archive] {
+                let f = panel_fixture(section, theme, ro)
+                let sh = ui.Window.headless(theme)
+                let scene = ui.Scene.open<PanelEvent>(1024, 1000.0, 760.0)
+                defer scene.close()
+                scene.prefer(.Instant)
+                let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+                audit_panel(scene, f)
+                for id in locked_controls(section) {
+                    assert scene.a11y.node(id) is .Some(node) && ((node.flags & ui.DISABLED) != 0u8) == ro
+                    if ro {
+                        scene.input_with(mut f, .Activate { id }, render_panel, receive_panel)
+                        assert f.deliveries == 0 && f.pref_intent is .None && f.more_intent is .None
+                    }
+                }
+                let content = ui.key("center").child("content")
+                if section == .Appearance {
+                    let prefs = content.child("prefs")
+                    scene.input_with(mut f, .Activate { id: prefs.child("scheme").child("cards").child("System") }, render_panel, receive_panel)
+                    assert f.pref_intent is .AppearanceChanged && f.prefs.appearance.scheme == .System
+                    scene.input_with(mut f, .Activate { id: prefs.child("themes").child("second").child("Iris") }, render_panel, receive_panel)
+                    assert f.prefs.appearance.preset == .Iris
+                    let slider = prefs.child("interface").child("card").child("contrast").child("slider").child("action")
+                    scene.input_with(mut f, .Activate { id: slider }, render_panel, receive_panel)
+                    assert f.prefs.appearance.contrast == 101
+                }
+                if section == .Diagnostics {
+                    let refresh = content.child("more").child("resources").child("card").child("telemetry").child("refresh")
+                    scene.input_with(mut f, .Activate { id: refresh }, render_panel, receive_panel)
+                    assert f.more_intent is .RefreshDiagnostics
+                }
+                if section is .General | .Appearance | .Keybindings | .Licenses {
+                    scene.input_with(mut f, .Wheel { x: 200.0, y: 200.0, dy: 1000.0 }, render_panel, receive_panel)
+                    let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+                    assert scene.scroll_of(content) > 0.0
+                    audit_panel(scene, f)
+                }
+            }
+        }
+    }
+}
+
+test "settings panels: reducers reject every read-only write including an in-flight keybinding edit" {
+    let f = panel_fixture(.Keybindings, .Dark, false)
+    let s = move f.prefs
+    let m = move f.more
+    assert s.update(.Edit { index: 0 }) is .None
+    let change = ui.FieldChange { operation: .Type, text: "mod+r", selection: .{ anchor: 0, caret: 11 } }
+    assert s.update(.TypeKey { change }) is .None
+    s.read_only = true
+    m.read_only = true
+    for flag in [PrefFlag.InApp, .GroupProjects, .Working, .ConfirmUnpin, .ConfirmArchive, .ConfirmDelete,
+        .Suggestions, .Streaming, .WrapCode, .AutoScroll, .WatchPRs, .Whitespace, .Speech] {
+        let before = s.enabled(flag)
+        assert s.update(.Toggle { flag }) is .None && s.enabled(flag) == before
+    }
+    for field in [PrefChoice.Notifications, .Order, .Density, .Send, .Diff, .Context, .Provider, .Language] {
+        assert s.update(.Picker { field }) is .None
+        for index in 0..field.options().len() { assert s.update(.Pick { field, index }) is .None }
+    }
+    assert s.update(.Edit { index: 1 }) is .None
+    assert s.update(.Save) is .None
+    assert s.update(.Reset { index: 0 }) is .None
+    assert m.update(.Cleanup) is .None && m.update(.Reclaim) is .None
+    for cap in [OutputCap.Unlimited, .KiB64, .KiB16, .KiB8] { assert m.update(.SetCap { cap }) is .None && m.cap == .Unlimited }
+    for flag in [Experiment.BoringSidebar, .FastCheckout, .AgentFeedback, .Orchestration] {
+        assert m.update(.Toggle { flag }) is .None && !m.enabled(flag)
+    }
+    assert m.update(.Restore { id: "alpha" }) is .None
+    assert m.update(.Delete { id: "alpha" }) is .None
+    assert m.update(.Refresh) is .RefreshDiagnostics
+    assert m.update(.Diagnostics) is .Navigate { section: .Diagnostics }
+    assert m.update(.Licenses) is .Navigate { section: .Licenses }
+    assert s.update(.Pick { field: .UIFont, index: 1 }) is .AppearanceChanged && s.appearance.ui_font == 1
+    assert s.update(.Pick { field: .CodeFont, index: 2 }) is .AppearanceChanged && s.appearance.code_font == 2
+    assert s.update(.Contrast { percent: 40 }) is .AppearanceChanged && s.appearance.contrast == 80
+    assert s.update(.Contrast { percent: 125 }) is .AppearanceChanged && s.appearance.contrast == 120
+    assert s.update(.Opacity { percent: 0 }) is .AppearanceChanged && s.appearance.opacity == 40
+    assert s.update(.Opacity { percent: 125 }) is .AppearanceChanged && s.appearance.opacity == 100
+    s.read_only = false
+    assert s.update(.Save) is .UpsertKeybinding { previous, key } && previous.command == "commandPalette.toggle" && key == "mod+r"
+    assert s.update(.Reset { index: 0 }) is .RemoveKeybinding { rule } && rule.key == "mod+shift+k"
+}
+
+test "settings panels: search, inline editing and selection preserve command and thread identity" {
+    let f = panel_fixture(.Keybindings, .Dark, false)
+    let sh = ui.Window.headless(f.theme)
+    let scene = ui.Scene.open<PanelEvent>(1024, 1000.0, 760.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let body = ui.key("center").child("content")
+    let prefs = body.child("prefs")
+    let change = ui.FieldChange { operation: .Type, text: "DICTATION", selection: .{ anchor: 0, caret: 0 } }
+    assert f.prefs.update(.Filter { change }) is .None
+    let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+    let row = prefs.child("group-Composer").child("card").child("binding-8")
+    assert scene.rect_of(prefs.child("group-Navigation")) is .None && scene.rect_of(row) is .Some(_)
+    scene.input_with(mut f, .Activate { id: row.child("edit") }, render_panel, receive_panel)
+    let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+    assert scene.rect_of(row.child("draft")) is .Some(_)
+    audit_panel(scene, f)
+    f.section = .Archive
+    let filter = ui.FieldChange { operation: .Type, text: "BENCH", selection: .{ anchor: 0, caret: 0 } }
+    assert f.more.update(.Search { change: filter }) is .None
+    scene.invalidate()
+    let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+    let list = body.child("more").child("archived").child("card")
+    assert scene.rect_of(list.child("thread-alpha")) is .None
+    let beta = list.child("thread-beta")
+    scene.input_with(mut f, .Activate { id: beta.child("restore") }, render_panel, receive_panel)
+    assert f.more_intent is .RestoreThread { id } && id == "beta"
+    scene.input_with(mut f, .Activate { id: beta.child("delete") }, render_panel, receive_panel)
+    assert f.more_intent is .DeleteThread { id } && id == "beta"
+    f.section = .General
+    scene.invalidate()
+    let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+    let card = prefs.child("notifications").child("card")
+    scene.input_with(mut f, .Activate { id: card.child("Thread notifications").child("pick") }, render_panel, receive_panel)
+    let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+    audit_panel(scene, f)
+    let attention = card.child("Thread notifications-options").child("options").child("Attention")
+    scene.input_with(mut f, .Activate { id: attention }, render_panel, receive_panel)
+    assert f.pref_intent is .SetChoice { field: .Notifications, index: 2 } && f.prefs.notifications == 2
+}
+
+test "settings panels: missing capabilities and absent data render honestly" {
+    let s = Prefs {}
+    assert s.update(.Toggle { flag: .Speech }) is .None && !s.speech
+    assert s.update(.Toggle { flag: .AutoAttach }) is .None && !s.auto_attach
+    for section in [Section.Voice, .SnapShots, .Maintenance, .Diagnostics, .Archive] {
+        let f = PanelFixture { section, theme: .Light, prefs: Prefs {}, more: More {} }
+        let sh = ui.Window.headless(f.theme)
+        let scene = ui.Scene.open<PanelEvent>(512, 1000.0, 760.0)
+        defer scene.close()
+        let _ = scene.step_with(f, mut sh, ui.OutlineText {}, render_panel)
+        audit_panel(scene, f)
+    }
+}
+
+test "settings panels: writable controls emit typed changes and leave archive removal to the host" {
+    let f = panel_fixture(.Maintenance, .Light, false)
+    let m = move f.more
+    assert m.update(.Cleanup) is .RunStorageCleanup && m.update(.Reclaim) is .ReclaimDatabaseSpace
+    assert m.update(.SetCap { cap: .KiB8 }) is .SetOutputCap { bytes: .Some(8192) }
+    assert m.update(.SetCap { cap: .KiB16 }) is .SetOutputCap { bytes: .Some(16384) }
+    assert m.update(.SetCap { cap: .KiB64 }) is .SetOutputCap { bytes: .Some(65536) }
+    assert m.update(.SetCap { cap: .Unlimited }) is .SetOutputCap { bytes: .None }
+    for flag in [Experiment.BoringSidebar, .FastCheckout, .AgentFeedback, .Orchestration] {
+        assert m.update(.Toggle { flag }) is .SetExperiment { enabled: true, .. } && m.enabled(flag)
+    }
+    assert m.update(.Delete { id: "missing" }) is .None
+    assert m.update(.Restore { id: "missing" }) is .None
+    assert m.update(.Delete { id: "alpha" }) is .DeleteThread { id } && id == "alpha" && m.archived.len() == 2
+    let s = move f.prefs
+    assert s.update(.Toggle { flag: .Speech }) is .SetFlag { flag: .Speech, enabled: true }
+    assert s.update(.Toggle { flag: .AutoAttach }) is .AutoAttach { enabled: true }
+    assert s.update(.Pick { field: .Density, index: 2 }) is .SetChoice { field: .Density, index: 2 }
+    assert s.update(.Pick { field: .Density, index: 3 }) is .None && s.density == 2
+}

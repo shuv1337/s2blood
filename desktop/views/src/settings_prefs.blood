@@ -1,0 +1,572 @@
+/// Preference drawers live inside the shell's scroll view. The host supplies capabilities,
+/// applies device changes and translates the remaining intents for the selected environment.
+namespace s2blood.views.settings
+
+@derive(Copy, Eq, Show)
+pub enum PrefFlag {
+    InApp, GroupProjects, Working, ConfirmUnpin, ConfirmArchive, ConfirmDelete,
+    Suggestions, Streaming, WrapCode, AutoScroll, WatchPRs, Whitespace, Speech, AutoAttach,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrefChoice { Notifications, Order, Density, Send, Diff, Context, Provider, Language, UIFont, CodeFont }
+
+pub fn PrefChoice.options(field: PrefChoice) -> Vec<str> {
+    match field {
+        .Notifications => ["Off", "All", "Attention"]
+        .Order => ["Last user message", "Last activity", "Alphabetical"]
+        .Density => ["Standard", "Compact", "Single-line"]
+        .Send => ["Enter to send", "Cmd/Ctrl+Enter"]
+        .Diff => ["Unified", "Split"]
+        .Context => ["3 lines", "5 lines", "10 lines", "20 lines"]
+        .Provider => ["Local", "OpenAI", "ElevenLabs", "OpenRouter", "xAI"]
+        .Language => ["Auto-detect", "English", "French", "German", "Spanish"]
+        .UIFont => ["System", "Inter", "Sans serif"]
+        .CodeFont => ["System mono", "JetBrains Mono", "Fira Code"]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Scheme { System, Light, Dark }
+
+@derive(Copy, Eq, Show)
+pub enum Preset { S2Code, T3Chat, Grove, Ocean, Ember, Iris }
+
+@derive(Copy, Eq)
+pub struct Appearance {
+    pub scheme: Scheme = .System
+    pub preset: Preset = .S2Code
+    pub contrast: u64 = 100
+    pub opacity: u64 = 80
+    pub ui_font: u64 = 0
+    pub code_font: u64 = 0
+}
+
+/// Keep the rule's actual key and condition: both participate in server-side replacement.
+pub struct Binding {
+    pub group: str
+    pub title: str
+    pub command: str
+    pub key: str
+    pub condition: str = ""
+    pub overridden: bool = false
+}
+
+priv fn default_bindings() -> Vec<Binding> {
+    [
+        Binding { group: "Navigation", title: "Command Palette: Toggle", command: "commandPalette.toggle", key: "mod+k", condition: "!terminalFocus" },
+        Binding { group: "Navigation", title: "Editor: Open Favorite", command: "editor.openFavorite", key: "mod+o" },
+        Binding { group: "Navigation", title: "File Picker: Toggle", command: "filePicker.toggle", key: "mod+p", condition: "!terminalFocus" },
+        Binding { group: "Navigation", title: "Project Search: Toggle", command: "projectSearch.toggle", key: "mod+shift+f", condition: "!terminalFocus" },
+        Binding { group: "Navigation", title: "Right Panel: Toggle", command: "rightPanel.toggle", key: "mod+alt+b" },
+        Binding { group: "Threads", title: "New thread", command: "chat.new", key: "mod+n", condition: "!terminalFocus" },
+        Binding { group: "Threads", title: "Previous thread", command: "thread.previous", key: "mod+shift+[" },
+        Binding { group: "Threads", title: "Next thread", command: "thread.next", key: "mod+shift+]" },
+        Binding { group: "Composer", title: "Dictation", command: "composer.dictation", key: "mod+shift+d", condition: "!terminalFocus" },
+        Binding { group: "Composer", title: "Stash draft", command: "composer.stash", key: "mod+s", condition: "!terminalFocus" },
+    ]
+}
+
+pub struct Prefs {
+    pub read_only: bool = false
+    pub appearance: Appearance = Appearance {}
+    pub notifications: u64 = 0
+    pub in_app: bool = false
+    pub group_projects: bool = true
+    pub order: u64 = 0
+    pub density: u64 = 0
+    pub working: bool = true
+    pub confirm_unpin: bool = false
+    pub confirm_archive: bool = false
+    pub confirm_delete: bool = true
+    pub send: u64 = 0
+    pub suggestions: bool = true
+    pub streaming: bool = true
+    pub wrap_code: bool = false
+    pub auto_scroll: bool = true
+    pub diff: u64 = 0
+    pub context: u64 = 0
+    pub watch_prs: bool = false
+    pub whitespace: bool = false
+    pub audio_available: bool = false
+    pub speech: bool = false
+    pub provider: u64 = 0
+    pub language: u64 = 0
+    pub capture_available: bool = false
+    pub capture_shortcut: str = ""
+    pub auto_attach: bool = false
+    pub bindings: Vec<Binding> = default_bindings()
+    priv picker: Option<PrefChoice> = .None
+    priv search: ui.TextField = ui.TextField {}
+    priv editing: Option<u64> = .None
+    priv draft: ui.TextField = ui.TextField {}
+}
+
+pub enum PrefsMsg {
+    Toggle { flag: PrefFlag }
+    Picker { field: PrefChoice }
+    Pick { field: PrefChoice, index: u64 }
+    Scheme { scheme: Scheme }
+    Preset { preset: Preset }
+    Contrast { percent: u64 }
+    Opacity { percent: u64 }
+    Filter { change: ui.FieldChange }
+    Edit { index: u64 }
+    TypeKey { change: ui.FieldChange }
+    Cancel
+    Save
+    Reset { index: u64 }
+}
+
+pub enum PrefsIntent {
+    None
+    /// Apply and persist the current `Prefs.appearance` on this device.
+    AppearanceChanged
+    AutoAttach { enabled: bool }
+    SetFlag { flag: PrefFlag, enabled: bool }
+    SetChoice { field: PrefChoice, index: u64 }
+    UpsertKeybinding { previous: Binding, key: str }
+    RemoveKeybinding { rule: Binding }
+}
+
+priv fn Prefs.access_for(s: Prefs, flag: PrefFlag) -> Availability {
+    if flag == .AutoAttach { return if s.capture_available { .Editable } else { .Unavailable } }
+    if s.read_only { return .ReadOnly }
+    if flag == .Speech && !s.audio_available { return .Unavailable }
+    .Editable
+}
+
+priv fn Prefs.choice_access(s: Prefs, field: PrefChoice) -> Availability {
+    if field is .UIFont | .CodeFont { return .Editable }
+    if s.read_only { .ReadOnly } else { .Editable }
+}
+
+pub fn Prefs.enabled(s: Prefs, flag: PrefFlag) -> bool {
+    match flag {
+        .InApp => s.in_app
+        .GroupProjects => s.group_projects
+        .Working => s.working
+        .ConfirmUnpin => s.confirm_unpin
+        .ConfirmArchive => s.confirm_archive
+        .ConfirmDelete => s.confirm_delete
+        .Suggestions => s.suggestions
+        .Streaming => s.streaming
+        .WrapCode => s.wrap_code
+        .AutoScroll => s.auto_scroll
+        .WatchPRs => s.watch_prs
+        .Whitespace => s.whitespace
+        .Speech => s.speech
+        .AutoAttach => s.auto_attach
+    }
+}
+
+/// Recheck permissions here as well as at draw time, including edits begun before a scope change.
+pub fn Prefs.update(mut s: Prefs, move msg: PrefsMsg) -> PrefsIntent {
+    match move msg {
+        .Toggle { flag } => {
+            if s.access_for(flag) != .Editable { return .None }
+            let enabled = !s.enabled(flag)
+            match flag {
+                .InApp => s.in_app = enabled
+                .GroupProjects => s.group_projects = enabled
+                .Working => s.working = enabled
+                .ConfirmUnpin => s.confirm_unpin = enabled
+                .ConfirmArchive => s.confirm_archive = enabled
+                .ConfirmDelete => s.confirm_delete = enabled
+                .Suggestions => s.suggestions = enabled
+                .Streaming => s.streaming = enabled
+                .WrapCode => s.wrap_code = enabled
+                .AutoScroll => s.auto_scroll = enabled
+                .WatchPRs => s.watch_prs = enabled
+                .Whitespace => s.whitespace = enabled
+                .Speech => s.speech = enabled
+                .AutoAttach => { s.auto_attach = enabled; return .AutoAttach { enabled } }
+            }
+            .SetFlag { flag, enabled }
+        }
+        .Picker { field } => {
+            if s.choice_access(field) == .Editable {
+                s.picker = if s.picker == .Some(field) { .None } else { .Some(field) }
+            }
+            .None
+        }
+        .Pick { field, index } => {
+            if s.choice_access(field) != .Editable || index >= field.options().len() { return .None }
+            s.picker = .None
+            match field {
+                .Notifications => s.notifications = index
+                .Order => s.order = index
+                .Density => s.density = index
+                .Send => s.send = index
+                .Diff => s.diff = index
+                .Context => s.context = index
+                .Provider => s.provider = index
+                .Language => s.language = index
+                .UIFont => { s.appearance.ui_font = index; return .AppearanceChanged }
+                .CodeFont => { s.appearance.code_font = index; return .AppearanceChanged }
+            }
+            .SetChoice { field, index }
+        }
+        .Scheme { scheme } => { s.appearance.scheme = scheme; .AppearanceChanged }
+        .Preset { preset } => { s.appearance.preset = preset; .AppearanceChanged }
+        .Contrast { percent } => { s.appearance.contrast = std.num.max(80u64, std.num.min(120u64, percent)); .AppearanceChanged }
+        .Opacity { percent } => { s.appearance.opacity = std.num.max(40u64, std.num.min(100u64, percent)); .AppearanceChanged }
+        .Filter { change } => { let _ = s.search.apply_change(change); .None }
+        .Edit { index } => {
+            if s.read_only || index >= s.bindings.len() { return .None }
+            s.draft.set(s.bindings[index].key)
+            s.editing = .Some(index)
+            .None
+        }
+        .TypeKey { change } => {
+            if !s.read_only && s.editing is .Some(_) { let _ = s.draft.apply_change(change) }
+            .None
+        }
+        .Cancel => { s.editing = .None; s.draft.set(""); .None }
+        .Save => {
+            let index = s.editing ?? return .None
+            let key = s.draft.value.trim()
+            if s.read_only || index >= s.bindings.len() || key == "" || key == s.bindings[index].key { return .None }
+            s.editing = .None
+            s.draft.set("")
+            .UpsertKeybinding { previous: s.bindings[index].clone(), key }
+        }
+        .Reset { index } => {
+            if s.read_only || index >= s.bindings.len() || !s.bindings[index].overridden { return .None }
+            .RemoveKeybinding { rule: s.bindings[index].clone() }
+        }
+    }
+}
+
+priv fn pref_switch(s: Prefs, mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors,
+    flag: PrefFlag, title: str, description: str) {
+    let state = s.access_for(flag)
+    setting_row(mut v, title, title, description, state, p) { mut v =>
+        toggle_switch(mut v, "toggle", title, s.enabled(flag), state, p, PrefsMsg.Toggle { flag })
+    }
+}
+
+priv fn pref_select(s: Prefs, mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors,
+    field: PrefChoice, index: u64, title: str, description: str) {
+    let state = s.choice_access(field)
+    let choices = field.options()
+    setting_row(mut v, title, title, description, state, p) { mut v =>
+        let action: Option<PrefsMsg> = if state == .Editable { .Some(.Picker { field }) } else { .None }
+        select_pill(mut v, "pick", title, if index < choices.len() { choices[index] } else { "Choose" }, p, move action)
+    }
+    if state == .Editable && s.picker == .Some(field) {
+        v.row("$title-options", ui.Box { justify: .End, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+            s2blood.views.segments(mut v, "options", choices, index, true, p) { i => PrefsMsg.Pick { field, index: i } }
+        }
+    }
+}
+
+pub fn draw_general(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "notifications", "Notifications", p) { mut v =>
+        pref_select(s, mut v, p, .Notifications, s.notifications, "Thread notifications", "Get system alerts when a thread finishes, fails, or needs your input.")
+        s2blood.views.rule(mut v, "separator", p.border)
+        pref_switch(s, mut v, p, .InApp, "In-app notifications", "Show alerts from other threads while this window has focus.")
+    }
+    section_card(mut v, "sidebar", "Sidebar", p) { mut v =>
+        pref_switch(s, mut v, p, .GroupProjects, "Project grouping", "Combine matching repositories across environments.")
+        s2blood.views.rule(mut v, "order-rule", p.border)
+        pref_select(s, mut v, p, .Order, s.order, "Project order", "Sort projects in the sidebar and command palette.")
+        s2blood.views.rule(mut v, "density-rule", p.border)
+        pref_select(s, mut v, p, .Density, s.density, "Sidebar density", "Adjust the height of pinned, inbox, and working thread rows.")
+        s2blood.views.rule(mut v, "working-rule", p.border)
+        pref_switch(s, mut v, p, .Working, "Working section", "Group running threads above the inbox until they need your attention.")
+    }
+    section_card(mut v, "confirmations", "Confirmations", p) { mut v =>
+        pref_switch(s, mut v, p, .ConfirmUnpin, "Unpin confirmation", "Ask before removing a thread from the pinned list.")
+        s2blood.views.rule(mut v, "archive-rule", p.border)
+        pref_switch(s, mut v, p, .ConfirmArchive, "Archive confirmation", "Ask before archiving a thread.")
+        s2blood.views.rule(mut v, "delete-rule", p.border)
+        pref_switch(s, mut v, p, .ConfirmDelete, "Delete confirmation", "Ask before permanently deleting a thread.")
+    }
+}
+
+pub fn draw_chat(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "composer", "Composer", p) { mut v =>
+        pref_select(s, mut v, p, .Send, s.send, "Send shortcut", "Choose when Enter sends a prompt or inserts a new line.")
+        s2blood.views.rule(mut v, "separator", p.border)
+        pref_switch(s, mut v, p, .Suggestions, "Prompt suggestions", "Suggest a follow-up prompt in the empty composer.")
+    }
+    section_card(mut v, "messages", "Messages", p) { mut v =>
+        pref_switch(s, mut v, p, .Streaming, "Streaming Markdown", "Format replies as the text arrives.")
+        s2blood.views.rule(mut v, "wrap-rule", p.border)
+        pref_switch(s, mut v, p, .WrapCode, "Wrap code", "Fit long lines of code to the message width.")
+        s2blood.views.rule(mut v, "scroll-rule", p.border)
+        pref_switch(s, mut v, p, .AutoScroll, "Auto-scroll on reply", "Follow new replies at the bottom of the thread.")
+    }
+}
+
+pub fn draw_diffs(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "diffs", "Diffs", p) { mut v =>
+        pref_select(s, mut v, p, .Diff, s.diff, "Default diff view", "Show changes in one column or side by side.")
+        s2blood.views.rule(mut v, "context-rule", p.border)
+        pref_select(s, mut v, p, .Context, s.context, "Context lines", "Include unchanged lines around each edit.")
+        s2blood.views.rule(mut v, "space-rule", p.border)
+        pref_switch(s, mut v, p, .Whitespace, "Show whitespace", "Include whitespace-only changes in diffs.")
+    }
+    section_card(mut v, "pull-requests", "Pull requests", p) { mut v =>
+        pref_switch(s, mut v, p, .WatchPRs, "Auto-watch created PRs", "Follow checks and reviews on pull requests you create.")
+    }
+}
+
+pub fn draw_voice(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "input", "Input", p) { mut v =>
+        pref_switch(s, mut v, p, .Speech, "Speech-to-text", if s.audio_available {
+            "Dictate prompts using the microphone."
+        } else { "This build has no native audio capture backend. Dictation is unavailable." })
+    }
+    section_card(mut v, "transcription", "Transcription", p) { mut v =>
+        pref_select(s, mut v, p, .Provider, s.provider, "Provider", "Choose where to transcribe your speech.")
+        s2blood.views.rule(mut v, "separator", p.border)
+        pref_select(s, mut v, p, .Language, s.language, "Language", "Choose the language you speak or detect it automatically.")
+    }
+}
+
+pub fn draw_snapshots(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    section_card(mut v, "snapshots", "SnapShots", p) { mut v =>
+        setting_row(mut v, "shortcut", "Global capture shortcut", if s.capture_available {
+            "Capture a window from anywhere on this desktop."
+        } else { "Desktop capture is unavailable in this build. No global shortcut is active." },
+            if s.capture_available { .Editable } else { .Unavailable }, p) { mut v =>
+            if s.capture_available { s2blood.views.keycap(mut v, "keys", if s.capture_shortcut == "" { "Unassigned" } else { s.capture_shortcut }, p) }
+        }
+        s2blood.views.rule(mut v, "separator", p.border)
+        pref_switch(s, mut v, p, .AutoAttach, "Auto-attach to composer", "Add each capture to your current draft.")
+    }
+}
+
+priv fn Binding.matches(b: Binding, needle: str) -> bool {
+    s2blood.views.contains_folded(b.title, needle) || s2blood.views.contains_folded(b.command, needle)
+        || s2blood.views.contains_folded(b.group, needle) || s2blood.views.contains_folded(b.key, needle)
+        || s2blood.views.contains_folded(b.key.replace("mod+", "Ctrl+"), needle)
+}
+
+priv fn keycaps(mut v: ui.View<PrefsMsg>, key: str, p: s2blood.views.Colors) {
+    v.row("keys", ui.Box { gap: 3.0, w: .Hug, align: .Center }) { mut v =>
+        let parts = key.split("+")
+        for i in 0..parts.len() {
+            if parts[i] == "" && i + 1 < parts.len() { continue }
+            let cap = match parts[i] {
+                "mod" | "ctrl" => "Ctrl"
+                "shift" => "Shift"
+                "alt" => "Alt"
+                "cmd" => "Cmd"
+                "" => "+"
+                _ => std.text.upper(parts[i])
+            }
+            s2blood.views.keycap(mut v, "key-$i", cap, p)
+        }
+    }
+}
+
+priv fn binding_row(s: Prefs, mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors, index: u64) {
+    let b = s.bindings[index]
+    let edit = s.editing == .Some(index) && !s.read_only
+    let state: Availability = if s.read_only { .ReadOnly } else { .Editable }
+    let condition = if b.condition == "" { "Always" } else { b.condition }
+    setting_row(mut v, "binding-$index", b.title, "When: $condition", state, p) { mut v =>
+        if edit {
+            text_input(mut v, "draft", "mod+shift+k", s.draft, true, .Editable, p) { move change => PrefsMsg.TypeKey { change: move change } }
+            v.on_key(.Enter, ui.Mods {}, .Save)
+            v.on_key(.Escape, ui.Mods {}, .Cancel)
+            let key = s.draft.value.trim()
+            s2blood.views.button(mut v, "save", "Save", .Accent, key != "" && key != b.key, p, PrefsMsg.Save)
+            s2blood.views.button(mut v, "cancel", "Cancel", .Quiet, true, p, PrefsMsg.Cancel)
+        } else {
+            keycaps(mut v, b.key, p)
+            s2blood.views.button(mut v, "edit", "Edit", .Outline, !s.read_only, p, PrefsMsg.Edit { index })
+            s2blood.views.button(mut v, "reset", "Reset", .Quiet, !s.read_only && b.overridden, p, PrefsMsg.Reset { index })
+        }
+    }
+}
+
+pub fn draw_keybindings(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    let needle = s.search.value.trim()
+    let groups: Vec<str> = []
+    for b in s.bindings {
+        if b.matches(needle) && !groups.any({ group => group == b.group }) { groups.push(b.group.clone()) }
+    }
+    section_card(mut v, "keybindings", "Keybindings", p) { mut v =>
+        v.row("filter", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 8.0, align: .Center }) { mut v =>
+            s2blood.views.draw_icon(mut v, "icon", .Search, 16.0, p.muted)
+            text_input(mut v, "query", "Search keybindings", s.search, false, .Editable, p) { move change => PrefsMsg.Filter { change: move change } }
+        }
+        if groups.is_empty() { v.text("empty", "No matching keybindings", s2blood.views.ink(mut v, 13.0, ui.FACE_REGULAR, p.muted)) }
+    }
+    for group in groups {
+        section_card(mut v, "group-$group", group, p) { mut v =>
+            let first = true
+            for i in 0..s.bindings.len() {
+                let b = s.bindings[i]
+                if b.group != group || !b.matches(needle) { continue }
+                if !first { s2blood.views.rule(mut v, "rule-$i", p.border) }
+                binding_row(s, mut v, p, i)
+                first = false
+            }
+        }
+    }
+}
+
+priv fn preview_bar(mut v: ui.View<PrefsMsg>, key: str, width: ui.Sizing, height: f32, ink: ui.Color) {
+    v.rect(key, ui.Box { w: width, h: .Fixed(height), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ink) }) })
+}
+
+/// Two equal background panes give System its split appearance. Chat, inspector and
+/// composer share the same responsive foreground in all three windows.
+priv fn miniature(mut v: ui.View<PrefsMsg>, scheme: Scheme, p: s2blood.views.Colors) {
+    let day = colors(.Light)
+    let night = colors(.Dark)
+    let left = if scheme == .Dark { night } else { day }
+    let right = if scheme == .Light { day } else { night }
+    let frame = v.style(ui.Style { radius: 7.0, clip_children: true, border: .Some(p.border), border_w: 1.0 })
+    v.stack("window", ui.Box { h: .Fixed(140.0), style: frame }) { mut v =>
+        v.decorative()
+        v.row("panes", ui.Box.fill()) { mut v =>
+            v.rect("left", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(left.bg) }) })
+            v.rect("right", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(right.bg) }) })
+        }
+        v.row("layout", ui.Box.fill()) { mut v =>
+            v.col("rail", ui.Box { w: .Fixed(52.0), h: .Fill, gap: 5.0, pad: ui.Insets.xy(7.0, 12.0),
+                style: v.style(ui.Style { bg: .Some(left.well) }) }) { mut v =>
+                preview_bar(mut v, "search", .Fill, 10.0, left.bg)
+                v.spacer("space", .Fill, .Fixed(1.0))
+                for i in 0..3 { preview_bar(mut v, "thread-$i", .Fill, 9.0, left.muted.with_alpha(0.26 - i.to_f32() * 0.06)) }
+            }
+            v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(left.border) }) })
+            let outline = v.style(ui.Style { radius: 6.0, border: .Some(right.muted.with_alpha(0.32)), border_w: 1.0 })
+            v.col("chat", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0, 12.0), justify: .SpaceBetween }) { mut v =>
+                v.row("messages", ui.Box { gap: 8.0 }) { mut v =>
+                    v.col("text", ui.Box { pad: ui.Insets { top: 4.0 }, gap: 7.0 }) { mut v =>
+                        v.row("prompt", ui.Box { justify: .End }) { mut v =>
+                            preview_bar(mut v, "bubble", .Fixed(52.0), 13.0, right.muted.with_alpha(0.36))
+                        }
+                        preview_bar(mut v, "line", .Fill, 7.0, right.muted.with_alpha(0.24))
+                        v.row("short", ui.Box { pad: ui.Insets { right: 18.0 } }) { mut v =>
+                            preview_bar(mut v, "line", .Fill, 7.0, right.muted.with_alpha(0.24))
+                        }
+                    }
+                    v.col("inspector", ui.Box { w: .Fixed(46.0), gap: 14.0, style: outline, pad: ui.Insets.xy(6.0, 10.0) }) { mut v =>
+                        for i in 0..3 {
+                            v.row_at("item", i, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                                s2blood.views.dot(mut v, "status", 3.0, if i == 2 { right.warn } else { right.ok })
+                                preview_bar(mut v, "label", .Fill, 4.0, right.muted.with_alpha(0.24))
+                            }
+                        }
+                    }
+                }
+                v.row("composer", ui.Box { style: outline, pad: ui.Insets.all(4.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                    preview_bar(mut v, "draft", .Fixed(48.0), 5.0, left.muted.with_alpha(0.22))
+                    s2blood.views.dot(mut v, "send", 12.0, right.accent)
+                }
+            }
+        }
+    }
+}
+
+priv fn appearance_heading(mut v: ui.View<PrefsMsg>, title: str, p: s2blood.views.Colors) {
+    v.row("heading", ui.Box { pad: ui.Insets.xy(16.0, 0.0), h: .Fixed(26.0), align: .Center }) { mut v =>
+        v.text("title", title, s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
+        v.describe_heading()
+    }
+}
+
+priv fn appearance_card(mut v: ui.View<PrefsMsg>, key: str, active: bool, p: s2blood.views.Colors) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if active { p.well } else { p.surface }), hover_bg: .Some(p.hover), radius: 12.0
+        border: .Some(if active { p.accent } else { p.border }), border_w: if active { 2.0 } else { 1.0 }
+        focus_for: v.scope_id().child(key)
+    })
+}
+
+priv fn scheme_card(mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors, current: Scheme, scheme: Scheme, title: str) {
+    let active = scheme == current
+    let style = appearance_card(mut v, title, active, p)
+    v.col(title, ui.Box { style, pad: ui.Insets.all(9.0), gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(.Scheme { scheme })
+        v.describe_label(title)
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        miniature(mut v, scheme, p)
+        v.text("label", title, s2blood.views.ink(mut v, 12.0, ui.FACE_MEDIUM, if active { p.text } else { p.muted }))
+    }
+}
+
+priv fn swatch(mut v: ui.View<PrefsMsg>, key: str, from: u32, to: u32, active: bool, p: s2blood.views.Colors) {
+    let rim = v.style(ui.Style { corners: .Circle, border: .Some(p.accent), border_w: if active { 2.0 } else { 0.0 } })
+    v.row(key, ui.Box { style: rim, w: .Fixed(68.0), h: .Fixed(68.0), justify: .Center, align: .Center }) { mut v =>
+        v.decorative()
+        let fill = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(from, 1.0), to: ui.Color.from_rgb(to, 1.0), vertical: true })
+            corners: .Circle, shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: 0.18
+        })
+        v.rect("color", ui.Box { style: fill, w: .Fixed(52.0), h: .Fixed(52.0) })
+    }
+}
+
+priv fn preset_card(mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors, current: Preset, preset: Preset,
+    title: str, light: (u32, u32), dark: (u32, u32)) {
+    let active = current == preset
+    let style = appearance_card(mut v, title, false, p)
+    v.col(title, ui.Box { style, pad: ui.Insets.all(13.0), gap: 9.0 }) { mut v =>
+        v.on_click(.Preset { preset })
+        v.describe_label(title)
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("swatches", ui.Box { gap: 9.0, justify: .Center }) { mut v =>
+            swatch(mut v, "light", light.0, light.1, active, p)
+            swatch(mut v, "dark", dark.0, dark.1, active, p)
+        }
+        v.row("label", ui.Box { align: .Center, justify: .SpaceBetween, h: .Fixed(20.0) }) { mut v =>
+            v.text("name", title, s2blood.views.ink(mut v, 14.0, ui.FACE_REGULAR, p.text))
+            if active { s2blood.views.draw_icon(mut v, "selected", .CheckCircle, 16.0, p.accent) }
+        }
+    }
+}
+
+pub fn draw_appearance(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
+    let p = colors(theme)
+    let a = s.appearance
+    v.col("scheme", ui.Box { gap: 12.0 }) { mut v =>
+        appearance_heading(mut v, "Color scheme", p)
+        v.row("cards", ui.Box { gap: 12.0 }) { mut v =>
+            scheme_card(mut v, p, a.scheme, .System, "System")
+            scheme_card(mut v, p, a.scheme, .Light, "Light")
+            scheme_card(mut v, p, a.scheme, .Dark, "Dark")
+        }
+    }
+    v.col("themes", ui.Box { gap: 9.0 }) { mut v =>
+        appearance_heading(mut v, "Themes", p)
+        v.row("first", ui.Box { gap: 9.0 }) { mut v =>
+            preset_card(mut v, p, a.preset, .S2Code, "S2Code", (0xffffff, 0xc3bff9), (0x383d65, 0x0f1012))
+            preset_card(mut v, p, a.preset, .T3Chat, "T3 Chat", (0xe63985, 0xfbe0ea), (0x310e29, 0x990346))
+            preset_card(mut v, p, a.preset, .Grove, "Grove", (0x269164, 0xf1e3c8), (0x473a19, 0x52cf9b))
+        }
+        v.row("second", ui.Box { gap: 9.0 }) { mut v =>
+            preset_card(mut v, p, a.preset, .Ocean, "Ocean", (0x317cbb, 0xd6e8df), (0x122e37, 0x80c7fa))
+            preset_card(mut v, p, a.preset, .Ember, "Ember", (0xba602d, 0xf7dcde), (0x40201e, 0xe49457))
+            preset_card(mut v, p, a.preset, .Iris, "Iris", (0x7452b9, 0xf4d7e7), (0x341d35, 0x9c81ef))
+        }
+    }
+    section_card(mut v, "interface", "Interface", p) { mut v =>
+        slider_row(mut v, "contrast", "Contrast", "Adjust the contrast of colors and borders across the interface.",
+            a.contrast.to_f32(), "${a.contrast}%", ui.kit.SliderSpec { min: 80.0, max: 120.0, step: 1.0, width: 148.0 },
+            .Editable, theme) { next => PrefsMsg.Contrast { percent: next.to_u64() } }
+        s2blood.views.rule(mut v, "separator", p.border)
+        slider_row(mut v, "opacity", "Glass opacity", "Higher values make menus, dialogs, and the composer more solid.",
+            a.opacity.to_f32(), "${a.opacity}%", ui.kit.SliderSpec { min: 40.0, max: 100.0, step: 1.0, width: 148.0 },
+            .Editable, theme) { next => PrefsMsg.Opacity { percent: next.to_u64() } }
+    }
+    section_card(mut v, "typography", "Typography", p) { mut v =>
+        pref_select(s, mut v, p, .UIFont, a.ui_font, "UI font", "Use this font for menus, labels, and messages.")
+        s2blood.views.rule(mut v, "separator", p.border)
+        pref_select(s, mut v, p, .CodeFont, a.code_font, "Code font", "Use this font in code blocks and diffs.")
+    }
+}
