@@ -63,11 +63,16 @@ environment tokens. Keep credential files private and out of version control.
 - Enter sends or queues, Shift+Enter adds a line, and Ctrl/Cmd+Enter interrupts
   an active run before sending. Choose runtime and interaction modes when
   creating a thread. Existing threads display their server modes.
-- **Diff** shows the latest turn in unified or split view. Read-only
-  connections skip diff requests and disable the composer, runtime responses
-  and sidebar mutations.
+- Back and Forward follow thread visits across environments. Ctrl/Cmd+I
+  toggles the inspector, which opens by default at 1360 points or wider.
+  Select **Changes** for the latest turn diff, or open a related conversation
+  alongside the main timeline. File links preview up to 160 lines near the target.
+- **Fork** starts a side chat from the latest stable point. **Add to chat**
+  inserts a conversation link into the main draft. Read-only connections skip
+  VCS and diff requests and disable composers, runtime responses and mutations.
 - `--light` and `--dark` select the initial theme. `--demo` opens the offline
-  sample. Demo and screenshot modes cannot be combined with live endpoints.
+  sample. With live endpoints, `--headless-shot` opens the first non-archived
+  thread and, when available, its first side chat. Captures include live data.
 
 The client supports text submissions, approvals, single-choice questions and
 free-text answers. Uploads, branch changes and multi-select answers are

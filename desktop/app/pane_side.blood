@@ -1,5 +1,221 @@
 namespace s2blood.desktop
 
+fn side_msg(move msg: s2blood.views.side_chat.Msg) -> LiveMsg { .Side(move msg) }
+fn side_timeline_msg(move msg: s2blood.render.TimelineAction) -> LiveMsg { .SideTimeline(move msg) }
+fn side_composer_msg(move msg: s2blood.views.composer.Msg) -> LiveMsg { .SideComposer(move msg) }
+fn inspector_msg(move msg: s2blood.views.inspector.Msg) -> LiveMsg { .Inspector(move msg) }
+
+fn Live.bind_side(mut s: Live, reconnect: bool = false) {
+    s.layout()
+    let slot = s.opened.slot
+    let i = s.index(slot) ?? return
+    let tab: Option<s2blood.views.side_chat.PanelTab> = if s.side_open { s.side.active_tab() } else { .None }
+    let thread = if tab is .Some(t) { t.thread_id() ?? "" } else { "" }
+    if s.binding.is_active() && !reconnect && thread == s.binding.thread_id { return }
+    if s.binding.is_active() {
+        s.side_drafts.insert(s.binding.thread_id.clone(), s.side_composer.text())
+    }
+    if s.binding.is_active() || thread != "" {
+        let _ = s.binding.open(slot, thread)
+        s.side_run = ""
+        s.side_timeline = s2blood.render.TimelineState.new(s.desk.theme(), s.height)
+        s.side_composer = s2blood.views.composer.Composer.new(s.servers[i].providers.clone())
+        s.side_composer.set_text(s.side_drafts.remove(thread) ?? "")
+        s.sync_access()
+        s.layout()
+        s.pending.push(.Side { slot, parent: s.opened.id.clone(), thread: thread.clone(), generation: s.binding.generation })
+    }
+    if tab is .Some(.File { path, .. }) {
+        s.preview = ["Loading…"]
+        s.first_line = 1
+        s.pending.push(.File { slot, thread: s.opened.id.clone(), path: path.clone() })
+    }
+}
+
+fn Live.open_tab(mut s: Live, move tab: s2blood.views.side_chat.PanelTab) {
+    if s.opened.slot == 0 { return }
+    let _ = s.side.open_tab(move tab)
+    s.side_open = true
+    s.bind_side()
+}
+
+fn Live.open_chat(mut s: Live, id: str, created: bool = false) {
+    if s2blood.net.is_server_blank(id) || id == s.opened.id { return }
+    let title = if created { "Side chat" } else { id.clone() }
+    let chat = created
+    let done = false
+    if s.find_thread(s.opened.slot, id) is .Some(j) {
+        let t = s.desk.sidebar.threads()[j]
+        title = t.title.clone()
+        chat = chat || t.is_side_chat
+        done = t.run is .Done
+    }
+    for t in s.inspector.lineage { if t.thread_id == id { title = t.title.clone() } }
+    for t in s.inspector.side_chats {
+        if t.thread_id == id { title = t.title.clone(); chat = true; done = t.run is .Done }
+    }
+    if chat { s.open_tab(.SideChat { thread_id: id.clone(), title, done }) }
+    else { s.open_tab(.Subagent { thread_id: id.clone(), title }) }
+}
+
+fn Live.remove_chat(mut s: Live, id: str) {
+    for i in 0..s.inspector.side_chats.len() {
+        if s.inspector.side_chats[i].thread_id == id { let _ = try s.inspector.side_chats.remove(i); break }
+    }
+    for i in 0..s.side.tabs.len() {
+        if s.side.tabs[i].thread_id() is .Some(t) && t == id {
+            let _ = s.side.close_tab(i)
+            if s.side.is_empty() { s.side_open = false }
+            s.bind_side()
+            let _ = s.side_drafts.remove(id)
+            break
+        }
+    }
+}
+
+fn Live.receive_side(mut s: Live, i: u64, move change: Change) {
+    match move change {
+        .Snapshot(data) => {
+            let locked = !s.writable(s.servers[i].slot)
+            set_snapshot(mut s.side_timeline, move data.entries, locked)
+            s.side_composer.set_read_only(locked)
+            s.side_composer.choose(data.choice.provider, data.choice.model, data.choice.effort)
+            s.side_composer.workspace = move data.workspace
+            s.side_run = move data.active
+            s.side_composer.turn = if s.side_run == "" { .Idle } else { .Running }
+        }
+        .Entry(entry) => put_entry(mut s.side_timeline, move entry)
+        .Delta { id, offset, chunk, done } => put_delta(mut s.side_timeline, id, offset, chunk, done)
+        .Run { id, status } => {
+            let running = status is .Running | .Waiting
+            s.side_run = if running { id } else { "" }
+            s.side_composer.turn = if running { .Running } else { .Idle }
+            if !running { s.side_composer.queued = 0 }
+            let _ = s.side.set_side_chat_done(s.binding.thread_id, status is .Done)
+        }
+        .Error => { s.status = "Could not load side chat."; s.side_composer.set_read_only(true) }
+        _ => {}
+    }
+}
+
+fn Live.side_allowed(s: Live, thread: str) -> bool {
+    if !s.side_open || !s.binding.can_mutate(!s.writable(s.opened.slot), s.opened.slot, thread) { return false }
+    let t = s.side.active_tab() ?? return false
+    t.thread_id() is .Some(id) && id == thread
+}
+
+fn Live.write_side(mut s: Live, move mutation: Mutation) {
+    if !s.side_allowed(s.binding.thread_id) { return }
+    s.pending.push(.Write { slot: s.binding.slot, thread: s.binding.thread_id.clone(),
+        side_gen: s.binding.generation, mutation: move mutation })
+}
+
+fn Live.compose_side(mut s: Live, move msg: s2blood.views.composer.Msg) {
+    if !s.side_allowed(s.binding.thread_id) { return }
+    let intent = s2blood.views.composer.update(mut s.side_composer, move msg)
+    let queue = intent is .Queue { .. }
+    let interrupt = intent is .Interrupt { .. }
+    match move intent {
+        .Send { submission } | .Queue { submission } | .Interrupt { submission } => {
+            if interrupt && s.side_run == "" { s.side_composer.set_text(submission.text); return }
+            if queue { s.side_composer.queued += 1 }
+            s.write_side(.Send { submission: move submission, project: "", queue, interrupt: if interrupt { s.side_run.clone() } else { "" } })
+        }
+        .Stop => s.write_side(.Stop)
+        .Attach | .Branch => s.status = "File attachment and branch changes are unavailable."
+        .None => {}
+    }
+}
+
+fn Live.side_action(mut s: Live, move msg: s2blood.views.side_chat.Msg) {
+    if s.opened.slot == 0 || !s.side_open { return }
+    let intent = s2blood.views.side_chat.update(mut s.side, move msg)
+    match move intent {
+        .SelectTab { .. } | .CloseTab { .. } => {
+            if s.side.is_empty() { s.side_open = false }
+            s.bind_side()
+        }
+        .ClosePane => { s.side_open = false; s.bind_side() }
+        .ToggleInspector => s.desk.inspector_open = !s.desk.inspector_open
+        .NewSideChat => s.fork_chat()
+        .PromoteToMain { thread_id } => {
+            if !s.side_allowed(thread_id) { return }
+            if s.find_thread(s.binding.slot, thread_id) is .Some(j) {
+                s.desk.sidebar.reveal(j)
+                s.select_thread(j)
+            } else { s.status = "Thread is not in the current workspace." }
+        }
+        .AddToMainChat { thread_id, title } => {
+            if !s.side_allowed(thread_id) { return }
+            let text = s.desk.composer.text()
+            let gap = if text == "" { "" } else { " " }
+            s.desk.composer.set_text("$text$gap@[$title](conversation://$thread_id)")
+        }
+        .DeleteTab { thread_id } => {
+            if s.side_allowed(thread_id) { s.write_side(.DeleteSide) }
+        }
+        .None => {}
+    }
+}
+
+fn Live.fork_chat(mut s: Live) {
+    if s.opened.id == "" || !s.writable(s.opened.slot) { return }
+    let target = s.opened.clone()
+    s.write(target, .Fork)
+}
+
+fn Live.inspect_action(mut s: Live, move msg: s2blood.views.inspector.Msg) {
+    let intent = s2blood.views.inspector.update(mut s.inspector, move msg)
+    if s.inspector.thread_id != s.opened.id || s.opened.id == "" { return }
+    if intent is .OpenSideThread { thread_id } {
+        s.open_chat(thread_id)
+        if s.panes(s.width, s.height).inspector_mode is .Popover { s.desk.inspector_open = false }
+        return
+    }
+    if !s.writable(s.opened.slot) { return }
+    if intent is .OpenDiffTab {
+        s.open_tab(.Diff)
+        if s.panes(s.width, s.height).inspector_mode is .Popover { s.desk.inspector_open = false }
+        return
+    }
+    if intent is .AddProjectScript | .RunProjectScript { .. } { s.status = "Project scripts are unavailable."; return }
+    if intent is .None { return }
+    let target = s.opened.clone()
+    s.write(target, .Inspector(move intent))
+}
+
+fn draw_side(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
+    let chrome = s2blood.views.side_chat.draw_side_chat_chrome(s.side, mut v, side_msg)
+    defer s2blood.views.side_chat.end_side_chat_chrome(mut v, move chrome)
+    match s.side.active_tab() {
+        .Some(.Diff) => draw_diff_drawer(s, mut v, p, width)
+        .Some(.File { path, .. }) => {
+            let line = s.file_lines.lookup(path) ?? 0
+            let font = ui.Font.sized(12.0, ui.FACE_MONO)
+            v.scroll("preview", ui.Box { h: .Fill, pad: ui.Insets.all(10.0), gap: 3.0 }) { mut v =>
+                for j in 0..s.preview.len() {
+                    let n = s.first_line + j
+                    let ink = v.style(ui.Style { font, color: .Some(p.text), bg: if n == line { .Some(p.selected) } else { .None } })
+                    let label = s2blood.views.fit_title(mut v, "$n  ${s.preview[j]}", font, width - 26.0)
+                    v.text_box("line-$j", label, .Fill, .Fixed(17.0), ink)
+                }
+            }
+        }
+        .Some(_) => {
+            v.scope("timeline", side_timeline_msg) { mut v => s2blood.render.draw_timeline(s.side_timeline, mut v) }
+            v.col("dock", ui.Box { pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
+                v.scope("composer", side_composer_msg) { mut v => s2blood.views.composer.draw(s.side_composer, mut v, true, width - 24.0) }
+            }
+        }
+        .None => {
+            let ink = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            v.col("empty", ui.Box { pad: ui.Insets.all(16.0) }) { mut v =>
+                v.text("hint", if s.side.read_only { "No open side chats." } else { "Start a side chat with +." }, ink)
+            }
+        }
+    }
+}
+
 fn draw_diff_drawer(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
     v.scroll("diff", ui.Box { w: .Fixed(width), h: .Fill, pad: ui.Insets.all(10.0), gap: 8.0 }) { mut v =>
         s2blood.views.caption(mut v, "label", "TURN DIFF", p)
