@@ -1,0 +1,636 @@
+/// Settings reads and writes are addressed by stable environment slot. A new
+/// dialog or target starts a fresh epoch, including after a reconnect.
+namespace s2blood.desktop
+
+enum SettingsRequest {
+    Load
+    Action(s2blood.views.settings.Intent)
+    Model { project: Option<str>, instance: str, model: str }
+}
+
+enum SettingsRead {
+    Config
+    Preferences
+    Tools
+    Storage
+    Traces
+    Resources
+    Access
+    Archive
+    Saved
+    Provider(s2blood.views.settings.AgentsIntent)
+    ConfiguredMcp { name: str, enabled: bool }
+    Project { id: str, field: str, value: std.json.Value }
+    Checked { sequence: u64, provider: str }
+}
+
+struct SettingsCall {
+    key: s2blood.net.Key
+    epoch: u64
+    read: SettingsRead
+}
+
+enum SettingsResult {
+    Config { providers: Vec<ProviderSettingRow>, bindings: Vec<KeybindingRow>, access: AccessSummary, failures: Vec<McpServerRow> }
+    Preferences { state: ServerSettingsState, sources: Vec<s2blood.views.settings.SecretProviderEntry> }
+    Tools(Vec<McpServerRow>)
+    Storage(Option<s2blood.views.settings.StorageSummary>)
+    Traces(DiagnosticsSummary)
+    Resources(DiagnosticsSummary)
+    Clients(u64)
+    Archive(Vec<s2blood.views.settings.ArchivedThread>)
+    Checked { sequence: u64, provider: str, ok: bool }
+    Saved
+    Unavailable
+    Failed
+}
+
+fn Live.settings_tasks(mut s: Live, i: u64) {
+    let rows: Vec<s2blood.views.settings.ScheduledTaskItem> = []
+    for task in s.servers[i].panel.automations {
+        rows.push(s2blood.views.settings.ScheduledTaskItem {
+            id: task.id.clone(), title: task.title.clone(), schedule: task.schedule.clone(),
+            enabled: task.enabled, running: task.running
+        })
+    }
+    s.desk.settings.agents.set_scheduled_tasks(move rows)
+}
+
+fn Live.settings_models(mut s: Live, i: u64, selected: str) {
+    let choices: Vec<str> = []
+    let index = 0u64
+    for provider in s.servers[i].providers {
+        for model in provider.models {
+            let label = "${provider.id} · ${model.id}"
+            if label == selected { index = choices.len() }
+            choices.push(move label)
+        }
+    }
+    s.desk.settings.code.model_choices = choices.clone()
+    s.desk.settings.agents.text_generator_models = move choices
+    s.desk.settings.agents.text_generator_index = index
+}
+
+fn Live.sync_settings(mut s: Live) {
+    s.desk.settings_fallback = s.index(s.destination())
+    let i = s.desk.settings_environment()
+    let online = i < s.servers.len() && s.servers[i].view.link is .Online
+    s.desk.sidebar.settings_attention = online && s.servers[i].settings_attention
+    let slot = if online && s.desk.page is .Settings { s.servers[i].slot } else { 0u64 }
+    if slot == s.settings_slot { return }
+    s.settings_epoch += 1
+    s.settings_slot = slot
+    s.settings_waiting = 0
+    s.configured_mcp.clear()
+    s.discovered_mcp.clear()
+    s.disabled_mcp.clear()
+    s.desk.settings.reset_environment()
+    if slot == 0 { return }
+    s.desk.settings.agents.task_editor_available = false
+    s.desk.settings.connections.credential_store_available = false
+    s.desk.settings.set_read_only(!s.writable(slot))
+    s.desk.settings.connections.host_name = s.servers[i].view.name.clone()
+    s.desk.settings.connections.server_url = s.servers[i].view.url.clone()
+    let projects: Vec<s2blood.views.settings.ProjectConfigItem> = []
+    for p in s.servers[i].shell.projects {
+        let actions: Vec<s2blood.views.settings.ProjectActionItem> = []
+        for script in p.scripts {
+            actions.push(s2blood.views.settings.ProjectActionItem { id: script.id.clone(), label: script.title.clone(), command: "" })
+        }
+        projects.push(s2blood.views.settings.ProjectConfigItem { id: p.id.clone(), name: p.name.clone(), default_model: "Server default", actions })
+    }
+    s.desk.settings.code.set_projects(move projects)
+    s.settings_models(i, "")
+    s.settings_tasks(i)
+    s.settings_waiting = if s.servers[i].view.read_only { 6 } else { 8 }
+    s.pending.push(.Settings { slot, epoch: s.settings_epoch, request: .Load })
+}
+
+/// Stop preview-only controls before their optimistic updates. The live
+/// protocol has no corresponding operation or needs fields the form lacks.
+fn unsupported_setting(msg: s2blood.views.settings.Msg) -> bool {
+    match msg {
+        .Connections(.ToggleNetworkAccess | .RevokeOtherClients | .CreateShareLink
+            | .AddSecretProvider | .ToggleSecretProvider { .. } | .ClearStoredSecret { .. }) => true
+        .Agents(.ToggleBackgroundActivity | .ToggleEmbeddedBrowser | .ToggleAutoShowPreview
+            | .AddDeviceSource | .RemoveDeviceSource { .. }) => true
+        .Code(.EditProjectDefaultBranch { .. } | .SaveProjectDefaultBranch | .AddProjectAction | .RemoveProjectAction { .. }
+            | .AddProjectRepository | .RemoveProjectRepository { .. } | .TogglePrWriting
+            | .TogglePrAutoLink | .ToggleIssueTracker | .ToggleForgeConnection { .. }
+            | .SetWorktreeLayoutMode { .. } | .EditBranchTemplate { .. } | .SaveBranchTemplate) => true
+        .More(.Toggle { flag: .BoringSidebar }) => true
+        _ => false
+    }
+}
+
+// Only these explicit refreshes bypass the write gate. Unknown/new actions
+// default to a server mutation and still need an explicit wire handler.
+fn settings_op(intent: s2blood.views.settings.Intent) -> Option<SettingsWriteOp> {
+    match intent {
+        .Agents(.RefreshTools | .RefreshProviders) | .More(.RefreshDiagnostics) => .None
+        .Prefs(.UpsertKeybinding { .. }) => .Some(.UpsertKeybinding)
+        .Prefs(.RemoveKeybinding { .. }) => .Some(.RemoveKeybinding)
+        .More(.RunStorageCleanup) => .Some(.RunStorageCleanup)
+        .More(.ReclaimDatabaseSpace) => .Some(.ReclaimDatabase)
+        .Agents(.UpsertScheduledTask { .. } | .DeleteScheduledTask { .. } | .RunScheduledTaskNow { .. } | .SetScheduledTaskEnabled { .. }) => .Some(.MutateScheduledTask)
+        .Agents(.AddProvider { .. } | .SaveProviderConfig { .. } | .SetProviderEnabled { .. } | .SetProviderUsageLimit { .. }) => .Some(.UpdateProvider)
+        .Connections(.CheckSecretSource { .. }) => .Some(.CheckSecretSource)
+        .Connections(_) => .Some(.MutateAccess)
+        _ => .Some(.UpdateServerSettings)
+    }
+}
+
+fn Live.settings_action(mut s: Live, move intent: s2blood.views.settings.Intent) {
+    let slot = s.settings_slot
+    let i = s.index(slot) ?? return
+    if !(s.desk.page is .Settings) || i != s.desk.settings_environment() || !(s.servers[i].view.link is .Online) { return }
+    if settings_op(intent) is .Some(op) && !can_dispatch_write(!s.writable(slot), op) { return }
+    s.desk.settings.notice = ""
+    if intent is .Connections(.SaveSecretCredential { .. }) { return }
+    // Resolve the selection against this environment's catalog. Labels are
+    // never decoded as wire IDs or trusted as raw JSON.
+    if intent is .Agents(.SetTextGeneratorModel { .. }) | .Code(.SetProjectDefaultModel { .. }) {
+        let (project, label) = match intent {
+            .Agents(.SetTextGeneratorModel { model }) => (Option<str>.None, model.clone())
+            .Code(.SetProjectDefaultModel { project_id, model }) => (Option<str>.Some(project_id.clone()), model.clone())
+            _ => return
+        }
+        for provider in s.servers[i].providers {
+            for model in provider.models {
+                if label == "${provider.id} · ${model.id}" {
+                    s.pending.push(.Settings { slot, epoch: s.settings_epoch,
+                        request: .Model { project, instance: provider.id.clone(), model: model.id.clone() } })
+                    return
+                }
+            }
+        }
+        s.desk.settings.notice = "The selected model is no longer available."
+        return
+    }
+    s.pending.push(.Settings { slot, epoch: s.settings_epoch, request: .Action(move intent) })
+}
+
+fn Route.track_settings(mut r: Route, epoch: u64, move key: s2blood.net.Key, move read: SettingsRead) {
+    r.settings.push(SettingsCall { key, epoch, read })
+}
+
+fn settings_diagnostics(mut c: s2blood.net.Client, mut r: Route, epoch: u64) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    r.track_settings(epoch, c.get_trace_diagnostics()?, .Traces)
+    if !r.read_only { r.track_settings(epoch, c.get_resource_telemetry_history()?, .Resources) }
+}
+
+fn dispatch_settings(mut c: s2blood.net.Client, mut r: Route, epoch: u64, move request: SettingsRequest) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if request is .Model { project, instance, model } {
+        if !can_dispatch_write(r.read_only, .UpdateServerSettings) { fail .Auth }
+        let choice = std.json.object()
+        choice.push("instanceId", .Str(instance.clone()))
+        choice.push("model", .Str(model.clone()))
+        let value = choice.finish()
+        if project is .Some(id) {
+            r.track_settings(epoch, c.get_settings()?, .Project { id: id.clone(), field: "defaultModelSelection", value })
+        } else {
+            r.track_settings(epoch, c.update_settings("{\"textGenerationModelSelection\":${value.encode()}}", r.read_only)?, .Saved)
+        }
+        return
+    }
+    let .Action(intent) = move request else {
+        r.track_settings(epoch, c.get_settings()?, .Preferences)
+        r.track_settings(epoch, c.get_config()?, .Config)
+        // The fixture allows config (including MCP startup failures) and
+        // trace diagnostics. Agent MCP discovery requires providers:manage.
+        if !r.read_only { r.track_settings(epoch, c.agent_mcp_servers()?, .Tools) }
+        r.track_settings(epoch, c.get_storage_cleanup_report()?, .Storage)
+        settings_diagnostics(mut c, mut r, epoch)?
+        r.track_settings(epoch, c.call("subscribeAuthAccess", "{}", true)?, .Access)
+        r.track_settings(epoch, c.call("orchestration.getArchivedShellSnapshot", "{}")?, .Archive)
+        return
+    }
+    let ro = r.read_only
+    if settings_op(intent) is .Some(op) && !can_dispatch_write(ro, op) { fail .Auth }
+    match move intent {
+        .Agents(.RefreshProviders) => {
+            // Active probing requires providers:manage. Config already contains
+            // the latest provider status and runtime settings on read-only slots.
+            if can_dispatch_write(ro, .UpdateProvider) {
+                r.track_settings(epoch, c.refresh_providers()?, .Saved)
+            } else { r.track_settings(epoch, c.get_config()?, .Config) }
+        }
+        .Agents(.RefreshTools) => {
+            if ro { r.track_settings(epoch, c.get_config()?, .Config) }
+            else { r.track_settings(epoch, c.agent_mcp_servers()?, .Tools) }
+        }
+        .More(.RefreshDiagnostics) => settings_diagnostics(mut c, mut r, epoch)?
+        .More(.RunStorageCleanup) => r.track_settings(epoch, c.run_storage_cleanup(ro)?, .Saved)
+        .More(.ReclaimDatabaseSpace) => r.track_settings(epoch, c.reclaim_database_space(ro)?, .Saved)
+        .More(.RestoreThread { id }) => r.track_settings(epoch, c.archive_thread(receipt()?, id, false)?, .Saved)
+        .More(.DeleteThread { id }) => r.track_settings(epoch, c.delete_thread(receipt()?, id)?, .Saved)
+        .Prefs(.UpsertKeybinding { previous, key }) => {
+            r.track_settings(epoch, c.upsert_keybinding(previous.command, key, ro, previous.condition, previous.key, previous.condition)?, .Saved)
+        }
+        .Prefs(.RemoveKeybinding { rule }) => r.track_settings(epoch, c.remove_keybinding(rule.command, rule.key, ro, rule.condition)?, .Saved)
+        .Connections(.CheckSecretSource { provider_id, sequence, reference }) => {
+            let body = "{\"source\":{\"provider\":${std.json.encode(provider_id)},\"reference\":${std.json.encode(reference)}}}"
+            r.track_settings(epoch, c.check_secret_source(body, ro)?, .Checked { sequence, provider: provider_id })
+        }
+        .Agents(.SetScheduledTaskEnabled { id, enabled }) => r.track_settings(epoch, c.set_scheduled_task_enabled(id, enabled)?, .Saved)
+        .Agents(.RunScheduledTaskNow { id }) => r.track_settings(epoch, c.run_scheduled_task_now(id)?, .Saved)
+        .Agents(.DeleteScheduledTask { id }) => r.track_settings(epoch, c.call("scheduledTasks.delete", "{\"id\":${std.json.encode(id)}}")?, .Saved)
+        .Agents(.SetConfiguredMcpServerEnabled { name, enabled }) => {
+            r.track_settings(epoch, c.get_settings()?, .ConfiguredMcp { name, enabled })
+        }
+        .Code(.SetProjectRuntimeMode { project_id, mode }) => {
+            let value = runtime_value(mode)
+            r.track_settings(epoch, c.get_settings()?, .Project { id: project_id, field: "defaultRuntimeMode", value: .Str(value) })
+        }
+        other => {
+            if settings_op(other) == .Some(.UpdateProvider) {
+                let .Agents(edit) = move other else { fail .Protocol }
+                r.track_settings(epoch, c.get_settings()?, .Provider(move edit))
+                return
+            }
+            let patch = settings_patch(other) ?? fail s2blood.net.Error.Protocol
+            r.track_settings(epoch, c.update_settings(patch, ro)?, .Saved)
+        }
+    }
+}
+
+fn runtime_value(mode: s2blood.views.settings.ProjectRuntimeMode) -> str {
+    match mode {
+        .ApprovalRequired => "approval-required"
+        .AutoAcceptEdits => "auto-accept-edits"
+        .Auto => "auto"
+        .FullAccess => "full-access"
+    }
+}
+
+fn settings_patch(intent: s2blood.views.settings.Intent) -> Option<str> {
+    match intent {
+        .Prefs(.SetFlag { flag: .Suggestions, enabled }) => .Some("{\"promptSuggestionsEnabled\":$enabled}")
+        .Prefs(.SetFlag { flag: .Streaming, enabled }) => {
+            let mode = if enabled { "paragraph" } else { "turn" }
+            .Some("{\"responseStreamingMode\":\"$mode\"}")
+        }
+        .Agents(.SetMcpServerEnabled { name, enabled }) => .Some("{\"setAgentMcpServerOff\":{\"name\":${std.json.encode(name)},\"off\":${!enabled}}}")
+        .Agents(.SaveThreadTitleInstructions { instructions }) => .Some("{\"threadTitleInstructions\":${std.json.encode(instructions)}}")
+        .Agents(.SetAutoSettleInterval { days }) => .Some(if days == 0 { "{\"sidebarAutoSettleAfterDays\":null}" } else { "{\"sidebarAutoSettleAfterDays\":$days}" })
+        .Agents(.SetAutoSettleOnMerge { enabled }) => .Some("{\"sidebarAutoSettleOnMerge\":$enabled}")
+        .Agents(.SetHeadlessAutomation { enabled }) => .Some("{\"enableAgentBrowserAccess\":$enabled}")
+        .Agents(.SetDevicesEnabled { enabled }) => .Some("{\"enableDeviceSupport\":$enabled}")
+        .Agents(.SetAgentDeviceAccess { enabled }) => .Some("{\"enableAgentDeviceAccess\":$enabled}")
+        .Agents(.SetConnectDeviceApproval { required }) => .Some("{\"requireConnectDeviceApproval\":$required}")
+        .Connections(.SetPreviewTunnel { enabled }) => .Some("{\"enablePreviewTunnel\":$enabled}")
+        .Connections(.RemoveSecretProvider { id }) => .Some("{\"secretProviders\":{${std.json.encode(id)}:null}}")
+        .Code(.SetMergeMethod { method }) => {
+            let value = match method { .LastSelected => "null", .Squash => "\"squash\"", .MergeCommit => "\"merge\"", .Rebase => "\"rebase\"" }
+            .Some("{\"pullRequestMergeMethod\":$value}")
+        }
+        .Code(.SetAutoPull { enabled }) => .Some("{\"defaultAutoPull\":$enabled}")
+        .Code(.SetFastCheckout { enabled }) | .More(.SetExperiment { flag: .FastCheckout, enabled }) => .Some("{\"fastWorktreeCheckout\":$enabled}")
+        .Code(.SetStartFromRemote { enabled }) => .Some("{\"newWorktreesStartFromOrigin\":$enabled}")
+        .Code(.SetWorktreeCleanupRule { rule }) => {
+            let value = match rule {
+                .InheritStorage => "null"
+                .KeepWorktrees => r#"{"mode":"off"}"#
+                .Custom => return .None
+                .OnThreadDelete | .OnPullRequestMerge | .After14InactiveDays => {
+                    let days = if rule is .After14InactiveDays { "14" } else { "null" }
+                    let delete = rule is .OnThreadDelete
+                    let merge = rule is .OnPullRequestMerge
+                    // Omitted triggers inherit the previous or storage cleanup rules.
+                    "{\"mode\":\"custom\",\"rules\":{\"worktreeOnDelete\":$delete,\"worktreeOnMerge\":$merge,\"worktreeAfterDays\":$days,\"worktreeSettledAfterDays\":null,\"worktreeUnchanged\":false}}"
+                }
+            }
+            .Some("{\"worktreeCleanup\":$value}")
+        }
+        .More(.SetOutputCap { bytes }) => {
+            let value = match bytes { .Some(n) => "$n", .None => "null" }
+            .Some("{\"toolOutputStorageCapBytes\":$value}")
+        }
+        .More(.SetExperiment { flag: .Orchestration, enabled }) => .Some("{\"projectOrchestrationEnabled\":$enabled}")
+        .More(.SetExperiment { flag: .AgentFeedback, enabled }) => {
+            let mode = if enabled { "on-request" } else { "off" }
+            .Some("{\"agentFeedback\":{\"mode\":\"$mode\"}}")
+        }
+        _ => .None
+    }
+}
+
+// mcpServers patches replace one complete entry. Retrieve the current
+// transport on the worker; never project its headers or env into the view.
+fn configured_mcp_update(text: str, name: str, enabled: bool) -> Option<str> {
+    let root = std.json.Value.parse(text) ?? return .None
+    let servers = root.get("mcpServers") ?? return .None
+    let current = servers.get(name) ?? return .None
+    let transport = current.get("transport") ?? return .None
+    if !(transport is .Object { .. }) { return .None }
+    let entry = setting_field(current, "enabled", .Bool(enabled))
+    .Some("{\"mcpServers\":{${std.json.encode(name)}:${entry.encode()}}}")
+}
+
+// The server replaces a project's known overrides as a unit.
+fn project_update(text: str, id: str, field: str, value: std.json.Value) -> Option<str> {
+    let root = std.json.Value.parse(text) ?? return .None
+    let projects = root.get("projectSettingsOverrides") ?? return .None
+    if !(projects is .Object { .. }) || id == "" { return .None }
+    let old = projects.get(id) ?? std.json.object().finish()
+    if !(old is .Object { .. }) { return .None }
+    let entry = setting_field(old, field, value)
+    .Some("{\"projectSettingsOverrides\":{${std.json.encode(id)}:${entry.encode()}}}")
+}
+
+// Preserve unknown instance and config fields. The server replaces a complete
+// instance on upsert; a partial providerInstances map would drop its siblings.
+priv fn setting_field(value: std.json.Value, name: str, field: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    out.push(name, field)
+    out.finish()
+}
+
+fn provider_update(text: str, edit: s2blood.views.settings.AgentsIntent) -> Option<str> {
+    let id = match edit {
+        .AddProvider { instance_id } | .SetProviderEnabled { instance_id, .. }
+        | .SetProviderUsageLimit { instance_id, .. } | .SaveProviderConfig { instance_id, .. } => instance_id.clone()
+        _ => return .None
+    }
+    if id.trim() == "" { return .None }
+    let op = if edit is .AddProvider { .. } { "create" } else { "upsert" }
+    let instance = if op == "create" {
+        setting_field(.Null, "driver", .Str("codex"))
+    } else {
+        let root = std.json.Value.parse(text) ?? return .None
+        let map = root.get("providerInstances") ?? return .None
+        let old = map.get(id) ?? return .None
+        if !(old is .Object { .. }) { return .None }
+        move old
+    }
+    match edit {
+        .SetProviderEnabled { enabled, .. } => instance = setting_field(instance, "enabled", .Bool(enabled))
+        .SetProviderUsageLimit { turn_off, .. } => instance = setting_field(instance, "disableOnUsageLimit", .Bool(turn_off))
+        .SaveProviderConfig { display_name, binary_path, home_path, shadow_home_path, launch_args, update_launch_args, .. } => {
+            if display_name != "" && display_name != "[redacted]" {
+                instance = setting_field(instance, "displayName", .Str(display_name.clone()))
+            }
+            let cfg = instance.get("config") ?? std.json.object().finish()
+            if !(cfg is .Object { .. }) { return .None }
+            if binary_path is .Some(path) { cfg = setting_field(cfg, "binaryPath", .Str(path.clone())) }
+            if home_path is .Some(path) { cfg = setting_field(cfg, "homePath", .Str(path.clone())) }
+            if shadow_home_path is .Some(path) { cfg = setting_field(cfg, "shadowHomePath", .Str(path.clone())) }
+            if update_launch_args { cfg = setting_field(cfg, "launchArgs", .Str(launch_args.clone())) }
+            instance = setting_field(instance, "config", cfg)
+        }
+        _ => {}
+    }
+    .Some("{\"patch\":{},\"providerInstanceMutation\":{\"operation\":\"$op\",\"instanceId\":${std.json.encode(id)},\"instance\":${instance.encode()}}}")
+}
+
+priv fn secret_sources(text: str) -> Vec<s2blood.views.settings.SecretProviderEntry> fails { std.json.Bad } {
+    let rows: Vec<s2blood.views.settings.SecretProviderEntry> = []
+    let .Ok(map) = (try std.json.Cursor.new(text).field("secretProviders")) else { return rows }
+    while map.next_field()? is .Some(field) {
+        let id = field.key_str()?
+        let name = string_at(field.value, "label", id)
+        rows.push(s2blood.views.settings.SecretProviderEntry {
+            id, name: s2blood.views.settings.scrub_provider_text(name), kind_label: string_at(field.value, "kind"),
+            enabled: field.value.bool_or("enabled", true)?, removable: true
+        })
+    }
+    rows
+}
+
+priv fn archive_rows(text: str) -> Vec<s2blood.views.settings.ArchivedThread> fails { std.json.Bad } {
+    let rows: Vec<s2blood.views.settings.ArchivedThread> = []
+    let shell = shell_data(std.json.Cursor.new(text))?
+    let names = Map.new<str, str>()
+    for project in shell.projects { names.insert(project.id.clone(), project.name.clone()) }
+    for row in shell.rows {
+        rows.push(s2blood.views.settings.ArchivedThread {
+            id: row.id.clone(), project: names.lookup(row.project) ?? "Project", project_id: row.project.clone(),
+            title: row.view.title.clone(), archived_at: s2blood.tokens.format_pacific_timestamp(row.archived_at)
+        })
+    }
+    rows
+}
+
+fn settings_result(read: SettingsRead, text: str) -> SettingsResult fails { std.json.Bad } {
+    match read {
+        .Config => {
+            let state = parse_server_settings(text)
+            .Config { providers: parse_provider_setting_rows(text), bindings: move state.keybindings,
+                access: parse_access_summary(text), failures: parse_mcp_server_rows(text) }
+        }
+        .Preferences => .Preferences { state: parse_server_settings(text), sources: secret_sources(text)? }
+        .Tools => .Tools(parse_mcp_server_rows(text))
+        .Storage => {
+            if text == "null" { return .Storage(.None) }
+            let report = parse_storage_cleanup_summary(text)
+            .Storage(.Some(s2blood.views.settings.StorageSummary {
+                database_bytes: report.database_bytes, tool_bytes: report.tool_output_bytes, reclaimable_bytes: report.reclaimable_bytes
+            }))
+        }
+        .Traces => .Traces(parse_diagnostics_summary(text))
+        .Resources => .Resources(parse_diagnostics_summary(text))
+        .Access => .Clients(parse_access_summary(text).authorized_client_count)
+        .Archive => .Archive(archive_rows(text)?)
+        .Saved => .Saved
+        .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: string_at(std.json.Cursor.new(text), "_tag") == "Resolved" }
+        .Project { .. } | .Provider(_) | .ConfiguredMcp { .. } => .Failed
+    }
+}
+
+fn settings_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, out: std.sync.Channel<Notice>) -> bool needs { s2blood.net.Wire } fails { std.json.Bad, s2blood.net.Error } {
+    for i in 0..r.settings.len() {
+        if r.settings[i].key != e.key { continue }
+        let call = r.settings.swap_remove(i) ?? return false
+        let epoch = call.epoch
+        if e.kind is .Failure {
+            let result: SettingsResult = match call.read {
+                .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: false }
+                .Saved | .Provider(_) | .Project { .. } | .ConfiguredMcp { .. } => .Failed
+                _ => .Unavailable
+            }
+            notify(out, r, .Settings { epoch, result })
+            return true
+        }
+        if call.read is .Project { .. } | .ConfiguredMcp { .. } {
+            let update: Option<str> = match call.read {
+                .Project { id, field, value } => project_update(e.json, id, field, value)
+                .ConfiguredMcp { name, enabled } => configured_mcp_update(e.json, name, enabled)
+                _ => .None
+            }
+            if can_dispatch_write(r.read_only, .UpdateServerSettings) && update is .Some(patch) {
+                r.track_settings(epoch, c.update_settings(patch, r.read_only)?, .Saved)
+            } else { notify(out, r, .Settings { epoch, result: .Failed }) }
+            return true
+        }
+        if call.read is .Provider(edit) {
+            if can_dispatch_write(r.read_only, .UpdateProvider) && provider_update(e.json, edit) is .Some(body) {
+                r.track_settings(epoch, c.call("server.updateSettings", body)?, .Saved)
+            } else { notify(out, r, .Settings { epoch, result: .Failed }) }
+            return true
+        }
+        let text = if e.kind is .Chunk {
+            // Storage and access are snapshot streams. Take the first value
+            // once, then release the subscription even if the dialog closed.
+            if c.pending(e.key) { c.cancel(e.key)? }
+            let values = std.json.Cursor.new(e.json)
+            let value = values.next_elem()? ?? {
+                notify(out, r, .Settings { epoch, result: .Unavailable })
+                return true
+            }
+            std.text.from_utf8_lossy(value.raw()?)
+        } else { e.json.clone() }
+        let result = settings_result(call.read, text) catch { _ => SettingsResult.Unavailable }
+        notify(out, r, .Settings { epoch, result })
+        return true
+    }
+    false
+}
+
+fn Live.settings_mcp(mut s: Live) {
+    // Discovery and config can arrive in either order. A discovery entry
+    // must never hide a provider startup failure for the same server.
+    let failed = has_mcp_failures(s.configured_mcp) || has_mcp_failures(s.discovered_mcp)
+    s.desk.sidebar.settings_attention = failed
+    if s.index(s.settings_slot) is .Some(i) { s.servers[i].settings_attention = failed }
+    let tools: Vec<s2blood.views.settings.McpServerStatus> = []
+    let rows = s.configured_mcp.clone()
+    for item in s.discovered_mcp { rows.push(item.clone()) }
+    for row in move rows {
+        let enabled = row.status != "disabled" && (row.configured || !s.disabled_mcp.contains(row.name))
+        let tool = s2blood.views.settings.McpServerStatus {
+            name: s2blood.views.settings.scrub_provider_text(row.name), status: s2blood.views.settings.scrub_provider_text(row.status), tool_count: row.tool_count,
+            error_summary: s2blood.views.settings.scrub_provider_text(row.error_summary), failing: row.failing, enabled, configured: row.configured
+        }
+        let found = false
+        for i in 0..tools.len() {
+            if tools[i].name != tool.name { continue }
+            found = true
+            if tool.configured {
+                tools[i].configured = true
+                tools[i].enabled = tool.enabled
+            }
+            if tool.failing {
+                tools[i].failing = true
+                tools[i].status = tool.status.clone()
+                tools[i].error_summary = tool.error_summary.clone()
+            }
+            break
+        }
+        if !found { tools.push(move tool) }
+    }
+    s.desk.settings.agents.mcp_servers = move tools
+}
+
+fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
+    if s.settings_waiting > 0 { s.settings_waiting -= 1 }
+    let resources = result is .Resources(_)
+    match move result {
+        .Config { providers, bindings, access, failures } => {
+            let rows: Vec<s2blood.views.settings.ProviderInstance> = []
+            for row in move providers {
+                rows.push(s2blood.views.settings.ProviderInstance {
+                    instance_id: row.instance_id, driver: row.driver, display_name: row.display_name, version: row.version,
+                    enabled: row.enabled, turn_off_at_usage_limit: row.turn_off_at_usage_limit,
+                    status_summary: row.status, binary_path: row.binary_path, home_path: row.home_path,
+                    shadow_home_path: row.shadow_home_path, launch_args_redacted: row.launch_args_redacted,
+                    auth_tone: match row.auth_status {
+                        "authenticated" => .Authenticated
+                        "unauthenticated" => .Unauthenticated
+                        _ => .Unknown
+                    }
+                })
+            }
+            s.desk.settings.agents.set_providers(move rows)
+            let keys: Vec<s2blood.views.settings.Binding> = []
+            for b in move bindings {
+                keys.push(s2blood.views.settings.Binding { group: "Server", title: b.command.clone(),
+                    command: b.command, key: b.key, condition: b.when, overridden: true })
+            }
+            s.desk.settings.prefs.bindings = move keys
+            s.desk.settings.connections.server_version = access.version
+            s.desk.settings.connections.network_access = access.network_access
+            s.desk.settings.connections.hosted_connect = access.hosted_connect
+            s.desk.settings.connections.preview_tunnel = access.preview_tunnel
+            if access.authorized_client_count > 0 { s.desk.settings.connections.authorized_client_count = access.authorized_client_count }
+            s.configured_mcp = move failures
+            s.settings_mcp()
+        }
+        .Preferences { state, sources } => {
+            s.disabled_mcp = move state.disabled_mcp
+            s.settings_mcp()
+            if s.index(s.settings_slot) is .Some(i) { s.settings_models(i, state.generator) }
+            for i in 0..s.desk.settings.code.projects.len() {
+                let id = s.desk.settings.code.projects[i].id
+                let mode = state.project_modes.lookup(id) ?? state.runtime_mode
+                s.desk.settings.code.projects[i].runtime_mode = match mode {
+                    "full-access" => .FullAccess
+                    "auto" => .Auto
+                    "auto-accept-edits" => .AutoAcceptEdits
+                    _ => .ApprovalRequired
+                }
+                s.desk.settings.code.projects[i].default_model = state.project_models.lookup(id) ?? state.default_model.clone()
+            }
+            s.desk.settings.connections.set_secret_providers(move sources)
+            s.desk.settings.prefs.suggestions = state.chat.prompt_suggestions
+            s.desk.settings.prefs.streaming = state.chat.streaming_mode != "turn"
+            s.desk.settings.agents.set_thread_title_instructions(state.instructions)
+            s.desk.settings.agents.auto_settle_on_merge = state.thread.auto_settle_on_merge
+            s.desk.settings.agents.auto_settle_interval = s2blood.views.settings.SettleInterval.from_days(state.thread.auto_settle_after_days.to_u64())
+            s.desk.settings.agents.headless_automation = state.browser.agent_access
+            s.desk.settings.agents.devices_enabled = state.device.enabled
+            s.desk.settings.agents.agent_device_access = state.device.agent_access
+            s.desk.settings.agents.connect_device_approval = state.device.require_approval
+            s.desk.settings.code.start_from_remote = state.worktree.start_from_origin
+            s.desk.settings.code.cleanup_rule = state.cleanup_rule
+            s.desk.settings.code.auto_pull = state.auto_pull
+            s.desk.settings.code.fast_checkout = state.fast_checkout
+            s.desk.settings.code.merge_method = match state.merge_method {
+                "merge" => .MergeCommit, "squash" => .Squash, "rebase" => .Rebase, _ => .LastSelected
+            }
+            s.desk.settings.more.cap = match state.output_cap {
+                65536 => .KiB64, 16384 => .KiB16, 8192 => .KiB8, _ => .Unlimited
+            }
+            s.desk.settings.more.fast_checkout = state.fast_checkout
+            s.desk.settings.more.orchestration = state.orchestration
+            s.desk.settings.more.agent_feedback = state.agent_feedback_mode != "off"
+        }
+        .Tools(rows) => {
+            s.discovered_mcp = move rows
+            s.settings_mcp()
+        }
+        .Storage(report) => s.desk.settings.more.storage = report
+        .Clients(count) => s.desk.settings.connections.authorized_client_count = count
+        .Archive(rows) => {
+            s.desk.settings.more.cancel_delete()
+            s.desk.settings.more.archived = move rows
+        }
+        .Resources(data) | .Traces(data) => {
+            let summary = s.desk.settings.more.resources ?? s2blood.views.settings.ResourceSummary {
+                cpu_percent: 0, memory_mb: 0, uptime_s: 0, traces: 0, errors: 0
+            }
+            if resources {
+                summary.cpu_percent = data.cpu_pct.to_u64()
+                summary.memory_mb = data.memory_mb.to_u64()
+                summary.uptime_s = data.uptime_sec
+            } else {
+                summary.traces = data.trace_count
+                summary.errors = data.error_count
+            }
+            s.desk.settings.more.resources = .Some(summary)
+        }
+        .Checked { sequence, provider, ok } => s.desk.settings.connections.set_secret_check_result(sequence, provider, ok, "Check failed")
+        .Saved => s.pending.push(.Settings { slot: s.settings_slot, epoch: s.settings_epoch, request: .Load })
+        .Unavailable => {}
+        .Failed => {
+            s.desk.settings.notice = "Change not saved. Check the server’s capabilities and your permissions."
+            if s.writable(s.settings_slot) {
+                s.pending.push(.Settings { slot: s.settings_slot, epoch: s.settings_epoch, request: .Load })
+            }
+        }
+    }
+}

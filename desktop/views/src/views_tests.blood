@@ -884,7 +884,7 @@ test "settings: pairing hands over the code once and forgets it" {
     assert again is s2blood.views.settings.Intent.None
 
     s.failed("Pairing code expired")
-    assert !s.is_waiting() && s.failure() == "Pairing code expired" && s.address() == "https://new.example.test/"
+    assert !s.is_waiting() && s.failure().contains("Pairing code expired") && s.address() == "https://new.example.test/"
     let retry = s2blood.views.settings.update(mut s, .Submit)
     assert retry is s2blood.views.settings.Intent.None && s.problem() is s2blood.views.settings.Problem.Code
 
@@ -919,14 +919,15 @@ test "settings: navigate between the shortcuts, theme and connected environments
     let body = dialog.child("main").child("center")
     w.input_with(mut app, .Activate { id: nav.child("keybindings") }, prefs_draw, prefs_on)
     let _ = w.step_with(app, mut sh, text, prefs_draw)
-    // Every shortcut has a row: the six fixed ones and one per command.
-    let keys = s2blood.views.settings.shortcuts().len()
-    assert keys == 12
-    assert w.rect_of(body.child("keybindings").child("shortcuts").child("card").child("shortcut").index(keys - 1)) is .Some(_)
+    let bindings = body.child("keybindings").child("prefs")
+    for i in 0..app.s.prefs.bindings.len() {
+        let group = app.s.prefs.bindings[i].group
+        assert w.rect_of(bindings.child("group-$group").child("card").child("binding-$i")) is .Some(_)
+    }
 
     w.input_with(mut app, .Activate { id: nav.child("appearance") }, prefs_draw, prefs_on)
     let _ = w.step_with(app, mut sh, text, prefs_draw)
-    let light = body.child("appearance").child("appearance").child("card").child("theme").child("pick").child("Light")
+    let light = body.child("appearance").child("prefs").child("scheme").child("cards").child("Light")
     w.input_with(mut app, .Activate { id: light }, prefs_draw, prefs_on)
     assert app.theme is ui.tokens.Theme.Light && app.s.theme is ui.tokens.Theme.Light
     let wl = ui.Scene.open<s2blood.views.settings.Msg>(512, 1440.0, 900.0)
@@ -935,16 +936,21 @@ test "settings: navigate between the shortcuts, theme and connected environments
     assert wl.node_count() == w.node_count()
 
     w.input_with(mut app, .Activate { id: nav.child("connections") }, prefs_draw, prefs_on)
+    assert app.s.section is .Environments
+    let _ = w.step_with(app, mut shl, text, prefs_draw)
+    let panel = body.child("connections").child("connections").child("environments-panel")
+    w.input_with(mut app, .Activate { id: panel.child("top-bar").child("view-mode").child("List") }, prefs_draw, prefs_on)
+    assert app.s.connections.view_mode is .List
     let _ = w.step_with(app, mut shl, text, prefs_draw)
     // The read-only database carries its badge; the sandbox does not.
-    let list = body.child("connections").child("environments").child("card").child("list")
-    assert w.rect_of(list.child("environment").index(1).child("about").child("head").child("ro")) is .Some(_)
-    assert w.rect_of(list.child("environment").index(0).child("about").child("head").child("ro")) is .None
+    let list = panel.child("environments-card")
+    assert w.rect_of(list.child("env-row").index(1).child("about").child("head").child("ro")) is .Some(_)
+    assert w.rect_of(list.child("env-row").index(0).child("about").child("head").child("ro")) is .None
     // Only an environment that is not online offers Reconnect.
-    assert w.rect_of(list.child("environment").index(0).child("reconnect")) is .None
-    assert w.rect_of(list.child("environment").index(2).child("reconnect")) is .Some(_)
+    assert w.rect_of(list.child("env-row").index(0).child("reconnect")) is .None
+    assert w.rect_of(list.child("env-row").index(2).child("reconnect")) is .Some(_)
 
-    w.input_with(mut app, .Activate { id: list.child("environment").index(2).child("remove") }, prefs_draw, prefs_on)
+    w.input_with(mut app, .Activate { id: list.child("env-row").index(2).child("remove") }, prefs_draw, prefs_on)
     assert app.removed == 2
     w.input_with(mut app, .Activate { id: dialog.child("main").child("head").child("close") }, prefs_draw, prefs_on)
     assert app.closed

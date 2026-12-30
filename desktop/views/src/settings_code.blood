@@ -6,23 +6,34 @@ namespace s2blood.views.settings
 @derive(Copy, Eq, Show)
 pub enum ProjectRuntimeMode {
     ApprovalRequired
+    AutoAcceptEdits
+    Auto
     FullAccess
 }
 
 pub fn ProjectRuntimeMode.index(mode: ProjectRuntimeMode) -> u64 {
     match mode {
         .ApprovalRequired => 0
-        .FullAccess => 1
+        .AutoAcceptEdits => 1
+        .Auto => 2
+        .FullAccess => 3
     }
 }
 
 pub fn ProjectRuntimeMode.from_index(index: u64) -> ProjectRuntimeMode {
-    if index == 0 { .ApprovalRequired } else { .FullAccess }
+    match index {
+        1 => .AutoAcceptEdits
+        2 => .Auto
+        3 => .FullAccess
+        _ => .ApprovalRequired
+    }
 }
 
 pub fn ProjectRuntimeMode.label(mode: ProjectRuntimeMode) -> str {
     match mode {
         .ApprovalRequired => "Approval required"
+        .AutoAcceptEdits => "Auto-accept edits"
+        .Auto => "Auto"
         .FullAccess => "Full access"
     }
 }
@@ -148,7 +159,11 @@ pub fn sanitize_forge_status(raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() { return "Not connected" }
     let lower = std.text.ascii_lower_str(trimmed)
-    if lower.contains("ghp_")
+    if has_embedded_url_userinfo(trimmed)
+        || (lower.contains(":") && lower.contains("@"))
+        || lower.contains("password=")
+        || lower.contains("passwd=")
+        || lower.contains("ghp_")
         || lower.contains("gho_")
         || lower.contains("ghu_")
         || lower.contains("ghs_")
@@ -209,6 +224,7 @@ pub fn WorktreeLayoutMode.label(mode: WorktreeLayoutMode) -> str {
 @derive(Copy, Eq, Show)
 pub enum WorktreeCleanupRule {
     InheritStorage
+    Custom
     OnThreadDelete
     OnPullRequestMerge
     After14InactiveDays
@@ -218,6 +234,7 @@ pub enum WorktreeCleanupRule {
 pub fn WorktreeCleanupRule.next(rule: WorktreeCleanupRule) -> WorktreeCleanupRule {
     match rule {
         .InheritStorage => .OnThreadDelete
+        .Custom => .KeepWorktrees
         .OnThreadDelete => .OnPullRequestMerge
         .OnPullRequestMerge => .After14InactiveDays
         .After14InactiveDays => .KeepWorktrees
@@ -232,6 +249,7 @@ pub fn WorktreeCleanupRule.label(rule: WorktreeCleanupRule, inherited: str) -> s
             "Inherit ($base)"
         }
         .OnThreadDelete => "When thread deleted"
+        .Custom => "Custom rules"
         .OnPullRequestMerge => "When PR merges"
         .After14InactiveDays => "After 14d inactive"
         .KeepWorktrees => "Keep worktrees"
@@ -637,6 +655,14 @@ pub fn draw_projects(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.
                     v.text("hint", "Choose a project to manage its name, icon, checkouts and actions.",
                         s2blood.views.ink(mut v, 13.0, ui.FACE_REGULAR, p.muted))
                 }
+            } else if s.projects.len() > 3 {
+                let current = s.selected_project
+                v.row("project-picker", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 8.0, align: .Center }) { mut v =>
+                    let count = s.projects.len()
+                    s2blood.views.button(mut v, "previous", "Previous", .Outline, true, p, .SelectProject { index: (current + count - 1) % count })
+                    v.text_box("project", "${current + 1} of $count · ${s.projects[current].name}", .Fill, .Hug, s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text))
+                    s2blood.views.button(mut v, "next", "Next", .Outline, true, p, .SelectProject { index: (current + 1) % count })
+                }
             } else {
                 v.row("project-tabs", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 8.0, align: .Center }) { mut v =>
                     for i in 0..s.projects.len() {
@@ -655,7 +681,8 @@ pub fn draw_projects(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.
                             v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                             v.describe_label(proj.name)
                             s2blood.views.draw_icon(mut v, "icon", .Folder, 14.0, if active { p.accent } else { p.muted })
-                            v.text("name", proj.name, s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text))
+                            let label = s2blood.views.fit_title(mut v, proj.name, ui.Font.sized(13.0, ui.FACE_MEDIUM), 130.0)
+                            v.text("name", label, s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text))
                         }
                     }
                 }
@@ -669,14 +696,15 @@ pub fn draw_projects(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.
                 setting_row(mut v, "default-model", "Default provider & model",
                     "Default model selected when starting new threads in ${proj.name}.",
                     state, p) { mut v =>
-                    let action: Option<CodeMsg> = if s.read_only { .None } else { .Some(.CycleProjectModel) }
+                    let action: Option<CodeMsg> = if s.read_only || s.model_choices.is_empty() { .None } else { .Some(.CycleProjectModel) }
                     select_pill(mut v, "model-pill", "Default model", proj.default_model, p, move action)
                 }
                 s2blood.views.rule(mut v, "rule-runtime", p.border)
-                setting_row(mut v, "runtime-mode", "Runtime mode",
-                    "Default tool and shell execution permission level for threads in this project.",
-                    state, p) { mut v =>
-                    s2blood.views.segments(mut v, "runtime-seg", ["Approval required", "Full access"],
+                v.col("runtime-mode", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                    setting_row(mut v, "heading", "Runtime mode",
+                        "Default tool and shell execution permission level for threads in this project.",
+                        state, p) { mut _v => }
+                    s2blood.views.segments(mut v, "runtime-seg", ["Approval required", "Auto-accept edits", "Auto", "Full access"],
                         proj.runtime_mode.index(), !s.read_only, p, cd_pick_runtime)
                 }
                 s2blood.views.rule(mut v, "rule-branch", p.border)
@@ -865,6 +893,8 @@ pub fn draw_worktrees(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views
         section_card(mut v, "cleanup", "Cleanup", p) { mut v =>
             let desc = if s.cleanup_rule is .InheritStorage {
                 "Unset: inherits Maintenance storage cleanup (${s.inherited_storage_cleanup}). Worktrees with uncommitted edits are kept."
+            } else if s.cleanup_rule is .Custom {
+                "The server uses custom cleanup rules. Choosing a preset replaces the current triggers."
             } else {
                 "Custom rule overriding Maintenance storage cleanup. Worktrees with uncommitted edits are always kept."
             }

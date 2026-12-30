@@ -1,5 +1,86 @@
 namespace s2blood.views.settings
 
+priv fn draw_dialog(s: Settings, mut v: ui.View<Msg>) { draw(s, mut v) }
+
+test "settings: every embedded panel passes layout and contrast in both themes and access modes" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let sh = ui.Window.headless(theme)
+        let s = Settings.new([])
+        s.theme = theme
+        s.agents = sample_agents_state(false)
+        s.connections = sample_conn_state(false)
+        s.code = sample_code_state(false)
+        for locked in [false, true] {
+            s.set_read_only(locked)
+            for section in SECTIONS {
+                let scene = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+                defer scene.close()
+                s.navigate(section)
+                let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dialog)
+                let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+                    theme, viewport: ui.Rect.new(0.0, 0.0, 1280.0, 800.0), check_viewport_read: true
+                })
+                ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+                for f in findings {
+                    if f.rule is .ViewportRead { continue }
+                    let _ = dbg("${section.slug()} ${f.rule.slug()} ${f.detail}")
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "settings: nested actions route through the shell and restore keeps server bindings and capabilities" {
+    let s = Settings.new([])
+    s.prefs.capture_available = true
+    let _ = update(mut s, .Prefs(.Toggle { flag: .AutoAttach }))
+    let _ = update(mut s, .Prefs(.Pick { field: .Density, index: 2 }))
+    assert update(mut s, .Prefs(.Scheme { scheme: .Light })) is .Theme { theme: .Light }
+    assert s.prefs.density == 2 && s.prefs.auto_attach && s.theme is .Light
+    assert update(mut s, .Prefs(.Toggle { flag: .Suggestions })) is .Prefs(.SetFlag { flag: .Suggestions, enabled: false })
+    let count = s.prefs.bindings.len()
+    assert update(mut s, .RestoreDefaults) is .Theme { theme: .Dark }
+    assert s.prefs.density == 0 && !s.prefs.auto_attach && s.prefs.appearance == Appearance {}
+    assert !s.prefs.suggestions && s.prefs.capture_available && count == s.prefs.bindings.len()
+    assert update(mut s, .Agents(.ToggleAutoSettleOnMerge)) is .Agents(.SetAutoSettleOnMerge { enabled: false })
+    assert update(mut s, .Code(.ToggleAutoPull)) is .Code(.SetAutoPull { enabled: true })
+    assert update(mut s, .Connections(.TogglePreviewTunnel)) is .Connections(.SetPreviewTunnel { .. })
+    s.navigate(.Maintenance)
+    assert update(mut s, .More(.Diagnostics)) is .None && s.section is .Diagnostics
+    s.navigate(.About)
+    assert update(mut s, .More(.Licenses)) is .None && s.section is .Licenses
+    s.connections = sample_conn_state(false)
+    s.fill("https://server.example.test", "sample-code")
+    assert update(mut s, .Connections(.SubmitEnvironment)) is .Pair { code: "sample-code", .. }
+    s.failed("expired")
+    let _ = update(mut s, .Connections(.SetEnvironmentAccess { access: .ReadOnly }))
+    s.fill("https://server.example.test", "fixture-read-only")
+    assert update(mut s, .Connections(.SubmitEnvironment)) is .AddReadOnly { token: "fixture-read-only", .. }
+    assert update(mut s, .Connections(.ReconnectEnvironment { environment: 1 })) is .Reconnect { environment: 1 }
+    assert update(mut s, .Connections(.RemoveEnvironment { environment: 1 })) is .Remove { environment: 1 }
+}
+
+test "settings: navigation, close and read-only changes wipe both drafts" {
+    let s = Settings.new([])
+    s.connections = sample_conn_state(false)
+    for i in 0..3 {
+        s.fill("https://server.example.test", "sample-code")
+        s.connections.fill_secret_input("vault/item", "draft")
+        if i == 0 { s.navigate(.Secrets) }
+        if i == 1 { let _ = update(mut s, .Close) }
+        if i == 2 { s.set_read_only(true) }
+        assert !s.connections.has_pending_env_secret() && !s.connections.has_pending_secret_input()
+    }
+    assert s.prefs.read_only && s.more.read_only && s.agents.read_only && s.code.read_only && s.connections.read_only
+    assert update(mut s, .More(.Cleanup)) is .None
+    assert update(mut s, .Agents(.ToggleAutoSettleOnMerge)) is .None
+    assert update(mut s, .Code(.ToggleAutoPull)) is .None
+    assert update(mut s, .Connections(.ToggleNetworkAccess)) is .None
+    assert update(mut s, .Prefs(.Toggle { flag: .Suggestions })) is .None
+    assert update(mut s, .Prefs(.Scheme { scheme: .Light })) is .Theme { theme: .Light }
+}
+
 test "settings: unique routes, two details, nine device-only panels" {
     let details = 0u64
     let device = 0u64

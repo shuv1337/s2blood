@@ -9,6 +9,7 @@ struct Server {
     hydrated: bool = false
     quotas_loaded: bool = false
     tasks_loaded: bool = false
+    settings_attention: bool = false
     drafts: Map<str, str> = Map.new<str, str>()
 }
 
@@ -51,6 +52,12 @@ struct Live {
     mode: s2blood.render.DiffMode = .Unified
     collapsed: Vec<bool> = []
     pending: Vec<Job> = []
+    settings_slot: u64 = 0
+    settings_epoch: u64 = 0
+    settings_waiting: u64 = 0
+    configured_mcp: Vec<McpServerRow> = []
+    discovered_mcp: Vec<McpServerRow> = []
+    disabled_mcp: Vec<str> = []
     status: str = ""
     copy: str = ""
 }
@@ -74,6 +81,7 @@ fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
     desk.set_height(DEFAULT_WINDOW_HEIGHT)
     desk.set_theme(theme)
     desk.settings.default_theme = theme
+    desk.settings.reset_environment()
     desk.composer.set_providers([])
     desk.inspector_open = DEFAULT_WINDOW_WIDTH >= 1360.0
     let s = Live { now_s: now, desk, timeline: s2blood.render.TimelineState.new(theme, 600.0), diff: s2blood.render.parse_git_diff(""),
@@ -404,6 +412,11 @@ fn Live.receive(mut s: Live, move n: Notice) {
     }
     if n.thread != "" && (s.opened.slot != n.slot || s.opened.id != n.thread) { return }
     match move n.change {
+        .Settings { epoch, result } => {
+            if n.slot == s.settings_slot && epoch == s.settings_epoch && s.desk.page is .Settings {
+                s.apply_settings(move result)
+            }
+        }
         .Online => {
             s.servers[i].view.link = .Online
             s.desk.set_link(i, .Online)
@@ -432,6 +445,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         }
         .Models(providers) => {
             s.servers[i].providers = move providers
+            if s.settings_slot == n.slot { s.settings_models(i, s.desk.settings.agents.text_generator_label()) }
             if n.slot == s.destination() { s.catalog() }
             if n.slot == s.binding.slot { s.side_composer.set_providers(s.servers[i].providers.clone()) }
         }
@@ -447,6 +461,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         .Tasks(tasks) => {
             s.servers[i].tasks_loaded = true
             s.servers[i].panel.automations = move tasks
+            if s.settings_slot == n.slot { s.settings_tasks(i) }
             if s.opened.slot == n.slot { s.inspector.automations = s.servers[i].panel.automations.clone() }
         }
         .Family { lineage, chats } => {
@@ -561,6 +576,7 @@ fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.
 
 fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
     match move request {
+        .Settings(intent) => s.settings_action(move intent)
         .NavBack => s.navigate(false)
         .NavForward => s.navigate(true)
         .Open { thread } => s.select_thread(thread)
@@ -672,12 +688,18 @@ fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.Timeline
 fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
     match move msg {
         .View(m) => {
+            s.sync_settings()
+            if m is .Settings { msg } && unsupported_setting(msg) {
+                s.desk.settings.notice = "This action is unavailable on this server."
+                return
+            }
             let before = s.desk.sidebar.environment()
             s2blood.views.workbench.update(mut s.desk, move m, mut cmds)
             if s.desk.sidebar.environment() != before { s.choose_project(0) }
             let requests = s.desk.take_requests()
             for req in move requests { s.request(move req) }
             s.sync_access()
+            s.sync_settings()
         }
         .Timeline(a) => s.timeline_action(false, move a)
         .SideTimeline(a) => s.timeline_action(true, move a)
@@ -821,7 +843,7 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
             }
         }
         if s.desk.page is .Settings {
-            let environment = s.desk.sidebar.environment() ?? (s.index(s.destination()) ?? 0)
+            let environment = s.desk.settings_environment()
             v.scope("settings", settings_msg) { mut v => s2blood.views.settings.draw(s.desk.settings, mut v, .Some(environment)) }
         } else {
             v.scope("search", search_msg) { mut v => s2blood.views.search.draw(s.desk.search, mut v) }
@@ -880,6 +902,7 @@ fn reveal_settings(mut s: Live, mut scene: ui.Scene<LiveMsg>) -> bool {
 }
 
 fn flush_jobs(mut s: Live, jobs: std.sync.Channel<Job>) {
+    s.sync_settings()
     let queue = std.mem.take(mut s.pending)
     for j in move queue { let _ = jobs.send(move j) }
 }
@@ -974,6 +997,13 @@ fn Live.demo_shot(mut s: Live) {
     }
     s.servers.push(Server { slot: 1, view: s2blood.views.Environment { name: "Demo", read_only: true }, shell, panel })
     s.reindex()
+    s.desk.settings.prefs.bindings = s2blood.views.settings.default_bindings()
+    s.desk.settings.agents.set_providers([s2blood.views.settings.ProviderInstance {
+        instance_id: "demo", driver: "codex", display_name: "Codex", status_summary: "Offline demo"
+    }])
+    s.desk.settings.connections.host_name = "Demo"
+    s.desk.settings.code.set_projects([s2blood.views.settings.ProjectConfigItem { id: "sample", name: "Sample project" }])
+    s.settings_tasks(0)
     let _ = s.open_first()
     s.pending.clear()
     s.receive(Notice { slot: 1, thread: "review", change: .Snapshot(Transcript {
@@ -1021,11 +1051,15 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
         }
         let _ = s.desk.sidebar.flush_reindex()
         if !opened_first { opened_first = s.open_first() }
-        let hydrated = s.prepare_shot()
-        flush_jobs(mut s, jobs)
+        // Settings also works on a newly added server with no threads.
         let ready = 0u64
         for srv in s.servers { if srv.hydrated { ready += 1 } }
-        if ready >= expected && hydrated && !got { settle_ticks += 1 } else { settle_ticks = 0 }
+        if settings is .Some(capture) && !(s.desk.page is .Settings) && (opened_first || ready >= expected) {
+            s.desk.open_settings(capture.section)
+        }
+        let hydrated = s.prepare_shot()
+        flush_jobs(mut s, jobs)
+        if ready >= expected && hydrated && s.settings_waiting == 0 && !got { settle_ticks += 1 } else { settle_ticks = 0 }
         if settle_ticks >= 12 { break }
         std.sys.Clock.sleep(std.time.millis(20))
     }

@@ -15,6 +15,7 @@ enum Mutation {
 }
 
 enum Job {
+    Settings { slot: u64, epoch: u64, request: SettingsRequest }
     Add { slot: u64, spec: Connection }
     Remove(u64)
     Reconnect(u64)
@@ -27,6 +28,7 @@ enum Job {
 }
 
 enum Change {
+    Settings { epoch: u64, result: SettingsResult }
     Online
     Failed
     Offline
@@ -64,6 +66,7 @@ struct Route {
     slot: u64
     env: str
     read_only: bool
+    settings: Vec<SettingsCall> = []
     config: Option<s2blood.net.Key> = .None
     quotas: Option<s2blood.net.Key> = .None
     tasks: Option<s2blood.net.Key> = .None
@@ -115,6 +118,7 @@ fn load_shell(c: s2blood.net.Client, r: Route, out: std.sync.Channel<Notice>) ne
 }
 
 fn connect(mut c: s2blood.net.Client, mut r: Route, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    r.settings.clear()
     r.following.clear()
     r.forks.clear()
     let _ = r.side.clear()
@@ -293,6 +297,7 @@ fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out
 }
 
 fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { std.json.Bad, s2blood.net.Error } {
+    if settings_event(mut c, mut r, e, out)? { return }
     let v = std.json.Cursor.new(e.json)
     let key: Option<s2blood.net.Key> = .Some(e.key.clone())
     for i in 0..r.forks.len() {
@@ -395,7 +400,7 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
         }
     }
     let target = match job {
-        .Open { slot, .. } | .Write { slot, .. } | .Side { slot, .. } | .File { slot, .. } => slot
+        .Open { slot, .. } | .Write { slot, .. } | .Side { slot, .. } | .File { slot, .. } | .Settings { slot, .. } => slot
         .Reconnect(slot) | .Remove(slot) => slot
         _ => return
     }
@@ -403,6 +408,13 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
         if routes[i].slot != target { continue }
         let ix = m.lookup(routes[i].env) ?? return
         match move job {
+            .Settings { epoch, request, .. } => {
+                let loading = request is .Load
+                if (try dispatch_settings(mut m.clients[ix], mut routes[i], epoch, move request)) is .Err(_) {
+                    if m.clients[ix].state() is .Offline { notify(out, routes[i], .Offline) }
+                    else { notify(out, routes[i], .Settings { epoch, result: if loading { .Unavailable } else { .Failed } }) }
+                }
+            }
             .Remove(_) => {
                 m.remove(routes[i].env)
                 let _ = try routes.swap_remove(i)

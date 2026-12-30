@@ -411,11 +411,17 @@ test "settings: every capture route passes layout and contrast in the live shell
     provide { ui.WindowHost } {
         let failures = 0u64
         for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
-            let s = live_fixture(theme, true)?
-            for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] {
-                for section in s2blood.views.settings.SECTIONS {
-                    s.desk.open_settings(section)
-                    failures += lint_live(mut s, w, h, section.slug())
+            for ro in [true, false] {
+                let s = live_fixture(theme, ro)?
+                s.desk.open_settings(.General)
+                s.sync_settings()
+                s.apply_settings(settings_result(.Config, r#"{"providers":[{"instanceId":"demo","driver":"codex","enabled":true,"mcpStartupFailures":[{"name":"broken","error":"Failed --token example"}]}],"settings":{"providerInstances":{"demo":{"driver":"codex","config":{"launchArgs":"--secret example"}}}}}"#)?)
+                s.apply_settings(settings_result(.Preferences, r#"{"secretProviders":{"vault":{"kind":"one_password","label":"Example"}}}"#)?)
+                for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] {
+                    for section in s2blood.views.settings.SECTIONS {
+                        s.desk.open_settings(section)
+                        failures += lint_live(mut s, w, h, section.slug())
+                    }
                 }
             }
         }
@@ -445,7 +451,7 @@ test "settings: footer, search, keyboard navigation and detail breadcrumbs share
         let _ = scene.step_host_with(s, mut sh, draw_live)
         let nav = dialog.child("rail").child("sections")
         assert scene.scroll_of(nav) > 0.0
-        click_live(mut scene, mut s, dialog.child("main").child("center").child("about").child("initial").child("card").child("details").child("open"))
+        click_live(mut scene, mut s, dialog.child("main").child("center").child("about").child("more").child("legal").child("card").child("licenses").child("open"))
         let _ = scene.step_host_with(s, mut sh, draw_live)
         assert s.desk.settings.section is .Licenses
         click_live(mut scene, mut s, dialog.child("main").child("head").child("parent"))
@@ -491,6 +497,8 @@ test "settings: backdrop and Escape clear search before closing and never interr
             scene.input_with(mut s, .Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw_live, scene_live_on)
             let _ = scene.step_host_with(s, mut sh, draw_live)
             assert s.desk.page is .Settings
+            assert s.pending.len() == jobs + 1 && s.pending[jobs] is .Settings { request: .Load, .. }
+            s.pending.clear()
             assert scene.rect_of(frame.child("main").child("timeline").child("timeline-root")) is .Some(_)
             scene.input_with(mut s, .Key { key: .Char { ch: '/' }, mods: ui.Mods {} }, draw_live, scene_live_on)
             let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -862,6 +870,275 @@ priv fn inspector_writes(mut s: Live, mut cmds: ui.Cmds<LiveMsg>) {
     update_live(mut s, inspector_msg(.Request(.RunAutomation { id: "daily" })), mut cmds)
     update_live(mut s, inspector_msg(.Request(.OpenInEditor)), mut cmds)
     update_live(mut s, inspector_msg(.Request(.RefreshProvider { instance_id: "local" })), mut cmds)
+}
+
+priv fn settings_server(listener: std.os.Fd, ro: bool) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"sample","orchestrationProtocolVersion":2}"#)?
+    let ws = mock_connect(listener, "sample")?
+    defer std.sys.Net.close_quiet(move ws)
+    // Exact request order and a mandatory close frame catch even an extra
+    // write that a read-only fixture would have rejected with a failure.
+    let reads: Vec<(str, str)> = [
+        ("server.getSettings", r#"{"enableDeviceSupport":true,"promptSuggestionsEnabled":false,"secretProviders":{"vault":{"kind":"one_password","label":"Example"}}}"#),
+        ("server.getConfig", r#"{"providers":[{"instanceId":"a","driver":"codex","enabled":true,"mcpStartupFailures":[{"name":"broken"}]}],"environment":{"version":"sample"},"settings":{"mcpServers":{"broken":{"enabled":true,"transport":{"type":"stdio","command":"example"}}}}}"#),
+        ("tools.agentMcpServers", r#"{"servers":[{"name":"broken","status":"configured"}]}"#),
+        ("server.getStorageCleanupReport", r#"{"databaseBytes":2048}"#),
+        ("server.getTraceDiagnostics", r#"{"traceCount":7}"#),
+        ("server.getResourceTelemetryHistory", r#"{"cpuPct":2}"#),
+        ("subscribeAuthAccess", r#"{"type":"snapshot","payload":{"clientSessions":[{},{}]}}"#),
+        ("orchestration.getArchivedShellSnapshot", r#"{"projects":[],"threads":[]}"#),
+    ]
+    let streams: Vec<u64> = []
+    for (tag, body) in reads {
+        if ro && (tag == "tools.agentMcpServers" || tag == "server.getResourceTelemetryHistory") { continue }
+        let request = frame_in(ws)?
+        let doc = std.json.Cursor.new(request)
+        assert string_at(doc, "tag") == tag
+        let id = string_at(doc, "id")
+        if tag == "server.getStorageCleanupReport" || tag == "subscribeAuthAccess" {
+            streams.push(std.num.parse_u64(id) ?? 0)
+            frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"$id\",\"values\":[$body]}")?
+        } else {
+            frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$body}}")?
+        }
+    }
+    for id in streams {
+        assert frame_in(ws)? == s2blood.net.ack(id)
+        assert frame_in(ws)? == s2blood.net.interrupt(id)
+    }
+    if !ro {
+        let req = frame_in(ws)?
+        assert req.contains("server.updateSettings") && req.contains("\"enableDeviceSupport\":false")
+        let latest = std.json.Cursor.new(frame_in(ws)?)
+        assert string_at(latest, "tag") == "server.getSettings"
+        let id = string_at(latest, "id")
+        let body = r#"{"mcpServers":{"broken":{"enabled":true,"transport":{"type":"stdio","command":"updated","args":["--local"]}},"other":{"enabled":true}}}"#
+        frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$body}}")?
+        let toggle = frame_in(ws)?
+        assert toggle.contains("server.updateSettings") && !toggle.contains("setAgentMcpServerOff") && !toggle.contains("other")
+        let valid: Option<bool> = try {
+            let server = std.json.Cursor.new(toggle).field("payload")?.field("patch")?.field("mcpServers")?.field("broken")?
+            !server.field("enabled")?.as_bool()? && string_at(server.field("transport")?, "command") == "updated"
+        }
+        assert valid == .Some(true)
+        assert toggle.contains("--local")
+        let saved = string_at(std.json.Cursor.new(toggle), "id")
+        frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$saved\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
+    }
+    let _ = frame_in(ws, true)?
+}
+
+test "settings: live loopback hydrates the dialog and sends zero mutating frames to read-only routes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        for ro in [true, false] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let jobs = std.sync.Channel.unbounded<Job>()
+            defer std.sync.Channel.release(move jobs)
+            let out = std.sync.Channel.unbounded<Notice>()
+            defer std.sync.Channel.release(move out)
+            let s = Live.new(.Dark, 0)
+            let cmds = ui.Cmds.new<LiveMsg>()
+            scope {
+                let server = fork { settings_server(listener, ro)? }
+                let worker = fork { network(jobs, out) }
+                defer {
+                    let _ = jobs.send(Job.Quit)
+                    std.tasks.Task.join_ok(move worker)
+                    assert std.tasks.Task.join(move server) is .Ok(_)
+                }
+                s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: ro, bearer: "sample" })
+                flush_jobs(mut s, jobs)
+                wait_for(mut s, out, { x => x.servers[0].view.link is .Online })
+                update_live(mut s, command_msg(.Settings), mut cmds)
+                flush_jobs(mut s, jobs)
+                wait_for(mut s, out, { x => x.settings_waiting == 0 })
+                assert s.desk.settings.agents.read_only == ro
+                assert s.desk.settings.agents.devices_enabled && !s.desk.settings.prefs.suggestions
+                assert s.desk.settings.agents.providers.len() == 1 && s.desk.sidebar.settings_attention
+                assert s.desk.settings.connections.authorized_client_count == 2
+                assert s.desk.settings.connections.target_provider_id() == "vault"
+                assert s.desk.settings.more.storage is .Some(report) && report.database_bytes == 2048
+                assert s.desk.settings.more.resources is .Some(data) && data.traces == 7
+                update_live(mut s, settings_msg(.Agents(.ToggleDevicesEnabled)), mut cmds)
+                assert s.desk.settings.agents.mcp_servers.len() == 1 && s.desk.settings.agents.mcp_servers[0].configured
+                update_live(mut s, settings_msg(.Agents(.ToggleMcpServer { index: 0 })), mut cmds)
+                if ro {
+                    assert s.pending.is_empty()
+                    let attempts: Vec<s2blood.views.settings.Intent> = [
+                        .Prefs(.SetFlag { flag: .Suggestions, enabled: true }),
+                        .More(.RunStorageCleanup), .More(.ReclaimDatabaseSpace),
+                        .Agents(.SetDevicesEnabled { enabled: false }),
+                        .Agents(.RunScheduledTaskNow { id: "task" }),
+                        .Agents(.SetProviderEnabled { instance_id: "a", enabled: false }),
+                        .Agents(.SetConfiguredMcpServerEnabled { name: "broken", enabled: false }),
+                        .Agents(.SetMcpServerEnabled { name: "discovered", enabled: false }),
+                        .Code(.SetAutoPull { enabled: true }),
+                        .Connections(.SetPreviewTunnel { enabled: true }),
+                        .Connections(.CheckSecretSource { sequence: 1, provider_id: "vault", reference: "item" }),
+                    ]
+                    for intent in move attempts {
+                        // Deliberately bypass the view and Live guards.
+                        let _ = jobs.send(Job.Settings { slot: 1, epoch: s.settings_epoch, request: .Action(move intent) })
+                        assert out.recv()?.change is .Settings { result: .Failed, .. }
+                    }
+                    let _ = jobs.send(Job.Settings { slot: 1, epoch: s.settings_epoch,
+                        request: .Model { project: .None, instance: "a", model: "sample" } })
+                    assert out.recv()?.change is .Settings { result: .Failed, .. }
+                } else {
+                    assert s.pending.len() == 2
+                    flush_jobs(mut s, jobs)
+                    wait_for(mut s, out, { x => !x.pending.is_empty() })
+                    assert s.desk.settings.notice == ""
+                }
+            }
+        }
+    }
+}
+
+test "settings: archive confirmation follows the thread, environment and preference" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    s.desk.open_settings(.Archive)
+    s.sync_settings()
+    let archive = r#"{"projects":[{"id":"p","title":"Project"}],"threads":[{"id":"a","projectId":"p","archivedAt":"2026-07-15T20:30:00Z"},{"id":"b","projectId":"p","archivedAt":"2026-01-01T03:45:00Z"}]}"#
+    s.apply_settings(settings_result(.Archive, archive)?)
+    assert s.desk.settings.more.archived[0].archived_at == "Jul 15, 2026, 1:30 PM PDT"
+    assert s.desk.settings.more.archived[1].archived_at == "Dec 31, 2025, 7:45 PM PST"
+    s.pending.clear()
+    assert s.desk.settings.prefs.confirm_delete
+    update_live(mut s, settings_msg(.More(.Delete { id: "a" })), mut cmds)
+    update_live(mut s, settings_msg(.More(.Delete { id: "b" })), mut cmds)
+    assert s.pending.is_empty()
+    s.add(Connection { url: "http://example.test", label: "Second", read_only: false })
+    s.receive(Notice { slot: 2, change: .Online })
+    update_live(mut s, settings_msg(.SwitchEnvironment { environment: 1 }), mut cmds)
+    s.apply_settings(settings_result(.Archive, archive)?)
+    s.pending.clear()
+    update_live(mut s, settings_msg(.More(.Delete { id: "b" })), mut cmds)
+    assert s.pending.is_empty()
+    update_live(mut s, settings_msg(.More(.Delete { id: "b" })), mut cmds)
+    assert s.pending.len() == 1 && s.pending[0] is .Settings { slot: 2, request: .Action(.More(.DeleteThread { id: "b" })), .. }
+    update_live(mut s, settings_msg(.Prefs(.Toggle { flag: .ConfirmDelete })), mut cmds)
+    update_live(mut s, settings_msg(.More(.Delete { id: "a" })), mut cmds)
+    assert s.pending.len() == 2 && s.pending[1] is .Settings { slot: 2, request: .Action(.More(.DeleteThread { id: "a" })), .. }
+}
+
+test "settings: project runtime modes round trip without conflating automatic execution with approval" {
+    let s = live_fixture(.Light, false)?
+    s.desk.open_settings(.Projects)
+    s.sync_settings()
+    for (i, mode) in [(0u64, "approval-required"), (1u64, "auto-accept-edits"), (2u64, "auto"), (3u64, "full-access")] {
+        for doc in ["{\"defaultRuntimeMode\":\"$mode\"}", "{\"projectSettingsOverrides\":{\"p\":{\"defaultRuntimeMode\":\"$mode\"}}}"] {
+            s.apply_settings(settings_result(.Preferences, doc)?)
+            let shown = s.desk.settings.code.projects[0].runtime_mode
+            assert shown.index() == i && runtime_value(shown) == mode
+            assert s2blood.views.settings.ProjectRuntimeMode.from_index(i) == shown
+            if i != 0 {
+                assert s.desk.settings.code.update(.SetProjectRuntimeMode { mode: .ApprovalRequired }) is .SetProjectRuntimeMode { mode: .ApprovalRequired, .. }
+            }
+        }
+    }
+}
+
+test "settings: configured MCP servers own their enablement even with discovery and startup failures" {
+    let s = live_fixture(.Dark, false)?
+    s.desk.open_settings(.Tools)
+    s.sync_settings()
+    s.apply_settings(settings_result(.Tools, r#"{"servers":[{"name":"shared"},{"name":"agent"}]}"#)?)
+    s.apply_settings(settings_result(.Preferences, r#"{"disabledAgentMcpServers":["shared","agent"]}"#)?)
+    s.apply_settings(settings_result(.Config, r#"{"settings":{"mcpServers":{"shared":{"enabled":true,"transport":{"type":"stdio","command":"test"}}}},"providers":[{"mcpStartupFailures":[{"name":"shared"}]}]}"#)?)
+    let tools = s.desk.settings.agents.mcp_servers
+    assert tools.len() == 2 && tools[0].configured && tools[0].enabled && tools[0].failing
+    assert !tools[1].configured && !tools[1].enabled
+    let change = s.desk.settings.agents.update(.ToggleMcpServer { index: 1 })
+    assert settings_patch(.Agents(move change)) is .Some(patch) && patch.contains("setAgentMcpServerOff") && patch.contains("\"off\":false")
+    assert configured_mcp_update(r#"{"mcpServers":{}}"#, "shared", false) is .None
+}
+
+test "settings: cleanup presets replace all five triggers and report combined policies as custom" {
+    for rule in [s2blood.views.settings.WorktreeCleanupRule.OnThreadDelete, .OnPullRequestMerge, .After14InactiveDays] {
+        let .Some(doc) = settings_patch(.Code(.SetWorktreeCleanupRule { rule })) else { assert false; return }
+        let rules = std.json.Cursor.new(doc).field("worktreeCleanup")?.field("rules")?
+        assert rules.field("worktreeOnDelete")?.as_bool()? == (rule is .OnThreadDelete)
+        assert rules.field("worktreeOnMerge")?.as_bool()? == (rule is .OnPullRequestMerge)
+        assert rules.field("worktreeSettledAfterDays")?.kind()? is .Null
+        assert !rules.field("worktreeUnchanged")?.as_bool()?
+        if rule is .After14InactiveDays { assert rules.field("worktreeAfterDays")?.as_u64()? == 14 }
+        else { assert rules.field("worktreeAfterDays")?.kind()? is .Null }
+        assert parse_server_settings(doc).cleanup_rule == rule
+    }
+    assert parse_server_settings(r#"{"worktreeCleanup":{"mode":"custom","rules":{"worktreeOnDelete":true,"worktreeSettledAfterDays":0}}}"#).cleanup_rule is .Custom
+    assert parse_server_settings(r#"{"worktreeCleanup":{"mode":"custom","rules":{"worktreeAfterDays":14,"worktreeUnchanged":true}}}"#).cleanup_rule is .Custom
+}
+
+test "settings: live launch arguments are replacement-only in the model and the rendered drawer" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, false)?
+        s.desk.open_settings(.Providers)
+        s.sync_settings()
+        let doc = r#"{"providers":[{"instanceId":"a","launchArgs":"--auth-token fixture_auth"}],"settings":{"providerInstances":{"a":{"driver":"codex","config":{"launchArgs":"--access-token fixture_access"}},"b":{"driver":"codex","config":{"launchArgs":"fixture_positional"}}}}}"#
+        s.apply_settings(settings_result(.Config, doc)?)
+        let scene = ui.Scene.open<LiveMsg>(4096, 1280.0, 800.0)
+        defer scene.close()
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        assert s.desk.settings.agents.providers.len() == 2
+        for i in 0..2 {
+            let _ = s.desk.settings.agents.update(.SelectProvider { index: i })
+            assert s.desk.settings.agents.providers[i].launch_args_redacted && s.desk.settings.agents.providers[i].launch_args == ""
+            scene.invalidate()
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            let text = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+            assert !text.contains("fixture_") && text.contains("type new args to replace")
+            assert s.desk.settings.agents.update(.SaveProviderConfig) is .SaveProviderConfig { update_launch_args: false, .. }
+        }
+    }
+}
+
+test "settings: old environment notices cannot update a new scope and provider edits preserve unrelated fields" {
+    let s = live_fixture(.Dark, false)?
+    s.desk.open_settings(.Tools)
+    s.sync_settings()
+    let epoch = s.settings_epoch
+    s.add(Connection { url: "http://example.test", label: "Other", read_only: true })
+    s.receive(Notice { slot: 2, change: .Online })
+    let cmds = ui.Cmds.new<LiveMsg>()
+    update_live(mut s, settings_msg(.SwitchEnvironment { environment: 1 }), mut cmds)
+    assert s.settings_slot == 2 && s.desk.settings.code.read_only
+    s.receive(Notice { slot: 1, change: .Settings { epoch, result: .Clients(42) } })
+    assert s.desk.settings.connections.authorized_client_count == 0
+    s.receive(Notice { slot: 2, change: .Settings { epoch, result: .Clients(42) } })
+    assert s.desk.settings.connections.authorized_client_count == 0
+    let before = r#"{"providerInstances":{"test":{"driver":"codex","config":{"binaryPath":"original","launchArgs":"keep","other":true}},"sibling":{"driver":"another"}}}"#
+    let .Some(body) = provider_update(before, .SaveProviderConfig {
+        instance_id: "test", display_name: "Updated", binary_path: .None, home_path: .Some("new"), shadow_home_path: .None,
+        launch_args: "", update_launch_args: false
+    }) else { assert false; return }
+    assert body.contains("providerInstanceMutation") && !body.contains("sibling")
+    assert body.contains("original") && body.contains("keep") && body.contains("\"other\":true") && body.contains("\"homePath\":\"new\"")
+}
+
+test "settings: live projects preserve overrides and diagnostics handle zero samples in either order" {
+    let s = live_fixture(.Dark, false)?
+    s.desk.open_settings(.Projects)
+    s.sync_settings()
+    s.pending.clear()
+    let doc = r#"{"defaultRuntimeMode":"full-access","projectSettingsOverrides":{"p":{"defaultRuntimeMode":"approval-required","threadTitleInstructions":"keep","defaultModelSelection":{"instanceId":"demo","model":"old"}}}}"#
+    s.apply_settings(settings_result(.Preferences, doc)?)
+    assert s.desk.settings.code.projects[0].runtime_mode is .ApprovalRequired
+    assert s.desk.settings.code.projects[0].default_model == "demo · old"
+    let .Some(patch) = project_update(doc, "p", "defaultRuntimeMode", .Str("full-access")) else { assert false; return }
+    assert patch.contains("keep") && patch.contains("old") && patch.contains("full-access")
+    let cmds = ui.Cmds.new<LiveMsg>()
+    update_live(mut s, settings_msg(.Code(.CycleProjectModel)), mut cmds)
+    assert s.pending[0] is .Settings { request: .Model { project: .Some("p"), instance: "local", model: "sample" }, .. }
+    update_live(mut s, settings_msg(.Connections(.ToggleNetworkAccess)), mut cmds)
+    assert s.pending.len() == 1 && !s.desk.settings.connections.network_access && s.desk.settings.notice != ""
+    s.apply_settings(.Resources(DiagnosticsSummary { cpu_pct: 12.0 }))
+    s.apply_settings(.Traces(DiagnosticsSummary { trace_count: 6 }))
+    s.apply_settings(.Resources(DiagnosticsSummary {}))
+    assert s.desk.settings.more.resources is .Some(data) && data.traces == 6 && data.cpu_percent == 0
 }
 
 test "live desktop hydrates two environments, sends and streams, then rejects read-only writes" {
