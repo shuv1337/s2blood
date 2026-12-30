@@ -99,7 +99,12 @@ test "startup skips archived and side threads and scoped context resets on provi
     s.receive(Notice { slot: 1, change: .Shell(shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Sample"}],"threads":[{"id":"old","projectId":"p","archivedAt":"yesterday"},{"id":"side","projectId":"p","lineage":{"sideChat":true,"parentThreadId":"t"}},{"id":"t","projectId":"p","title":"First"}]}"#))?) })
     assert !s.open_first()
     s.receive(Notice { slot: 1, change: .Online })
+    let _ = s2blood.views.sidebar.update(mut s.desk.sidebar, .Filter { text: "no match" })
     assert s.open_first() && s.opened.id == "t" && s.desk.inspector_open
+    assert s.desk.sidebar.query() == "" && s.desk.sidebar.selected() == .Some(2)
+    let revealed = false
+    for row in s.desk.sidebar.rows() { if row is .Thread { thread: 2, .. } { revealed = true } }
+    assert revealed
     let data = transcript(std.json.Cursor.new(r#"{"thread":{"id":"t","activeProviderThreadId":null},"providerTurns":[{"tokenUsage":{"usedTokens":30,"maxTokens":60}}]}"#))?
     s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
     assert s.inspector.max_tokens == 0 && s.timeline.read_only
@@ -109,6 +114,29 @@ test "startup skips archived and side threads and scoped context resets on provi
     s.receive(Notice { slot: 1, thread: "t", change: .ProviderThread("b") })
     s.receive(Notice { slot: 1, thread: "t", change: .Context { provider_thread: "a", meter: ContextMeter { used_tokens: 22, max_tokens: 50 } } })
     assert s.inspector.max_tokens == 0
+}
+
+test "headless capture waits for Inspector snapshots and the selected side stream, including empty replies" {
+    let s = live_fixture(.Light, true)?
+    s.resize(1440.0, 900.0)
+    assert !s.prepare_shot()
+    s.receive(Notice { slot: 1, change: .Tasks([]) })
+    s.receive(Notice { slot: 1, change: .Quotas { host: "Example", providers: [] } })
+    assert !s.prepare_shot()
+    s.receive(Notice { slot: 1, thread: "t", change: .Family { lineage: [], chats: [] } })
+    assert s.prepare_shot() && !s.side_open
+    s.receive(Notice { slot: 1, thread: "t", change: .Family { lineage: [], chats: [
+        s2blood.views.inspector.Thread { thread_id: "other", parent_thread_id: "sibling", title: "Other review" },
+        s2blood.views.inspector.Thread { thread_id: "side", parent_thread_id: "t", title: "Review" }
+    ] } })
+    assert !s.prepare_shot() && s.side_open && s.side_selected("side")
+    let layout = s.panes(s.width, s.height)
+    assert layout.inspector_mode is .Inline && layout.side_w > 0.0 && layout.sidebar_w > 0.0
+    assert s.pending.len() == 1 && s.pending[0] is .Side { thread: "side", .. }
+    s.receive(Notice { slot: 1, thread: "side", side_gen: s.binding.generation + 1, change: .Snapshot(Transcript {}) })
+    assert !s.prepare_shot()
+    s.receive(Notice { slot: 1, thread: "side", side_gen: s.binding.generation, change: .Snapshot(Transcript {}) })
+    assert s.prepare_shot() && s.pending.len() == 1 && s.side.read_only
 }
 
 test "provider effort descriptors survive catalog, thread selection and submission" {
@@ -146,7 +174,18 @@ priv fn lint_live(mut s: Live, w: f32, h: f32, label: str) -> u64 needs { ui.Win
     assert scene.rect_of(frame.child("main")) is .Some(r) && r.w == layout.center_w
     if !(layout.inspector_mode is .Hidden) {
         let parent = if layout.inspector_mode is .Inline { frame } else { root.child("popover") }
-        assert scene.rect_of(parent.child("card").child("panel").child("inspector")) is .Some(r) && r.w == layout.inspector_w
+        let panel = parent.child("card").child("panel").child("inspector")
+        let .Some(card) = scene.rect_of(panel) else { assert false; return 1 }
+        assert card.w == s.inspector.width && card.y == HEADER_H + CARD_GUTTER && card.y + card.h <= h - 12.0
+        assert scene.rect_of(frame.child("inspector-rule")) is .None
+        let body = panel.child("body")
+        let .Some(context) = scene.rect_of(body.child("context")) else { assert false; return 1 }
+        assert context.y + context.h + 10.0 == card.y + card.h
+        if s.inspector.automations.len() == 15 {
+            assert scene.rect_of(body.child("automations").child("automations-scroll")) is .Some(list) && list.h >= 44.0 && list.h <= 192.0
+            assert scene.rect_of(body.child("quota")) is .Some(q) && q.y + q.h <= context.y
+            assert scene.scroll_of(body) == 0.0
+        }
     }
     if layout.side_w > 0.0 {
         let pane = frame.child("side").child("side-pane")
@@ -183,9 +222,16 @@ priv fn populate_panes(mut s: Live) {
     s.inspector.used_tokens = 474000
     s.inspector.max_tokens = 1000000
     s.inspector.changes = .Some(s2blood.views.inspector.Changes { branch: "topic", base: "origin/main", insertions: 12, deletions: 3 })
-    s.inspector.automations.push(s2blood.views.inspector.Automation { id: "a", title: "Morning checks", enabled: true, schedule: "Daily at 07:00" })
+    for i in 0..15 {
+        s.inspector.automations.push(s2blood.views.inspector.Automation { id: "$i", title: "Morning checks $i", enabled: i % 2 == 0, schedule: "Daily at 7:00 AM" })
+    }
     s.inspector.providers.push(s2blood.views.inspector.Provider { id: "local", label: "Local",
-        meters: [s2blood.views.inspector.Meter { label: "Weekly", remaining: 81.0 }] })
+        meters: [
+            s2blood.views.inspector.Meter { label: "Session", remaining: 94.0 },
+            s2blood.views.inspector.Meter { label: "Weekly", remaining: 81.0 },
+            s2blood.views.inspector.Meter { label: "Additional session", remaining: 100.0 },
+            s2blood.views.inspector.Meter { label: "Additional weekly", remaining: 100.0 },
+        ] })
     s.inspector.lineage.push(s2blood.views.inspector.Thread { thread_id: "parent", title: "Original" })
     s.inspector.side_chats.push(s2blood.views.inspector.Thread { thread_id: "chat", title: "Review changes", run: .Done })
     s.open_chat("chat")

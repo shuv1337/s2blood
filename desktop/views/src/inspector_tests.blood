@@ -7,7 +7,7 @@ priv fn sample(theme: ui.tokens.Theme, width: f32, ro: bool) -> Fixture {
         theme, width, read_only: ro, host: "Development", worktree: true
         changes: .Some(Changes { branch: "feature/inspect-long-branch-name-with-a-suffix", base: "origin/main", insertions: 12, deletions: 3 })
         automations: [
-            Automation { id: "a", title: "Daily build and integration report", schedule: "Daily at 17:00", enabled: true },
+            Automation { id: "a", title: "Daily build and integration report", schedule: "Daily at 5:00 PM", enabled: true },
             Automation { id: "b", title: "Release", schedule: "Once, Jan 1, 2027", enabled: false },
             Automation { id: "c", title: "Tests", schedule: "Every 30 min", enabled: true, running: true },
             Automation { id: "d", title: "Import", schedule: "Webhook", is_webhook: true, enabled: true, failed: true },
@@ -54,13 +54,22 @@ priv fn check_panel(theme: ui.tokens.Theme, w: f32, h: f32, ro: bool) {
     let _ = scene.step_with(s, mut sh, text, render)
     audit(scene, theme, w, h)
     let body = ui.key("inspector").child("body")
-    let tasks = body.child("automations")
+    let tasks = body.child("automations").child("automations-scroll")
     let toggle = tasks.child("task-a").child("switch")
     let run = tasks.child("task-a").child("run")
     let editor = body.child("workspace").child("editor")
     assert scene.rect_of(toggle) is .Some(r) && r.w == 32.0 && r.h == 18.0
     assert scene.a11y.node(toggle) is .Some(on) && (on.flags & ui.CHECKED) != 0u8
     assert scene.a11y.node(tasks.child("task-b").child("switch")) is .Some(off) && (off.flags & ui.CHECKED) == 0u8
+    if ro {
+        let t = s2blood.tokens.S2Tokens.of(theme)
+        for (id, color, thumb) in [(toggle, t.switch_ro_on, t.switch_thumb), (tasks.child("task-b").child("switch"), t.switch_ro_off, t.switch_off_thumb)] {
+            let .Some(index) = scene.slab.v.decl.find(id) else { assert false; return }
+            let style = scene.slab.v.decl.style_of(index.to_u64())
+            assert style.opacity == 1.0 && style.bg == .Some(rgb(color))
+            assert ui.tokens.contrast_ratio(color, thumb) >= 3.0
+        }
+    }
     assert scene.a11y.node(tasks.child("task-c").child("run")) is .Some(busy) && (busy.flags & ui.DISABLED) != 0u8
     let webhook = tasks.child("task-d").child("run")
     assert scene.a11y.node(webhook) is .Some(hook) && (hook.flags & ui.DISABLED) != 0u8
@@ -75,7 +84,7 @@ priv fn check_panel(theme: ui.tokens.Theme, w: f32, h: f32, ro: bool) {
         else { assert s.last is .OpenInEditor }
     }
     assert (scene.rect_of(body.child("workspace").child("changes")) is .Some(_)) == !ro
-    scene.input_with(mut s, .Wheel { x: 120.0, y: 240.0, dy: 1000.0 }, render, handle)
+    scene.input_with(mut s, .Wheel { x: 120.0, y: 100.0, dy: 1000.0 }, render, handle)
     let _ = scene.step_with(s, mut sh, text, render)
     if h <= 620.0 { assert scene.scroll_of(body) > 0.0 }
     audit(scene, theme, w, h)
@@ -89,11 +98,67 @@ priv fn check_panel(theme: ui.tokens.Theme, w: f32, h: f32, ro: bool) {
     }
 }
 
+test "inspector: fifteen automations scroll independently with quota and context in view" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let s = sample(theme, 252.0, false)
+        for i in 4..15 {
+            s.panel.automations.push(Automation { id: "$i", title: "Check $i", schedule: "Once, Mar 8, 2027, 6:59 PM", enabled: true })
+        }
+        let sh = ui.Window.headless(theme)
+        let scene = ui.Scene.open<Msg>(512, 252.0, 840.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+        audit(scene, theme, 252.0, 840.0)
+        let body = ui.key("inspector").child("body")
+        let tasks = body.child("automations").child("automations-scroll")
+        let .Some(list) = scene.rect_of(tasks) else { assert false; return }
+        assert list.h == 192.0
+        let .Some(quota) = scene.rect_of(body.child("quota")) else { assert false; return }
+        let .Some(context) = scene.rect_of(body.child("context")) else { assert false; return }
+        assert quota.y >= list.y + list.h && context.y >= quota.y + quota.h && context.y + context.h <= 840.0
+        scene.input_with(mut s, .Wheel { x: list.x + 36.0, y: list.y + 20.0, dy: 1000.0 }, render, handle)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+        assert scene.scroll_of(tasks) > 0.0 && scene.scroll_of(body) == 0.0
+        assert scene.rect_of(tasks.child("task-14")) is .Some(last) && last.y >= list.y && last.y + last.h <= list.y + list.h
+        assert scene.rect_of(body.child("context")) is .Some(c) && c.y == context.y
+        audit(scene, theme, 252.0, 840.0)
+    }
+}
+
 test "inspector: layout, contrast, scrolling and read-only controls" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
         for (w, h) in [(280.0f32, 840.0f32), (260.0f32, 620.0f32), (240.0f32, 540.0f32)] {
             for ro in [false, true] { check_panel(theme, w, h, ro) }
         }
+    }
+}
+
+test "inspector: zero changes are muted and empty families have no disclosure control" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let t = s2blood.tokens.S2Tokens.of(theme)
+        let s = Fixture { panel: Inspector {
+            theme, changes: .Some(Changes { branch: "main", base: "origin/main", insertions: 0, deletions: 0 })
+        } }
+        let sh = ui.Window.headless(theme)
+        let scene = ui.Scene.open<Msg>(256, 280.0, 840.0)
+        defer scene.close()
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+        let body = ui.key("inspector").child("body")
+        let changes = body.child("workspace").child("changes")
+        let comparison = changes.child("comparison")
+        for (id, color) in [(comparison.child("title"), t.text_primary), (comparison.child("base"), t.text_muted),
+                            (changes.child("added"), t.text_muted), (changes.child("removed"), t.text_muted)] {
+            let .Some(index) = scene.slab.v.decl.find(id) else { assert false; return }
+            assert scene.slab.v.decl.style_of(index.to_u64()).color == .Some(rgb(color))
+        }
+        for key in ["lineage", "chats"] {
+            let heading = body.child(key).child("heading")
+            assert scene.rect_of(heading.child("icon")) is .None
+            scene.input_with(mut s, .Activate { id: heading }, render, handle)
+            assert s.panel.lineage_open && s.panel.chats_open
+        }
+        assert scene.rect_of(body.child("lineage").child("heading").child("more")) is .Some(_)
     }
 }
 
@@ -106,6 +171,7 @@ test "inspector: quota meters contrast with track and text at each severity" {
             assert ui.tokens.contrast_ratio(t.text_primary, fill) >= 4.5
             assert ui.tokens.contrast_ratio(t.text_primary, track) >= 4.5
             assert rim != t.card_bg
+            if left > 20.0 { assert rim == t.border_subtle && track == t.meter_track_bg && fill == t.meter_fill_bg }
         }
     }
 }

@@ -7,6 +7,8 @@ struct Server {
     providers: Vec<s2blood.views.composer.Provider> = []
     panel: s2blood.views.inspector.Inspector = s2blood.views.inspector.Inspector {}
     hydrated: bool = false
+    quotas_loaded: bool = false
+    tasks_loaded: bool = false
     drafts: Map<str, str> = Map.new<str, str>()
 }
 
@@ -21,6 +23,8 @@ struct Live {
     inspector: s2blood.views.inspector.Inspector = s2blood.views.inspector.Inspector {}
     provider_thread: str = ""
     loaded: bool = false
+    family_loaded: bool = false
+    side_loaded: bool = false
     side_open: bool = false
     side: s2blood.views.side_chat.SideChatPane = s2blood.views.side_chat.SideChatPane {}
     binding: SideStreamState = SideStreamState {}
@@ -82,10 +86,15 @@ fn Live.panes(s: Live, w: f32, h: f32) -> PaneLayout {
         side_pane: thread && s.side_open, prefer_side: true })
 }
 
+// The pane resolver reserves a point for an inline divider. Use it as
+// part of the left gutter instead of drawing another vertical line.
+priv const CARD_GUTTER: f32 = 10.0
+
 fn Live.layout(mut s: Live) {
     let panes = s.panes(s.width, s.height)
     s.desk.sidebar.width = panes.sidebar_w
-    s.inspector.width = panes.inspector_w
+    s.inspector.width = if panes.inspector_mode is .Inline { panes.inspector_w - 2.0 * CARD_GUTTER } else { panes.inspector_w }
+    s.inspector.compact = s.height < 720.0
     s.side.set_width(panes.side_w)
     s.timeline.set_content_width(panes.center_w - 32.0)
     s.side_timeline.set_content_width(panes.side_w - 32.0)
@@ -205,6 +214,7 @@ fn Live.select_thread(mut s: Live, i: u64) {
 fn Live.open_subscription(mut s: Live, j: u64) {
     let i = s.index(s.opened.slot) ?? return
     s.loaded = false
+    s.family_loaded = false
     s.inspector = s.servers[i].panel.clone()
     s.inspector.thread_id = s.opened.id.clone()
     let project = s.desk.sidebar.threads()[j].project
@@ -420,6 +430,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             if n.slot == s.binding.slot { s.side_composer.set_providers(s.servers[i].providers.clone()) }
         }
         .Quotas { host, providers } => {
+            s.servers[i].quotas_loaded = true
             if host != "" { s.servers[i].panel.host = host }
             s.servers[i].panel.providers = move providers
             if s.opened.slot == n.slot {
@@ -428,10 +439,12 @@ fn Live.receive(mut s: Live, move n: Notice) {
             }
         }
         .Tasks(tasks) => {
+            s.servers[i].tasks_loaded = true
             s.servers[i].panel.automations = move tasks
             if s.opened.slot == n.slot { s.inspector.automations = s.servers[i].panel.automations.clone() }
         }
         .Family { lineage, chats } => {
+            s.family_loaded = true
             s.inspector.lineage = move lineage
             s.inspector.side_chats = move chats
         }
@@ -736,8 +749,11 @@ fn pane_rule(mut v: ui.View<LiveMsg>, key: str, p: s2blood.views.Colors) {
 }
 
 fn draw_inspector(s: Live, mut v: ui.View<LiveMsg>, width: f32, popover: bool = false) {
-    let pad = if popover { ui.Insets.all(0.0) } else { ui.Insets { top: HEADER_H + 6.0, bottom: 12.0 } }
-    v.col("card", ui.Box { w: .Fixed(width), h: .Fill, pad }) { mut v =>
+    let pad = if popover { ui.Insets.all(0.0) } else {
+        ui.Insets { left: CARD_GUTTER + 1.0, right: CARD_GUTTER, top: HEADER_H + CARD_GUTTER, bottom: 12.0 }
+    }
+    let outer = if popover { width } else { width + 1.0 }
+    v.row("card", ui.Box { w: .Fixed(outer), h: .Hug, pad }) { mut v =>
         // Consume background presses only inside the visible card. A blocking
         // overlay would also take shortcuts away from the workbench.
         if popover { v.on_click(.Inspector(.Request(.None))) }
@@ -769,7 +785,6 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
                 } else { draw_conversation(s, mut v, p, layout.center_w) }
             }
             if layout.inspector_mode is .Inline {
-                pane_rule(mut v, "inspector-rule", p)
                 draw_inspector(s, mut v, layout.inspector_w)
             }
             if layout.side_w > 0.0 {
@@ -779,7 +794,7 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
         }
         if layout.inspector_mode is .Popover {
             let overlay = v.style(ui.Style { overlay: true, blocks_input: false })
-            v.row("popover", ui.Box { style: overlay, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: HEADER_H + 6.0, right: 8.0, bottom: 12.0 } }) { mut v =>
+            v.row("popover", ui.Box { style: overlay, w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { top: HEADER_H + CARD_GUTTER, right: CARD_GUTTER, bottom: 12.0 } }) { mut v =>
                 draw_inspector(s, mut v, layout.inspector_w, true)
             }
         }
@@ -829,6 +844,7 @@ fn Live.open_first(mut s: Live) -> bool {
         if row.archived || row.is_side_chat { continue }
         let i = s.index(s.threads[j].slot) ?? continue
         if !(s.servers[i].view.link is .Online) { continue }
+        s.desk.sidebar.reveal(j)
         s.select_thread(j)
         return true
     }
@@ -866,6 +882,22 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
     if runner.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
 }
 
+// Empty snapshots are complete too. A quiet transport alone doesn't mean
+// the family, Inspector subscriptions or newly opened side stream have arrived.
+fn Live.prepare_shot(mut s: Live) -> bool {
+    let i = s.index(s.opened.slot) ?? return true
+    if !s.family_loaded { return false }
+    if !s.side_open {
+        let id = ""
+        for chat in s.inspector.side_chats {
+            if chat.parent_thread_id == s.opened.id { id = chat.thread_id.clone(); break }
+            if chat.parent_thread_id == "" && id == "" { id = chat.thread_id.clone() }
+        }
+        if id != "" { s.open_chat(id) }
+    }
+    s.loaded && s.servers[i].quotas_loaded && s.servers[i].tasks_loaded && (!s.side_open || s.side_loaded)
+}
+
 fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, width_pt: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
     let mode = ui.SurfaceMode.Headless { scale: .Retina2x }
     let sh = ui.Window.open(width_pt, height_pt, "Blood Rune", theme, mode)
@@ -895,17 +927,12 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
         }
         let _ = s.desk.sidebar.flush_reindex()
         if !opened_first { opened_first = s.open_first() }
-        if width_pt >= 1360.0 && !s.side_open && !s.inspector.side_chats.is_empty() {
-            let id = s.inspector.side_chats[0].thread_id.clone()
-            s.open_chat(id)
-        }
+        let hydrated = s.prepare_shot()
         flush_jobs(mut s, jobs)
         let ready = 0u64
         for srv in s.servers { if srv.hydrated { ready += 1 } }
-        if ready >= expected && (!opened_first || s.loaded) {
-            if !got { settle_ticks += 1 } else { settle_ticks = 0 }
-            if settle_ticks >= 12 { break }
-        }
+        if ready >= expected && hydrated && !got { settle_ticks += 1 } else { settle_ticks = 0 }
+        if settle_ticks >= 12 { break }
         std.sys.Clock.sleep(std.time.millis(20))
     }
 

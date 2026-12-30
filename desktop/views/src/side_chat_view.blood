@@ -52,12 +52,12 @@ pub fn PanelTab.thread_id(tab: PanelTab) -> Option<str> {
     }
 }
 
-pub fn PanelTab.symbol(tab: PanelTab) -> str {
+pub fn PanelTab.icon(tab: PanelTab) -> s2blood.views.S2Icon {
     match tab {
-        .SideChat { .. } => "bubble.left"
-        .Subagent { .. } => "cpu"
-        .Diff => "doc.text.magnifyingglass"
-        .File { .. } => "doc.text"
+        .SideChat { .. } => .Chat
+        .Subagent { .. } => .GitBranch
+        .Diff => .FileDiff
+        .File { .. } => .Folder
     }
 }
 
@@ -281,25 +281,32 @@ priv fn visible_tab_range(count: u64, active: u64, max_slots: u64) -> (u64, u64)
     (start, start + max_slots)
 }
 
-priv fn nav_button(
+priv fn tool_button(
     mut v: ui.View<Msg>,
     key: str,
     label: str,
-    symbol: str,
+    icon: s2blood.views.S2Icon,
     side: f32,
-    enabled: bool,
     p: s2blood.views.Colors,
     move msg: Msg,
+    enabled: bool = true,
 ) {
-    if enabled {
-        s2blood.views.icon_button(mut v, key, label, symbol, side, p, move msg)
-    } else {
-        let _ = move msg
-        let inset = v.style(ui.Style { pad: ui.Insets.all((side - 14.0) * 0.5) })
-        v.col(key, ui.Box { style: inset, w: .Fixed(side), h: .Fixed(side) }) { mut v =>
-            v.describe_label(label)
+    v.stack(key, ui.Box.fixed(side, side)) { mut v =>
+        if enabled {
+            let id = v.scope_id().child("action")
+            let st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.border)
+                radius: 5.0, pad: ui.Insets.zero(), focus_for: id
+            })
+            v.button_box("action", "", .Fill, .Fill, st, move msg)
+        } else {
+            let _ = move msg
             v.describe(ui.DISABLED, "")
-            v.system_symbol("icon", symbol, 14.0, 11.0, ui.FACE_MEDIUM, .Color { color: p.faint })
+        }
+        v.describe_label(label)
+        v.row("glyph", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            s2blood.views.draw_icon(mut v, "icon", icon, 14.0, if enabled { p.muted } else { p.faint })
         }
     }
 }
@@ -356,7 +363,7 @@ priv fn draw_tab_bar(s: SideChatPane, mut v: ui.View<Msg>, p: s2blood.views.Colo
     v.row("tab-bar", ui.Box { style: bar_st, h: .Fixed(TAB_BAR_H), gap: strip_gap, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.row("strip", ui.Box { w: .Hug, h: .Fixed(26.0), gap: strip_gap, align: .Center }) { mut v =>
             if overflow {
-                nav_button(mut v, "prev-tab", "Previous tab", "chevron.left", nav_side, s.active > 0u64, p, Msg.PrevTab)
+                tool_button(mut v, "prev-tab", "Previous tab", .ArrowLeft, nav_side, p, .PrevTab, s.active > 0u64)
             }
             v.row("tabs", ui.Box { w: .Hug, h: .Fixed(26.0), gap: strip_gap, align: .Center }) { mut v =>
                 for i in first..end {
@@ -397,8 +404,7 @@ priv fn draw_tab_bar(s: SideChatPane, mut v: ui.View<Msg>, p: s2blood.views.Colo
                     }
 
                     v.row_ix(i, ui.Box { style: tab_st, w: .Hug, h: .Fixed(26.0), gap: tab_inner_gap, align: .Center }) { mut v =>
-                        v.system_symbol("kind", tab.symbol(), icon_side, if compact { 9.0 } else { 10.0 }, ui.FACE_MEDIUM, .Color { color: if is_active { p.text } else { p.muted } })
-                        v.decorative()
+                        s2blood.views.draw_icon(mut v, "kind", tab.icon(), icon_side, if is_active { p.text } else { p.muted })
                         let sel_id = v.scope_id().child("select")
                         let label_st = v.style(ui.Style {
                             font: ui.Font.aligned(s2blood.views.SMALL_PT, if is_active { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center)
@@ -413,24 +419,24 @@ priv fn draw_tab_bar(s: SideChatPane, mut v: ui.View<Msg>, p: s2blood.views.Colo
                         })
                         v.button_box("select", fitted, .Fixed(select_w), .Fixed(22.0), label_st, Msg.SelectTab { index: i })
                         v.describe(if is_active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-                        s2blood.views.icon_button(mut v, "close", "Close ${tab.label()}", "xmark", close_side, p, Msg.CloseTab { index: i })
+                        tool_button(mut v, "close", "Close ${tab.label()}", .Close, close_side, p, .CloseTab { index: i })
                     }
                 }
             }
             if overflow {
-                nav_button(mut v, "next-tab", "Next tab", "chevron.right", nav_side, s.active + 1u64 < s.tabs.len(), p, Msg.NextTab)
+                tool_button(mut v, "next-tab", "Next tab", .ChevronRight, nav_side, p, .NextTab, s.active + 1u64 < s.tabs.len())
             }
             if !s.read_only {
-                s2blood.views.icon_button(mut v, "new-tab", "New side chat", "plus", btn_side, p, Msg.NewSideChat)
+                tool_button(mut v, "new-tab", "New side chat", .Plus, btn_side, p, .NewSideChat)
             }
         }
 
         v.row("tools", ui.Box { w: .Hug, h: .Fixed(btn_side), gap: tools_gap, align: .Center }) { mut v =>
             if has_promote {
-                s2blood.views.icon_button(mut v, "promote", "Open in main chat", "arrow.up.left.and.arrow.down.right", btn_side, p, Msg.PromoteToMain)
+                tool_button(mut v, "promote", "Open in main chat", .Expand, btn_side, p, .PromoteToMain)
             }
-            s2blood.views.icon_button(mut v, "inspector", "Toggle inspector", "sidebar.right", btn_side, p, Msg.ToggleInspector)
-            s2blood.views.icon_button(mut v, "close-pane", "Close side pane", "xmark", btn_side, p, Msg.ClosePane)
+            tool_button(mut v, "inspector", "Toggle inspector", .Inspector, btn_side, p, .ToggleInspector)
+            tool_button(mut v, "close-pane", "Close side pane", .Close, btn_side, p, .ClosePane)
         }
     }
 }
@@ -495,7 +501,7 @@ priv fn draw_sub_header(s: SideChatPane, tab: PanelTab, mut v: ui.View<Msg>, p: 
                         focus_for: add_id
                     })
                     v.button_box("add-to-chat", add_label, .Fixed(add_w), .Fixed(24.0), add_st, Msg.AddToMainChat)
-                    s2blood.views.icon_button(mut v, "delete", "Delete side chat", "trash", btn_side, p, Msg.DeleteActive)
+                    tool_button(mut v, "delete", "Delete side chat", .Trash, btn_side, p, .DeleteActive)
                 } else {
                     s2blood.views.read_only_chip(mut v, "ro", p)
                 }
@@ -505,7 +511,7 @@ priv fn draw_sub_header(s: SideChatPane, tab: PanelTab, mut v: ui.View<Msg>, p: 
             .File { .. } => s2blood.views.chip(mut v, "kind-chip", "File", p.muted, p.raised)
         }
 
-        s2blood.views.icon_button(mut v, "close-tab", "Close tab", "xmark", btn_side, p, Msg.CloseTab { index: s.active })
+        tool_button(mut v, "close-tab", "Close tab", .Close, btn_side, p, .CloseTab { index: s.active })
     }
 }
 
