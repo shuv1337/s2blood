@@ -291,7 +291,7 @@ fn tool_card(c: std.json.Cursor, kind: str) -> s2blood.render.TimelineItem {
 fn format_projected_timestamp(raw_iso: str, now_s: u64 = 0u64) -> str {
     if raw_iso == "" { return "" }
     if now_s == 0u64 {
-        s2blood.tokens.format_turn_time(raw_iso)
+        raw_iso.clone()
     } else {
         s2blood.tokens.format_turn_time_with_date(raw_iso, now_s)
     }
@@ -829,14 +829,17 @@ test "projection handles multibyte UTF-8 at byte 14, ignores null delegatedCompl
     ui.lint_contrast(ro_scene, ui.ContrastConfig { theme: .Dark }, mut ro_lint)
     assert ro_lint.len() == 0u64
 
-    // Verify projected turn timestamps format ISO strings into local 12-hour labels (with optional date relative to now_s)
-    let ts_snap = r#"{"projection":{"turnItems":[{"id":"t-same","type":"assistant_message","createdAt":"2026-12-29T10:53:41.643Z","text":"Same day"},{"id":"t-prev","type":"assistant_message","createdAt":"2027-09-23T04:58:00Z","text":"Previous day"}]}}"#
+    // Verify projected turn timestamps preserve raw ISO when now_s == 0 (so live views retain DST/date) and format relative to explicit now_s
+    let ts_snap = r#"{"projection":{"turnItems":[{"id":"t-same","type":"assistant_message","createdAt":"2026-12-29T10:53:41.643Z","text":"Same day"},{"id":"t-pdt","type":"assistant_message","createdAt":"2027-09-23T09:53:00Z","text":"PDT day"},{"id":"t-prev","type":"assistant_message","createdAt":"2027-09-23T04:58:00Z","text":"Previous day"}]}}"#
     let t_no_clock = transcript(std.json.Cursor.new(ts_snap))?
-    assert t_no_clock.entries[0u64].timestamp == "2:53 AM"
+    assert t_no_clock.entries[0u64].timestamp == "2026-12-29T10:53:41.643Z"
+    assert t_no_clock.entries[1u64].timestamp == "2027-09-23T09:53:00Z"
+    assert s2blood.render.format_timeline_timestamp(t_no_clock.entries[1u64].timestamp, 0u64) == "2:53 AM"
     let now_sep23: u64 = 1_821_682_800u64 // 2027-09-23 07:00 UTC (same Pacific day as 2027-09-23T09:53:00Z, day after 04:58:00Z)
     let t_with_clock = transcript(std.json.Cursor.new(ts_snap), now_sep23)?
     assert t_with_clock.entries[0u64].timestamp == "Dec 29, 2:53 AM"
-    assert t_with_clock.entries[1u64].timestamp == "Sep 22, 9:58 PM"
+    assert t_with_clock.entries[1u64].timestamp == "2:53 AM"
+    assert t_with_clock.entries[2u64].timestamp == "Sep 22, 9:58 PM"
 }
 
 test "live workbench page with projected SubagentReport, 32-model open picker, inline chips, and floating composer passes host layout and AA contrast across 960x640, 1024x768, and 1440x900" {
@@ -952,7 +955,7 @@ test "live workbench page with projected SubagentReport, 32-model open picker, i
                         assert scene.rect_of(comp_root.child("bar").child("attach").child("icon")) is .Some(ar) && ar.w == 15.0 && ar.h == 15.0
                         assert scene.rect_of(comp_root.child("bar").child("choice").child("chev")) is .Some(cv) && cv.w == 12.0 && cv.h == 12.0
                         let decl_bytes = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
-                        for tofu in ["📎", "↑", "■", "⌄"] {
+                        for tofu in ["📎", "↑", "■", "⌄", "▸", "▾"] {
                             assert !std.text.contains(decl_bytes, tofu)
                         }
                     }
@@ -1024,8 +1027,8 @@ test "live workbench page with projected SubagentReport, 32-model open picker, i
                     ]
                 }
             }"#
-            let ro_data = transcript(std.json.Cursor.new(ro_snap), 1_821_682_800u64)?
-            assert ro_data.entries[1u64].timestamp == "2:53 AM"
+            let ro_data = transcript(std.json.Cursor.new(ro_snap))?
+            assert ro_data.entries[1u64].timestamp == "2027-09-23T09:53:00Z"
             assert ro_data.workspace.thread_modes == "Ask for approval"
             ro.receive(Notice { slot: 1, thread: "t-ro", change: .Snapshot(move ro_data) })
 
@@ -1047,6 +1050,9 @@ test "live workbench page with projected SubagentReport, 32-model open picker, i
                 assert scene.rect_of(comp_root.child("bar").child("choice")) is .None
                 assert scene.rect_of(comp_root.child("bar").child("attach")) is .None
                 assert scene.rect_of(comp_root.child("bar").child("ro")) is .Some(ror) && ror.w == 0.0 && ror.h == 0.0
+                assert scene.rect_of(ui.key("workbench").child("frame").child("main").child("rule")) is .None
+                let ro_decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+                assert std.text.contains(ro_decl, "2:53 AM") && !std.text.contains(ro_decl, "1:53 AM")
 
                 let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
                     theme, viewport: ui.Rect.new(0.0, 0.0, w, h), check_viewport_read: true, check_text_below_6pt: true
@@ -1061,5 +1067,82 @@ test "live workbench page with projected SubagentReport, 32-model open picker, i
             }
         }
         assert failures == 0u64
+    }
+}
+
+test "live path propagates now_s across main and side timelines for September PDT and cross-day turn dates" {
+    provide { ui.WindowHost } {
+        let now_sep23: u64 = 1_821_682_800u64 // 2027-09-23 07:00 UTC (00:00 PDT on Sep 23)
+        let s = Live.new(.Dark, now_sep23)
+        s.add(Connection { url: "http://localhost", label: "Workspace", read_only: false })
+        s.receive(Notice { slot: 1, change: .Online })
+        let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"S2Blood"}],"threads":[
+            {"id":"t-main","projectId":"p","title":"Main thread","status":"completed"},
+            {"id":"t-side","projectId":"p","title":"Side audit","status":"completed","lineage":{"parentThreadId":"t-main","sideChat":true}}
+        ]}"#))?
+        s.receive(Notice { slot: 1, change: .Shell(move shell) })
+        s.select_thread(0)
+
+        // Decode via 1-arg `transcript(...)` (exact production worker call without `now_s`)
+        let raw_snap = r#"{
+            "projection": {
+                "turnItems": [
+                    {
+                        "id": "a-older",
+                        "type": "assistant_message",
+                        "createdAt": "2027-09-23T04:58:00Z",
+                        "text": "Completed the prior evening pass."
+                    },
+                    {
+                        "id": "a-pdt",
+                        "type": "assistant_message",
+                        "createdAt": "2027-09-23T09:53:00Z",
+                        "text": "Verified PDT clock time."
+                    }
+                ]
+            }
+        }"#
+        let snap1 = transcript(std.json.Cursor.new(raw_snap))?
+        assert snap1.entries[0u64].timestamp == "2027-09-23T04:58:00Z"
+        assert snap1.entries[1u64].timestamp == "2027-09-23T09:53:00Z"
+        s.receive(Notice { slot: 1, thread: "t-main", change: .Snapshot(move snap1) })
+        assert s.timeline.now_s == now_sep23
+
+        // Refresh snapshot and open side chat to ensure `now_s` survives snapshot replacement on both timelines
+        let snap2 = transcript(std.json.Cursor.new(raw_snap))?
+        s.receive(Notice { slot: 1, thread: "t-main", change: .Snapshot(move snap2) })
+        assert s.timeline.now_s == now_sep23
+
+        s.open_chat("t-side")
+        let side_gen = s.binding.generation
+        let side_snap = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"id":"s-prev","type":"assistant_message","createdAt":"2027-09-23T04:58:00Z","text":"Side chat history."},{"id":"s-pdt","type":"assistant_message","createdAt":"2027-09-23T09:53:00Z","text":"Side chat today."}]}}"#))?
+        s.receive(Notice { slot: 1, thread: "t-side", side_gen, change: .Snapshot(move side_snap) })
+        assert s.side_timeline.now_s == now_sep23
+
+        s.resize(1440.0, 900.0)
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096u64, 1440.0, 900.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for _ in 0..3 {
+            scene.invalidate()
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            if !measure_live(mut s, scene) { break }
+        }
+
+        let decl_str = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert std.text.contains(decl_str, "2:53 AM")
+        assert !std.text.contains(decl_str, "1:53 AM")
+        assert std.text.contains(decl_str, "Sep 22, 9:58 PM")
+        assert !std.text.contains(decl_str, "2027-09-23T09:53:00Z")
+        assert !std.text.contains(decl_str, "2027-09-23T04:58:00Z")
+        assert scene.rect_of(ui.key("workbench").child("frame").child("main").child("rule")) is .None
+
+        let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+            theme: .Dark, viewport: ui.Rect.new(0.0, 0.0, 1440.0, 900.0), check_viewport_read: false, check_text_below_6pt: true
+        })
+        ui.lint_contrast(scene, ui.ContrastConfig { theme: .Dark }, mut findings)
+        assert findings.len() == 0u64
     }
 }

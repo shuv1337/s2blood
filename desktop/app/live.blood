@@ -16,6 +16,7 @@ struct Server {
 struct Target { slot: u64 = 0, id: str = "" }
 
 struct Live {
+    now_s: u64 = 0
     desk: s2blood.views.workbench.Workbench
     history: NavHistory = NavHistory {}
     width: f32 = DEFAULT_WINDOW_WIDTH
@@ -74,7 +75,7 @@ fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
     desk.set_theme(theme)
     desk.composer.set_providers([])
     desk.inspector_open = DEFAULT_WINDOW_WIDTH >= 1360.0
-    let s = Live { desk, timeline: s2blood.render.TimelineState.new(theme, 600.0), diff: s2blood.render.parse_git_diff(""),
+    let s = Live { now_s: now, desk, timeline: s2blood.render.TimelineState.new(theme, 600.0), diff: s2blood.render.parse_git_diff(""),
         side_timeline: s2blood.render.TimelineState.new(theme, 600.0), side_composer: s2blood.views.composer.Composer.new([]) }
     s.layout()
     move s
@@ -100,6 +101,8 @@ fn Live.layout(mut s: Live) {
     s.side_timeline.set_content_width(panes.side_w - 32.0)
     s.timeline.theme = s.desk.theme()
     s.side_timeline.theme = s.desk.theme()
+    s.timeline.now_s = s.now_s
+    s.side_timeline.now_s = s.now_s
     s.side.theme = s.desk.theme()
     s.inspector.theme = s.desk.theme()
     s.side_composer.theme = s.desk.theme()
@@ -371,8 +374,10 @@ fn put_delta(mut timeline: s2blood.render.TimelineState, id: str, offset: u64, c
 fn set_snapshot(mut timeline: s2blood.render.TimelineState, move entries: Vec<s2blood.render.TimelineEntry>, locked: bool) {
     if locked { for j in 0..entries.len() { lock_card(mut entries[j]) } }
     let width = timeline.content_w
+    let now_s = timeline.now_s
     timeline = s2blood.render.TimelineState.from_entries(move entries, timeline.theme, timeline.viewport_h)
     timeline.read_only = locked
+    timeline.now_s = now_s
     timeline.set_content_width(width)
 }
 
@@ -518,6 +523,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.loaded = true
             s.status = ""
             s.sync_access()
+            s.timeline.now_s = s.now_s
             set_snapshot(mut s.timeline, move data.entries, s.inspector.read_only)
             s.provider_thread = move data.provider_thread
             let meter = data.context_meter ?? ContextMeter { used_tokens: 0, max_tokens: 0 }
@@ -732,7 +738,6 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
             s2blood.views.button(mut v, "settings", "Settings", .Quiet, true, p, command_msg(.Settings))
         }
     }
-    s2blood.views.rule(mut v, "rule", p.border)
     if s.status != "" { v.text_box("status", s.status, .Fill, .Fixed(22.0), quiet) }
     v.scope("timeline", timeline_msg) { mut v => s2blood.render.draw_timeline(s.timeline, mut v) }
     v.row("dock", ui.Box { pad: ui.Insets.xy(16.0, 12.0), justify: .Center }) { mut v =>
