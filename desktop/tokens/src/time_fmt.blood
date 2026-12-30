@@ -1,0 +1,138 @@
+namespace s2blood.tokens
+
+priv const MINUTES_PER_DAY: i64 = 1440
+priv const PACIFIC_STANDARD: i64 = -480
+priv const PACIFIC_DAYLIGHT: i64 = -420
+
+/// US Pacific offset for a UTC date and hour, using the current US DST rules.
+pub fn pacific_offset_min(year: i32, month: i64, day: i64, utc_hour: i64) -> i64 {
+    if month < 3 || month > 11 { return PACIFIC_STANDARD }
+    if month > 3 && month < 11 { return PACIFIC_DAYLIGHT }
+
+    // March changes at 02:00 PST (10:00 UTC), November at 02:00 PDT (09:00 UTC).
+    if month == 3 {
+        let sunday = first_sunday(std.time.Date { year, month: 3, day: 1 }) + 7
+        if day > sunday || (day == sunday && utc_hour >= 10) { PACIFIC_DAYLIGHT } else { PACIFIC_STANDARD }
+    } else {
+        let sunday = first_sunday(std.time.Date { year, month: 11, day: 1 })
+        if day < sunday || (day == sunday && utc_hour < 9) { PACIFIC_DAYLIGHT } else { PACIFIC_STANDARD }
+    }
+}
+
+priv fn first_sunday(first: std.time.Date) -> i64 {
+    // Unix day zero is Thursday (weekday 4 when Sunday is zero).
+    1 + positive_mod(3 - std.time.days_from_civil(first), 7)
+}
+
+priv fn positive_mod(n: i64, modulus: i64) -> i64 {
+    let remainder = n % modulus
+    if remainder < 0 { remainder + modulus } else { remainder }
+}
+
+priv fn digits(s: str, start: u64, end: u64) -> Option<i64> {
+    let value: i64 = 0
+    for i in start..end {
+        let digit = s.byte(i)
+        if !std.text.is_ascii_digit(digit) { return .None }
+        value = value * 10 + (digit - '0').to_i64()
+    }
+    .Some(value)
+}
+
+/// Read a checked HH:MM at a position whose five bytes are known to exist.
+priv fn clock_minutes(s: str, start: u64) -> Option<i64> {
+    if s.byte(start + 2) != ':' { return .None }
+    let hour = digits(s, start, start + 2)?
+    let minute = digits(s, start + 3, start + 5)?
+    if hour > 23 || minute > 59 { return .None }
+    .Some(hour * 60 + minute)
+}
+
+/// Read RFC3339 to minute resolution. Offsets are whole minutes, so seconds
+/// and fractional seconds need validating but never affect the displayed minute.
+priv fn utc_minutes(s: str) -> Option<i64> {
+    if s.len < 20 || s.byte(4) != '-' || s.byte(7) != '-' || s.byte(16) != ':' { return .None }
+    if s.byte(10) != 'T' && s.byte(10) != 't' { return .None }
+    let year = digits(s, 0, 4)?
+    let month = digits(s, 5, 7)?
+    let day = digits(s, 8, 10)?
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) ?? return .None
+    let minute = clock_minutes(s, 11)?
+    let second = digits(s, 17, 19)?
+    if second > 59 { return .None }
+
+    let zone: u64 = 19
+    if s.byte(zone) == '.' {
+        zone += 1
+        let frac_start = zone
+        while zone < s.len && std.text.is_ascii_digit(s.byte(zone)) { zone += 1 }
+        if zone == frac_start || zone == s.len { return .None }
+    }
+    let tag = s.byte(zone)
+    let offset: i64 = 0
+    if tag == 'Z' || tag == 'z' {
+        if s.len - zone != 1 { return .None }
+    } else {
+        if (tag != '+' && tag != '-') || s.len - zone != 6 { return .None }
+        offset = clock_minutes(s, zone + 1)?
+        if tag == '-' { offset = -offset }
+    }
+    .Some(std.time.days_from_civil(date) * MINUTES_PER_DAY + minute - offset)
+}
+
+priv fn split_minutes(minute: i64) -> (i64, i64) {
+    let clock = positive_mod(minute, MINUTES_PER_DAY)
+    ((minute - clock) / MINUTES_PER_DAY, clock)
+}
+
+priv fn pacific_minutes(utc: i64) -> i64 {
+    let (day, clock) = split_minutes(utc)
+    let date = std.time.civil_from_days(day)
+    utc + pacific_offset_min(date.year, date.month.to_i64(), date.day.to_i64(), clock / 60)
+}
+
+priv fn clock_label(clock: i64) -> str {
+    let hour = clock / 60
+    let minute = clock % 60
+    let shown_hour = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let suffix = if hour < 12 { "AM" } else { "PM" }
+    let padding = if minute < 10 { "0" } else { "" }
+    "$shown_hour:$padding$minute $suffix"
+}
+
+/// Format at a fixed UTC offset in minutes (PST by default). Invalid input is
+/// returned as supplied. Use the date or schedule formatter for automatic DST.
+pub fn format_turn_time(iso: str, tz_offset_min: i64 = -480) -> str {
+    let utc = utc_minutes(iso) ?? return iso.clone()
+    clock_label(positive_mod(utc + tz_offset_min % MINUTES_PER_DAY, MINUTES_PER_DAY))
+}
+
+/// Show clock time on the same Pacific calendar day as `now_s` (Unix seconds).
+/// Show month and day as well when the Pacific calendar day differs.
+pub fn format_turn_time_with_date(iso: str, now_s: u64) -> str {
+    let utc = utc_minutes(iso) ?? return iso.clone()
+    let (day, clock) = split_minutes(pacific_minutes(utc))
+    let now = (now_s / 60).to_i64()
+    if now / MINUTES_PER_DAY <= std.time.CIVIL_MAX_DAY {
+        let (today, _) = split_minutes(pacific_minutes(now))
+        if day == today { return clock_label(clock) }
+    }
+    let date = std.time.civil_from_days(day)
+    "${std.time.month_short(date.month)} ${date.day.to_i64()}, ${clock_label(clock)}"
+}
+
+/// Format a one-time schedule on its Pacific calendar day.
+pub fn format_once_schedule(iso: str) -> str {
+    let utc = utc_minutes(iso) ?? return iso.clone()
+    let (day, clock) = split_minutes(pacific_minutes(utc))
+    let date = std.time.civil_from_days(day)
+    "Once, ${std.time.month_short(date.month)} ${date.day.to_i64()}, ${date.year}, ${clock_label(clock)}"
+}
+
+/// Convert a 24-hour `HH:MM` label to a 12-hour clock.
+pub fn format_24h_to_12h(hhmm: str) -> str {
+    if hhmm.len != 5 { return hhmm.clone() }
+    let clock = clock_minutes(hhmm, 0) ?? return hhmm.clone()
+    clock_label(clock)
+}

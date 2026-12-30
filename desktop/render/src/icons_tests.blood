@@ -1,0 +1,47 @@
+namespace s2blood.render
+
+priv const RENDER_ICONS: [(str, RenderIcon); 11] = [
+    ("copy", .Copy), ("fork", .Fork), ("reply", .Reply), ("file-md", .FileMd),
+    ("file-code", .FileCode), ("file-text", .FileText), ("chat", .Chat),
+    ("chevron-down", .ChevronDown), ("chevron-right", .ChevronRight), ("chevron-up", .ChevronUp),
+    ("check", .CheckCircle),
+]
+
+priv fn render_icon_sheet(state: (ui.tokens.Theme, f32), mut v: ui.View<u8>) {
+    let (theme, size) = state
+    let tokens = s2blood.tokens.S2Tokens.of(theme)
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(tokens.card_bg, 1.0)) })
+    let ink = ui.Color.from_rgb(tokens.text_muted, 1.0)
+    v.row("icons", ui.Box { w: .Fill, h: .Fill, style: bg, gap: 4.0, pad: ui.Insets.all(4.0), align: .Center }) { mut v =>
+        for (key, icon) in RENDER_ICONS { draw_render_icon(mut v, key, icon, size, ink) }
+    }
+}
+
+test "all render icons paint as decorative canvases without layout findings in both themes" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for size in [12.0f32, 24.0f32] {
+            let window = ui.Window.headless(theme)
+            let scene = ui.Scene.open<u8>(64, 320.0, 40.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _ = scene.step_with((theme, size), mut window, ui.OutlineText {}, render_icon_sheet)
+
+            let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+                viewport: ui.Rect.new(0.0, 0.0, 320.0, 40.0), theme, check_viewport_read: true
+            })
+            assert findings.len() == 0
+
+            let declared = scene.slab.v.decl
+            let painted = scene.slab.shown.lives
+            assert painted.len() == RENDER_ICONS.len()
+            for i in 0..RENDER_ICONS.len() {
+                let (key, _) = RENDER_ICONS[i]
+                let id = ui.key("icons").child(key)
+                assert scene.rect_of(id) is .Some(r) && r.w == size && r.h == size
+                assert scene.a11y.node(id) is .None
+                let canvas = painted[i]
+                assert declared.id[canvas.node.to_u64()] == id && canvas.to > canvas.from
+            }
+        }
+    }
+}

@@ -1,0 +1,52 @@
+namespace s2blood.views
+
+priv const VIEW_ICONS: [(str, S2Icon); 34] = [
+    ("sidebar", .Sidebar), ("inspector", .Inspector), ("chat", .Chat), ("search", .Search),
+    ("filter", .Filter), ("compose", .Compose), ("arrow-left", .ArrowLeft), ("arrow-right", .ArrowRight),
+    ("arrow-up", .ArrowUp), ("chevron-down", .ChevronDown), ("chevron-right", .ChevronRight), ("chevron-up", .ChevronUp),
+    ("check", .CheckCircle), ("spinner", .SpinnerDash), ("pin", .Pin), ("branch", .GitBranch),
+    ("pr", .GitPr), ("merge", .GitMerge), ("folder", .Folder), ("monitor", .Monitor),
+    ("file-diff", .FileDiff), ("calendar", .CalendarClock), ("edit", .Edit), ("play", .Play),
+    ("sliders", .Sliders), ("trash", .Trash), ("close", .Close), ("plus", .Plus),
+    ("refresh", .Refresh), ("settings", .Settings), ("paperclip", .Paperclip), ("mic", .Mic),
+    ("expand", .Expand), ("more", .MoreDots),
+]
+
+priv fn view_icon_sheet(state: (ui.tokens.Theme, f32), mut v: ui.View<u8>) {
+    let (theme, size) = state
+    let tokens = s2blood.tokens.S2Tokens.of(theme)
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(tokens.canvas_bg, 1.0)) })
+    let ink = ui.Color.from_rgb(tokens.text_muted, 1.0)
+    v.row("icons", ui.Box { w: .Fill, h: .Fill, style: bg, gap: 4.0, pad: ui.Insets.all(4.0), align: .Center }) { mut v =>
+        for (key, icon) in VIEW_ICONS { draw_icon(mut v, key, icon, size, ink) }
+    }
+}
+
+test "all view icons paint as decorative canvases without layout findings in both themes" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for size in [12.0f32, 24.0f32] {
+            let window = ui.Window.headless(theme)
+            let scene = ui.Scene.open<u8>(128, 960.0, 40.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _ = scene.step_with((theme, size), mut window, ui.OutlineText {}, view_icon_sheet)
+
+            let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+                viewport: ui.Rect.new(0.0, 0.0, 960.0, 40.0), theme, check_viewport_read: true
+            })
+            assert findings.len() == 0
+
+            let declared = scene.slab.v.decl
+            let painted = scene.slab.shown.lives
+            assert painted.len() == VIEW_ICONS.len()
+            for i in 0..VIEW_ICONS.len() {
+                let (key, _) = VIEW_ICONS[i]
+                let id = ui.key("icons").child(key)
+                assert scene.rect_of(id) is .Some(r) && r.w == size && r.h == size
+                assert scene.a11y.node(id) is .None
+                let canvas = painted[i]
+                assert declared.id[canvas.node.to_u64()] == id && canvas.to > canvas.from
+            }
+        }
+    }
+}
