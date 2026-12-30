@@ -88,6 +88,7 @@ pub struct QuestionCard {
 pub enum TimelineItem {
     UserMessage { text: str }
     AssistantMessage { text: str, streaming: bool = false, model_label: str = "" }
+    SubagentReport { child_thread_id: str, child_title: str, summary: str, markdown: str, expanded: bool = false }
     ThinkingBlock { summary: str, body: str, duration_ms: u64 = 0u64, expanded: bool = false, streaming: bool = false }
     ToolCall { call: ToolCallCard }
     Approval { card: ApprovalCard }
@@ -104,6 +105,10 @@ pub struct TimelineEntry {
 
 pub enum TimelineAction {
     CopyCode { entry_id: str, block_index: u64, code: str }
+    CopyTurnText { entry_id: str, text: str }
+    ForkFromTurn { entry_id: str }
+    OpenFileChip { path: str, line: u64 }
+    OpenThreadChip { thread_id: str }
     ToggleEntry { index: u64 }
     ToggleDiffFile { entry_index: u64, file_index: u64 }
     SwitchDiffMode { entry_index: u64, mode: DiffMode }
@@ -148,13 +153,20 @@ pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
     let body_h: f32 = match entry.item {
         .UserMessage { text } => {
             let lines = count_text_lines(text).to_f32()
-            std.num.max<f32>(56.0, 38.0 + lines * 20.0)
+            std.num.max<f32>(44.0, 24.0 + lines * 20.0)
         }
         .AssistantMessage { text, streaming, model_label } => {
             let _ = model_label
             let lines = count_text_lines(text).to_f32()
             let extra = if streaming { 24.0 } else { 0.0 }
-            std.num.max<f32>(62.0, 40.0 + lines * 20.0 + extra)
+            std.num.max<f32>(62.0, 38.0 + lines * 20.0 + extra)
+        }
+        .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } => {
+            let _ = child_thread_id
+            let _ = child_title
+            let _ = summary
+            if !expanded { 40.0 }
+            else { 54.0 + count_text_lines(markdown).to_f32() * 20.0 }
         }
         .ThinkingBlock { summary, body, duration_ms, expanded, streaming } => {
             let _ = summary
@@ -214,11 +226,17 @@ pub struct TimelineState {
     pub vlist: ui.VList
     pub vlist_cap: u64 = 128u64
     pub viewport_h: f32 = 640.0
+    pub content_w: f32 = 640.0
     pub overscan: f32 = 240.0
     pub pinned_to_bottom: bool = true
     pub unread_below: u64 = 0u64
     pub copied_key: str = ""
     pub last_copied_code: str = ""
+    pub last_copied_turn: str = ""
+    pub last_forked_entry: str = ""
+    pub last_opened_file: str = ""
+    pub last_opened_line: u64 = 0u64
+    pub last_opened_thread: str = ""
     pub empty_title: str = "Start a conversation"
     pub empty_subtitle: str = "Ask about your codebase, review diffs, or run tools in this thread."
 }
@@ -265,17 +283,36 @@ pub fn TimelineState.total_height_units(s: TimelineState) -> i64 {
     s.vlist.rows.total()
 }
 
-/// Feeds actual laid-out heights from `scene` back into `s.vlist` via `ui.VList.measured`
-/// so long expanded outputs and diffs stay accurately scrollable to their final line.
+/// Feeds actual laid-out heights and column width from `scene` back into `s` via `ui.VList.measured`
+/// so long expanded outputs, wrapped inline chip flows, and diffs stay accurately scrollable.
 pub fn TimelineState.reconcile_measured<Host>(mut s: TimelineState, scene: ui.Scene<Host>, root: ui.Id = ui.key("timeline-root")) -> bool {
-    if s.entries.len() == 0u64 { return false }
+    let width_changed = false
+    if scene.slab.v.decl.find(root) is .Some(root_node) {
+        let rw = scene.slab.laid.target[root_node].w
+        if std.f32.is_finite(rw) && rw > 0.0 {
+            let next_cw = std.num.max<f32>(120.0, rw - 32.0)
+            let diff_w = if next_cw >= s.content_w { next_cw - s.content_w } else { s.content_w - next_cw }
+            if diff_w > 0.5 {
+                s.content_w = next_cw
+                width_changed = true
+            }
+        }
+    }
+    if s.entries.len() == 0u64 { return width_changed }
     let list_id = root.child("entries")
-    let .Some(node) = scene.slab.v.decl.find(list_id) else { return false }
+    let .Some(node) = scene.slab.v.decl.find(list_id) else { return width_changed }
     let changed = s.vlist.measured(scene.slab.v.decl, scene.slab.laid, node)
-    if changed && s.pinned_to_bottom {
+    if (changed || width_changed) && s.pinned_to_bottom {
         s.scroll_to_bottom()
     }
-    changed
+    changed || width_changed
+}
+
+/// Updates the available timeline content column width on resize.
+pub fn TimelineState.set_content_width(mut s: TimelineState, content_w: f32) {
+    if std.f32.is_finite(content_w) && content_w > 0.0 {
+        s.content_w = std.num.max<f32>(120.0, content_w)
+    }
 }
 
 /// Replaces `entry_index`'s item, resizes its `VList` row height, and keeps bottom pinned if active.
@@ -445,6 +482,21 @@ pub fn timeline_update(mut s: TimelineState, move action: TimelineAction) {
             s.copied_key = "${entry_id}:${block_index}"
             s.last_copied_code = move code
         }
+        .CopyTurnText { entry_id, text } => {
+            s.copied_key = "${entry_id}:turn"
+            s.last_copied_turn = text.clone()
+            s.last_copied_code = move text
+        }
+        .ForkFromTurn { entry_id } => {
+            s.last_forked_entry = move entry_id
+        }
+        .OpenFileChip { path, line } => {
+            s.last_opened_file = move path
+            s.last_opened_line = line
+        }
+        .OpenThreadChip { thread_id } => {
+            s.last_opened_thread = move thread_id
+        }
         .ToggleEntry { index } => {
             if index >= s.entries.len() { return }
             match s.entries[index].item {
@@ -455,6 +507,16 @@ pub fn timeline_update(mut s: TimelineState, move action: TimelineAction) {
                         duration_ms
                         expanded: !expanded
                         streaming
+                    }
+                    let _ = s.vlist.resize(index, estimate_entry_height(s.entries[index]))
+                }
+                .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } => {
+                    s.entries[index].item = .SubagentReport {
+                        child_thread_id: child_thread_id.clone()
+                        child_title: child_title.clone()
+                        summary: summary.clone()
+                        markdown: markdown.clone()
+                        expanded: !expanded
                     }
                     let _ = s.vlist.resize(index, estimate_entry_height(s.entries[index]))
                 }
@@ -612,6 +674,7 @@ priv fn render_tool_call(
     entry_id: str,
     call: ToolCallCard,
     copied_key: str,
+    col_w: f32,
     p: RenderPalette
 ) {
     let card_st = v.style(ui.Style {
@@ -761,9 +824,18 @@ priv fn render_tool_call(
                         if output.len() > 0u64 {
                             let out_doc = parse_markdown(output)
                             let cb = copied_block_for(copied_key, entry_id)
-                            render_markdown(mut v, "out", out_doc, p, cb) { bi, code =>
-                                .Some(TimelineAction.CopyCode { entry_id: entry_id.clone(), block_index: bi, code: code.clone() })
-                            }
+                            let sub_w = std.num.max<f32>(96.0, col_w - 24.0)
+                            render_markdown_flow(
+                                mut v,
+                                "out",
+                                out_doc,
+                                p,
+                                cb,
+                                sub_w,
+                                |bi, code| { .Some(TimelineAction.CopyCode { entry_id: entry_id.clone(), block_index: bi, code: code.clone() }) },
+                                |path, line| { .Some(TimelineAction.OpenFileChip { path: path.clone(), line }) },
+                                |tid| { .Some(TimelineAction.OpenThreadChip { thread_id: tid.clone() }) }
+                            )
                         }
                     }
                 }
@@ -961,31 +1033,145 @@ priv fn render_question_card(
     }
 }
 
+priv fn render_subagent_report_card(
+    mut v: ui.View<TimelineAction>,
+    entry_index: u64,
+    entry_id: str,
+    child_thread_id: str,
+    child_title: str,
+    summary: str,
+    markdown: str,
+    expanded: bool,
+    copied_key: str,
+    col_w: f32,
+    p: RenderPalette
+) {
+    let max_card_w = std.num.min<f32>(540.0, col_w)
+    let hdr_inner_w = std.num.max<f32>(132.0, max_card_w - 30.0)
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.user_bg)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let thread_chip_st = v.style(ui.Style {
+        bg: .Some(p.chip_thread_bg)
+        hover_bg: .Some(ui.Color.mix_srgb(p.chip_thread_bg, p.chip_thread_fg, 0.14))
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let chip_font = ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    let glyph_font = ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+    let thread_glyph_st = v.style(ui.Style { color: .Some(p.chip_thread_fg), font: glyph_font })
+    let thread_lbl_st = v.style(ui.Style { color: .Some(p.chip_thread_fg), font: chip_font })
+
+    let toggle_st = v.style(ui.Style {
+        hover_bg: .Some(p.surface_alt_bg)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let sum_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let sum_txt_st = v.style(ui.Style { color: .Some(p.text_muted), font: sum_font })
+    let sep_st = v.style(ui.Style { bg: .Some(p.border) })
+
+    let gw = v.measure_text("💬", glyph_font)
+    let title_raw = if child_title.len() > 0u64 {
+        child_title.clone()
+    } else if child_thread_id.len() > 0u64 {
+        child_thread_id.clone()
+    } else {
+        "Subagent"
+    }
+    let chip_max_lbl = std.num.max<f32>(36.0, hdr_inner_w * 0.46 - gw - 18.0)
+    let shown_title = fit_inline_text(mut v, title_raw, chip_font, chip_max_lbl)
+
+    let chev = if expanded { "▴" } else { "⌄" }
+    let chev_w = v.measure_text(chev, sum_font)
+    let sum_raw = if summary.len() > 0u64 { summary.clone() } else { "Agent report" }
+    let sum_max = std.num.max<f32>(40.0, hdr_inner_w * 0.52 - chev_w - 18.0)
+    let shown_sum = fit_inline_text(mut v, sum_raw, sum_font, sum_max)
+
+    let card_w: ui.Sizing = if expanded { .Fixed(max_card_w) } else { .Hug }
+    let hdr_w: ui.Sizing = if expanded { .Fill } else { .Hug }
+
+    v.row("subagent-row", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+        v.col("subagent-report", ui.Box { w: card_w, h: .Hug, gap: 7.0, style: card_st }) { mut v =>
+            v.row("hdr", ui.Box { w: hdr_w, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.row("thread-chip", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    min_w: 24.0
+                    min_h: 20.0
+                    gap: 4.0
+                    align: .Center
+                    style: thread_chip_st
+                }) { mut v =>
+                    v.on_click(.OpenThreadChip { thread_id: child_thread_id.clone() })
+                    v.text("g", "💬", thread_glyph_st)
+                    v.decorative()
+                    v.text("title", shown_title, thread_lbl_st)
+                }
+                if expanded {
+                    v.space()
+                }
+                v.row("toggle", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    min_w: 28.0
+                    min_h: 20.0
+                    gap: 5.0
+                    align: .Center
+                    style: toggle_st
+                }) { mut v =>
+                    v.on_click(.ToggleEntry { index: entry_index })
+                    v.text("summary", shown_sum, sum_txt_st)
+                    v.text("chev", chev, sum_txt_st)
+                    v.decorative()
+                }
+            }
+            if expanded && markdown.len() > 0u64 {
+                v.rect("sep", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    let body_w = std.num.max<f32>(96.0, max_card_w - 22.0)
+                    let doc = parse_markdown(markdown)
+                    let cb = copied_block_for(copied_key, entry_id)
+                    render_markdown_flow(
+                        mut v,
+                        "md",
+                        doc,
+                        p,
+                        cb,
+                        body_w,
+                        |bi, code| { .Some(TimelineAction.CopyCode { entry_id: entry_id.clone(), block_index: bi, code: code.clone() }) },
+                        |path, line| { .Some(TimelineAction.OpenFileChip { path: path.clone(), line }) },
+                        |tid| { .Some(TimelineAction.OpenThreadChip { thread_id: tid.clone() }) }
+                    )
+                }
+            }
+        }
+    }
+}
+
 priv fn render_timeline_entry(
     mut v: ui.View<TimelineAction>,
     entry_index: u64,
     entry: TimelineEntry,
     copied_key: str,
+    col_w: f32,
     p: RenderPalette
 ) {
     let user_card_st = v.style(ui.Style {
         bg: .Some(p.user_bg)
-        border_w: 1.0
-        border: .Some(p.border)
-        radius: 9.0
-        pad: ui.Insets.xy(13.0, 10.0)
+        radius: 14.0
+        pad: ui.Insets.xy(14.0, 10.0)
     })
     let assistant_card_st = v.style(ui.Style {
         pad: ui.Insets.xy(4.0, 6.0)
     })
-    let role_st = v.style(ui.Style { color: .Some(p.text_muted), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD) })
-    let time_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO) })
+    let time_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
     let cursor_bar_st = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
-    let stream_pill_st = v.style(ui.Style {
-        bg: .Some(p.accent_soft)
-        radius: 4.0
-        pad: ui.Insets.xy(6.0, 1.5)
-    })
     let stream_txt_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
     let think_card_st = v.style(ui.Style {
         bg: .Some(p.surface_bg)
@@ -1006,6 +1192,29 @@ priv fn render_timeline_entry(
 
     let eid = entry.id.clone()
     let cb = copied_block_for(copied_key, eid)
+    let turn_copied = copied_key == "${eid}:turn"
+
+    let action_btn_font = ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+    let copy_turn_st = v.style(ui.Style {
+        font: action_btn_font
+        text_trim: .Cap
+        color: .Some(if turn_copied { p.ok } else { p.text_faint })
+        hover_color: .Some(if turn_copied { p.ok } else { p.text })
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface_alt_bg)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
+    let fork_turn_st = v.style(ui.Style {
+        font: action_btn_font
+        text_trim: .Cap
+        color: .Some(p.text_faint)
+        hover_color: .Some(p.text)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface_alt_bg)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 0.0)
+    })
 
     v.col("entry-${entry.id}", ui.Box {
         w: .Fill
@@ -1014,44 +1223,95 @@ priv fn render_timeline_entry(
     }) { mut v =>
         match entry.item {
             .UserMessage { text } => {
-                v.col("user", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: user_card_st }) { mut v =>
-                    v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.text("role", "You", role_st)
-                        v.space()
-                        if entry.timestamp.len() > 0u64 { v.text("ts", entry.timestamp, time_st) }
-                    }
-                    let doc = parse_markdown(text)
-                    render_markdown(mut v, "md", doc, p, cb) { bi, code =>
-                        .Some(TimelineAction.CopyCode { entry_id: eid.clone(), block_index: bi, code: code.clone() })
+                let max_bubble_w = std.num.min<f32>(520.0, col_w)
+                let inner_w = std.num.max<f32>(96.0, max_bubble_w - 28.0)
+                let doc = parse_markdown(text)
+                let single_row = doc.blocks.len() == 1u64 && (match doc.blocks[0u64] {
+                    .Paragraph { spans } => inline_spans_fit_single_row(mut v, spans, inner_w, 13.5, ui.FACE_REGULAR)
+                    _ => false
+                })
+                let card_w: ui.Sizing = if single_row { .Hug } else { .Fixed(max_bubble_w) }
+                v.row("user-row", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                    v.col("user", ui.Box { w: card_w, h: .Hug, min_w: 44.0, gap: 4.0, style: user_card_st }) { mut v =>
+                        render_markdown_flow(
+                            mut v,
+                            "md",
+                            doc,
+                            p,
+                            cb,
+                            inner_w,
+                            |bi, code| { .Some(TimelineAction.CopyCode { entry_id: eid.clone(), block_index: bi, code: code.clone() }) },
+                            |path, line| { .Some(TimelineAction.OpenFileChip { path: path.clone(), line }) },
+                            |tid| { .Some(TimelineAction.OpenThreadChip { thread_id: tid.clone() }) },
+                            single_row
+                        )
                     }
                 }
             }
             .AssistantMessage { text, streaming, model_label } => {
+                let _ = model_label
+                let prose_w = std.num.max<f32>(96.0, col_w - 8.0)
                 v.col("assistant", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: assistant_card_st }) { mut v =>
-                    v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        v.text("role", if model_label.len() > 0u64 { model_label } else { "Assistant" }, role_st)
-                        if streaming {
-                            v.row("live", ui.Box { w: .Hug, h: .Hug, style: stream_pill_st, align: .Center }) { mut v =>
-                                v.text("t", "Streaming", stream_txt_st)
-                            }
-                        }
-                        v.space()
-                        if entry.timestamp.len() > 0u64 { v.text("ts", entry.timestamp, time_st) }
-                    }
                     let doc = parse_markdown(text)
-                    render_markdown(mut v, "md", doc, p, cb) { bi, code =>
-                        .Some(TimelineAction.CopyCode { entry_id: eid.clone(), block_index: bi, code: code.clone() })
-                    }
+                    render_markdown_flow(
+                        mut v,
+                        "md",
+                        doc,
+                        p,
+                        cb,
+                        prose_w,
+                        |bi, code| { .Some(TimelineAction.CopyCode { entry_id: eid.clone(), block_index: bi, code: code.clone() }) },
+                        |path, line| { .Some(TimelineAction.OpenFileChip { path: path.clone(), line }) },
+                        |tid| { .Some(TimelineAction.OpenThreadChip { thread_id: tid.clone() }) }
+                    )
                     if streaming {
                         v.row("cursor-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                             v.rect("cursor", ui.Box { w: .Fixed(2.5), h: .Fixed(14.0), style: cursor_bar_st })
                             v.text("hint", "Generating…", time_st)
                         }
                     }
+                    // Permanent-height turn action footer prevents HoverLayoutShift
+                    v.row("footer", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
+                        v.button_box(
+                            "copy-turn",
+                            if turn_copied { "Copied" } else { "Copy" },
+                            .Hug,
+                            .Fixed(20.0),
+                            copy_turn_st,
+                            .CopyTurnText { entry_id: eid.clone(), text: text.clone() }
+                        )
+                        v.button_box(
+                            "fork-turn",
+                            "Fork",
+                            .Hug,
+                            .Fixed(20.0),
+                            fork_turn_st,
+                            .ForkFromTurn { entry_id: eid.clone() }
+                        )
+                        if entry.timestamp.len() > 0u64 {
+                            v.text("ts", entry.timestamp, time_st)
+                        }
+                    }
                 }
+            }
+            .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } => {
+                render_subagent_report_card(
+                    mut v,
+                    entry_index,
+                    eid,
+                    child_thread_id,
+                    child_title,
+                    summary,
+                    markdown,
+                    expanded,
+                    copied_key,
+                    col_w,
+                    p
+                )
             }
             .ThinkingBlock { summary, body, duration_ms, expanded, streaming } => {
                 let dur = fmt_duration(duration_ms)
+                let think_w = std.num.max<f32>(96.0, col_w - 26.0)
                 v.col("thinking", ui.Box { w: .Fill, h: .Hug, style: think_card_st }) { mut v =>
                     v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, style: think_hdr_st }) { mut v =>
                         v.on_click(.ToggleEntry { index: entry_index })
@@ -1059,7 +1319,8 @@ priv fn render_timeline_entry(
                         let hdr_text = if summary.len() > 0u64 { summary }
                             else if streaming { "Thinking…" }
                             else { "Thought process" }
-                        v.text("lbl", hdr_text, think_lbl_st)
+                        let fitted_hdr = fit_inline_text(mut v, hdr_text, ui.Font.sized(12.0, ui.FACE_MEDIUM), std.num.max<f32>(80.0, col_w - 110.0))
+                        v.text("lbl", fitted_hdr, think_lbl_st)
                         v.space()
                         if streaming { v.text("live", "live", stream_txt_st) }
                         if dur.len() > 0u64 { v.text("dur", dur, time_st) }
@@ -1067,13 +1328,23 @@ priv fn render_timeline_entry(
                     if expanded {
                         v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: think_body_st }) { mut v =>
                             let doc = parse_markdown(body)
-                            render_markdown(mut v, "md", doc, p, .None) { _bi, _code => .None }
+                            render_markdown_flow(
+                                mut v,
+                                "md",
+                                doc,
+                                p,
+                                .None,
+                                think_w,
+                                |_bi, _code| { .None },
+                                |path, line| { .Some(TimelineAction.OpenFileChip { path: path.clone(), line }) },
+                                |tid| { .Some(TimelineAction.OpenThreadChip { thread_id: tid.clone() }) }
+                            )
                         }
                     }
                 }
             }
             .ToolCall { call } => {
-                render_tool_call(mut v, "tool", entry_index, eid, call, copied_key, p)
+                render_tool_call(mut v, "tool", entry_index, eid, call, copied_key, col_w, p)
             }
             .Approval { card } => {
                 render_approval_card(mut v, "approval", entry_index, card, p)
@@ -1121,7 +1392,12 @@ priv fn render_empty_state(mut v: ui.View<TimelineAction>, s: TimelineState, p: 
 /// and the floating jump-to-latest pill when scrolled up.
 pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
     let p = RenderPalette.for_theme(s.theme)
-    let root_st = v.style(ui.Style { bg: .Some(p.canvas_bg) })
+    let root_st = v.style(ui.Style {
+        bg: .Some(p.canvas_bg)
+        pad: ui.Insets.xy(0.0, 1.0)
+        clip_children: true
+    })
+    let list_st = v.style(ui.Style { clip_children: true })
 
     v.stack("timeline-root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         if s.entries.len() == 0u64 {
@@ -1132,9 +1408,16 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
             let first_clamped = if at.first > end_clamped { end_clamped } else { at.first }
             let safe_at = ui.ListAt { first: first_clamped, end: end_clamped, ..at }
 
-            v.list("entries", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 14.0) }, safe_at) { mut v =>
+            let vp_col_w = if std.f32.is_finite(v.vp().w) && v.vp().w > 32.0 {
+                std.num.max<f32>(120.0, v.vp().w - 32.0)
+            } else {
+                s.content_w
+            }
+            let effective_col_w = std.num.max<f32>(120.0, std.num.min<f32>(s.content_w, vp_col_w))
+
+            v.list("entries", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 14.0), style: list_st }, safe_at) { mut v =>
                 for idx in first_clamped..end_clamped {
-                    render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, p)
+                    render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, effective_col_w, p)
                 }
             }
             v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
@@ -1152,16 +1435,16 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
                 let overlay_wrap_st = v.style(ui.Style {
                     overlay: true
                     blocks_input: false
-                    pad: ui.Insets { left: 16.0, top: 16.0, right: 20.0, bottom: 18.0 }
+                    pad: ui.Insets.xy(16.0, 14.0)
                 })
                 let pill_st = v.style(ui.Style {
                     bg: .Some(p.surface_alt_bg)
-                    hover_bg: .Some(p.accent_soft)
+                    hover_bg: .Some(p.code_header_bg)
                     border_w: 1.0
                     border: .Some(p.border_strong)
                     corners: .Capsule
-                    pad: ui.Insets.xy(14.0, 7.0)
-                    shadow_blur: 10.0
+                    pad: ui.Insets.xy(13.0, 6.0)
+                    shadow_blur: 12.0
                     shadow_dy: 3.0
                     shadow_alpha: 0.28
                 })
@@ -1170,13 +1453,13 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
                     font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
                 })
                 let label = if s.unread_below > 0u64 {
-                    "↓ ${s.unread_below} new · Jump to latest"
+                    "⌄ Scroll to end · ${s.unread_below}"
                 } else {
-                    "↓ Jump to latest"
+                    "⌄ Scroll to end"
                 }
 
-                v.col("jump-overlay", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: overlay_wrap_st }) { mut v =>
-                    v.row("jump-pill", ui.Box { w: .Hug, h: .Hug, style: pill_st, align: .Center }) { mut v =>
+                v.col("jump-overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: overlay_wrap_st }) { mut v =>
+                    v.row("jump-pill", ui.Box { w: .Hug, h: .Hug, min_h: 28.0, style: pill_st, align: .Center }) { mut v =>
                         v.on_click(.JumpToLatest)
                         v.text("lbl", label, pill_txt)
                     }

@@ -689,35 +689,49 @@ priv fn option(mut v: ui.View<Msg>, ix: u64, label: str, on: bool, p: s2blood.vi
     }
 }
 
-/// Providers, the chosen provider's models, the chosen model's reasoning efforts: side by side.
-priv fn picker(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let pad = v.style(ui.Style { pad: ui.Insets.all(8.0) })
-    v.row("picker", ui.Box { style: pad, gap: 8.0 }) { mut v =>
+/// Providers, the chosen provider's models, the chosen model's reasoning efforts: side by side,
+/// plus initial thread runtime/interaction switches when creating a new thread.
+priv fn picker(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: bool, room: f32) {
+    let col_room = std.num.max<f32>(56.0, (room - 32.0) / 3.0)
+    let opt_font = ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM)
+    let pad = v.style(ui.Style { pad: ui.Insets { bottom: 4.0 } })
+    v.col("picker", ui.Box { style: pad, gap: 8.0 }) { mut v =>
         v.key(.Escape, ui.Mods {}, Msg.TogglePicker)
-        v.col("providers", ui.Box { gap: 2.0 }) { mut v =>
-            s2blood.views.caption(mut v, "label", "PROVIDER", p)
-            for i in 0..c.providers.len() {
-                option(mut v, i, c.providers[i].name, i == c.provider, p, Msg.PickProvider { provider: i })
-            }
-        }
-        v.col("models", ui.Box { gap: 2.0 }) { mut v =>
-            s2blood.views.caption(mut v, "label", "MODEL", p)
-            if c.provider() is .Some(pr) {
-                for i in 0..pr.models.len() {
-                    option(mut v, i, pr.models[i].name, i == c.model, p, Msg.PickModel { model: i })
+        v.row("columns", ui.Box { gap: 8.0 }) { mut v =>
+            v.col("providers", ui.Box { gap: 2.0 }) { mut v =>
+                s2blood.views.caption(mut v, "label", "PROVIDER", p)
+                for i in 0..c.providers.len() {
+                    let lbl = s2blood.views.fit_title(mut v, c.providers[i].name, opt_font, col_room)
+                    option(mut v, i, lbl, i == c.provider, p, Msg.PickProvider { provider: i })
                 }
             }
+            v.col("models", ui.Box { gap: 2.0 }) { mut v =>
+                s2blood.views.caption(mut v, "label", "MODEL", p)
+                if c.provider() is .Some(pr) {
+                    for i in 0..pr.models.len() {
+                        let lbl = s2blood.views.fit_title(mut v, pr.models[i].name, opt_font, col_room)
+                        option(mut v, i, lbl, i == c.model, p, Msg.PickModel { model: i })
+                    }
+                }
+            }
+            v.col("efforts", ui.Box { gap: 2.0 }) { mut v =>
+                s2blood.views.caption(mut v, "label", "REASONING", p)
+                if c.model() is .Some(m) {
+                    for i in 0..m.efforts.len() {
+                        let lbl = s2blood.views.fit_title(mut v, m.efforts[i], opt_font, col_room)
+                        option(mut v, i, lbl, i == c.effort, p, Msg.PickEffort { effort: i })
+                    }
+                    if m.efforts.is_empty() {
+                        let none = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
+                        v.text("none", "Fixed", none)
+                    }
+                }
+            }
         }
-        v.col("efforts", ui.Box { w: .Fixed(120.0), gap: 2.0 }) { mut v =>
-            s2blood.views.caption(mut v, "label", "REASONING", p)
-            if c.model() is .Some(m) {
-                for i in 0..m.efforts.len() {
-                    option(mut v, i, m.efforts[i], i == c.effort, p, Msg.PickEffort { effort: i })
-                }
-                if m.efforts.is_empty() {
-                    let none = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
-                    v.text("none", "Not adjustable", none)
-                }
+        if !compact && c.workspace.thread_modes == "" {
+            v.row("modes", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                s2blood.views.segments(mut v, "runtime", ["Approval required", "Full access"], if c.runtime is Runtime.ApprovalRequired { 0 } else { 1 }, !c.read_only, p, pick_runtime)
+                s2blood.views.segments(mut v, "interaction", ["Default", "Plan"], if c.interaction is Interaction.Default { 0 } else { 1 }, !c.read_only, p, pick_interaction)
             }
         }
     }
@@ -725,7 +739,7 @@ priv fn picker(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 }
 
 priv fn mentions(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let pad = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+    let pad = v.style(ui.Style { pad: ui.Insets { bottom: 4.0 } })
     v.col("mentions", ui.Box { style: pad, gap: 2.0 }) { mut v =>
         for i in 0..c.suggestions.len() {
             let file = c.suggestions[i]
@@ -747,8 +761,7 @@ priv fn mentions(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 }
 
 priv fn chips(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let pad = v.style(ui.Style { pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0 } })
-    v.row("chips", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
+    v.row("chips", ui.Box { gap: 6.0, align: .Center }) { mut v =>
         let chip = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 5.0, pad: ui.Insets { left: 7.0, right: 2.0 } })
         let text = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted)
         let mark = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.accent)
@@ -768,7 +781,7 @@ priv fn chips(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 }
 
 priv fn editor(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, right: 12.0, top: 10.0, bottom: 8.0 } })
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 2.0, right: 2.0, top: 2.0, bottom: 4.0 } })
     v.col("text", ui.Box { style: pad }) { mut v =>
         let total = c.draft.line_count()
         let row = c.draft.row()
@@ -792,8 +805,7 @@ priv fn editor(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             }
             let hint = if c.read_only { "Read-only environment" }
                 else if total > 1 { "" }
-                else if c.turn is Turn.Running { "Queue a follow-up, or interrupt" }
-                else { "Ask anything, @ to mention a file" }
+                else { "Ask anything. @ files, $ skills, / commands" }
             v.text_field("line", hint, c.draft.line, ui.FieldSpec { h: .Fixed(LINE_H), style: field }) { move change => Msg.Edit { change: move change } }
             v.on_key(.Enter, ui.Mods {}, Msg.Submit)
             v.on_key(.Enter, ui.Mods { shift: true }, Msg.BreakLine)
@@ -820,92 +832,195 @@ priv fn editor(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     }
 }
 
-priv fn branch(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, room: f32) {
-    if c.workspace.branch.is_empty() { return }
+priv fn composer_inner_width(mut v: ui.View<Msg>, compact: bool) -> f32 {
+    let vp_w = v.vp().w
+    let worst_pane = vp_w - 288.0 - (if vp_w < 1120.0 { 300.0 } else { 380.0 })
+    let pane = if compact {
+        std.num.max<f32>(260.0, std.num.min<f32>(vp_w, worst_pane))
+    } else {
+        std.num.min<f32>(vp_w, std.num.max<f32>(620.0, worst_pane))
+    }
+    std.num.max<f32>(196.0, std.num.min<f32>(860.0, pane - 32.0) - 26.0)
+}
+
+priv fn branch(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, text_room: f32) {
+    if c.workspace.branch.is_empty() || text_room < 24.0 { return }
     let id = v.scope_id().child("branch")
-    let label = if c.workspace.worktree.is_empty() { c.workspace.branch.clone() } else { "${c.workspace.branch} · ${c.workspace.worktree}" }
-    let fitted = s2blood.views.fit_title(mut v, label, ui.Font.sized(11.5, ui.FACE_MONO), room)
+    let raw = if c.workspace.worktree.is_empty() {
+        c.workspace.branch.clone()
+    } else {
+        "${c.workspace.branch} · ${c.workspace.worktree}"
+    }
+    let font = ui.Font.aligned(11.5, ui.FACE_MONO, .Center)
+    let fitted = s2blood.views.fit_title(mut v, raw, font, text_room)
+    if fitted.is_empty() { return }
     let base = ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MONO), pad: ui.Insets.xy(8.0, 0.0), corners: .Capsule
-        bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, color: .Some(p.muted), focus_for: id
+        font
+        text_trim: .Cap
+        pad: ui.Insets.xy(8.0, 0.0)
+        corners: .Capsule
+        bg: .Some(p.bg)
+        border: .Some(p.border)
+        border_w: 1.0
+        color: .Some(p.muted)
+        focus_for: id
     }
     if c.read_only {
         let st = v.style(base)
-        v.text_box("branch", fitted, .Hug, .Fixed(22.0), st)
+        v.text_box("branch", fitted, .Hug, .Fixed(24.0), st)
     } else {
         let st = v.style(ui.Style { hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), ..base })
-        v.button_box("branch", fitted, .Hug, .Fixed(22.0), st, Msg.Branch)
+        v.button_box("branch", fitted, .Hug, .Fixed(24.0), st, Msg.Branch)
     }
-    v.describe_label(if c.workspace.worktree.is_empty() { "Branch ${c.workspace.branch}" } else { "Branch ${c.workspace.branch}, worktree ${c.workspace.worktree}" })
+    v.describe_label(if c.workspace.worktree.is_empty() {
+        "Branch ${c.workspace.branch}"
+    } else {
+        "Branch ${c.workspace.branch}, worktree ${c.workspace.worktree}"
+    })
 }
 
-priv fn model_choice(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, width: f32) {
+priv fn model_choice(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, text_room: f32) {
     let id = v.scope_id().child("choice")
-    let font = ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM)
-    // Each label has 16pt of padding, with a 6pt gap between the two.
-    let paired = !c.workspace.branch.is_empty()
-    let room = width - (if paired { 38.0 } else { 16.0 })
+    let font = ui.Font.aligned(s2blood.views.TEXT_PT, ui.FACE_MEDIUM, .Center)
     let full = c.choice_label()
-    let label = s2blood.views.fit_title(mut v, full, font, if paired { room * 0.60 } else { room })
+    let chev_w = v.measure_text(" ⌄", font)
+    let fitted_core = s2blood.views.fit_title(mut v, full, font, std.num.max<f32>(28.0, text_room - chev_w))
+    let label = "${fitted_core} ⌄"
     let choice = v.style(ui.Style {
-        font, text_trim: .Cap, pad: ui.Insets.xy(8.0, 0.0), radius: 6.0
-        bg: .Some(if c.picking { p.selected } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed)
-        color: .Some(if c.read_only { p.faint } else { p.text }), focus_for: id
+        font
+        text_trim: .Cap
+        pad: ui.Insets.xy(9.0, 0.0)
+        corners: .Capsule
+        bg: .Some(if c.picking { p.selected } else { p.raised })
+        hover_bg: .Some(if c.read_only { p.raised } else { p.hover })
+        pressed_bg: .Some(if c.read_only { p.raised } else { p.pressed })
+        border: .Some(p.border)
+        border_w: 1.0
+        color: .Some(if c.read_only { p.faint } else { p.text })
+        focus_for: id
     })
     if c.read_only {
-        v.text_box("choice", label, .Hug, .Fixed(s2blood.views.ROW_H), choice)
+        v.text_box("choice", label, .Hug, .Fixed(28.0), choice)
         v.describe(ui.DISABLED, "")
     } else {
-        v.button_box("choice", label, .Hug, .Fixed(s2blood.views.ROW_H), choice, Msg.TogglePicker)
+        v.button_box("choice", label, .Hug, .Fixed(28.0), choice, Msg.TogglePicker)
         v.describe(if c.picking { ui.EXPANDED } else { 0u8 }, "")
     }
     v.describe_label(full)
-    if paired {
-        let remaining = room - v.measure_text(label, font)
-        branch(c, mut v, p, remaining)
-    }
 }
 
 priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: bool) {
     let acts = c.actions()
-    let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } })
-    // The host passes a width class. Budget for both panes open, the dock
-    // and row insets (32 + 16), and the widest action set for this state.
-    let pane = v.vp().w - 288.0 - (if v.vp().w < 1120.0 { 300.0 } else { 380.0 })
-    let available = if compact { pane } else { std.num.max(620.0, pane) }
-    let row = std.num.min(860.0, available - 32.0) - 16.0
-    let separate = compact || c.queued > 0
-    let actions: f32 = if c.read_only { 252.0 } else if c.turn is .Running { 312.0 } else { 152.0 }
-    if separate {
-        v.row("model", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
-            model_choice(c, mut v, p, row)
-        }
+    let inner_w = composer_inner_width(mut v, compact)
+    let show_interrupt = !(acts.interrupt is Ability.Hidden)
+    let show_queued = !c.read_only && c.queued > 0 && inner_w >= 360.0
+
+    // Budget fixed controls (left attach/RO + spacer + optional queued/interrupt + 28pt circular send/stop)
+    let fixed_w: f32 = 34.0
+        + 10.0
+        + (if show_queued { 52.0 } else { 0.0 })
+        + (if show_interrupt { 86.0 } else { 0.0 })
+        + 34.0
+    let pills_budget = std.num.max<f32>(64.0, inner_w - fixed_w)
+    let show_branch = !c.workspace.branch.is_empty() && pills_budget >= 116.0
+    let branch_text_room = if show_branch {
+        std.num.max<f32>(28.0, pills_budget * 0.38 - 22.0)
+    } else {
+        0.0
     }
-    v.row("bar", ui.Box { style: pad, gap: 6.0, align: .Center }) { mut v =>
-        if !separate { model_choice(c, mut v, p, row - actions) }
-        v.spacer("gap", .Fill, .Fixed(1.0))
+    let choice_text_room = if show_branch {
+        std.num.max<f32>(44.0, pills_budget * 0.62 - 22.0)
+    } else {
+        std.num.max<f32>(44.0, pills_budget - 22.0)
+    }
+
+    let attach_id = v.scope_id().child("attach")
+    let attach_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        corners: .Circle
+        pad: ui.Insets.zero()
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        color: .Some(p.muted)
+        focus_for: attach_id
+    })
+
+    let send_id = v.scope_id().child("send")
+    let send_on_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.5, ui.FACE_BOLD, .Center)
+        text_trim: .Cap
+        corners: .Circle
+        pad: ui.Insets.zero()
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(ui.Color.over_srgb(p.accent, p.bg, 0.08))
+        color: .Some(p.on_accent)
+        focus_for: send_id
+    })
+    let send_off_st = v.style(ui.Style {
+        font: ui.Font.aligned(13.5, ui.FACE_BOLD, .Center)
+        text_trim: .Cap
+        corners: .Circle
+        pad: ui.Insets.zero()
+        bg: .Some(p.raised)
+        border: .Some(p.border)
+        border_w: 1.0
+        color: .Some(p.faint)
+        focus_for: send_id
+    })
+
+    let stop_id = v.scope_id().child("stop")
+    let stop_st = v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)
+        text_trim: .Cap
+        corners: .Circle
+        pad: ui.Insets.zero()
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(ui.Color.over_srgb(p.accent, p.bg, 0.08))
+        color: .Some(p.on_accent)
+        focus_for: stop_id
+    })
+
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
         if c.read_only {
             s2blood.views.read_only_chip(mut v, "ro", p)
-            let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.muted)
-            v.text("ro-note", "Read-only environment", note)
         } else {
-            if c.queued > 0 {
-                let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.muted)
-                v.text("queued", "${c.queued} queued", note)
-            }
-            s2blood.views.button(mut v, "attach", "Attach", .Quiet, true, p, Msg.Attach)
+            v.button_box("attach", "📎", .Fixed(28.0), .Fixed(28.0), attach_st, Msg.Attach)
+            v.describe_label("Attach file")
         }
-        if !(acts.stop is Ability.Hidden) {
-            s2blood.views.button(mut v, "stop", "Stop", .Danger, acts.stop is Ability.Enabled, p, Msg.Stop)
+        if show_branch {
+            branch(c, mut v, p, branch_text_room)
         }
-        if !(acts.interrupt is Ability.Hidden) {
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if show_queued {
+            let note = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.muted)
+            v.text("queued", "${c.queued} queued", note)
+        }
+        model_choice(c, mut v, p, choice_text_room)
+        if show_interrupt {
             s2blood.views.button(mut v, "interrupt", "Interrupt", .Outline, acts.interrupt is Ability.Enabled, p, Msg.Interrupt)
         }
-        if !(acts.queue is Ability.Hidden) {
-            s2blood.views.button(mut v, "queue", "Queue", .Accent, acts.queue is Ability.Enabled, p, Msg.Queue)
+        if !(acts.stop is Ability.Hidden) {
+            if acts.stop is Ability.Enabled {
+                v.button_box("stop", "■", .Fixed(28.0), .Fixed(28.0), stop_st, Msg.Stop)
+                v.describe_label("Stop run")
+            } else {
+                v.text_box("stop", "■", .Fixed(28.0), .Fixed(28.0), send_off_st)
+                v.describe(ui.DISABLED, "")
+            }
         }
         if !(acts.send is Ability.Hidden) {
-            s2blood.views.button(mut v, "send", "Send", .Accent, acts.send is Ability.Enabled, p, Msg.Send)
+            if acts.send is Ability.Enabled {
+                v.button_box("send", "↑", .Fixed(28.0), .Fixed(28.0), send_on_st, Msg.Send)
+                v.describe_label("Send")
+            } else {
+                v.text_box("send", "↑", .Fixed(28.0), .Fixed(28.0), send_off_st)
+                v.describe(ui.DISABLED, "")
+                v.describe_label("Send")
+            }
         }
     }
 }
@@ -913,43 +1028,28 @@ priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: 
 priv fn pick_runtime(i: u64) -> Msg { Msg.SetRuntime { runtime: if i == 0 { .ApprovalRequired } else { .FullAccess } } }
 priv fn pick_interaction(i: u64) -> Msg { Msg.SetInteraction { interaction: if i == 0 { .Default } else { .Plan } } }
 
-priv fn modes(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: bool) {
-    let pad = v.style(ui.Style { pad: ui.Insets { left: 8.0, right: 12.0 } })
-    v.row("modes", ui.Box { style: pad, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
-        if c.workspace.thread_modes != "" {
-            let label = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
-            v.text("current", c.workspace.thread_modes, label)
-        } else {
-            s2blood.views.segments(mut v, "runtime", ["Approval required", "Full access"], if c.runtime is Runtime.ApprovalRequired { 0 } else { 1 }, !c.read_only, p, pick_runtime)
-            s2blood.views.segments(mut v, "interaction", ["Default", "Plan"], if c.interaction is Interaction.Default { 0 } else { 1 }, !c.read_only, p, pick_interaction)
-        }
-        v.spacer("gap", .Fill, .Fixed(1.0))
-        if !c.read_only && !compact {
-            let hint = s2blood.views.ink(mut v, s2blood.views.SMALL_PT, ui.FACE_REGULAR, p.faint)
-            s2blood.views.keycap(mut v, "enter", "Enter", p)
-            v.text("enter-does", if c.turn is Turn.Running { "queue" } else { "send" }, hint)
-            s2blood.views.keycap(mut v, "shift-enter", "Shift Enter", p)
-            v.text("shift-enter-does", "new line", hint)
-        }
-    }
-}
-
 /// The text field's id, for `cmds.focus`, given the id the composer is scoped under
 /// (`ui.Id.root()` when `draw` is called at the top level).
 pub fn line_id(root: ui.Id) -> ui.Id { root.child("composer").child("text").child("line") }
 
-/// Declares the composer card: the picker and mention menu when open, attachment chips, the
-/// text, then the action bar and the mode row.
+/// Declares the floating rounded S2Code composer card (`radius: 14.0`, `pad: 12pt`):
+/// picker and mention popovers when open, attachment chips, draft editor, and single clean bottom toolbar.
 pub fn draw(c: Composer, mut v: ui.View<Msg>, compact: bool = false) {
     let p = s2blood.views.Colors.of(c.theme)
-    let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 10.0, clip_children: true })
-    v.col("composer", ui.Box { style: card }) { mut v =>
-        if c.picking && !c.read_only { picker(c, mut v, p) }
+    let room = composer_inner_width(mut v, compact)
+    let card = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.all(12.0)
+        clip_children: true
+    })
+    v.col("composer", ui.Box { style: card, gap: 8.0 }) { mut v =>
+        if c.picking && !c.read_only { picker(c, mut v, p, compact, room) }
         if !c.suggestions.is_empty() && !c.read_only { mentions(c, mut v, p) }
         if !c.attachments.is_empty() { chips(c, mut v, p) }
         editor(c, mut v, p)
         bar(c, mut v, p, compact)
-        s2blood.views.rule(mut v, "rule", p.border)
-        modes(c, mut v, p, compact)
     }
 }

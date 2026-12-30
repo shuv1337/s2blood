@@ -7,12 +7,181 @@ struct Transcript {
     turns: u64 = 0
     choice: ModelChoice = ModelChoice {}
     workspace: s2blood.views.composer.Workspace = s2blood.views.composer.Workspace { thread_modes: "Server settings" }
+    context_meter: Option<ContextMeter> = .None
 }
 
 struct ModelChoice {
     provider: str = ""
     model: str = ""
     effort: str = ""
+}
+
+/// Client fallback context window capacity when `providerTurns[].tokenUsage.maxTokens == 0` or missing.
+pub fn fallback_context_tokens(model: str, used_tokens: u64 = 0u64) -> u64 {
+    let lower = std.text.ascii_lower_str(std.text.trim(model))
+    let base: u64 = if std.text.contains(lower, "1m")
+        || std.text.contains(lower, "gemini")
+        || std.text.contains(lower, "neon")
+        || std.text.contains(lower, "carbon")
+        || std.text.contains(lower, "helium")
+        || std.text.contains(lower, "hydrogen")
+    {
+        1_000_000u64
+    } else if std.text.contains(lower, "gpt-5") || std.text.contains(lower, "codex") {
+        400_000u64
+    } else {
+        200_000u64
+    }
+    if used_tokens > base {
+        if used_tokens <= 1_000_000u64 { 1_000_000u64 } else { used_tokens }
+    } else {
+        base
+    }
+}
+
+/// Extracts the latest `providerTurns[].tokenUsage.{usedTokens,maxTokens}` into `ContextMeter`,
+/// applying `fallback_context_tokens` when `maxTokens == 0` or omitted.
+pub fn extract_context_meter(snapshot: std.json.Cursor, fallback_model: str = "") -> Option<ContextMeter> {
+    let c = snapshot.field("projection") ?? snapshot
+    let model_hint = fallback_model.clone()
+    if model_hint == "" {
+        if (try c.field("thread")) is .Ok(t) {
+            if (try t.field("modelSelection")) is .Ok(m) {
+                model_hint = string_at(m, "model")
+            }
+        }
+    }
+    let turns = c.field("providerTurns") ?? return .None
+    let best: Option<ContextMeter> = .None
+    let best_ts = ""
+    while (try turns.next_elem()) is .Ok(.Some(pt)) {
+        let pt_model = string_at(pt, "model", model_hint)
+        let .Ok(u) = (try pt.field("tokenUsage")) else { continue }
+        let raw_used = u.u64_or("usedTokens", std.u64.MAX) ?? std.u64.MAX
+        let raw_in = u.u64_or("inputTokens", std.u64.MAX) ?? std.u64.MAX
+        let raw_out = u.u64_or("outputTokens", std.u64.MAX) ?? std.u64.MAX
+        if raw_used == std.u64.MAX && raw_in == std.u64.MAX && raw_out == std.u64.MAX {
+            continue
+        }
+        let used_tokens: u64 = if raw_used != std.u64.MAX {
+            raw_used
+        } else {
+            (if raw_in != std.u64.MAX { raw_in } else { 0u64 })
+                + (if raw_out != std.u64.MAX { raw_out } else { 0u64 })
+        }
+        let raw_max = number_at(u, "maxTokens")
+        let max_tokens = if raw_max > 0u64 {
+            raw_max
+        } else {
+            fallback_context_tokens(pt_model, used_tokens)
+        }
+        let ts = string_at(
+            u,
+            "updatedAt",
+            string_at(pt, "updatedAt", string_at(pt, "completedAt", string_at(pt, "startedAt")))
+        )
+        let take = if best is .None {
+            true
+        } else if ts != "" && best_ts != "" {
+            !(std.text.cmp(ts, best_ts) is .Less)
+        } else if ts != "" && best_ts == "" {
+            true
+        } else {
+            best_ts == ""
+        }
+        if take {
+            best = .Some(ContextMeter { used_tokens, max_tokens })
+            if ts != "" { best_ts = move ts }
+        }
+    }
+    best
+}
+
+priv fn first_summary_line(s: str, max_bytes: u64 = 80u64) -> str {
+    for raw_line in std.text.lines(s) {
+        let line = std.text.trim(raw_line)
+        if line == "" { continue }
+        while line.len() > 0u64 && (std.text.byte(line, 0u64) == 35u8 || std.text.byte(line, 0u64) == 45u8 || std.text.byte(line, 0u64) == 42u8) {
+            line = std.text.trim_start(line[1u64..line.len()].clone())
+        }
+        if line == "" { continue }
+        if line.len() <= max_bytes { return line }
+        let cut = line.floor_char_boundary(max_bytes)
+        if cut == 0u64 { return line }
+        return "${line[0u64..cut]}…"
+    }
+    "Agent report"
+}
+
+/// Parses a leading `[Agent report: ...]` header line into `(bracket_summary, inner_title, body_markdown)`.
+priv fn parse_agent_report_header(text: str) -> Option<(str, str, str)> {
+    let trimmed = std.text.trim_start(text)
+    if trimmed.len() < 15u64 { return .None }
+    let head_lower = std.text.ascii_lower_str(trimmed[0u64..14u64].clone())
+    if head_lower != "[agent report:" { return .None }
+
+    let line_end = trimmed.len()
+    for i in 0u64..trimmed.len() {
+        if std.text.byte(trimmed, i) == 10u8 {
+            line_end = i
+            break
+        }
+    }
+    let close_ix: Option<u64> = .None
+    for j in 14u64..line_end {
+        if std.text.byte(trimmed, j) == 93u8 {
+            close_ix = .Some(j)
+            break
+        }
+    }
+    let .Some(end_br) = close_ix else { return .None }
+    let bracket_summary = std.text.trim(trimmed[0u64..end_br + 1u64].clone())
+    let inner_title = std.text.trim(trimmed[14u64..end_br].clone())
+    let after = std.text.trim_start(trimmed[end_br + 1u64..trimmed.len()].clone())
+    let body = if after.len() > 0u64 { after } else { trimmed }
+    .Some((move bracket_summary, move inner_title, move body))
+}
+
+priv fn sender_thread_info(c: std.json.Cursor) -> (str, str, str) {
+    let sid = string_at(c, "senderThreadId", string_at(c, "childThreadId"))
+    let stitle = string_at(c, "senderTitle", string_at(c, "childTitle"))
+    let nsum = ""
+    if (try c.field("linkedSender")) is .Ok(ls) {
+        if sid == "" { sid = string_at(ls, "threadId") }
+        if stitle == "" { stitle = string_at(ls, "title") }
+    }
+    if (try c.field("notification")) is .Ok(nt) {
+        nsum = string_at(nt, "summary")
+        if (try nt.field("source")) is .Ok(src) {
+            if sid == "" { sid = string_at(src, "childThreadId") }
+            if stitle == "" { stitle = string_at(src, "label", string_at(src, "title")) }
+        }
+    }
+    if (try c.field("delegatedCompletion")) is .Ok(dc) {
+        if sid == "" { sid = string_at(dc, "childThreadId") }
+    }
+    (move sid, move stitle, move nsum)
+}
+
+priv fn collect_subagent_titles(c: std.json.Cursor) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let .Ok(list) = (try c.field("subagents")) else { return move out }
+    let items = list
+    while (try items.next_elem()) is .Ok(.Some(sa)) {
+        let cid = string_at(sa, "childThreadId")
+        if cid == "" { continue }
+        let raw_title = std.text.trim(string_at(sa, "title"))
+        let resolved = if raw_title != "" {
+            raw_title
+        } else {
+            let prompt = std.text.trim(string_at(sa, "prompt"))
+            if prompt != "" { first_summary_line(prompt, 72u64) } else { "" }
+        }
+        if resolved != "" {
+            out.insert(cid, move resolved)
+        }
+    }
+    move out
 }
 
 fn tool_card(c: std.json.Cursor, kind: str) -> s2blood.render.TimelineItem {
@@ -56,12 +225,62 @@ fn question_records(c: std.json.Cursor) -> Vec<s2blood.render.TimelineEntry> {
 }
 
 fn timeline_records(c: std.json.Cursor, fallback: str) -> Vec<s2blood.render.TimelineEntry> {
+    let empty_titles = Map.new<str, str>()
+    timeline_records_with_titles(c, fallback, empty_titles)
+}
+
+priv fn timeline_records_with_titles(c: std.json.Cursor, fallback: str, subagent_titles: Map<str, str>) -> Vec<s2blood.render.TimelineEntry> {
     if string_at(c, "type") == "user_input_request" || string_at(c, "kind") == "user_input" { return question_records(c) }
-    let entry = timeline_record(c, fallback) ?? return []
+    let entry = timeline_record_with_titles(c, fallback, subagent_titles) ?? return []
     [move entry]
 }
 
 fn timeline_record(c: std.json.Cursor, fallback: str) -> Option<s2blood.render.TimelineEntry> {
+    let empty_titles = Map.new<str, str>()
+    timeline_record_with_titles(c, fallback, empty_titles)
+}
+
+priv fn classify_user_or_subagent_item(c: std.json.Cursor, text: str, subagent_titles: Map<str, str>) -> s2blood.render.TimelineItem {
+    let (sid, stitle, nsum) = sender_thread_info(c)
+    let parsed_hdr = parse_agent_report_header(text)
+    let has_delegated = (try c.field("delegatedCompletion")) is .Ok(_)
+
+    if sid != "" || parsed_hdr is .Some(_) || has_delegated {
+        let mapped_title = if sid != "" { subagent_titles.lookup(sid) ?? "" } else { "" }
+        let hdr_title = match parsed_hdr {
+            .Some((_, inner, _)) => inner.clone()
+            .None => ""
+        }
+        let child_title = if mapped_title != "" {
+            mapped_title
+        } else if stitle != "" {
+            stitle
+        } else if hdr_title != "" {
+            hdr_title
+        } else if sid != "" {
+            sid.clone()
+        } else {
+            "Subagent"
+        }
+        let (summary, markdown) = match move parsed_hdr {
+            .Some((b_sum, _inner, body)) => (move b_sum, move body)
+            .None => {
+                let sum = if nsum != "" { nsum } else { first_summary_line(text) }
+                (move sum, text.clone())
+            }
+        }
+        return .SubagentReport {
+            child_thread_id: move sid
+            child_title: move child_title
+            summary: move summary
+            markdown: move markdown
+            expanded: false
+        }
+    }
+    .UserMessage { text: text.clone() }
+}
+
+priv fn timeline_record_with_titles(c: std.json.Cursor, fallback: str, subagent_titles: Map<str, str>) -> Option<s2blood.render.TimelineEntry> {
     let kind = string_at(c, "type", fallback)
     let id = string_at(c, "id")
     let text = string_at(c, "text", string_at(c, "markdown"))
@@ -69,8 +288,11 @@ fn timeline_record(c: std.json.Cursor, fallback: str) -> Option<s2blood.render.T
     let item: s2blood.render.TimelineItem = match kind {
         "message" | "assistant_message" | "user_message" => {
             id = string_at(c, "messageId", id)
-            if kind == "user_message" || string_at(c, "role") == "user" { .UserMessage { text } }
-            else { .AssistantMessage { text, streaming, model_label: string_at(c, "model") } }
+            if kind == "user_message" || string_at(c, "role") == "user" {
+                classify_user_or_subagent_item(c, text, subagent_titles)
+            } else {
+                .AssistantMessage { text, streaming, model_label: string_at(c, "model") }
+            }
         }
         "reasoning" | "proposed_plan" => {
             id = string_at(c, "planId", id)
@@ -128,6 +350,9 @@ fn transcript(snapshot: std.json.Cursor) -> Transcript fails { std.json.Bad } {
         while points.next_elem()? is .Some(p) { count = std.num.max<u64>(count, checkpoint_turn(p)) }
         if count > 0 { result.turns = count }
     }
+    result.context_meter = extract_context_meter(c, result.choice.model)
+    let subagent_titles = collect_subagent_titles(c)
+
     // Turn items preserve interleaving. Messages and runtime requests may
     // also occur as mirrors of those items; retain one row per logical ID.
     let seen = std.Set.new<str>()
@@ -135,11 +360,194 @@ fn transcript(snapshot: std.json.Cursor) -> Transcript fails { std.json.Bad } {
         let list = c.field(key) ?? continue
         while list.next_elem()? is .Some(row) {
             let record = if key == "visibleTurnItems" { row.field("item")? } else { row }
-            let entries = timeline_records(record, kind)
+            let entries = timeline_records_with_titles(record, kind, subagent_titles)
             for e in move entries {
                 if seen.insert(e.id.clone()) { result.entries.push(move e) }
             }
         }
     }
     result
+}
+
+test "projection extracts latest ContextMeter with client fallback when maxTokens == 0 and classifies SubagentReport" {
+    let snap = r#"{
+        "projection": {
+            "thread": {
+                "branch": "s2/parity-p2",
+                "modelSelection": { "instanceId": "antigravity", "model": "gemini-4-neon" }
+            },
+            "subagents": [
+                { "id": "sub-1", "childThreadId": "th-child-1", "title": "Blood Debloat: Scan Scripts & Daemons" }
+            ],
+            "providerTurns": [
+                {
+                    "id": "pt-1",
+                    "tokenUsage": { "usedTokens": 120000, "maxTokens": 1000000, "updatedAt": "2026-12-29T10:00:00Z" }
+                },
+                {
+                    "id": "pt-2",
+                    "tokenUsage": { "usedTokens": 474120, "maxTokens": 0, "updatedAt": "2026-12-29T10:05:00Z" }
+                },
+                {
+                    "id": "pt-3",
+                    "tokenUsage": null
+                }
+            ],
+            "turnItems": [
+                { "id": "u-1", "type": "user_message", "text": "Dispatch the scan." },
+                {
+                    "id": "rep-1",
+                    "type": "user_message",
+                    "senderThreadId": "th-child-1",
+                    "text": "[Agent report: Blood Debloat Wave 1 Complete]\n\nAll **6** stages verified with `0` regressions."
+                },
+                {
+                    "id": "rep-2",
+                    "type": "user_message",
+                    "text": "[Agent report: Standalone Audit]\nChecked [tokens.blood](desktop/tokens/src/tokens.blood)."
+                },
+                {
+                    "id": "rep-3",
+                    "type": "user_message",
+                    "senderThreadId": "th-child-99",
+                    "text": " ### Memory Summary\nPeak RSS dropped to 2.54 MiB."
+                },
+                { "id": "a-1", "type": "assistant_message", "text": "Wave 1 is live." }
+            ]
+        }
+    }"#
+    let t = transcript(std.json.Cursor.new(snap))?
+    let .Some(cm) = t.context_meter else { assert false; return }
+    assert cm.used_tokens == 474_120u64
+    assert cm.max_tokens == 1_000_000u64
+
+    // Verify client fallback for Claude / default models when maxTokens is omitted
+    let claude_snap = r#"{"projection":{"thread":{"modelSelection":{"instanceId":"claude","model":"claude-sonnet-4-5"}},"providerTurns":[{"id":"pt-c","tokenUsage":{"usedTokens":52400}}]}}"#
+    let tc = transcript(std.json.Cursor.new(claude_snap))?
+    let .Some(cmc) = tc.context_meter else { assert false; return }
+    assert cmc.used_tokens == 52_400u64
+    assert cmc.max_tokens == 200_000u64
+
+    assert t.entries.len() == 5u64
+    assert t.entries[0u64].item is .UserMessage { text: "Dispatch the scan." }
+    if t.entries[1u64].item is .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } {
+        assert child_thread_id == "th-child-1"
+        assert child_title == "Blood Debloat: Scan Scripts & Daemons"
+        assert summary == "[Agent report: Blood Debloat Wave 1 Complete]"
+        assert std.text.contains(markdown, "All **6** stages verified")
+        assert !expanded
+    } else { assert false }
+
+    if t.entries[2u64].item is .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } {
+        assert child_thread_id == ""
+        assert child_title == "Standalone Audit"
+        assert summary == "[Agent report: Standalone Audit]"
+        assert std.text.contains(markdown, "tokens.blood")
+        assert !expanded
+    } else { assert false }
+
+    if t.entries[3u64].item is .SubagentReport { child_thread_id, child_title, summary, markdown, .. } {
+        assert child_thread_id == "th-child-99"
+        assert child_title == "th-child-99"
+        assert summary == "Memory Summary"
+        assert std.text.contains(markdown, "Peak RSS")
+    } else { assert false }
+
+    assert t.entries[4u64].item is .AssistantMessage { text: "Wave 1 is live.", .. }
+}
+
+test "live workbench page with projected SubagentReport, inline chips, and floating composer passes host layout and AA contrast across 960x640, 1024x768, and 1440x900" {
+    provide { ui.WindowHost } {
+        let failures: u64 = 0u64
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            let s = Live.new(theme, 0)
+            s.add(Connection { url: "http://localhost", label: "Workspace", read_only: false })
+            s.receive(Notice { slot: 1, change: .Online })
+            let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"S2Blood"}],"threads":[{"id":"t","projectId":"p","title":"Parity P2 rich timeline and composer","status":"completed"}]}"#))?
+            s.receive(Notice { slot: 1, change: .Shell(move shell) })
+            let models = catalog_from(std.json.Cursor.new(r#"{"providers":[{"instanceId":"antigravity","displayName":"Antigravity","models":[{"slug":"gemini-4-neon","name":"Neon","capabilities":{"optionDescriptors":[{"id":"reasoningEffort","options":[{"id":"low"},{"id":"high"}]}]}}]}]}"#))?
+            s.receive(Notice { slot: 1, change: .Models(move models) })
+            s.select_thread(0)
+
+            let snap = r#"{
+                "projection": {
+                    "thread": {
+                        "branch": "s2/parity-p2-timeline-composer",
+                        "worktreePath": "worktree-p2",
+                        "runtimeMode": "approval-required",
+                        "interactionMode": "default",
+                        "modelSelection": {
+                            "instanceId": "antigravity",
+                            "model": "gemini-4-neon",
+                            "options": [{ "id": "reasoningEffort", "value": "high" }]
+                        }
+                    },
+                    "subagents": [
+                        { "id": "sub-1", "childThreadId": "th-debloat", "title": "Blood Debloat: Scan Scripts & Daemons" }
+                    ],
+                    "providerTurns": [
+                        { "id": "pt-1", "tokenUsage": { "usedTokens": 474120, "maxTokens": 0 } }
+                    ],
+                    "turnItems": [
+                        { "id": "u-1", "type": "user_message", "text": "Write this to a markdown report that I can download for review please" },
+                        {
+                            "id": "a-1",
+                            "type": "assistant_message",
+                            "createdAt": "1:21 AM",
+                            "text": "Dispatched (`d1643d26`) to [Lead: s2code *](conversation://th-lead-01):\n\n- Check [md_parse.blood](file:///workspace/desktop/render/src/md_parse.blood#L42), [sync.sh](scripts/sync.sh:12), [client.ts](src/client.ts#L7), and [CUTOVER-RECEIPT.md](docs/CUTOVER-RECEIPT.md).\n- Follow [worker](t3-thread://th-worker-02) and [docs](https://example.test/spec)."
+                        },
+                        {
+                            "id": "sr-1",
+                            "type": "user_message",
+                            "senderThreadId": "th-debloat",
+                            "text": "[Agent report: Blood Debloat Wave 1 Complete]\n\n- `daemon-proxy`: **2.54 MiB** RSS\n- Receipt saved in [CUTOVER-RECEIPT.md](docs/CUTOVER-RECEIPT.md)."
+                        }
+                    ]
+                }
+            }"#
+            let data = transcript(std.json.Cursor.new(snap))?
+            assert data.context_meter is .Some(cm) && cm.used_tokens == 474_120u64 && cm.max_tokens == 1_000_000u64
+            s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+
+            for (w, h) in [(1440.0f32, 900.0f32), (1024.0f32, 768.0f32), (960.0f32, 640.0f32)] {
+                for phase in 0u64..3u64 {
+                    let cmds = ui.Cmds.new<LiveMsg>()
+                    if phase == 0u64 {
+                        s.desk.inspector_open = false
+                    } else if phase == 1u64 {
+                        update_live(mut s, timeline_msg(.ToggleEntry { index: 2u64 }), mut cmds)
+                        s.desk.inspector_open = true
+                    } else {
+                        s.set_run(.Running, "run-p2")
+                    }
+
+                    s.desk.set_height(h)
+                    let sh = ui.Window.headless(theme)
+                    defer sh.close()
+                    let scene = ui.Scene.open<LiveMsg>(4096, w, h)
+                    defer scene.close()
+                    scene.prefer(.Instant)
+                    for _ in 0..3 {
+                        scene.invalidate()
+                        let _ = scene.step_host_with(s, mut sh, draw_live)
+                        if !measure_live(mut s, scene) { break }
+                    }
+                    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+                        theme, viewport: ui.Rect.new(0.0, 0.0, w, h), check_viewport_read: true, check_text_below_6pt: true
+                    })
+                    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+                    for f in findings {
+                        if f.rule is .ViewportRead { continue }
+                        failures += 1u64
+                    }
+
+                    if phase == 2u64 {
+                        s.set_run(.Idle, "")
+                        update_live(mut s, timeline_msg(.ToggleEntry { index: 2u64 }), mut cmds)
+                    }
+                }
+            }
+        }
+        assert failures == 0u64
+    }
 }
