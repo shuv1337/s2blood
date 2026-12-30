@@ -9,10 +9,33 @@ priv const SIDE_AUTHOR: str = r#","createdBy":"user","creationSource":"web""#
 
 priv fn enc_str(s: str) -> str { std.json.encode(s) }
 
+priv fn is_server_whitespace(c: std.text.Char) -> bool {
+    (c >= 9 && c <= 13)
+        || c == 0x20
+        || c == 0xA0
+        || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028
+        || c == 0x2029
+        || c == 0x202F
+        || c == 0x205F
+        || c == 0x3000
+        || c == 0xFEFF
+}
+
+/// Returns `true` when `s` contains only characters stripped by server `t3.shape.trim`
+/// (ASCII whitespace plus Unicode space/separator/BOM codepoints).
+pub fn is_server_blank(s: str) -> bool {
+    for c in s.chars() {
+        if !is_server_whitespace(c) { return false }
+    }
+    true
+}
+
 /// Fork a side-chat thread from the latest stable point of `source_thread`.
 ///
-/// Omits `"title"` when `title` is blank so the server's non-blank (`:n`) check
-/// succeeds and falls back to `"<source title> fork"`.
+/// Omits `"title"` when `title` is blank under server whitespace rules so the
+/// server's non-blank (`:n`) check succeeds and falls back to `"<source title> fork"`.
 pub fn Client.fork_side_chat(
     mut c: Client,
     cmd_id: str,
@@ -20,7 +43,7 @@ pub fn Client.fork_side_chat(
     target_thread: str,
     title: str,
 ) -> Key needs { Wire } fails { Error } {
-    let title_field = if title.trim().len > 0 { ",\"title\":${enc_str(title)}" } else { "" }
+    let title_field = if !is_server_blank(title) { ",\"title\":${enc_str(title)}" } else { "" }
     let payload = "{\"type\":\"thread.fork\",\"commandId\":${enc_str(cmd_id)}$SIDE_AUTHOR,\"sourceThreadId\":${enc_str(source_thread)},\"targetThreadId\":${enc_str(target_thread)},\"sourcePoint\":{\"type\":\"latest_stable\"},\"sideChat\":true$title_field}"
     c.call("orchestration.dispatchCommand", payload)?
 }
@@ -200,7 +223,7 @@ priv fn side_server_verify(listener: std.os.Fd) needs { Transport } fails { Erro
     assert !p1.contains("\"threadId\"")
     side_server_text(fd, r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"sequence":11}}}"#)?
 
-    // 2. fork_side_chat with blank title omits "title" key
+    // 2. fork_side_chat with ASCII-blank title omits "title" key
     let p2 = side_asked(fd, 2, "orchestration.dispatchCommand")?
     assert side_field(p2, "type")? == "thread.fork"
     assert side_field(p2, "commandId")? == "cmd-fork-2"
@@ -209,8 +232,15 @@ priv fn side_server_verify(listener: std.os.Fd) needs { Transport } fails { Erro
     assert !p2.contains("\"title\"")
     side_server_text(fd, r#"{"_tag":"Exit","requestId":"2","exit":{"_tag":"Success","value":{"sequence":12}}}"#)?
 
-    // 3. merge_back_thread
-    let p3 = side_asked(fd, 3, "orchestration.dispatchCommand")?
+    // 3. fork_side_chat with Unicode-blank title (NBSP + BOM) omits "title" key
+    let p2u = side_asked(fd, 3, "orchestration.dispatchCommand")?
+    assert side_field(p2u, "type")? == "thread.fork"
+    assert side_field(p2u, "commandId")? == "cmd-fork-2u"
+    assert !p2u.contains("\"title\"")
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"3","exit":{"_tag":"Success","value":{"sequence":13}}}"#)?
+
+    // 4. merge_back_thread
+    let p3 = side_asked(fd, 4, "orchestration.dispatchCommand")?
     assert side_field(p3, "type")? == "thread.merge_back"
     assert side_field(p3, "commandId")? == "cmd-merge-3"
     assert side_field(p3, "createdBy")? == "user"
@@ -220,25 +250,34 @@ priv fn side_server_verify(listener: std.os.Fd) needs { Transport } fails { Erro
     let sp3 = side_raw(p3, "sourcePoint")?
     assert side_field(sp3, "type")? == "latest_stable"
     assert !p3.contains("\"threadId\"")
-    side_server_text(fd, r#"{"_tag":"Exit","requestId":"3","exit":{"_tag":"Success","value":{"sequence":13}}}"#)?
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"4","exit":{"_tag":"Success","value":{"sequence":14}}}"#)?
 
-    // 4. delete_thread
-    let p4 = side_asked(fd, 4, "orchestration.dispatchCommand")?
+    // 5. delete_thread
+    let p4 = side_asked(fd, 5, "orchestration.dispatchCommand")?
     assert side_field(p4, "type")? == "thread.delete"
     assert side_field(p4, "commandId")? == "cmd-del-4"
     assert side_field(p4, "threadId")? == "side-thread-1"
-    side_server_text(fd, r#"{"_tag":"Exit","requestId":"4","exit":{"_tag":"Success","value":{"sequence":14}}}"#)?
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"5","exit":{"_tag":"Success","value":{"sequence":15}}}"#)?
 
-    // 5. get_thread_titles (populated and empty)
-    let p5 = side_asked(fd, 5, "orchestration.getThreadTitles")?
+    // 6. get_thread_titles (populated and empty)
+    let p5 = side_asked(fd, 6, "orchestration.getThreadTitles")?
     assert p5 == r#"{"threadIds":["side-1","side-2","a\"b"]}"#
-    side_server_text(fd, r#"{"_tag":"Exit","requestId":"5","exit":{"_tag":"Success","value":{"side-1":"Parser audit","side-2":"Follow-up"}}}"#)?
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"6","exit":{"_tag":"Success","value":{"side-1":"Parser audit","side-2":"Follow-up"}}}"#)?
 
-    let p6 = side_asked(fd, 6, "orchestration.getThreadTitles")?
+    let p6 = side_asked(fd, 7, "orchestration.getThreadTitles")?
     assert p6 == r#"{"threadIds":[]}"#
-    side_server_text(fd, r#"{"_tag":"Exit","requestId":"6","exit":{"_tag":"Success","value":{}}}"#)?
+    side_server_text(fd, r#"{"_tag":"Exit","requestId":"7","exit":{"_tag":"Success","value":{}}}"#)?
 
     let _ = side_client_frame(fd, 8)?
+}
+
+test "is_server_blank matches server ASCII and Unicode whitespace rules" {
+    assert is_server_blank("")
+    assert is_server_blank("   \t\r\n")
+    assert is_server_blank("\u{00A0}\u{FEFF}")
+    assert is_server_blank("\u{1680}\u{2000}\u{2003}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}")
+    assert !is_server_blank("a")
+    assert !is_server_blank("\u{00A0}title\u{FEFF}")
 }
 
 test "side-chat RPC wrappers emit exact Effect RPC v2 envelopes over loopback" {
@@ -262,6 +301,10 @@ test "side-chat RPC wrappers emit exact Effect RPC v2 envelopes over loopback" {
             let k2 = m.clients[i].fork_side_chat("cmd-fork-2", "main-thread", "side-thread-2", "   ")?
             let e2 = side_next(mut m.clients[i])?
             assert e2.len() == 1 && e2[0].key == k2 && e2[0].kind is .Success
+
+            let k2u = m.clients[i].fork_side_chat("cmd-fork-2u", "main-thread", "side-thread-2u", "\u{00A0}\u{FEFF}")?
+            let e2u = side_next(mut m.clients[i])?
+            assert e2u.len() == 1 && e2u[0].key == k2u && e2u[0].kind is .Success
 
             let k3 = m.clients[i].merge_back_thread("cmd-merge-3", "side-thread-1", "main-thread")?
             let e3 = side_next(mut m.clients[i])?

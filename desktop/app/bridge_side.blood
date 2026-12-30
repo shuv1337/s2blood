@@ -20,7 +20,8 @@ pub fn can_mutate_side_thread(
     target_thread: str,
 ) -> bool {
     can_mutate_side(read_only, active_slot, target_slot)
-        && active_thread != ""
+        && !s2blood.net.is_server_blank(active_thread)
+        && !s2blood.net.is_server_blank(target_thread)
         && active_thread == target_thread
 }
 
@@ -42,7 +43,7 @@ pub fn SideStreamState.new() -> SideStreamState {
 }
 
 pub fn SideStreamState.is_active(s: SideStreamState) -> bool {
-    s.slot != 0u64 && s.thread_id != ""
+    s.slot != 0u64 && !s2blood.net.is_server_blank(s.thread_id)
 }
 
 /// Switches the active side stream target to `(slot, thread_id)`, bumping
@@ -51,7 +52,7 @@ pub fn SideStreamState.is_active(s: SideStreamState) -> bool {
 pub fn SideStreamState.open(mut s: SideStreamState, slot: u64, thread_id: str) -> Option<s2blood.net.Key> {
     let prev = std.mem.replace(mut s.stream_key, .None)
     s.generation += 1u64
-    if slot == 0u64 || thread_id.trim().len == 0 {
+    if slot == 0u64 || s2blood.net.is_server_blank(thread_id) {
         s.slot = 0u64
         s.thread_id = ""
         return prev
@@ -137,9 +138,18 @@ test "can_mutate_side fails closed on read-only, unbound, and cross-slot targets
 
     assert !can_mutate_side_thread(true, 1u64, 1u64, "side-1", "side-1")
     assert !can_mutate_side_thread(false, 1u64, 1u64, "", "")
+    assert !can_mutate_side_thread(false, 1u64, 1u64, "   ", "   ")
+    assert !can_mutate_side_thread(false, 1u64, 1u64, "\u{00A0}\u{FEFF}", "\u{00A0}\u{FEFF}")
     assert !can_mutate_side_thread(false, 1u64, 1u64, "side-1", "side-2")
     assert !can_mutate_side_thread(false, 1u64, 2u64, "side-1", "side-1")
     assert can_mutate_side_thread(false, 1u64, 1u64, "side-1", "side-1")
+
+    // SideStreamState.open rejects both ASCII and Unicode whitespace-only thread IDs.
+    let blank_st = SideStreamState.new()
+    assert blank_st.open(1u64, "   ") is .None
+    assert !blank_st.is_active()
+    assert blank_st.open(1u64, "\u{00A0}\u{FEFF}") is .None
+    assert !blank_st.is_active()
 }
 
 test "SideStreamState fences stale events across tab switches, reconnects, and slot removals" {

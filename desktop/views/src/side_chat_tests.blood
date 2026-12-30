@@ -28,6 +28,10 @@ priv fn tab_bar_id() -> ui.Id {
     header_id().child("tab-bar")
 }
 
+priv fn strip_id() -> ui.Id {
+    tab_bar_id().child("strip")
+}
+
 priv fn sub_header_id() -> ui.Id {
     header_id().child("sub-header")
 }
@@ -77,7 +81,7 @@ priv fn assert_clean_scene(
     }
     let layout_findings = ui.lint_layout(scene, lcfg)
     for f in layout_findings {
-        let _ = dbg("side-chat layout[$label ${vw}x${vh}]: ${f.rule.slug()} — ${f.detail}")
+        let _ = dbg("side-chat layout[$label ${vw}x${vh}]: ${f.rule.slug()} — ${f.detail} at (${f.rect.x},${f.rect.y},${f.rect.w}x${f.rect.h}) [${f.measured} vs ${f.limit}]")
     }
     assert layout_findings.len() == 0u64
 
@@ -89,15 +93,15 @@ priv fn assert_clean_scene(
     assert contrast_findings.len() == 0u64
 }
 
-test "side-chat: zero layout and AA contrast findings across Dark/Light at 408x860 and 360x640" {
+test "side-chat: zero layout and AA contrast findings across Dark/Light at 408x860, 360x640, and 200x640" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
-        for (vw, vh) in [(408.0f32, 860.0f32), (360.0f32, 640.0f32)] {
-            // Single side-chat tab (writable, done = false and done = true)
+        for (vw, vh) in [(408.0f32, 860.0f32), (360.0f32, 640.0f32), (200.0f32, 640.0f32)] {
+            // Single side-chat tab (writable, done = false and done = true, long title)
             for done in [false, true] {
                 let p1 = s2blood.views.side_chat.SideChatPane.new(
                     [s2blood.views.side_chat.PanelTab.SideChat {
                         thread_id: "side-1"
-                        title: "Verify token contrast on compact pane widths"
+                        title: "Verify token contrast and ellipsis behavior on compact pane widths"
                         done
                     }],
                     false,
@@ -106,6 +110,19 @@ test "side-chat: zero layout and AA contrast findings across Dark/Light at 408x8
                 p1.set_width(vw)
                 assert_clean_scene(Harness { pane: move p1 }, vw, vh, theme, if done { "single-done" } else { "single-writable" })
             }
+
+            // Single 1-char title ("A"): enforces >= 24pt select hit target (zero tiny_hit_target).
+            let p_short = s2blood.views.side_chat.SideChatPane.new(
+                [s2blood.views.side_chat.PanelTab.SideChat {
+                    thread_id: "side-a"
+                    title: "A"
+                    done: true
+                }],
+                false,
+                theme,
+            )
+            p_short.set_width(vw)
+            assert_clean_scene(Harness { pane: move p_short }, vw, vh, theme, "single-char-A")
 
             // Multi-tab (SideChat + Subagent + Diff + File)
             for active_ix in 0..4u64 {
@@ -129,6 +146,61 @@ test "side-chat: zero layout and AA contrast findings across Dark/Light at 408x8
             pero.set_width(vw)
             assert_clean_scene(Harness { pane: move pero }, vw, vh, theme, "empty-ro")
         }
+    }
+}
+
+test "side-chat: every tab in a 5-tab strip is reachable via rendered controls at 200x640, 360x640, and 408x860" {
+    for (vw, vh) in [(200.0f32, 640.0f32), (360.0f32, 640.0f32), (408.0f32, 860.0f32)] {
+        let tabs: Vec<s2blood.views.side_chat.PanelTab> = [
+            s2blood.views.side_chat.PanelTab.SideChat { thread_id: "s-0", title: "A", done: true },
+            s2blood.views.side_chat.PanelTab.SideChat { thread_id: "s-1", title: "Investigate parser latency spike", done: false },
+            s2blood.views.side_chat.PanelTab.Subagent { thread_id: "sub-2", title: "Cache layout audit" },
+            s2blood.views.side_chat.PanelTab.Diff,
+            s2blood.views.side_chat.PanelTab.File { path: "desktop/app/bridge_side.blood", title: "bridge_side.blood" },
+        ]
+        let pane = s2blood.views.side_chat.SideChatPane.new(move tabs, false, .Dark)
+        pane.set_width(vw)
+        let app = Harness { pane: move pane }
+
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<s2blood.views.side_chat.Msg>(512u64, vw, vh)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let text = ui.OutlineText {}
+        let _ = scene.step_with(app, mut sh, text, draw_harness)
+
+        // Minimum interactive width on 1-char tab "A" select button.
+        let .Some(sel0) = scene.rect_of(strip_id().child("tabs").index(0u64).child("select")) else { assert false; return }
+        assert sel0.w >= 24.0 && sel0.h >= 20.0
+
+        // Overflow arrows must be rendered with >= 20x20 hit targets.
+        let next_btn = strip_id().child("next-tab").child("action")
+        let .Some(next_r) = scene.rect_of(next_btn) else { assert false; return }
+        assert next_r.w >= 20.0 && next_r.h >= 20.0
+
+        // Walk forward 0 -> 1 -> 2 -> 3 -> 4 through rendered controls without closing any tab.
+        for expected in 1..5u64 {
+            scene.input_with(mut app, .Activate { id: strip_id().child("next-tab").child("action") }, draw_harness, on_harness)
+            assert app.pane.active == expected
+            assert app.last == s2blood.views.side_chat.Intent.SelectTab { index: expected }
+            let _ = scene.step_with(app, mut sh, text, draw_harness)
+            assert scene.rect_of(strip_id().child("tabs").index(expected).child("select")) is .Some(_)
+        }
+        assert app.pane.tabs.len() == 5u64
+
+        // Walk backward 4 -> 3 -> 2 -> 1 -> 0 through rendered controls.
+        let step: u64 = 4u64
+        while step > 0u64 {
+            let expected = step - 1u64
+            let .Some(prev_r) = scene.rect_of(strip_id().child("prev-tab").child("action")) else { assert false; return }
+            assert prev_r.w >= 20.0 && prev_r.h >= 20.0
+            scene.input_with(mut app, .Activate { id: strip_id().child("prev-tab").child("action") }, draw_harness, on_harness)
+            assert app.pane.active == expected
+            assert app.last == s2blood.views.side_chat.Intent.SelectTab { index: expected }
+            let _ = scene.step_with(app, mut sh, text, draw_harness)
+            step = expected
+        }
+        assert app.pane.tabs.len() == 5u64
     }
 }
 
@@ -162,7 +234,7 @@ test "side-chat: tab switching, closing tabs, new tab, Add to chat, delete, prom
     assert app.last == s2blood.views.side_chat.Intent.DeleteTab { thread_id: "side-1" }
 
     // Click [+] new side-chat tab button.
-    scene.input_with(mut app, .Activate { id: tab_bar_id().child("new-tab").child("action") }, draw_harness, on_harness)
+    scene.input_with(mut app, .Activate { id: strip_id().child("new-tab").child("action") }, draw_harness, on_harness)
     assert app.last == s2blood.views.side_chat.Intent.NewSideChat
 
     // Click promote-to-main, toggle-inspector, and close-pane buttons.
@@ -176,8 +248,10 @@ test "side-chat: tab switching, closing tabs, new tab, Add to chat, delete, prom
     scene.input_with(mut app, .Activate { id: tools.child("close-pane").child("action") }, draw_harness, on_harness)
     assert app.last == s2blood.views.side_chat.Intent.ClosePane
 
-    // Switch to tab 2 (Diff) and verify sub-header hides Add to chat & delete.
-    scene.input_with(mut app, .Activate { id: tab_bar_id().child("tabs").index(2u64).child("select") }, draw_harness, on_harness)
+    // Navigate to tab 2 (Diff) via rendered controls and verify sub-header hides Add to chat & delete.
+    scene.input_with(mut app, .Activate { id: strip_id().child("next-tab").child("action") }, draw_harness, on_harness)
+    let _ = scene.step_with(app, mut sh, text, draw_harness)
+    scene.input_with(mut app, .Activate { id: strip_id().child("next-tab").child("action") }, draw_harness, on_harness)
     assert app.last == s2blood.views.side_chat.Intent.SelectTab { index: 2u64 }
     assert app.pane.active == 2u64
     let _ = scene.step_with(app, mut sh, text, draw_harness)
@@ -185,14 +259,14 @@ test "side-chat: tab switching, closing tabs, new tab, Add to chat, delete, prom
     assert scene.rect_of(sub_header_id().child("delete")) is .None
     assert scene.rect_of(tools.child("promote")) is .None
 
-    // Close tab 2 via sub-header close button; active stays in bounds.
+    // Close tab 2 via sub-header close button; active stays in bounds (3 tabs remain, all visible).
     scene.input_with(mut app, .Activate { id: sub_header_id().child("close-tab").child("action") }, draw_harness, on_harness)
     assert app.last == s2blood.views.side_chat.Intent.CloseTab { index: 2u64, tab: .Diff }
     assert app.pane.tabs.len() == 3u64 && app.pane.active == 2u64
 
     // Close tab 0 via inline tab close button; active shifts from 2 to 1.
     let _ = scene.step_with(app, mut sh, text, draw_harness)
-    scene.input_with(mut app, .Activate { id: tab_bar_id().child("tabs").index(0u64).child("close").child("action") }, draw_harness, on_harness)
+    scene.input_with(mut app, .Activate { id: strip_id().child("tabs").index(0u64).child("close").child("action") }, draw_harness, on_harness)
     assert app.pane.tabs.len() == 2u64 && app.pane.active == 1u64
 }
 
@@ -209,7 +283,7 @@ test "side-chat: read-only mode renders zero mutation controls and refuses mutat
     let _ = scene.step_with(app, mut sh, text, draw_harness)
 
     // Zero mutation controls rendered in RO mode.
-    assert scene.rect_of(tab_bar_id().child("new-tab")) is .None
+    assert scene.rect_of(strip_id().child("new-tab")) is .None
     assert scene.rect_of(sub_header_id().child("add-to-chat")) is .None
     assert scene.rect_of(sub_header_id().child("delete")) is .None
     // Read-only badge and non-mutating close/navigation controls remain visible.
