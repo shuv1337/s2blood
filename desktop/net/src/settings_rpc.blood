@@ -1,0 +1,359 @@
+/// Typed Effect RPC wrappers for the Settings surface.
+///
+/// Every method name and payload shape follows the server handlers in `src/`:
+/// `config.blood`, `providers.blood`, `vcs.blood`, `storage_db.blood`,
+/// `telemetry.blood`, and `keybindings.blood`. Read-only connections may call
+/// read methods; every write wrapper checks the guard before registering a
+/// request or writing a frame.
+namespace s2blood.net
+
+pub const TELEMETRY_WINDOW_MS: u64 = 3_600_000
+pub const TELEMETRY_BUCKET_MS: u64 = 60_000
+
+priv fn enc(s: str) -> str { std.json.encode(s) }
+
+/// Fail closed before a read-only connection can queue a mutation.
+pub fn guard_write(read_only: bool) fails { Error } {
+    if read_only { fail .Auth }
+}
+
+priv fn json_object(text: str) -> Option<str> {
+    let trimmed = text.trim().clone()
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed)
+    let .Some(value) = parsed else { return .None }
+    if value is .Object { .. } { .Some(move trimmed) } else { .None }
+}
+
+/// Copy a validated JSON object, replacing (or adding) one top-level string field.
+/// Field keys are re-encoded and other values keep their exact JSON spelling.
+priv fn with_string_field(object_json: str, key: str, value: str) -> Option<str> {
+    if json_object(object_json) is .None { return .None }
+    let c = std.json.Cursor.new(object_json)
+    let out = "{"
+    let first = true
+    let fields = c
+    loop {
+        let next: Option<Option<std.json.Field>> = try fields.next_field()
+        let entry = (next ?? return .None) ?? break
+        let name: Option<str> = try entry.key_str()
+        let field_name = name ?? return .None
+        if field_name == key { continue }
+        let raw: Option<[u8]> = try entry.value.raw()
+        let bytes = raw ?? return .None
+        let text = std.text.from_utf8_lossy(bytes)
+        if !first { out.push(",") }
+        out.push(enc(field_name))
+        out.push(":")
+        out.push(text)
+        first = false
+    }
+    if !first { out.push(",") }
+    out.push(enc(key))
+    out.push(":")
+    out.push(enc(value))
+    out.push("}")
+    .Some(move out)
+}
+
+// ---- Read-only methods
+
+pub fn Client.get_settings(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("server.getSettings", "{}")?
+}
+
+pub fn Client.refresh_providers(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("server.refreshProviders", "{}")?
+}
+
+pub fn Client.list_tools(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("tools.list", "{}")?
+}
+
+pub fn Client.agent_mcp_servers(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("tools.agentMcpServers", "{}")?
+}
+
+/// Streams the last storage cleanup report, or `null` before the first sweep.
+pub fn Client.get_storage_cleanup_report(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("server.getStorageCleanupReport", "{}", true)?
+}
+
+pub fn Client.get_trace_diagnostics(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("server.getTraceDiagnostics", "{}")?
+}
+
+/// Requests the one-hour resource history in one-minute buckets. The telemetry
+/// background job answers this unary call with one `Exit`, not streamed chunks.
+pub fn Client.get_resource_telemetry_history(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("server.getResourceTelemetryHistory", "{\"windowMs\":$TELEMETRY_WINDOW_MS,\"bucketMs\":$TELEMETRY_BUCKET_MS}")?
+}
+
+// ---- Server-mutating methods
+
+pub fn Client.update_settings(mut c: Client, patch_json: str, read_only: bool) -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    let patch = json_object(patch_json) ?? fail Error.Protocol
+    c.call("server.updateSettings", "{\"patch\":$patch}")?
+}
+
+/// Saves one shortcut. `when` is optional; when `old_key` names the rule being
+/// replaced, it is sent as the server's `replace` rule (with `old_command`
+/// falling back to `command` and optional `old_when`). Blood keeps defaulted
+/// parameters trailing, so the required `read_only` precedes them.
+pub fn Client.upsert_keybinding(
+    mut c: Client,
+    command: str,
+    key: str,
+    read_only: bool,
+    when: str = "",
+    old_key: str = "",
+    old_when: str = "",
+    old_command: str = "",
+) -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    if command.trim().len == 0 || key.trim().len == 0 { fail Error.Protocol }
+    let body = "\"command\":${enc(command)},\"key\":${enc(key)}"
+    if when.trim().len > 0 { body.push(",\"when\":${enc(when)}") }
+    if old_key.trim().len > 0 {
+        let old_cmd = if old_command.trim().len > 0 { old_command } else { command }
+        body.push(",\"replace\":{\"command\":${enc(old_cmd)},\"key\":${enc(old_key)}")
+        if old_when.trim().len > 0 { body.push(",\"when\":${enc(old_when)}") }
+        body.push("}")
+    }
+    c.call("server.upsertKeybinding", "{$body}")?
+}
+
+/// Removes the server rule identified by `command`, `key` and optional `when`.
+/// Blood keeps defaulted parameters trailing, so `read_only` precedes `when`.
+pub fn Client.remove_keybinding(mut c: Client, command: str, key: str, read_only: bool, when: str = "") -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    if command.trim().len == 0 || key.trim().len == 0 { fail Error.Protocol }
+    let when_field = if when.trim().len > 0 { ",\"when\":${enc(when)}" } else { "" }
+    let payload = "{\"command\":${enc(command)},\"key\":${enc(key)}$when_field}"
+    c.call("server.removeKeybinding", payload)?
+}
+
+/// Binary install/update RPC for a provider, matching the server schema
+/// `{provider, instanceId?, targetVersion?}`. Provider settings patches (display
+/// name, enabled, config paths, environment) go through `update_settings`.
+/// Blood keeps defaulted parameters trailing, so `read_only` precedes them.
+pub fn Client.update_provider(
+    mut c: Client,
+    provider: str,
+    read_only: bool,
+    instance_id: str = "",
+    target_version: str = "",
+) -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    if provider.trim().len == 0 { fail Error.Protocol }
+    let body = "{\"provider\":${enc(provider)}}"
+    let body = if instance_id.trim().len > 0 {
+        with_string_field(body, "instanceId", instance_id) ?? fail Error.Protocol
+    } else { body }
+    let body = if target_version.trim().len > 0 {
+        with_string_field(body, "targetVersion", target_version) ?? fail Error.Protocol
+    } else { body }
+    c.call("server.updateProvider", body)?
+}
+
+/// Runs the real storage sweep unconditionally; the server takes `{}`.
+pub fn Client.run_storage_cleanup(mut c: Client, read_only: bool) -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    c.call("server.runStorageCleanup", "{}")?
+}
+
+pub fn Client.reclaim_database_space(mut c: Client, read_only: bool) -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    c.call("server.reclaimDatabaseSpace", "{}")?
+}
+
+/// `payload_json` is the complete `server.checkSecretSource` payload
+/// (`{"source":{"provider":"...","reference":"..."}}`).
+pub fn Client.check_secret_source(mut c: Client, payload_json: str, read_only: bool) -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    let payload = json_object(payload_json) ?? fail Error.Protocol
+    c.call("server.checkSecretSource", payload)?
+}
+
+// ---- Loopback tests
+
+priv bundle SettingsLive = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live }
+
+priv fn settings_next_frame(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> str needs { Transport } fails { Error } {
+    let until = deadline(4000)
+    while bytes.len() < 2 { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+    let head = bytes.view_of()
+    assert head[0] == 129 && head[1] >= 128
+    let n0 = (head[1] & 127).to_u64()
+    let n = n0
+    let off: u64 = 2
+    if n == 126 {
+        while bytes.len() < 4 { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+        n = std.bytes.load_u16_be(bytes.view_of(), 2).to_u64()
+        off = 4
+    } else if n == 127 {
+        while bytes.len() < 10 { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+        n = std.bytes.load_u64_be(bytes.view_of(), 2)
+        off = 10
+    }
+    while bytes.len() < off + 4 + n { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+    let data = bytes.view_of()
+    let out = std.bytes.Bytes.new()
+    for i in 0..n { out.push_byte(data[off + 4 + i] ^ data[off + i % 4]) }
+    bytes.consume(off + 4 + n)
+    out.to_str() ?? fail Error.Protocol
+}
+
+priv fn settings_field(text: str, name: str) -> str fails { Error } {
+    try { std.json.Cursor.new(text).field(name)?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error.Protocol
+    }
+}
+
+priv fn settings_raw_field(text: str, name: str) -> str fails { Error } {
+    let got: [u8] = try { std.json.Cursor.new(text).field(name)?.raw()? } catch {
+        std.json.Bad { .. } => fail Error.Protocol
+    }
+    std.text.from_utf8_lossy(got)
+}
+
+test "settings RPC wrappers emit exact method tags, payloads and stream flags" {
+    provide { SettingsLive } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?) }
+        let client_fd = dial(at, deadline(3000))?
+        let m = Manager.new()
+        defer m.close()
+        let sockets = Vec.new_linear<WebSocket>()
+        sockets.push_linear(WebSocket {
+            fd: move client_fd, timeout_ms: 3000
+            rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new()
+        })
+        let i = m.clients.len_linear()
+        m.clients.push_linear(Client {
+            at, descriptor: "", bearer: "", state: .Online, socket: move sockets
+            router: Router { env: "settings", pending: [] }
+        })
+        let fd = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move fd)
+
+        let patch = r#"{"promptSuggestionsEnabled":true,"environmentName":"Quote \" and \\\\ slash"}"#
+        let when = "focus == \"composer\" && note == \"a\\\\b\"\nline é"
+        let source = r#"{"source":{"provider":"one_password","reference":"vault/item"}}"#
+        let target = "1.2.3 \"beta\"\\é"
+
+        let _ = m.clients[i].get_settings()?
+        let _ = m.clients[i].update_settings(patch, false)?
+        let _ = m.clients[i].upsert_keybinding("chat.new", "mod+shift+enter", false, when)?
+        let _ = m.clients[i].upsert_keybinding("thread.pin", "mod+shift+p", false, "isDesktop", "mod+p", "old", "")?
+        let _ = m.clients[i].remove_keybinding("terminal.toggle", "mod+shift+t", false)?
+        let _ = m.clients[i].remove_keybinding("thread.pin", "mod+shift+p", false, "isDesktop")?
+        let _ = m.clients[i].update_provider("codex", false, "codex_custom", target)?
+        let _ = m.clients[i].refresh_providers()?
+        let _ = m.clients[i].list_tools()?
+        let _ = m.clients[i].agent_mcp_servers()?
+        let _ = m.clients[i].get_storage_cleanup_report()?
+        let _ = m.clients[i].run_storage_cleanup(false)?
+        let _ = m.clients[i].reclaim_database_space(false)?
+        let _ = m.clients[i].get_trace_diagnostics()?
+        let _ = m.clients[i].get_resource_telemetry_history()?
+        let _ = m.clients[i].check_secret_source(source, false)?
+
+        let update = "{\"patch\":$patch}"
+        let upsert = "{\"command\":\"chat.new\",\"key\":\"mod+shift+enter\",\"when\":${std.json.encode(when)}}"
+        let replace = "{\"command\":\"thread.pin\",\"key\":\"mod+shift+p\",\"when\":\"isDesktop\",\"replace\":{\"command\":\"thread.pin\",\"key\":\"mod+p\",\"when\":\"old\"}}"
+        let provider = "{\"provider\":\"codex\",\"instanceId\":\"codex_custom\",\"targetVersion\":${std.json.encode(target)}}"
+        let expected = [
+            ("server.getSettings", "{}", false),
+            ("server.updateSettings", update, false),
+            ("server.upsertKeybinding", upsert, false),
+            ("server.upsertKeybinding", replace, false),
+            ("server.removeKeybinding", "{\"command\":\"terminal.toggle\",\"key\":\"mod+shift+t\"}", false),
+            ("server.removeKeybinding", "{\"command\":\"thread.pin\",\"key\":\"mod+shift+p\",\"when\":\"isDesktop\"}", false),
+            ("server.updateProvider", provider, false),
+            ("server.refreshProviders", "{}", false),
+            ("tools.list", "{}", false),
+            ("tools.agentMcpServers", "{}", false),
+            ("server.getStorageCleanupReport", "{}", true),
+            ("server.runStorageCleanup", "{}", false),
+            ("server.reclaimDatabaseSpace", "{}", false),
+            ("server.getTraceDiagnostics", "{}", false),
+            ("server.getResourceTelemetryHistory", "{\"windowMs\":3600000,\"bucketMs\":60000}", false),
+            ("server.checkSecretSource", source, false),
+        ]
+
+        let id: u64 = 1
+        for (_, _, stream) in expected {
+            assert m.clients[i].router.pending[id - 1].id == id
+            assert m.clients[i].router.pending[id - 1].stream == stream
+            id += 1
+        }
+
+        let wire = std.bytes.Bytes.new()
+        let wire_id: u64 = 1
+        for (tag, body, _) in expected {
+            let msg = settings_next_frame(fd, mut wire)?
+            assert settings_field(msg, "_tag")? == "Request"
+            assert settings_field(msg, "id")? == "$wire_id"
+            assert settings_field(msg, "tag")? == tag
+            assert settings_raw_field(msg, "payload")? == body
+            assert msg.contains("\"headers\":[]")
+            wire_id += 1
+        }
+    }
+}
+
+test "settings RPC writes fail closed on read-only and reject malformed payloads before sending" {
+    provide { SettingsLive } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?) }
+        let client_fd = dial(at, deadline(3000))?
+        let m = Manager.new()
+        defer m.close()
+        let offline_at = at.clone()
+        let sockets = Vec.new_linear<WebSocket>()
+        sockets.push_linear(WebSocket {
+            fd: move client_fd, timeout_ms: 3000
+            rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new()
+        })
+        let i = m.clients.len_linear()
+        m.clients.push_linear(Client {
+            at, descriptor: "", bearer: "", state: .Online, socket: move sockets
+            router: Router { env: "errors", pending: [] }
+        })
+        let fd = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move fd)
+
+        guard_write(false)?
+        assert (try guard_write(true)) is .Err(.Auth)
+        assert (try m.clients[i].update_settings("{\"bad\":}", false)) is .Err(.Protocol)
+        assert (try m.clients[i].update_settings("[]", false)) is .Err(.Protocol)
+        assert (try m.clients[i].update_settings("{}", true)) is .Err(.Auth)
+        assert (try m.clients[i].upsert_keybinding("", "mod+n", false)) is .Err(.Protocol)
+        assert (try m.clients[i].upsert_keybinding("chat.new", "", false)) is .Err(.Protocol)
+        assert (try m.clients[i].upsert_keybinding("chat.new", "mod+n", true)) is .Err(.Auth)
+        assert (try m.clients[i].remove_keybinding("", "mod+n", false)) is .Err(.Protocol)
+        assert (try m.clients[i].remove_keybinding("chat.new", "", false)) is .Err(.Protocol)
+        assert (try m.clients[i].remove_keybinding("chat.new", "mod+n", true)) is .Err(.Auth)
+        assert (try m.clients[i].update_provider("", false)) is .Err(.Protocol)
+        assert (try m.clients[i].update_provider("   ", false)) is .Err(.Protocol)
+        assert (try m.clients[i].update_provider("codex", true)) is .Err(.Auth)
+        assert (try m.clients[i].run_storage_cleanup(true)) is .Err(.Auth)
+        assert (try m.clients[i].reclaim_database_space(true)) is .Err(.Auth)
+        assert (try m.clients[i].check_secret_source("{}", true)) is .Err(.Auth)
+        assert (try m.clients[i].check_secret_source("null", false)) is .Err(.Protocol)
+        assert m.clients[i].router.pending.len() == 0
+
+        // An offline slot still reports a transport error after the guard passes.
+        let off = m.clients.len_linear()
+        m.clients.push_linear(Client {
+            at: offline_at, descriptor: "", bearer: "", state: .Offline,
+            router: Router { env: "offline", pending: [] },
+            socket: Vec.new_linear<WebSocket>(),
+        })
+        assert (try m.clients[off].get_settings()) is .Err(.Disconnected)
+        assert (try m.clients[off].update_settings("{}", false)) is .Err(.Disconnected)
+    }
+}

@@ -1,0 +1,1576 @@
+/// Pure projections for the Settings surface. Every reader treats absent, null,
+/// mistyped and malformed JSON as an empty/default value; no parser traps on a
+/// server payload. The write fence is the single policy for read-only slots.
+namespace s2blood.desktop
+
+pub struct KeybindingRow {
+    pub command: str = ""
+    pub key: str = ""
+    pub when: str = ""
+    pub when_ast: str = ""
+}
+
+pub struct NotificationSettings {
+    pub enabled: bool = false
+    pub on_turn_complete: bool = true
+    pub on_action_required: bool = true
+    pub sound: bool = true
+}
+
+pub struct SidebarSettings {
+    pub grouping: str = "project"
+    pub order: str = "recent"
+    pub density: str = "comfortable"
+    pub working_section: bool = true
+}
+
+pub struct ConfirmationSettings {
+    pub destructive_actions: bool = true
+    pub close_active_thread: bool = false
+    pub quit_with_active_runs: bool = true
+}
+
+pub struct ChatSettings {
+    pub enabled: bool = true
+    pub send_on_enter: bool = true
+    pub show_timestamps: bool = true
+    pub prompt_suggestions: bool = true
+    pub background_compaction: bool = false
+    pub compact_idle_threads: bool = false
+    pub streaming_mode: str = "paragraph"
+    pub delete_old_tool_calls: bool = false
+}
+
+pub struct DiffSettings {
+    pub enabled: bool = true
+    pub auto_open: bool = false
+    pub word_wrap: bool = true
+    pub show_inline: bool = true
+}
+
+pub struct ThreadSettings {
+    pub enabled: bool = true
+    pub groups_enabled: bool = false
+    pub auto_settle_on_merge: bool = true
+    pub auto_settle_after_days: f64 = 7.0
+    pub keep_pull_requests: bool = false
+    pub show_archived: bool = false
+    pub hide_tagged: bool = false
+}
+
+pub struct WorktreeSettings {
+    pub enabled: bool = true
+    pub cleanup_mode: str = "off"
+    pub start_from_origin: bool = true
+    pub submodules: str = "recursive"
+    pub default_env_mode: str = "local"
+}
+
+pub struct BrowserSettings {
+    pub enabled: bool = true
+    pub agent_access: bool = true
+    pub preview_tunnel: bool = true
+}
+
+pub struct DeviceSettings {
+    pub enabled: bool = false
+    pub agent_access: bool = false
+    pub require_approval: bool = false
+    pub hosts_configured: u64 = 0
+}
+
+pub struct VoiceSettings {
+    pub enabled: bool = true
+    pub model_id: str = ""
+    pub acceleration: str = "auto"
+    pub unload_timeout: str = "min_15"
+    pub post_processing: bool = false
+}
+
+pub struct LabsSettings {
+    pub enabled: bool = false
+    pub mcp_gateway: bool = false
+    pub workflows: bool = false
+    pub model_aliases: bool = false
+}
+
+pub struct ServerSettingsState {
+    pub notifications: NotificationSettings = NotificationSettings {}
+    pub sidebar: SidebarSettings = SidebarSettings {}
+    pub confirmations: ConfirmationSettings = ConfirmationSettings {}
+    pub chat: ChatSettings = ChatSettings {}
+    pub diff: DiffSettings = DiffSettings {}
+    pub thread: ThreadSettings = ThreadSettings {}
+    pub worktree: WorktreeSettings = WorktreeSettings {}
+    pub browser: BrowserSettings = BrowserSettings {}
+    pub device: DeviceSettings = DeviceSettings {}
+    pub voice: VoiceSettings = VoiceSettings {}
+    pub labs: LabsSettings = LabsSettings {}
+    pub keybindings: Vec<KeybindingRow> = []
+    pub telemetry_tier: str = "minimal"
+    pub agent_feedback_mode: str = "off"
+    pub environment_name: str = ""
+}
+
+pub struct ProviderSettingRow {
+    pub instance_id: str = ""
+    pub driver: str = ""
+    pub display_name: str = ""
+    pub version: str = ""
+    pub enabled: bool = false
+    pub installed: bool = false
+    pub status: str = "unknown"
+    pub auth_status: str = "unknown"
+    pub binary_path: str = ""
+    pub home_path: str = ""
+    pub shadow_home_path: str = ""
+    pub turn_off_at_usage_limit: bool = false
+}
+
+pub struct McpServerRow {
+    pub name: str = ""
+    pub status: str = "unknown"
+    pub tool_count: u64 = 0
+    pub error_summary: str = ""
+    pub failing: bool = false
+}
+
+pub struct StorageCleanupSummary {
+    pub total_bytes: u64 = 0
+    pub reclaimable_bytes: u64 = 0
+    pub tool_output_bytes: u64 = 0
+    pub database_bytes: u64 = 0
+    pub item_count: u64 = 0
+    pub bytes_freed: u64 = 0
+}
+
+pub struct DiagnosticsSummary {
+    pub trace_count: u64 = 0
+    pub error_count: u64 = 0
+    pub memory_mb: f64 = 0.0
+    pub cpu_pct: f64 = 0.0
+    pub uptime_sec: u64 = 0
+}
+
+pub struct AccessSummary {
+    pub version: str = ""
+    pub network_access: bool = false
+    pub hosted_connect: bool = false
+    pub preview_tunnel: bool = false
+    pub authorized_client_count: u64 = 0
+}
+
+/// Every write the Settings UI can attempt. Local-only preferences stay on this
+/// device and are safe over a read-only connection; all other operations mutate
+/// the server and must be blocked when `read_only` is true.
+@derive(Copy, Eq, Show)
+pub enum SettingsWriteOp {
+    UpdateLocalPreference
+    UpdateServerSettings
+    UpsertKeybinding
+    RemoveKeybinding
+    UpdateProvider
+    RunStorageCleanup
+    ReclaimDatabase
+    MutateScheduledTask
+    MutateAccess
+    CheckSecretSource
+}
+
+pub fn SettingsWriteOp.is_local_only(op: SettingsWriteOp) -> bool {
+    op is .UpdateLocalPreference
+}
+
+pub fn SettingsWriteOp.is_server_mutation(op: SettingsWriteOp) -> bool {
+    !op.is_local_only()
+}
+
+pub fn server_write_ops() -> [SettingsWriteOp; 9] {
+    [
+        .UpdateServerSettings,
+        .UpsertKeybinding,
+        .RemoveKeybinding,
+        .UpdateProvider,
+        .RunStorageCleanup,
+        .ReclaimDatabase,
+        .MutateScheduledTask,
+        .MutateAccess,
+        .CheckSecretSource,
+    ]
+}
+
+pub fn local_write_ops() -> [SettingsWriteOp; 1] {
+    [.UpdateLocalPreference]
+}
+
+/// Strict fence: server mutations are allowed only when the active slot is writable.
+pub fn can_dispatch_write(read_only: bool, op: SettingsWriteOp) -> bool {
+    match op {
+        .UpdateLocalPreference => true,
+        .UpdateServerSettings
+        | .UpsertKeybinding
+        | .RemoveKeybinding
+        | .UpdateProvider
+        | .RunStorageCleanup
+        | .ReclaimDatabase
+        | .MutateScheduledTask
+        | .MutateAccess
+        | .CheckSecretSource => !read_only,
+    }
+}
+
+pub fn has_mcp_failures(rows: Vec<McpServerRow>) -> bool {
+    for row in rows {
+        if row.failing { return true }
+    }
+    false
+}
+
+// ---- Defensive JSON readers
+
+priv fn sp_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let got: Option<Option<std.json.Cursor>> = try c.opt_field(key)
+    let v = (got ?? .None) ?? return .None
+    let kind: Option<std.json.Kind> = try v.kind()
+    if (kind ?? .Null) is .Null { .None } else { .Some(v) }
+}
+
+priv fn sp_field_obj(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let v = sp_opt_field(c, key) ?? return .None
+    let kind: Option<std.json.Kind> = try v.kind()
+    if (kind ?? .Null) is .Object { .Some(v) } else { .None }
+}
+
+priv fn sp_first_obj(c: std.json.Cursor, keys: [str]) -> Option<std.json.Cursor> {
+    for key in keys {
+        if sp_field_obj(c, key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn sp_raw_value(c: std.json.Cursor, key: str) -> Option<str> {
+    if !sp_is_object(c) { return .None }
+    let fields = c
+    loop {
+        let got: Option<Option<std.json.Field>> = try fields.next_field()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let f = match inner { .Some(v) => v, .None => break }
+        let name: Option<str> = try f.key_str()
+        if name is .Some(found) && found == key {
+            let raw: Option<[u8]> = try f.value.raw()
+            return .Some(std.text.from_utf8_lossy(raw ?? []))
+        }
+    }
+    .None
+}
+
+priv fn sp_has_key(c: std.json.Cursor, key: str) -> bool {
+    sp_raw_value(c, key) is .Some(_)
+}
+
+priv fn sp_is_explicit_null(c: std.json.Cursor, key: str) -> bool {
+    if sp_raw_value(c, key) is .Some(raw) { return raw.trim() == "null" }
+    false
+}
+
+priv fn sp_is_object(c: std.json.Cursor) -> bool {
+    let kind: Option<std.json.Kind> = try c.kind()
+    (kind ?? .Null) is .Object
+}
+
+priv fn sp_is_array(c: std.json.Cursor) -> bool {
+    let kind: Option<std.json.Kind> = try c.kind()
+    (kind ?? .Null) is .Array
+}
+
+priv fn sp_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let got: Option<Option<str>> = try c.opt_str(key)
+    got ?? .None
+}
+
+priv fn sp_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    let got: Option<Option<bool>> = try c.opt_bool(key)
+    got ?? .None
+}
+
+priv fn sp_opt_boolish(c: std.json.Cursor, key: str) -> Option<bool> {
+    if sp_opt_bool(c, key) is .Some(v) { return .Some(v) }
+    let text = sp_opt_str(c, key) ?? return .None
+    match std.text.ascii_lower_str(text.trim()) {
+        "true" | "1" | "on" | "yes" | "enabled" => .Some(true)
+        "false" | "0" | "off" | "no" | "disabled" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn sp_raw_field(c: std.json.Cursor, key: str) -> str {
+    let v = sp_opt_field(c, key) ?? return ""
+    let raw: Option<[u8]> = try v.raw()
+    match raw {
+        .Some(bytes) => std.text.from_utf8_lossy(bytes)
+        .None => ""
+    }
+}
+
+priv fn sp_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    let got: Option<Option<f64>> = try c.opt_f64(key)
+    if got is .Some(.Some(v)) { return .Some(v) }
+    let i: Option<Option<i64>> = try c.opt_i64(key)
+    if i is .Some(.Some(v)) { return .Some(v.to_f64()) }
+    let u: Option<Option<u64>> = try c.opt_u64(key)
+    if u is .Some(.Some(v)) { return .Some(v.to_f64()) }
+    .None
+}
+
+priv fn sp_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    let got: Option<Option<u64>> = try c.opt_u64(key)
+    if got is .Some(.Some(v)) { return .Some(v) }
+    let f = sp_opt_f64(c, key) ?? return .None
+    if !std.f64.is_finite(f) || f < 0.0 || f > 18_446_744_073_709_551_615.0 { return .None }
+    .Some(f.to_u64())
+}
+
+priv fn sp_str(c: std.json.Cursor, key: str, fallback: str) -> str {
+    sp_opt_str(c, key) ?? fallback.clone()
+}
+
+priv fn sp_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    sp_opt_bool(c, key) ?? fallback
+}
+
+priv fn sp_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    sp_opt_u64(c, key) ?? fallback
+}
+
+priv fn sp_first_str(c: std.json.Cursor, keys: [str], fallback: str) -> str {
+    for key in keys {
+        if sp_opt_str(c, key) is .Some(v) { return v }
+    }
+    fallback.clone()
+}
+
+priv fn sp_first_bool(c: std.json.Cursor, keys: [str], fallback: bool) -> bool {
+    for key in keys {
+        if sp_opt_bool(c, key) is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn sp_first_boolish(c: std.json.Cursor, keys: [str], fallback: bool) -> bool {
+    for key in keys {
+        if sp_opt_boolish(c, key) is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn sp_first_boolish_opt(c: std.json.Cursor, keys: [str]) -> Option<bool> {
+    for key in keys {
+        if sp_opt_boolish(c, key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn sp_first_u64(c: std.json.Cursor, keys: [str], fallback: u64) -> u64 {
+    for key in keys {
+        if sp_opt_u64(c, key) is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn sp_first_f64(c: std.json.Cursor, keys: [str], fallback: f64) -> f64 {
+    for key in keys {
+        if sp_opt_f64(c, key) is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn sp_array_len(c: std.json.Cursor, key: str) -> u64 {
+    let list = sp_opt_field(c, key) ?? return 0
+    if !sp_is_array(list) { return 0 }
+    let out: u64 = 0
+    let it = list
+    loop {
+        let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        out += 1
+    }
+    out
+}
+
+priv fn sp_first_array_len(c: std.json.Cursor, keys: [str]) -> Option<u64> {
+    for key in keys {
+        if sp_opt_field(c, key) is .Some(list) && sp_is_array(list) { return .Some(sp_array_len(c, key)) }
+    }
+    .None
+}
+
+priv fn sp_root(text: str) -> Option<std.json.Cursor> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(value) = parsed else { return .None }
+    if value is .Object { .. } || value is .List(_) { .Some(std.json.Cursor.new(text)) } else { .None }
+}
+
+priv fn sp_config_root(root: std.json.Cursor) -> std.json.Cursor {
+    if sp_field_obj(root, "config") is .Some(cfg) { return cfg }
+    root
+}
+
+priv fn sp_doc(c: std.json.Cursor) -> std.json.Cursor {
+    let cfg = sp_config_root(c)
+    if sp_field_obj(cfg, "settings") is .Some(settings) { return settings }
+    if sp_field_obj(cfg, "sparseSettings") is .Some(settings) { return settings }
+    cfg
+}
+
+priv fn sp_key_token(key: str) -> str {
+    if key == " " { "space".clone() } else { key.clone() }
+}
+
+priv fn sp_keybinding(c: std.json.Cursor) -> KeybindingRow {
+    let row = KeybindingRow {}
+    row.command = sp_str(c, "command", "")
+    row.key = sp_key_token(sp_str(c, "key", ""))
+    row.when = sp_str(c, "when", "")
+    row.when_ast = sp_raw_field(c, "whenAst")
+    if sp_field_obj(c, "shortcut") is .Some(sc) {
+        let key = sp_key_token(sp_str(sc, "key", ""))
+        if key != "" {
+            let out = ""
+            if sp_bool(sc, "modKey", false) { out.push("mod+") }
+            if sp_bool(sc, "metaKey", false) { out.push("meta+") }
+            if sp_bool(sc, "ctrlKey", false) { out.push("ctrl+") }
+            if sp_bool(sc, "altKey", false) { out.push("alt+") }
+            if sp_bool(sc, "shiftKey", false) { out.push("shift+") }
+            out.push(key)
+            row.key = move out
+        }
+    }
+    row
+}
+
+priv fn sp_keybindings(root: std.json.Cursor) -> Vec<KeybindingRow> {
+    let rows: Vec<KeybindingRow> = []
+    let list = sp_opt_field(root, "keybindings") ?? return rows
+    if !sp_is_array(list) { return rows }
+    let it = list
+    loop {
+        let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let elem = match inner { .Some(v) => v, .None => break }
+        if sp_is_object(elem) { rows.push(sp_keybinding(elem)) }
+    }
+    rows
+}
+
+priv fn sp_storage_rules_present(sc: std.json.Cursor) -> bool {
+    for key in ["worktreeKeepWhen", "worktreeAfterDays", "worktreeSettledAfterDays", "worktreeOnMerge", "worktreeOnDelete", "worktreeUnchanged", "browserArtifactsAfterDays", "logsAfterDays"] {
+        if sp_has_key(sc, key) { return true }
+    }
+    false
+}
+
+priv fn sp_server_settings(doc: std.json.Cursor) -> ServerSettingsState {
+    let state = ServerSettingsState {}
+
+    let notif = NotificationSettings {}
+    if sp_opt_bool(doc, "notifications") is .Some(v) { notif.enabled = v }
+    if sp_opt_bool(doc, "notificationsEnabled") is .Some(v) { notif.enabled = v }
+    if sp_field_obj(doc, "notifications") is .Some(n) {
+        notif.enabled = sp_first_bool(n, ["enabled", "desktopNotifications"], notif.enabled)
+        notif.on_turn_complete = sp_first_bool(n, ["onTurnComplete", "turnComplete", "turnCompleted"], notif.on_turn_complete)
+        notif.on_action_required = sp_first_bool(n, ["onActionRequired", "actionRequired", "requiresInput"], notif.on_action_required)
+        notif.sound = sp_first_bool(n, ["sound", "playSound", "notificationSound"], notif.sound)
+    }
+    notif.on_turn_complete = sp_first_bool(doc, ["notifyOnTurnComplete"], notif.on_turn_complete)
+    notif.on_action_required = sp_first_bool(doc, ["notifyOnActionRequired"], notif.on_action_required)
+    notif.sound = sp_first_bool(doc, ["notificationSound", "desktopNotificationSound"], notif.sound)
+    state.notifications = move notif
+
+    let sidebar = SidebarSettings {}
+    if sp_field_obj(doc, "sidebar") is .Some(s) {
+        sidebar.grouping = sp_first_str(s, ["grouping", "groupBy"], sidebar.grouping)
+        sidebar.order = sp_first_str(s, ["order", "sort", "sortOrder"], sidebar.order)
+        sidebar.density = sp_first_str(s, ["density", "rowDensity"], sidebar.density)
+        sidebar.working_section = sp_first_bool(s, ["workingSection", "showWorkingSection", "showWorking"], sidebar.working_section)
+    }
+    sidebar.grouping = sp_first_str(doc, ["sidebarGrouping"], sidebar.grouping)
+    sidebar.order = sp_first_str(doc, ["sidebarOrder", "sidebarSortOrder"], sidebar.order)
+    sidebar.density = sp_first_str(doc, ["sidebarDensity", "sidebarRowDensity"], sidebar.density)
+    if sp_opt_bool(doc, "compactDensity") is .Some(compact) {
+        sidebar.density = if compact { "compact" } else { "comfortable" }
+    }
+    sidebar.working_section = sp_first_bool(doc, ["sidebarWorkingSection", "sidebarShowWorking"], sidebar.working_section)
+    state.sidebar = move sidebar
+
+    let confirm = ConfirmationSettings {}
+    if sp_field_obj(doc, "confirmations") is .Some(c) {
+        confirm.destructive_actions = sp_first_bool(c, ["destructiveActions", "confirmBeforeDelete", "destructive"], confirm.destructive_actions)
+        confirm.close_active_thread = sp_first_bool(c, ["closeActiveThread", "closeWithActiveThread"], confirm.close_active_thread)
+        confirm.quit_with_active_runs = sp_first_bool(c, ["quitWithActiveRuns", "confirmQuit"], confirm.quit_with_active_runs)
+    }
+    confirm.destructive_actions = sp_first_bool(doc, ["confirmDestructiveActions", "confirmBeforeDelete", "confirmBeforeDestructiveActions"], confirm.destructive_actions)
+    confirm.close_active_thread = sp_first_bool(doc, ["confirmCloseActiveThread"], confirm.close_active_thread)
+    confirm.quit_with_active_runs = sp_first_bool(doc, ["confirmQuitWithActiveRuns", "confirmQuit"], confirm.quit_with_active_runs)
+    state.confirmations = move confirm
+
+    let chat = ChatSettings {}
+    if sp_field_obj(doc, "chat") is .Some(ch) {
+        chat.enabled = sp_first_bool(ch, ["enabled"], chat.enabled)
+        chat.send_on_enter = sp_first_bool(ch, ["sendOnEnter"], chat.send_on_enter)
+        chat.show_timestamps = sp_first_bool(ch, ["showTimestamps", "timestamps"], chat.show_timestamps)
+        chat.prompt_suggestions = sp_first_bool(ch, ["promptSuggestions", "promptSuggestionsEnabled"], chat.prompt_suggestions)
+        chat.background_compaction = sp_first_bool(ch, ["backgroundCompaction", "backgroundCompactionEnabled"], chat.background_compaction)
+        chat.compact_idle_threads = sp_first_bool(ch, ["compactIdleThreads"], chat.compact_idle_threads)
+        chat.streaming_mode = sp_first_str(ch, ["streamingMode", "responseStreamingMode"], chat.streaming_mode)
+        chat.delete_old_tool_calls = sp_first_bool(ch, ["deleteOldToolCalls"], chat.delete_old_tool_calls)
+    }
+    chat.enabled = sp_first_bool(doc, ["chatEnabled"], chat.enabled)
+    chat.send_on_enter = sp_first_bool(doc, ["chatSendOnEnter", "sendOnEnter"], chat.send_on_enter)
+    chat.show_timestamps = sp_first_bool(doc, ["chatShowTimestamps"], chat.show_timestamps)
+    chat.prompt_suggestions = sp_first_bool(doc, ["promptSuggestionsEnabled"], chat.prompt_suggestions)
+    chat.background_compaction = sp_first_bool(doc, ["backgroundCompactionEnabled"], chat.background_compaction)
+    if sp_opt_bool(doc, "compactIdleThreads") is .Some(v) {
+        chat.compact_idle_threads = v
+    } else if sp_opt_str(doc, "idleCompaction") is .Some(mode) {
+        chat.compact_idle_threads = mode == "beforeCacheExpires"
+    }
+    chat.streaming_mode = sp_first_str(doc, ["responseStreamingMode"], chat.streaming_mode)
+    chat.delete_old_tool_calls = sp_first_bool(doc, ["deleteOldToolCalls"], chat.delete_old_tool_calls)
+    state.chat = move chat
+
+    let diff = DiffSettings {}
+    if sp_field_obj(doc, "diff") is .Some(d) {
+        diff.enabled = sp_first_bool(d, ["enabled"], diff.enabled)
+        diff.auto_open = sp_first_bool(d, ["autoOpen", "openOnChange"], diff.auto_open)
+        diff.word_wrap = sp_first_bool(d, ["wordWrap", "wrap"], diff.word_wrap)
+        diff.show_inline = sp_first_bool(d, ["showInline", "inline"], diff.show_inline)
+    }
+    diff.enabled = sp_first_bool(doc, ["diffEnabled"], diff.enabled)
+    diff.auto_open = sp_first_bool(doc, ["diffAutoOpen"], diff.auto_open)
+    diff.word_wrap = sp_first_bool(doc, ["diffWordWrap"], diff.word_wrap)
+    diff.show_inline = sp_first_bool(doc, ["diffShowInline"], diff.show_inline)
+    state.diff = move diff
+
+    let thread = ThreadSettings {}
+    if sp_field_obj(doc, "thread") is .Some(t) {
+        thread.enabled = sp_first_bool(t, ["enabled"], thread.enabled)
+        thread.groups_enabled = sp_first_bool(t, ["groupsEnabled"], thread.groups_enabled)
+        thread.auto_settle_on_merge = sp_first_bool(t, ["autoSettleOnMerge"], thread.auto_settle_on_merge)
+        let days = sp_first_f64(t, ["autoSettleAfterDays", "autoSettleDays"], -1.0)
+        if days >= 0.0 && std.f64.is_finite(days) {
+            thread.auto_settle_after_days = days
+        } else {
+            for key in ["autoSettleAfterDays", "autoSettleDays", "sidebarAutoSettleAfterDays"] {
+                if sp_is_explicit_null(t, key) { thread.auto_settle_after_days = 0.0 }
+            }
+        }
+        thread.keep_pull_requests = sp_first_bool(t, ["keepPullRequests"], thread.keep_pull_requests)
+        thread.show_archived = sp_first_bool(t, ["showArchived"], thread.show_archived)
+        thread.hide_tagged = sp_first_bool(t, ["hideTagged"], thread.hide_tagged)
+    }
+    thread.enabled = sp_first_bool(doc, ["threadEnabled"], thread.enabled)
+    thread.groups_enabled = sp_first_bool(doc, ["threadGroupsEnabled"], thread.groups_enabled)
+    thread.auto_settle_on_merge = sp_first_bool(doc, ["sidebarAutoSettleOnMerge"], thread.auto_settle_on_merge)
+    let days = sp_first_f64(doc, ["autoSettleDays", "sidebarAutoSettleAfterDays", "autoSettleAfterDays"], -1.0)
+    if days >= 0.0 && std.f64.is_finite(days) {
+        thread.auto_settle_after_days = days
+    } else {
+        for key in ["sidebarAutoSettleAfterDays", "autoSettleDays", "autoSettleAfterDays"] {
+            if sp_is_explicit_null(doc, key) { thread.auto_settle_after_days = 0.0 }
+        }
+    }
+    thread.keep_pull_requests = sp_first_bool(doc, ["sidebarAutoSettleKeepPullRequests"], thread.keep_pull_requests)
+    thread.show_archived = sp_first_bool(doc, ["threadShowArchived"], thread.show_archived)
+    thread.hide_tagged = sp_first_bool(doc, ["hideTaggedThreads"], thread.hide_tagged)
+    state.thread = move thread
+
+    let worktree = WorktreeSettings {}
+    let cleanup_mode = ""
+    if sp_field_obj(doc, "worktree") is .Some(w) {
+        worktree.enabled = sp_first_bool(w, ["enabled"], worktree.enabled)
+        cleanup_mode = sp_first_str(w, ["cleanupMode", "mode"], "")
+        worktree.start_from_origin = sp_first_bool(w, ["startFromOrigin", "newWorktreesStartFromOrigin"], worktree.start_from_origin)
+        worktree.submodules = sp_first_str(w, ["submodules"], worktree.submodules)
+        worktree.default_env_mode = sp_first_str(w, ["defaultEnvMode", "defaultThreadEnvMode"], worktree.default_env_mode)
+    }
+    if sp_field_obj(doc, "worktreeCleanup") is .Some(wc) {
+        cleanup_mode = sp_first_str(wc, ["mode"], cleanup_mode)
+    }
+    worktree.enabled = sp_first_bool(doc, ["worktreeEnabled"], worktree.enabled)
+    if sp_opt_str(doc, "worktreeCleanupMode") is .Some(mode) { cleanup_mode = mode }
+    if cleanup_mode == "" {
+        if sp_field_obj(doc, "storageCleanup") is .Some(sc) && sp_storage_rules_present(sc) {
+            cleanup_mode = "custom"
+        } else { cleanup_mode = "off" }
+    }
+    worktree.cleanup_mode = cleanup_mode
+    worktree.start_from_origin = sp_first_bool(doc, ["newWorktreesStartFromOrigin"], worktree.start_from_origin)
+    worktree.submodules = sp_first_str(doc, ["worktreeSubmodules"], worktree.submodules)
+    worktree.default_env_mode = sp_first_str(doc, ["defaultThreadEnvMode"], worktree.default_env_mode)
+    state.worktree = move worktree
+
+    let browser = BrowserSettings {}
+    if sp_field_obj(doc, "browser") is .Some(b) {
+        browser.enabled = sp_first_bool(b, ["enabled"], browser.enabled)
+        browser.agent_access = sp_first_bool(b, ["agentAccess", "agentBrowserAccess"], browser.agent_access)
+        browser.preview_tunnel = sp_first_bool(b, ["previewTunnel", "tunnel"], browser.preview_tunnel)
+    }
+    browser.enabled = sp_first_bool(doc, ["browserEnabled"], browser.enabled)
+    browser.agent_access = sp_first_bool(doc, ["enableAgentBrowserAccess"], browser.agent_access)
+    browser.preview_tunnel = sp_first_bool(doc, ["enablePreviewTunnel", "previewTunnelEnabled"], browser.preview_tunnel)
+    state.browser = move browser
+
+    let device = DeviceSettings {}
+    if sp_field_obj(doc, "device") is .Some(d) {
+        device.enabled = sp_first_bool(d, ["enabled", "deviceSupport"], device.enabled)
+        device.agent_access = sp_first_bool(d, ["agentAccess", "agentDeviceAccess"], device.agent_access)
+        device.require_approval = sp_first_bool(d, ["requireApproval", "requireConnectApproval"], device.require_approval)
+        device.hosts_configured = sp_first_u64(d, ["hostsConfigured", "hostCount"], device.hosts_configured)
+    }
+    device.enabled = sp_first_bool(doc, ["enableDeviceSupport", "deviceSupportEnabled"], device.enabled)
+    device.agent_access = sp_first_bool(doc, ["enableAgentDeviceAccess"], device.agent_access)
+    device.require_approval = sp_first_bool(doc, ["requireConnectDeviceApproval"], device.require_approval)
+    if sp_opt_u64(doc, "deviceHostsConfigured") is .Some(v) { device.hosts_configured = v }
+    if sp_field_obj(doc, "device") is .None && device.hosts_configured == 0 {
+        device.hosts_configured = sp_array_len(doc, "deviceHosts")
+            .saturating_add(sp_array_len(doc, "easDeviceHosts"))
+            .saturating_add(sp_array_len(doc, "simlockDeviceHosts"))
+    }
+    state.device = move device
+
+    let voice = VoiceSettings {}
+    if sp_field_obj(doc, "voice") is .Some(v) {
+        voice.enabled = sp_first_bool(v, ["enabled"], voice.enabled)
+        voice.model_id = sp_first_str(v, ["modelId", "model"], voice.model_id)
+        voice.acceleration = sp_first_str(v, ["acceleration"], voice.acceleration)
+        voice.unload_timeout = sp_first_str(v, ["unloadTimeout", "unload"], voice.unload_timeout)
+        voice.post_processing = sp_first_bool(v, ["postProcessing", "postProcessingEnabled"], voice.post_processing)
+    }
+    voice.enabled = sp_first_bool(doc, ["voiceEnabled"], voice.enabled)
+    voice.model_id = sp_first_str(doc, ["speechModelId", "voiceModelId"], voice.model_id)
+    voice.acceleration = sp_first_str(doc, ["speechAcceleration", "voiceAcceleration"], voice.acceleration)
+    voice.unload_timeout = sp_first_str(doc, ["speechModelUnloadTimeout", "voiceUnloadTimeout"], voice.unload_timeout)
+    if sp_opt_field(doc, "speechPostProcessingModelSelection") is .Some(_) { voice.post_processing = true }
+    state.voice = move voice
+
+    let labs = LabsSettings {}
+    if sp_field_obj(doc, "labs") is .Some(l) {
+        labs.enabled = sp_first_bool(l, ["enabled"], labs.enabled)
+        labs.mcp_gateway = sp_first_bool(l, ["mcpGateway", "mcpGatewayEnabled"], labs.mcp_gateway)
+        labs.workflows = sp_first_bool(l, ["workflows", "workflowsEnabled"], labs.workflows)
+        labs.model_aliases = sp_first_bool(l, ["modelAliases", "modelAliasesEnabled"], labs.model_aliases)
+    }
+    labs.enabled = sp_first_bool(doc, ["labsEnabled"], labs.enabled)
+    labs.mcp_gateway = sp_first_bool(doc, ["mcpGatewayEnabled"], labs.mcp_gateway)
+    labs.workflows = sp_first_bool(doc, ["workflowsEnabled"], labs.workflows)
+    labs.model_aliases = sp_first_bool(doc, ["modelAliasesEnabled"], labs.model_aliases)
+    state.labs = move labs
+
+    state.telemetry_tier = sp_first_str(doc, ["telemetryTier"], state.telemetry_tier)
+    if sp_field_obj(doc, "agentFeedback") is .Some(f) {
+        state.agent_feedback_mode = sp_first_str(f, ["mode"], state.agent_feedback_mode)
+    } else {
+        state.agent_feedback_mode = sp_first_str(doc, ["agentFeedback", "agentFeedbackMode"], state.agent_feedback_mode)
+    }
+    state.environment_name = sp_first_str(doc, ["environmentName"], "")
+    state.keybindings = sp_keybindings(doc)
+    state
+}
+
+/// Parse a `server.getSettings` object, a `subscribeServerConfig` snapshot, or
+/// a compact snapshot with `config.settings` / `config.sparseSettings`.
+pub fn parse_server_settings(text: str) -> ServerSettingsState {
+    let root = sp_root(text) ?? return ServerSettingsState {}
+    if !sp_is_object(root) { return ServerSettingsState {} }
+    let cfg = sp_config_root(root)
+    let state = sp_server_settings(sp_doc(root))
+    let from_cfg = sp_keybindings(cfg)
+    if from_cfg.len() > 0 { state.keybindings = move from_cfg }
+    state
+}
+
+priv fn sp_provider_row(c: std.json.Cursor, fallback_id: str) -> ProviderSettingRow {
+    let row = ProviderSettingRow {}
+    let cfg = sp_field_obj(c, "config")
+    let runtime = sp_field_obj(c, "runtimePaths")
+    let auth = sp_field_obj(c, "auth")
+    row.instance_id = sp_first_str(c, ["instanceId", "id"], fallback_id)
+    row.driver = sp_first_str(c, ["driver", "provider"], "")
+    row.display_name = sp_first_str(c, ["displayName", "name"], "")
+    if row.display_name == "" { row.display_name = if row.driver != "" { row.driver.clone() } else { row.instance_id.clone() } }
+    row.version = sp_str(c, "version", "")
+    row.enabled = sp_first_bool(c, ["enabled"], false)
+    if row.enabled && cfg is .Some(cfg_c) && sp_opt_bool(cfg_c, "enabled") is .Some(false) {
+        row.enabled = false
+    }
+    if sp_has_key(c, "usageLimitDisabled") || row.driver == "grok" { row.enabled = false }
+    row.installed = sp_first_bool(c, ["installed"], false)
+    row.status = sp_str(c, "status", if row.enabled { "unknown" } else { "disabled" })
+    row.auth_status = sp_first_str(c, ["authStatus", "authenticationStatus"], "unknown")
+    if auth is .Some(a) {
+        if sp_opt_str(a, "status") is .Some(v) { row.auth_status = v }
+    }
+    row.binary_path = sp_first_str(c, ["binaryPath", "binary"], "")
+    if row.binary_path == "" && cfg is .Some(cfg_c) {
+        row.binary_path = sp_first_str(cfg_c, ["binaryPath", "binary"], "")
+    }
+    row.home_path = sp_first_str(c, ["homePath"], "")
+    if row.home_path == "" && cfg is .Some(cfg_c) { row.home_path = sp_first_str(cfg_c, ["homePath"], "") }
+    if row.home_path == "" && runtime is .Some(rt) { row.home_path = sp_first_str(rt, ["homePath"], "") }
+    row.shadow_home_path = sp_first_str(c, ["shadowHomePath"], "")
+    if row.shadow_home_path == "" && cfg is .Some(cfg_c) { row.shadow_home_path = sp_first_str(cfg_c, ["shadowHomePath"], "") }
+    if row.shadow_home_path == "" && runtime is .Some(rt) { row.shadow_home_path = sp_first_str(rt, ["shadowHomePath"], "") }
+    row.turn_off_at_usage_limit = sp_first_bool(c, ["turnOffAtUsageLimit", "disableOnUsageLimit"], false)
+    row
+}
+
+priv fn sp_provider_array(c: std.json.Cursor) -> Vec<ProviderSettingRow> {
+    let rows: Vec<ProviderSettingRow> = []
+    let it = c
+    loop {
+        let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let elem = match inner { .Some(v) => v, .None => break }
+        if sp_is_object(elem) { rows.push(sp_provider_row(elem, "")) }
+    }
+    rows
+}
+
+priv fn sp_provider_map(c: std.json.Cursor) -> Vec<ProviderSettingRow> {
+    let rows: Vec<ProviderSettingRow> = []
+    let fields = c
+    loop {
+        let got: Option<Option<std.json.Field>> = try fields.next_field()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let f = match inner { .Some(v) => v, .None => break }
+        let key: Option<str> = try f.key_str()
+        if key is .Some(name) {
+            if sp_is_object(f.value) { rows.push(sp_provider_row(f.value, name)) }
+        }
+    }
+    rows
+}
+
+priv fn sp_provider_field_rows(c: std.json.Cursor, key: str) -> Vec<ProviderSettingRow> {
+    let val = sp_opt_field(c, key) ?? return []
+    if sp_is_array(val) { return sp_provider_array(val) }
+    if sp_is_object(val) { return sp_provider_map(val) }
+    []
+}
+
+priv fn sp_merge_provider(move cur: ProviderSettingRow, move inc: ProviderSettingRow) -> ProviderSettingRow {
+    let out = cur
+    if out.driver == "" { out.driver = inc.driver.clone() }
+    if out.display_name == "" || out.display_name == out.instance_id || out.display_name == out.driver {
+        if inc.display_name != "" { out.display_name = inc.display_name.clone() }
+    }
+    if out.version == "" { out.version = inc.version.clone() }
+    if !out.installed && inc.installed { out.installed = true }
+    if out.status == "unknown" && inc.status != "unknown" { out.status = inc.status.clone() }
+    if out.auth_status == "unknown" && inc.auth_status != "unknown" { out.auth_status = inc.auth_status.clone() }
+    if out.binary_path == "" { out.binary_path = inc.binary_path.clone() }
+    if out.home_path == "" { out.home_path = inc.home_path.clone() }
+    if out.shadow_home_path == "" { out.shadow_home_path = inc.shadow_home_path.clone() }
+    if inc.turn_off_at_usage_limit { out.turn_off_at_usage_limit = true }
+    out
+}
+
+priv fn sp_merge_provider_rows(mut rows: Vec<ProviderSettingRow>, incoming: Vec<ProviderSettingRow>) {
+    for inc in incoming {
+        let found: i64 = -1
+        if inc.instance_id != "" {
+            for i in 0..rows.len() {
+                if rows[i].instance_id == inc.instance_id { found = i.to_i64(); break }
+            }
+        }
+        if found < 0 {
+            rows.push(inc.clone())
+        } else {
+            let i = found.to_u64()
+            rows[i] = sp_merge_provider(rows[i].clone(), inc.clone())
+        }
+    }
+}
+
+priv fn sp_apply_provider_map(mut rows: Vec<ProviderSettingRow>, map: std.json.Cursor) {
+    let fields = map
+    loop {
+        let got: Option<Option<std.json.Field>> = try fields.next_field()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let f = match inner { .Some(v) => v, .None => break }
+        let key: Option<str> = try f.key_str()
+        let name = key ?? continue
+        if !sp_is_object(f.value) { continue }
+        let inc = sp_provider_row(f.value, name)
+        let id = inc.instance_id.clone()
+        let found: i64 = -1
+        if id != "" {
+            for i in 0..rows.len() {
+                if rows[i].instance_id == id { found = i.to_i64(); break }
+            }
+        }
+        if found < 0 {
+            rows.push(move inc)
+            continue
+        }
+        let i = found.to_u64()
+        let merged = sp_merge_provider(rows[i].clone(), move inc)
+        rows[i] = merged
+        let cfg = sp_field_obj(f.value, "config")
+        let explicit_off = sp_opt_bool(f.value, "enabled") is .Some(false)
+            || (cfg is .Some(cfg_c) && sp_opt_bool(cfg_c, "enabled") is .Some(false))
+            || sp_has_key(f.value, "usageLimitDisabled")
+        if explicit_off { rows[i].enabled = false }
+        if sp_opt_bool(f.value, "disableOnUsageLimit") is .Some(v) { rows[i].turn_off_at_usage_limit = v }
+        if sp_opt_bool(f.value, "turnOffAtUsageLimit") is .Some(v) { rows[i].turn_off_at_usage_limit = v }
+    }
+}
+
+/// Parse provider rows from a `providers` array, a settings `providerInstances`
+/// map, a single provider object, or a full config snapshot whose status rows
+/// live at `config.providers` and settings rows at `config.settings.providers`
+/// or `config.settings.providerInstances`.
+pub fn parse_provider_setting_rows(text: str) -> Vec<ProviderSettingRow> {
+    let rows: Vec<ProviderSettingRow> = []
+    let root = sp_root(text) ?? return rows
+    if sp_is_array(root) { return sp_provider_array(root) }
+    if !sp_is_object(root) { return rows }
+    if sp_opt_str(root, "instanceId") is .Some(_) || sp_opt_str(root, "driver") is .Some(_) {
+        rows.push(sp_provider_row(root, ""))
+        return rows
+    }
+    let cfg = sp_config_root(root)
+    let doc = sp_doc(root)
+    let from_cfg = sp_provider_field_rows(cfg, "providers")
+    sp_merge_provider_rows(mut rows, from_cfg)
+    if doc.offset() != cfg.offset() {
+        let from_doc = sp_provider_field_rows(doc, "providers")
+        sp_merge_provider_rows(mut rows, from_doc)
+    }
+    if sp_field_obj(cfg, "providerInstances") is .Some(map) { sp_apply_provider_map(mut rows, map) }
+    if sp_field_obj(doc, "providerInstances") is .Some(map) { sp_apply_provider_map(mut rows, map) }
+    if sp_field_obj(doc, "providers") is .Some(map) { sp_apply_provider_map(mut rows, map) }
+    rows
+}
+
+priv fn sp_mcp_row(c: std.json.Cursor, fallback_name: str, force_failure: bool) -> McpServerRow {
+    let row = McpServerRow {}
+    row.name = sp_first_str(c, ["name", "server"], fallback_name)
+    row.status = sp_str(c, "status", "")
+    row.tool_count = sp_first_u64(c, ["toolCount", "toolsCount"], 0)
+    if row.tool_count == 0 { row.tool_count = sp_array_len(c, "tools") + sp_array_len(c, "toolList") }
+    row.error_summary = sp_first_str(c, ["errorSummary", "error", "message", "lastError"], "")
+    if row.error_summary == "" && sp_field_obj(c, "error") is .Some(e) {
+        row.error_summary = sp_first_str(e, ["summary", "message", "error"], "")
+    }
+    let unsupported = sp_str(c, "unsupported", "")
+    if row.status == "" {
+        if force_failure {
+            row.status = "error"
+        } else if sp_opt_bool(c, "enabled") is .Some(false) || sp_opt_bool(c, "settingsEnabled") is .Some(false) {
+            row.status = "disabled"
+        } else if unsupported != "" {
+            row.status = "unsupported"
+        } else if row.error_summary != "" {
+            row.status = "error"
+        } else if sp_opt_field(c, "transport") is .Some(_)
+            || sp_opt_bool(c, "enabled") is .Some(true)
+            || sp_opt_bool(c, "settingsEnabled") is .Some(true)
+            || sp_opt_str(c, "summary") is .Some(_) {
+            row.status = "configured"
+        } else {
+            row.status = "unknown"
+        }
+    }
+    if row.error_summary == "" && unsupported != "" {
+        row.error_summary = "Unsupported transport: $unsupported"
+    }
+    let status_low = std.text.ascii_lower_str(row.status)
+    let bad_status = status_low is "error" | "failed" | "failing" | "unhealthy" | "unavailable" | "broken" | "offline"
+    row.failing = force_failure || sp_first_bool(c, ["failing", "failed"], false) || bad_status || row.error_summary.trim().len > 0
+    row
+}
+
+priv fn sp_mcp_array(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRow> {
+    let rows: Vec<McpServerRow> = []
+    let it = c
+    loop {
+        let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let elem = match inner { .Some(v) => v, .None => break }
+        if sp_is_object(elem) { rows.push(sp_mcp_row(elem, "", force_failure)) }
+    }
+    rows
+}
+
+priv fn sp_mcp_map(c: std.json.Cursor, force_failure: bool) -> Vec<McpServerRow> {
+    let rows: Vec<McpServerRow> = []
+    let fields = c
+    loop {
+        let got: Option<Option<std.json.Field>> = try fields.next_field()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let f = match inner { .Some(v) => v, .None => break }
+        let key: Option<str> = try f.key_str()
+        if key is .Some(name) {
+            if sp_is_object(f.value) { rows.push(sp_mcp_row(f.value, name, force_failure)) }
+        }
+    }
+    rows
+}
+
+priv fn sp_mcp_field(c: std.json.Cursor, key: str, force_failure: bool) -> Vec<McpServerRow> {
+    let val = sp_opt_field(c, key) ?? return []
+    if sp_is_array(val) { return sp_mcp_array(val, force_failure) }
+    if sp_is_object(val) { return sp_mcp_map(val, force_failure) }
+    []
+}
+
+priv fn sp_mcp_append(mut rows: Vec<McpServerRow>, incoming: Vec<McpServerRow>) {
+    for row in incoming { rows.push(row.clone()) }
+}
+
+priv fn sp_mcp_provider_failures(c: std.json.Cursor, key: str) -> Vec<McpServerRow> {
+    let rows: Vec<McpServerRow> = []
+    let val = sp_opt_field(c, key) ?? return rows
+    if sp_is_array(val) {
+        let it = val
+        loop {
+            let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+            if got is .None { break }
+            let inner = got ?? .None
+            if inner is .None { break }
+            let elem = match inner { .Some(v) => v, .None => break }
+            if sp_is_object(elem) {
+                sp_mcp_append(mut rows, sp_mcp_field(elem, "mcpStartupFailures", true))
+            }
+        }
+    } else if sp_is_object(val) {
+        let fields = val
+        loop {
+            let got: Option<Option<std.json.Field>> = try fields.next_field()
+            if got is .None { break }
+            let inner = got ?? .None
+            if inner is .None { break }
+            let f = match inner { .Some(v) => v, .None => break }
+            if sp_is_object(f.value) {
+                sp_mcp_append(mut rows, sp_mcp_field(f.value, "mcpStartupFailures", true))
+            }
+        }
+    }
+    rows
+}
+
+/// Parse MCP rows from `tools.agentMcpServers`, `tools.list`, a server map,
+/// or `<provider>.mcpStartupFailures` entries from `subscribeServerConfig`.
+pub fn parse_mcp_server_rows(text: str) -> Vec<McpServerRow> {
+    let rows: Vec<McpServerRow> = []
+    let root = sp_root(text) ?? return rows
+    if sp_is_array(root) { return sp_mcp_array(root, false) }
+    if !sp_is_object(root) { return rows }
+    let cfg = sp_config_root(root)
+    let doc = sp_doc(root)
+    sp_mcp_append(mut rows, sp_mcp_field(cfg, "servers", false))
+    sp_mcp_append(mut rows, sp_mcp_field(cfg, "mcpServers", false))
+    sp_mcp_append(mut rows, sp_mcp_field(cfg, "mcpStartupFailures", true))
+    if doc.offset() != cfg.offset() {
+        sp_mcp_append(mut rows, sp_mcp_field(doc, "servers", false))
+        sp_mcp_append(mut rows, sp_mcp_field(doc, "mcpServers", false))
+        sp_mcp_append(mut rows, sp_mcp_field(doc, "mcpStartupFailures", true))
+    }
+    sp_mcp_append(mut rows, sp_mcp_provider_failures(cfg, "providers"))
+    if doc.offset() != cfg.offset() {
+        sp_mcp_append(mut rows, sp_mcp_provider_failures(doc, "providers"))
+    }
+    if rows.len() == 0 && sp_opt_str(root, "name") is .Some(_) {
+        rows.push(sp_mcp_row(root, "", false))
+    }
+    rows
+}
+
+pub fn parse_storage_cleanup_summary(text: str) -> StorageCleanupSummary {
+    let summary = StorageCleanupSummary {}
+    let root = sp_root(text) ?? return summary
+    if !sp_is_object(root) { return summary }
+    let db = sp_field_obj(root, "database")
+    let storage = sp_field_obj(root, "storage")
+
+    summary.total_bytes = sp_first_u64(root, ["totalBytes", "totalStorageBytes", "bytesTotal", "storageBytes"], 0)
+    if summary.total_bytes == 0 && storage is .Some(s) {
+        summary.total_bytes = sp_first_u64(s, ["totalBytes", "totalStorageBytes", "bytesTotal", "storageBytes"], 0)
+    }
+    summary.reclaimable_bytes = sp_first_u64(root, ["reclaimableBytes", "reclaimable", "freeBytes"], 0)
+    if summary.reclaimable_bytes == 0 && db is .Some(d) {
+        summary.reclaimable_bytes = sp_first_u64(d, ["reclaimableBytes", "reclaimable", "freeBytes"], 0)
+    }
+    summary.database_bytes = sp_first_u64(root, ["databaseBytes", "dbBytes", "databaseSizeBytes"], 0)
+    if summary.database_bytes == 0 && db is .Some(d) {
+        summary.database_bytes = sp_first_u64(d, ["databaseBytes", "sizeBytes", "bytes"], 0)
+    }
+    summary.tool_output_bytes = sp_first_u64(root, ["toolOutputBytes", "toolOutputsBytes", "toolOutput", "toolOutputs"], 0)
+    if summary.tool_output_bytes == 0 && storage is .Some(s) {
+        summary.tool_output_bytes = sp_first_u64(s, ["toolOutputBytes", "toolOutputsBytes", "toolOutput", "toolOutputs"], 0)
+    }
+    summary.bytes_freed = sp_first_u64(root, ["bytesFreed", "freedBytes"], 0)
+    if summary.bytes_freed == 0 && storage is .Some(s) {
+        summary.bytes_freed = sp_first_u64(s, ["bytesFreed", "freedBytes"], 0)
+    }
+    let count = sp_first_u64(root, ["itemCount", "itemsCount", "count"], 0)
+    if count > 0 {
+        summary.item_count = count
+    } else if sp_field_obj(root, "counts") is .Some(counts) {
+        summary.item_count = sp_u64(counts, "removed", 0)
+            .saturating_add(sp_u64(counts, "kept", 0))
+            .saturating_add(sp_u64(counts, "failed", 0))
+    } else {
+        summary.item_count = sp_array_len(root, "entries").saturating_add(sp_first_u64(root, ["omittedCount"], 0))
+    }
+    summary
+}
+
+priv fn sp_last_array_field(c: std.json.Cursor, key: str, field: str) -> u64 {
+    let list = sp_opt_field(c, key) ?? return 0
+    if !sp_is_array(list) { return 0 }
+    let out: u64 = 0
+    let it = list
+    loop {
+        let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let elem = match inner { .Some(v) => v, .None => break }
+        if sp_is_object(elem) {
+            if sp_opt_u64(elem, field) is .Some(v) { out = v }
+        }
+    }
+    out
+}
+
+priv fn sp_last_array_f64(c: std.json.Cursor, key: str, field: str) -> f64 {
+    let list = sp_opt_field(c, key) ?? return 0.0
+    if !sp_is_array(list) { return 0.0 }
+    let out: f64 = 0.0
+    let it = list
+    loop {
+        let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+        if got is .None { break }
+        let inner = got ?? .None
+        if inner is .None { break }
+        let elem = match inner { .Some(v) => v, .None => break }
+        if sp_is_object(elem) {
+            if sp_opt_f64(elem, field) is .Some(v) { out = v }
+        }
+    }
+    out
+}
+
+priv fn sp_process_exited(c: std.json.Cursor) -> bool {
+    if sp_opt_bool(c, "exited") is .Some(true) { return true }
+    if sp_opt_bool(c, "alive") is .Some(false) { return true }
+    let status = std.text.ascii_lower_str(sp_str(c, "status", "").trim())
+    status is "exited" | "exit" | "dead" | "zombie" | "terminated" | "stopped" | "stopping"
+}
+
+priv fn sp_sum_live_field(c: std.json.Cursor, keys: [str], field: str) -> Option<f64> {
+    for key in keys {
+        let list = sp_opt_field(c, key) ?? continue
+        if !sp_is_array(list) { continue }
+        let out: f64 = 0.0
+        let it = list
+        loop {
+            let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+            if got is .None { break }
+            let inner = got ?? .None
+            if inner is .None { break }
+            let elem = match inner { .Some(v) => v, .None => break }
+            if sp_is_object(elem) && !sp_process_exited(elem) {
+                if sp_opt_f64(elem, field) is .Some(v) { out += v }
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn parse_diagnostics_summary(text: str) -> DiagnosticsSummary {
+    let summary = DiagnosticsSummary {}
+    let root = sp_root(text) ?? return summary
+    if !sp_is_object(root) { return summary }
+    let trace = sp_first_obj(root, ["trace", "traces", "diagnostics"])
+    let resource = sp_first_obj(root, ["resource", "resources", "process", "telemetry"])
+
+    summary.trace_count = sp_first_u64(root, ["traceCount", "recordCount", "spanCount"], 0)
+    if summary.trace_count == 0 && trace is .Some(t) {
+        summary.trace_count = sp_first_u64(t, ["traceCount", "recordCount", "spanCount"], 0)
+    }
+    summary.error_count = sp_first_u64(root, ["errorCount", "failureCount", "errors"], 0)
+    if summary.error_count == 0 && trace is .Some(t) {
+        summary.error_count = sp_first_u64(t, ["errorCount", "failureCount", "errors"], 0)
+    }
+
+    let direct_mb = sp_first_f64(root, ["memoryMb", "memoryMB", "rssMb", "rssMB", "memory_mb"], -1.0)
+    if direct_mb >= 0.0 && std.f64.is_finite(direct_mb) {
+        summary.memory_mb = direct_mb
+    } else {
+        let bytes = sp_first_u64(root, ["totalRssBytes", "rssBytes", "maxRssBytes", "currentRssBytes"], 0)
+        if bytes == 0 && resource is .Some(r) {
+            bytes = sp_first_u64(r, ["totalRssBytes", "rssBytes", "maxRssBytes", "currentRssBytes"], 0)
+        }
+        if bytes == 0 {
+            bytes = sp_last_array_field(root, "buckets", "maxRssBytes")
+        }
+        if bytes > 0 {
+            summary.memory_mb = bytes.to_f64() / 1_048_576.0
+        } else if sp_sum_live_field(root, ["topProcesses", "processes"], "currentRssBytes") is .Some(top) {
+            summary.memory_mb = top / 1_048_576.0
+        }
+    }
+
+    let direct_cpu = sp_first_f64(root, ["cpuPct", "cpuPercent", "totalCpuPercent", "cpu_pct"], -1.0)
+    if direct_cpu >= 0.0 && std.f64.is_finite(direct_cpu) {
+        summary.cpu_pct = direct_cpu
+    } else {
+        let cpu = sp_first_f64(root, ["totalCpuPercent", "cpuPercent", "cpuPct"], -1.0)
+        if cpu < 0.0 && resource is .Some(r) {
+            cpu = sp_first_f64(r, ["totalCpuPercent", "cpuPercent", "cpuPct"], -1.0)
+        }
+        if cpu >= 0.0 && std.f64.is_finite(cpu) {
+            summary.cpu_pct = cpu
+        } else if sp_sum_live_field(root, ["topProcesses", "processes"], "currentCpuPercent") is .Some(top) {
+            summary.cpu_pct = top
+        } else {
+            summary.cpu_pct = sp_last_array_f64(root, "buckets", "avgCpuPercent")
+        }
+    }
+
+    summary.uptime_sec = sp_first_u64(root, ["uptimeSec", "uptimeSeconds", "uptime"], 0)
+    if summary.uptime_sec == 0 && resource is .Some(r) {
+        summary.uptime_sec = sp_first_u64(r, ["uptimeSec", "uptimeSeconds", "uptime"], 0)
+    }
+    if summary.uptime_sec == 0 {
+        let ms = sp_first_u64(root, ["uptimeMs"], 0)
+        if ms > 0 { summary.uptime_sec = ms / 1000 }
+    }
+    if !std.f64.is_finite(summary.memory_mb) || summary.memory_mb < 0.0 { summary.memory_mb = 0.0 }
+    if !std.f64.is_finite(summary.cpu_pct) || summary.cpu_pct < 0.0 { summary.cpu_pct = 0.0 }
+    summary
+}
+
+priv fn sp_remote_host(host: str) -> bool {
+    let low = std.text.ascii_lower_str(host.trim())
+    if low == "" || low == "localhost" || low == "::1" || low == "[::1]" || low.starts_with("127.") { return false }
+    true
+}
+
+priv fn sp_host_network_access(c: std.json.Cursor) -> Option<bool> {
+    for key in ["host", "bindHost", "listenHost"] {
+        if sp_opt_str(c, key) is .Some(host) && host.trim().len > 0 {
+            return .Some(sp_remote_host(host))
+        }
+    }
+    .None
+}
+
+priv fn sp_tunnel_active(c: std.json.Cursor) -> bool {
+    if sp_field_obj(c, "connectTunnel") is .Some(t) {
+        if sp_opt_str(t, "hostname") is .Some(host) && host.trim().len > 0 { return true }
+    }
+    if sp_opt_str(c, "tunnelHostname") is .Some(host) && host.trim().len > 0 { return true }
+    if sp_field_obj(c, "cloud") is .Some(cloud) {
+        if sp_opt_bool(cloud, "connected") is .Some(true) || sp_opt_bool(cloud, "linked") is .Some(true) { return true }
+        let status = std.text.ascii_lower_str(sp_str(cloud, "status", ""))
+        if status is "connected" | "linked" | "active" { return true }
+    }
+    false
+}
+
+pub fn parse_access_summary(text: str) -> AccessSummary {
+    let summary = AccessSummary {}
+    let root = sp_root(text) ?? return summary
+    if !sp_is_object(root) { return summary }
+    let cfg = sp_config_root(root)
+    let doc = sp_doc(root)
+    let env = sp_field_obj(cfg, "environment")
+    if env is .None { env = sp_field_obj(root, "environment") }
+    let access = sp_first_obj(root, ["access", "payload"])
+    if access is .None { access = sp_first_obj(cfg, ["access", "payload"]) }
+    if access is .None { access = sp_first_obj(doc, ["access", "payload"]) }
+    let auth = sp_first_obj(root, ["auth"])
+    if auth is .None { auth = sp_first_obj(cfg, ["auth"]) }
+    let runtime = sp_first_obj(cfg, ["runtime", "server", "serverRuntime"])
+    if runtime is .None { runtime = sp_first_obj(root, ["runtime", "server", "serverRuntime"]) }
+
+    summary.version = sp_first_str(root, ["version", "serverVersion"], "")
+    if summary.version == "" { summary.version = sp_first_str(cfg, ["serverVersion", "version"], "") }
+    if summary.version == "" && env is .Some(e) { summary.version = sp_first_str(e, ["serverVersion", "version"], "") }
+    if summary.version == "" && runtime is .Some(r) { summary.version = sp_first_str(r, ["serverVersion", "version"], "") }
+
+    let net_keys = ["networkAccess", "networkAccessEnabled", "allowNetworkAccess", "listenOnNetwork", "remoteAccess", "remoteClients"]
+    let net = sp_first_boolish_opt(root, net_keys)
+    if net is .None && access is .Some(a) { net = sp_first_boolish_opt(a, net_keys) }
+    if net is .None && env is .Some(e) { net = sp_first_boolish_opt(e, net_keys) }
+    if net is .None { net = sp_first_boolish_opt(cfg, net_keys) }
+    if net is .Some(v) {
+        summary.network_access = v
+    } else {
+        let host = sp_host_network_access(root)
+        if host is .Some(v) { summary.network_access = v }
+        else if access is .Some(a) && sp_host_network_access(a) is .Some(v) { summary.network_access = v }
+        else if sp_host_network_access(cfg) is .Some(v) { summary.network_access = v }
+        else if runtime is .Some(r) && sp_host_network_access(r) is .Some(v) { summary.network_access = v }
+    }
+
+    let connect_keys = ["hostedConnect", "hostedConnectEnabled", "t3Connect", "cloudEnabled"]
+    let hosted = sp_first_boolish_opt(root, connect_keys)
+    if hosted is .None && access is .Some(a) { hosted = sp_first_boolish_opt(a, connect_keys) }
+    if hosted is .None { hosted = sp_first_boolish_opt(cfg, connect_keys) }
+    if hosted is .Some(v) {
+        summary.hosted_connect = v
+    } else {
+        summary.hosted_connect = sp_tunnel_active(root) || sp_tunnel_active(cfg) || (runtime is .Some(r) && sp_tunnel_active(r))
+    }
+
+    let tunnel_keys = ["previewTunnel", "previewTunnelEnabled", "enablePreviewTunnel", "previewTunnelSetting"]
+    let tunnel = sp_first_boolish_opt(root, tunnel_keys)
+    if tunnel is .None && access is .Some(a) { tunnel = sp_first_boolish_opt(a, tunnel_keys) }
+    if tunnel is .None && env is .Some(e) { tunnel = sp_first_boolish_opt(e, tunnel_keys) }
+    if tunnel is .None { tunnel = sp_first_boolish_opt(cfg, tunnel_keys) }
+    if tunnel is .None { tunnel = sp_first_boolish_opt(doc, tunnel_keys) }
+    if tunnel is .None && env is .Some(e) && sp_field_obj(e, "capabilities") is .Some(caps) {
+        tunnel = sp_first_boolish_opt(caps, tunnel_keys)
+    }
+    if tunnel is .Some(v) { summary.preview_tunnel = v }
+
+    summary.authorized_client_count = sp_first_u64(root, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0)
+    if summary.authorized_client_count == 0 { summary.authorized_client_count = sp_first_u64(cfg, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0) }
+    if summary.authorized_client_count == 0 && access is .Some(a) {
+        summary.authorized_client_count = sp_first_u64(a, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0)
+    }
+    if summary.authorized_client_count == 0 && auth is .Some(a) {
+        summary.authorized_client_count = sp_first_u64(a, ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"], 0)
+    }
+    let client_keys = ["authorizedClients", "clientSessions", "clients", "connectDevices", "pairingLinks"]
+    if summary.authorized_client_count == 0 {
+        if access is .Some(a) && sp_first_array_len(a, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        } else if sp_first_array_len(root, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        } else if sp_first_array_len(cfg, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        } else if auth is .Some(a) && sp_first_array_len(a, client_keys) is .Some(n) {
+            summary.authorized_client_count = n
+        }
+    }
+    summary
+}
+
+// ---- Tests
+
+test "settings projection parses populated getSettings payload and keybindings" {
+    let json = r#"{
+        "notifications":{"enabled":true,"sound":false,"onTurnComplete":false,"onActionRequired":true},
+        "sidebar":{"grouping":"project","order":"updated","density":"compact","workingSection":false},
+        "confirmations":{"destructiveActions":false,"closeActiveThread":true,"quitWithActiveRuns":false},
+        "promptSuggestionsEnabled":false,
+        "backgroundCompactionEnabled":true,
+        "idleCompaction":"beforeCacheExpires",
+        "responseStreamingMode":"turn",
+        "deleteOldToolCalls":true,
+        "diff":{"enabled":false,"autoOpen":true,"wordWrap":false,"showInline":false},
+        "thread":{"enabled":false,"showArchived":true},
+        "threadGroupsEnabled":true,
+        "sidebarAutoSettleOnMerge":false,
+        "sidebarAutoSettleAfterDays":17.5,
+        "sidebarAutoSettleKeepPullRequests":true,
+        "hideTaggedThreads":true,
+        "worktree":{"cleanupMode":"custom","startFromOrigin":false,"submodules":"none","defaultEnvMode":"worktree"},
+        "enableAgentBrowserAccess":false,
+        "enablePreviewTunnel":false,
+        "enableDeviceSupport":true,
+        "enableAgentDeviceAccess":true,
+        "requireConnectDeviceApproval":true,
+        "deviceHosts":[{"id":"a"},{"id":"b"}],
+        "easDeviceHosts":[{"id":"c"}],
+        "speechModelId":"handy/model",
+        "speechAcceleration":"gpu",
+        "speechModelUnloadTimeout":"min_5",
+        "speechPostProcessingModelSelection":{"instanceId":"codex","model":"m"},
+        "labs":{"enabled":true,"mcpGateway":true,"workflows":true,"modelAliases":true},
+        "telemetryTier":"full",
+        "agentFeedback":{"mode":"auto"},
+        "environmentName":"Release — 日本語",
+        "keybindings":[
+            {"key":"mod+shift+p","command":"thread.pin","when":"isDesktop","whenAst":{"type":"identifier","name":"isDesktop"}},
+            {"command":"chat.find","shortcut":{"key":" ","modKey":true,"shiftKey":true,"ctrlKey":true,"altKey":false,"metaKey":false},"whenAst":{"type":"identifier","name":"!terminalFocus"}}
+        ]
+    }"#
+    let s = parse_server_settings(json)
+    assert s.notifications.enabled && !s.notifications.sound && !s.notifications.on_turn_complete && s.notifications.on_action_required
+    assert s.sidebar.grouping == "project" && s.sidebar.order == "updated" && s.sidebar.density == "compact" && !s.sidebar.working_section
+    assert !s.confirmations.destructive_actions && s.confirmations.close_active_thread && !s.confirmations.quit_with_active_runs
+    assert !s.chat.prompt_suggestions && s.chat.background_compaction && s.chat.compact_idle_threads && s.chat.streaming_mode == "turn" && s.chat.delete_old_tool_calls
+    assert !s.diff.enabled && s.diff.auto_open && !s.diff.word_wrap && !s.diff.show_inline
+    assert !s.thread.enabled && s.thread.groups_enabled && !s.thread.auto_settle_on_merge && s.thread.auto_settle_after_days == 17.5
+    assert s.thread.keep_pull_requests && s.thread.show_archived && s.thread.hide_tagged
+    assert s.worktree.cleanup_mode == "custom" && !s.worktree.start_from_origin && s.worktree.submodules == "none" && s.worktree.default_env_mode == "worktree"
+    assert !s.browser.agent_access && !s.browser.preview_tunnel
+    assert s.device.enabled && s.device.agent_access && s.device.require_approval && s.device.hosts_configured == 3
+    assert s.voice.model_id == "handy/model" && s.voice.acceleration == "gpu" && s.voice.unload_timeout == "min_5" && s.voice.post_processing
+    assert s.labs.enabled && s.labs.mcp_gateway && s.labs.workflows && s.labs.model_aliases
+    assert s.telemetry_tier == "full" && s.agent_feedback_mode == "auto" && s.environment_name == "Release — 日本語"
+    assert s.keybindings.len() == 2 && s.keybindings[0].key == "mod+shift+p" && s.keybindings[0].command == "thread.pin"
+    assert s.keybindings[0].when == "isDesktop" && s.keybindings[0].when_ast.contains("\"identifier\"")
+    assert s.keybindings[1].key == "mod+ctrl+shift+space" && s.keybindings[1].command == "chat.find"
+    assert s.keybindings[1].when_ast.contains("!terminalFocus")
+}
+
+test "settings projection treats absent, null, wrong-type and malformed JSON as defaults" {
+    let empty = parse_server_settings("{}")
+    assert !empty.notifications.enabled && empty.sidebar.density == "comfortable" && empty.keybindings.len() == 0
+    assert empty.thread.auto_settle_after_days == 7.0
+    let nulls = parse_server_settings(r#"{"notifications":null,"sidebar":{"grouping":null,"density":null,"workingSection":null},"keybindings":null,"threadGroupsEnabled":null,"compactIdleThreads":null,"sidebarAutoSettleAfterDays":null}"#)
+    assert !nulls.notifications.enabled && nulls.sidebar.grouping == "project" && nulls.sidebar.working_section && nulls.keybindings.len() == 0
+    assert !nulls.thread.groups_enabled && nulls.thread.auto_settle_after_days == 0.0
+    let fraction = parse_server_settings(r#"{"sidebarAutoSettleAfterDays":17.5}"#)
+    assert fraction.thread.auto_settle_after_days == 17.5
+    let inherited = parse_server_settings(r#"{"worktreeCleanup":null,"storageCleanup":{"worktreeAfterDays":30}}"#)
+    assert inherited.worktree.cleanup_mode == "custom"
+    let explicit_off = parse_server_settings(r#"{"worktreeCleanup":{"mode":"off"},"storageCleanup":{"worktreeAfterDays":30}}"#)
+    assert explicit_off.worktree.cleanup_mode == "off"
+    let sparse_snapshot = parse_server_settings(r#"{"version":1,"type":"snapshot","config":{"sparseSettings":{"environmentName":"Sparse","promptSuggestionsEnabled":false},"keybindings":[{"key":"mod+k","command":"commandPalette.toggle"}]}}"#)
+    assert sparse_snapshot.environment_name == "Sparse" && !sparse_snapshot.chat.prompt_suggestions
+    assert sparse_snapshot.keybindings.len() == 1 && sparse_snapshot.keybindings[0].key == "mod+k"
+    let wrong = parse_server_settings(r#"{"notifications":"yes","sidebar":[],"confirmations":7,"diff":false,"thread":"x","browser":null,"device":null,"voice":null,"labs":null,"keybindings":"bad"}"#)
+    assert !wrong.notifications.enabled && wrong.sidebar.grouping == "project" && wrong.confirmations.destructive_actions
+    assert wrong.diff.enabled && wrong.thread.enabled && wrong.browser.agent_access && wrong.keybindings.len() == 0
+    for bad in ["", "null", "{bad", "[]", "42", "\"text\""] {
+        let d = parse_server_settings(bad)
+        assert !d.notifications.enabled && d.keybindings.len() == 0 && d.sidebar.order == "recent"
+    }
+    let wrapped = parse_server_settings(r#"{"settings":{"environmentName":"Wrap","promptSuggestionsEnabled":false},"keybindings":[{"key":"mod+k","command":"commandPalette.toggle"}]}"#)
+    assert wrapped.environment_name == "Wrap" && !wrapped.chat.prompt_suggestions
+    assert wrapped.keybindings.len() == 1 && wrapped.keybindings[0].key == "mod+k"
+    let lossy = std.text.from_utf8_lossy(b"{\"environmentName\":\"bad\xff\"}")
+    assert parse_server_settings(lossy).environment_name.starts_with("bad")
+}
+
+test "provider projection handles arrays, maps, nullable fields and UTF-8" {
+    let direct = parse_provider_setting_rows(r#"{
+        "providers":[{
+            "instanceId":"claude_work","driver":"claudeAgent","displayName":"Claude — 日本語","version":"1.2.3",
+            "enabled":true,"installed":true,"status":"ready","auth":{"status":"authenticated"},
+            "binaryPath":"/opt/claude","runtimePaths":{"homePath":"/home/a/.claude","shadowHomePath":null},
+            "turnOffAtUsageLimit":true
+        },{
+            "instanceId":"bare","driver":"codex","version":null,"auth":null,"config":null,"enabled":null,"installed":false,
+            "status":"warning","binaryPath":null,"homePath":null,"shadowHomePath":null,"disableOnUsageLimit":false
+        }]
+    }"#)
+    assert direct.len() == 2
+    assert direct[0].instance_id == "claude_work" && direct[0].display_name == "Claude — 日本語" && direct[0].version == "1.2.3"
+    assert direct[0].auth_status == "authenticated" && direct[0].binary_path == "/opt/claude" && direct[0].home_path == "/home/a/.claude"
+    assert direct[0].shadow_home_path == "" && direct[0].turn_off_at_usage_limit && direct[0].installed
+    assert direct[1].instance_id == "bare" && direct[1].version == "" && direct[1].auth_status == "unknown"
+    assert !direct[1].enabled && !direct[1].installed && !direct[1].turn_off_at_usage_limit && direct[1].status == "warning"
+
+    let from_map = parse_provider_setting_rows(r#"{
+        "providerInstances":{
+            "codex_custom":{"driver":"codex","displayName":"Codex Custom","enabled":false,"disableOnUsageLimit":true,
+                "config":{"binaryPath":"/bin/codex","homePath":"/home/c/.codex","shadowHomePath":"/tmp/c-shadow"}}
+        }
+    }"#)
+    assert from_map.len() == 1 && from_map[0].instance_id == "codex_custom" && from_map[0].driver == "codex"
+    assert !from_map[0].enabled && from_map[0].status == "disabled" && from_map[0].turn_off_at_usage_limit
+    assert from_map[0].binary_path == "/bin/codex" && from_map[0].home_path == "/home/c/.codex" && from_map[0].shadow_home_path == "/tmp/c-shadow"
+
+    let implicit = parse_provider_setting_rows(r#"{"providerInstances":{"codex":{"driver":"codex"}}}"#)
+    assert implicit.len() == 1 && !implicit[0].enabled && implicit[0].status == "disabled"
+
+    let snapshot = parse_provider_setting_rows(r#"{
+        "config":{
+            "providers":[{
+                "instanceId":"codex_custom","driver":"codex","displayName":"Codex Custom","version":"1.2.3",
+                "enabled":true,"installed":true,"status":"ready","auth":{"status":"authenticated"}
+            }],
+            "settings":{
+                "providerInstances":{
+                    "codex_custom":{"driver":"codex","enabled":false,"disableOnUsageLimit":true,
+                        "config":{"binaryPath":"/bin/codex","homePath":"/srv/codex","shadowHomePath":"/srv/codex-shadow"}}
+                },
+                "providers":{"backup":{"driver":"cursor","enabled":true,"config":{"binaryPath":"/bin/cursor"}}}
+            }
+        }
+    }"#)
+    assert snapshot.len() == 2
+    let primary = snapshot[0]
+    assert primary.instance_id == "codex_custom" && primary.display_name == "Codex Custom" && !primary.enabled
+    assert primary.status == "ready" && primary.auth_status == "authenticated"
+    assert primary.binary_path == "/bin/codex" && primary.home_path == "/srv/codex" && primary.shadow_home_path == "/srv/codex-shadow"
+    assert primary.turn_off_at_usage_limit
+    assert snapshot[1].instance_id == "backup" && snapshot[1].enabled && snapshot[1].binary_path == "/bin/cursor"
+
+    let settings_providers_array = parse_provider_setting_rows(r#"{
+        "config":{"settings":{"providers":[{"instanceId":"array_provider","driver":"codex","enabled":true,"config":{"binaryPath":"/bin/array"}}]}}
+    }"#)
+    assert settings_providers_array.len() == 1 && settings_providers_array[0].enabled
+    assert settings_providers_array[0].binary_path == "/bin/array"
+
+    assert parse_provider_setting_rows("{\"providers\":null}").len() == 0
+    assert parse_provider_setting_rows("[]").len() == 0
+    assert parse_provider_setting_rows("{bad").len() == 0
+    assert parse_provider_setting_rows("null").len() == 0
+}
+
+test "MCP projection derives failure badge from status, errors and explicit flags" {
+    let rows = parse_mcp_server_rows(r#"{
+        "servers":[
+            {"name":"healthy","status":"ready","toolCount":4,"errorSummary":""},
+            {"name":"errored","status":"error","toolCount":0,"errorSummary":"connection refused"},
+            {"name":"flagged","status":"ready","failing":true},
+            {"name":"summary-only","status":"ready","errorSummary":"handshake failed"},
+            {"name":"bare"}
+        ]
+    }"#)
+    assert rows.len() == 5
+    assert !rows[0].failing && rows[0].tool_count == 4 && rows[0].status == "ready"
+    assert rows[1].failing && rows[1].error_summary == "connection refused"
+    assert rows[2].failing && rows[3].failing
+    assert rows[4].status == "unknown" && !rows[4].failing
+    assert has_mcp_failures(rows)
+    assert !has_mcp_failures([McpServerRow { name: "ok", status: "ready", tool_count: 2 }])
+
+    let from_agents = parse_mcp_server_rows(r#"{
+        "servers":[
+            {"name":"stdio","transport":{"type":"stdio","command":"tool"},"sources":[],"dropped":[]},
+            {"name":"sse","transport":null,"unsupported":"sse","sources":[],"dropped":[]}
+        ]
+    }"#)
+    assert from_agents.len() == 2 && from_agents[0].status == "configured" && !from_agents[0].failing
+    assert from_agents[1].status == "unsupported" && from_agents[1].failing && from_agents[1].error_summary.contains("sse")
+
+    let map_rows = parse_mcp_server_rows(r#"{"mcpServers":{"disabled":{"enabled":false,"transport":{"type":"http"}},"bad":{"status":"unhealthy"}}}"#)
+    assert map_rows.len() == 2 && map_rows[0].name == "disabled" && map_rows[0].status == "disabled" && !map_rows[0].failing
+    assert map_rows[1].failing
+    let startup = parse_mcp_server_rows(r#"{"mcpStartupFailures":[{"name":"broken","canDisable":true,"definedBy":"settings"}]}"#)
+    assert startup.len() == 1 && startup[0].failing && startup[0].status == "error" && has_mcp_failures(startup)
+    let nested_failures = parse_mcp_server_rows(r#"{
+        "config":{"providers":[{"instanceId":"codex","mcpStartupFailures":[{"name":"nested","definedBy":"settings"}]}]}
+    }"#)
+    assert nested_failures.len() == 1 && nested_failures[0].failing && nested_failures[0].status == "error"
+    assert parse_mcp_server_rows("null").len() == 0 && parse_mcp_server_rows("{bad").len() == 0
+}
+
+test "storage, diagnostics and access projections tolerate nullable and malformed payloads" {
+    let storage = parse_storage_cleanup_summary(r#"{
+        "totalBytes":900,"reclaimableBytes":120,"toolOutputBytes":300,"databaseBytes":480,"itemCount":9
+    }"#)
+    assert storage.total_bytes == 900 && storage.reclaimable_bytes == 120 && storage.tool_output_bytes == 300
+    assert storage.database_bytes == 480 && storage.item_count == 9
+    let nested_storage = parse_storage_cleanup_summary(r#"{
+        "storage":{"totalBytes":400,"toolOutputBytes":90},
+        "database":{"databaseBytes":500,"reclaimableBytes":50}
+    }"#)
+    assert nested_storage.total_bytes == 400 && nested_storage.tool_output_bytes == 90
+    assert nested_storage.database_bytes == 500 && nested_storage.reclaimable_bytes == 50
+    assert parse_storage_cleanup_summary("{bad").total_bytes == 0
+
+    let report = parse_storage_cleanup_summary(r#"{
+        "counts":{"removed":2,"kept":3,"failed":1},"omittedCount":4,"bytesFreed":12345,
+        "entries":[{"kind":"worktree","bytes":100},{"kind":"logs","bytes":20}]
+    }"#)
+    assert report.item_count == 6 && report.bytes_freed == 12345
+    let omitted_entries = parse_storage_cleanup_summary(r#"{"entries":[{},{}],"omittedCount":5,"bytesFreed":42}"#)
+    assert omitted_entries.item_count == 7 && omitted_entries.bytes_freed == 42
+    let overflow_counts = parse_storage_cleanup_summary(r#"{"counts":{"removed":18446744073709551615,"kept":18446744073709551615,"failed":18446744073709551615},"omittedCount":18446744073709551615}"#)
+    assert overflow_counts.item_count == std.u64.MAX
+    let overflow_entries = parse_storage_cleanup_summary(r#"{"entries":[{},{}],"omittedCount":18446744073709551615}"#)
+    assert overflow_entries.item_count == std.u64.MAX
+    let empty_storage = parse_storage_cleanup_summary("null")
+    assert empty_storage.total_bytes == 0 && empty_storage.item_count == 0
+    assert parse_storage_cleanup_summary("{bad").total_bytes == 0
+
+    let diag = parse_diagnostics_summary(r#"{
+        "traceCount":12,"errorCount":3,"memoryMb":256.5,"cpuPct":37.25,"uptimeSec":3600
+    }"#)
+    assert diag.trace_count == 12 && diag.error_count == 3 && diag.memory_mb == 256.5 && diag.cpu_pct == 37.25 && diag.uptime_sec == 3600
+    let from_trace = parse_diagnostics_summary(r#"{
+        "recordCount":7,"failureCount":2,
+        "buckets":[{"avgCpuPercent":12.5,"maxRssBytes":268435456},{"avgCpuPercent":25.0,"maxRssBytes":536870912}],
+        "topProcesses":[{"currentRssBytes":1048576,"currentCpuPercent":4.5}]
+    }"#)
+    assert from_trace.trace_count == 7 && from_trace.error_count == 2
+    assert from_trace.memory_mb == 512.0 && from_trace.cpu_pct == 4.5
+    let bucket_diag = parse_diagnostics_summary(r#"{"buckets":[{"avgCpuPercent":12.5,"maxRssBytes":1048576}]}"#)
+    assert bucket_diag.memory_mb == 1.0 && bucket_diag.cpu_pct == 12.5
+    let live_only = parse_diagnostics_summary(r#"{"topProcesses":[
+        {"currentCpuPercent":50,"status":"Run"},
+        {"currentCpuPercent":25,"status":"Exited"},
+        {"currentCpuPercent":10,"exited":true},
+        {"currentCpuPercent":5,"alive":false}
+    ]}"#)
+    assert live_only.cpu_pct == 50.0
+    let infinite_sum = parse_diagnostics_summary(r#"{"topProcesses":[
+        {"currentCpuPercent":1e308},{"currentCpuPercent":1e308},
+        {"currentRssBytes":1e308},{"currentRssBytes":1e308}
+    ]}"#)
+    assert infinite_sum.cpu_pct == 0.0 && infinite_sum.memory_mb == 0.0
+    let empty_diag = parse_diagnostics_summary(r#"{"traceCount":null,"errorCount":null,"memoryMb":null,"cpuPct":null,"uptimeSec":null}"#)
+    assert empty_diag.trace_count == 0 && empty_diag.memory_mb == 0.0 && empty_diag.cpu_pct == 0.0
+    assert parse_diagnostics_summary("[]").trace_count == 0
+
+    let access = parse_access_summary(r#"{
+        "version":"0.1.0","networkAccess":true,"hostedConnect":true,"previewTunnel":false,"authorizedClientCount":4
+    }"#)
+    assert access.version == "0.1.0" && access.network_access && access.hosted_connect && !access.preview_tunnel && access.authorized_client_count == 4
+    let wrapped = parse_access_summary(r#"{
+        "environment":{"serverVersion":"2.0.0"},"access":{"networkAccessEnabled":true,"hostedConnect":false,"previewTunnel":true},
+        "auth":{"clients":[{"id":"a"},{"id":"b"}]}
+    }"#)
+    assert wrapped.version == "2.0.0" && wrapped.network_access && !wrapped.hosted_connect && wrapped.preview_tunnel && wrapped.authorized_client_count == 2
+    let real_config = parse_access_summary(r#"{
+        "host":"0.0.0.0",
+        "environment":{"serverVersion":"3.1.0","capabilities":{"previewTunnelSetting":"true"}},
+        "connectTunnel":{"hostname":"env.example.ts.net"}
+    }"#)
+    assert real_config.version == "3.1.0" && real_config.network_access && real_config.hosted_connect && real_config.preview_tunnel
+    let local_config = parse_access_summary(r#"{"host":"127.0.0.1","environment":{"serverVersion":"3.1.0"}}"#)
+    assert !local_config.network_access
+    let access_snapshot = parse_access_summary(r#"{
+        "type":"snapshot","payload":{"clientSessions":[{"sessionId":"a"},{"sessionId":"b"}],"pairingLinks":[],"connectDevices":[{"id":"c"}]}
+    }"#)
+    assert access_snapshot.authorized_client_count == 2
+    let empty_access = parse_access_summary("null")
+    assert empty_access.version == "" && !empty_access.network_access && empty_access.authorized_client_count == 0
+    assert parse_access_summary("{bad").authorized_client_count == 0
+}
+
+test "read-only fence blocks every server write and allows local preferences" {
+    let writes = server_write_ops()
+    assert writes.len() == 9
+    for op in writes {
+        assert op.is_server_mutation() && !op.is_local_only()
+        assert !can_dispatch_write(true, op)
+        assert can_dispatch_write(false, op)
+    }
+    let local = local_write_ops()
+    assert local.len() == 1
+    for op in local {
+        assert op.is_local_only() && !op.is_server_mutation()
+        assert can_dispatch_write(true, op) && can_dispatch_write(false, op)
+    }
+}
