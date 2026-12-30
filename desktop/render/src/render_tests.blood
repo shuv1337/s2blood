@@ -849,6 +849,7 @@ test "inline parser classifies file chips, thread chips, inline code pills, and 
     md.push_str("[md_parse.blood](file:///workspace/desktop/render/src/md_parse.blood#L42-L60), ")
     md.push_str("[deploy.sh](scripts/deploy.sh:17), ")
     md.push_str("[client.ts](src/client.ts#L9), ")
+    md.push_str("[notes.txt](file:///workspace/docs/notes.txt), ")
     md.push_str("[Lead: s2code](conversation://th-lead-01), ")
     md.push_str("[Worker P2](t3-thread://th-worker-p2), and ")
     md.push_str("[external spec](https://example.test/report.md).")
@@ -859,6 +860,7 @@ test "inline parser classifies file chips, thread chips, inline code pills, and 
     let saw_blood_chip = false
     let saw_sh_chip = false
     let saw_ts_chip = false
+    let saw_txt_chip = false
     let saw_conv_chip = false
     let saw_t3_chip = false
     let saw_ext_link = false
@@ -870,20 +872,24 @@ test "inline parser classifies file chips, thread chips, inline code pills, and 
             }
             .FileChip { label, path, line } => {
                 if label == "CUTOVER-RECEIPT.md" && path == "/workspace/docs/CUTOVER-RECEIPT.md" && line == 0u64 {
-                    assert file_chip_glyph(path) == "M↓"
+                    assert file_chip_icon(path) is .FileMd
                     saw_md_chip = true
                 }
                 if label == "md_parse.blood" && path == "/workspace/desktop/render/src/md_parse.blood" && line == 42u64 {
-                    assert file_chip_glyph(path) == "BL"
+                    assert file_chip_icon(path) is .FileCode
                     saw_blood_chip = true
                 }
                 if label == "deploy.sh" && path == "scripts/deploy.sh" && line == 17u64 {
-                    assert file_chip_glyph(path) == "SH"
+                    assert file_chip_icon(path) is .FileCode
                     saw_sh_chip = true
                 }
                 if label == "client.ts" && path == "src/client.ts" && line == 9u64 {
-                    assert file_chip_glyph(path) == "📄"
+                    assert file_chip_icon(path) is .FileCode
                     saw_ts_chip = true
+                }
+                if label == "notes.txt" && path == "/workspace/docs/notes.txt" && line == 0u64 {
+                    assert file_chip_icon(path) is .FileText
+                    saw_txt_chip = true
                 }
             }
             .ThreadChip { label, thread_id } => {
@@ -900,7 +906,7 @@ test "inline parser classifies file chips, thread chips, inline code pills, and 
     }
 
     assert saw_code
-    assert saw_md_chip && saw_blood_chip && saw_sh_chip && saw_ts_chip
+    assert saw_md_chip && saw_blood_chip && saw_sh_chip && saw_ts_chip && saw_txt_chip
     assert saw_conv_chip && saw_t3_chip
     assert saw_ext_link
 }
@@ -964,16 +970,19 @@ test "headless clickable file chips, thread chips, turn footer actions, user bub
     scene.input_with(mut state, .Activate { id: thread_chip }, draw_timeline, timeline_on)
     assert state.last_opened_thread == "th-lead-01"
 
-    // 5. Permanent-height turn action footer: Copy & Fork actions + zero hover layout shift
+    // 5. Permanent-height 24pt turn action footer: 24x24pt vector Copy & Fork icon buttons + zero hover layout shift
     let footer = ui.key("timeline-root").child("entries").child("entry-a-rich").child("assistant").child("footer")
     let copy_btn = footer.child("copy-turn")
     let fork_btn = footer.child("fork-turn")
     let .Some(fr_before) = scene.rect_of(footer) else { assert false; return }
-    assert fr_before.h == 22.0
+    assert fr_before.h == 24.0
 
     let watched: [ui.Id; 3] = [footer, copy_btn, fork_btn]
     let snap_before = ui.snapshot_rects(scene, watched)
     let .Some(cbr) = scene.rect_of(copy_btn) else { assert false; return }
+    let .Some(fbr) = scene.rect_of(fork_btn) else { assert false; return }
+    assert cbr.w == 24.0 && cbr.h == 24.0
+    assert fbr.w == 24.0 && fbr.h == 24.0
     scene.input_with(mut state, .Move { x: cbr.x + cbr.w * 0.5, y: cbr.y + cbr.h * 0.5 }, draw_timeline, timeline_on)
     let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
     let snap_after = ui.snapshot_rects(scene, watched)
@@ -1133,10 +1142,10 @@ priv fn audit_timeline_scene(mut state: TimelineState, vw: f32, vh: f32, theme: 
     bad
 }
 
-test "ui.lint_layout == 0 and ui.lint_contrast == 0 in Dark and Light across 960x640, 1440x900, and narrow 398pt center column" {
+test "ui.lint_layout == 0 and ui.lint_contrast == 0 in Dark and Light across 960x640, 1024x768, 1440x900, and narrow 398pt center column" {
     let total_bad = 0u64
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
-        for (vw, vh) in [(960.0f32, 640.0f32), (1440.0f32, 900.0f32), (398.0f32, 640.0f32)] {
+        for (vw, vh) in [(960.0f32, 640.0f32), (1024.0f32, 768.0f32), (1440.0f32, 900.0f32), (398.0f32, 640.0f32)] {
             // Audit at top (shows user bubble, rich inline pills/chips, collapsed & expanded SubagentReport, and centered Scroll to end pill)
             let st_top = build_parity_p2_fixture(theme, vh)
             st_top.scroll_to_top()
@@ -1204,13 +1213,13 @@ test "headless read_only hides and blocks Fork, empty child_thread_id is non-cli
     scene.input_with(mut state, .Activate { id: empty_chip }, draw_timeline, timeline_on)
     assert state.last_opened_thread == "th-prior"
 
-    // 4. Setting read_only = true hides fork-turn (keeping permanent 22pt footer height) and blocks ForkFromTurn
+    // 4. Setting read_only = true hides fork-turn (keeping permanent 24pt footer height) and blocks ForkFromTurn
     state.read_only = true
     scene.invalidate()
     let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
     assert scene.rect_of(fork_id) is .None
     let .Some(fr_ro) = scene.rect_of(footer_id) else { assert false; return }
-    assert fr_ro.h == 22.0
+    assert fr_ro.h == 24.0
     timeline_update(mut state, .ForkFromTurn { entry_id: "a-attr" })
     assert state.last_forked_entry == ""
 
@@ -1224,4 +1233,98 @@ test "headless read_only hides and blocks Fork, empty child_thread_id is non-cli
     assert audit_timeline_scene(mut state, 420.0, 640.0, .Dark) == 0u64
     state.theme = .Light
     assert audit_timeline_scene(mut state, 420.0, 640.0, .Light) == 0u64
+}
+
+test "R2-C: 12-hour proportional timestamps, vector canvases without emoji fallbacks, fixed inline row heights, and 860pt user bubble alignment" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "r2c-u"
+        timestamp: "2026-12-29T10:52:00Z"
+        item: .UserMessage { text: "Check alignment against the 860pt centered composer." }
+    })
+    entries.push(TimelineEntry {
+        id: "r2c-a"
+        timestamp: "2026-12-29T10:53:41.643Z"
+        item: .AssistantMessage {
+            text: "Plain opening sentence that wraps onto a second prose row cleanly.\n\nSecond paragraph mixing `borderless_pill`, [CUTOVER-RECEIPT.md](docs/CUTOVER-RECEIPT.md), and [Lead: s2code](conversation://th-lead) across wrapped lines so row heights stay identical."
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "r2c-prev-day"
+        timestamp: "2027-09-23T04:58:00Z"
+        item: .AssistantMessage { text: "Previous Pacific day turn." }
+    })
+    entries.push(TimelineEntry {
+        id: "r2c-edit"
+        item: .ToolCall {
+            call: ToolCallCard {
+                title: "Update src/app.blood"
+                status: .Succeeded
+                expanded: true
+                kind: .FileEdit {
+                    path: "src/app.blood"
+                    diff_raw: sample_multi_file_diff()
+                    diff_mode: .Unified
+                    collapsed_files: [false, true]
+                }
+            }
+        }
+    })
+
+    // Verify DST-aware Pacific clock formatting when now_s == 0 (PDT Sep 23 09:53 UTC -> 2:53 AM, not 1:53 AM)
+    assert format_timeline_timestamp("2027-09-23T09:53:00Z", 0u64) == "2:53 AM"
+    assert format_timeline_timestamp("2026-12-29T10:53:41.643Z", 0u64) == "2:53 AM"
+
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    state.scroll_to_top()
+    let scene = ui.Scene.open<TimelineAction>(2048u64, 1440.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let _ = state.reconcile_measured(scene)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    // 1. User bubble right edge aligns with the 860pt centered composer right edge ((1440 + 860) / 2 == 1150)
+    let user_card = ui.key("timeline-root").child("entries").child("entry-r2c-u").child("user-row").child("user")
+    let .Some(ur) = scene.rect_of(user_card) else { assert false; return }
+    let right_diff = (ur.right() - 1150.0).abs()
+    assert right_diff <= 1.0
+
+    // 2. Assistant footer left edge aligns with prose column left edge ((1440 - 860) / 2 + 4pt card pad == 294)
+    let asst_md = ui.key("timeline-root").child("entries").child("entry-r2c-a").child("assistant").child("md")
+    let footer = ui.key("timeline-root").child("entries").child("entry-r2c-a").child("assistant").child("footer")
+    let .Some(md_r) = scene.rect_of(asst_md) else { assert false; return }
+    let .Some(ft_r) = scene.rect_of(footer) else { assert false; return }
+    assert (ft_r.x - md_r.x).abs() <= 0.5
+
+    // 3. Raw ISO timestamp formats to "2:53 AM" (when now_s == 0) in proportional sans (not FACE_MONO / FACE_TABULAR_MONO)
+    let ts_id = footer.child("ts")
+    let .Some(ts_node) = scene.slab.v.decl.find(ts_id) else { assert false; return }
+    let ts_face = scene.slab.v.decl.font[ts_node.to_u64()].face
+    assert ts_face != ui.FACE_MONO && ts_face != ui.FACE_TABULAR_MONO
+    let decl_str = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert std.text.contains(decl_str, "2:53 AM")
+    assert !std.text.contains(decl_str, "2026-12-29T10:53:41.643Z")
+
+    // Zero emoji/Unicode icon fallbacks in timeline/inline flow declarations
+    for glyph in ["💬", "📄", "M↓", "⌄", "▾", "▸"] {
+        assert !std.text.contains(decl_str, glyph)
+    }
+    assert scene.slab.shown.lives.len() >= 4u64
+
+    // 4. Plain row height == pill/chip row height (zero vertical line-spacing wobble)
+    let p0_row0 = asst_md.child("p-0").index(0u64)
+    let p1_row0 = asst_md.child("p-1").index(0u64)
+    let .Some(r_plain) = scene.rect_of(p0_row0) else { assert false; return }
+    let .Some(r_mixed) = scene.rect_of(p1_row0) else { assert false; return }
+    assert (r_plain.h - r_mixed.h).abs() <= 0.1
+
+    // 5. With now_s set to 2027-09-23 07:00 UTC, cross-day turn shows "Sep 22, 9:58 PM"
+    state.now_s = 1_821_682_800u64
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let decl_dated = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert std.text.contains(decl_dated, "Sep 22, 9:58 PM")
 }
