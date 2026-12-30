@@ -1,9 +1,13 @@
 /// The thread sidebar, laid out as S2Code lays out its own.
 ///
 /// Top to bottom: the brand bar with back and forward, the search row, the list, the Settled
-/// drawer and the environment bar. The list is Working, then Inbox (pinned, waiting on the
-/// person, unread), then the custom thread groups, then a folder for each project with ungrouped
-/// threads. Settled threads stay behind the drawer until it is opened.
+/// drawer and the footer with Settings and the environments. The list is Working, then Inbox
+/// (pinned, waiting on the person, unread), then the custom thread groups, then a folder for
+/// each project with ungrouped threads. Settled threads stay behind the drawer until it is
+/// opened.
+///
+/// Every icon is drawn by `s2blood.views.draw_icon`, and every filled tile is a container: a
+/// text or icon leaf's own fill is never painted.
 ///
 /// The sidebar keeps one flat list of rows (section heads, group and project heads, threads) and
 /// rebuilds it only when the data, the filter or a fold changes. A frame then declares just the
@@ -100,14 +104,21 @@ pub fn Thread.section(t: Thread) -> Section {
 /// Whether the thread asks nothing more: its turn is done, or it was settled.
 pub fn Thread.is_finished(t: Thread) -> bool { t.settled || t.run is Run.Done }
 
-/// The pull-request badge: `⎇ +N` for several, `⎇ N` for pull request N alone, and `⎇ +N` for
-/// the lines a diff adds when there is none. Empty when there is nothing to say. The branch
-/// mark is U+2387: the UI's Linux font has no glyph for the fork mark U+2442.
+/// The words of the pull-request badge, which follow its drawn mark: `+N` for several, `N` for
+/// pull request N alone, and `+N` for the lines a diff adds when there is none. Empty when there
+/// is nothing to say.
 pub fn Thread.badge(t: Thread) -> str {
-    if t.pr_count > 1 { "⎇ +${t.pr_count}" }
-    else if t.pr_count == 1 { "⎇ ${if t.pr_number > 0 { t.pr_number } else { 1 }}" }
-    else if t.diff_adds > 0 { "⎇ +${t.diff_adds}" }
+    if t.pr_count > 1 { "+${t.pr_count}" }
+    else if t.pr_count == 1 { "${if t.pr_number > 0 { t.pr_number } else { 1 }}" }
+    else if t.diff_adds > 0 { "+${t.diff_adds}" }
     else { "" }
+}
+
+/// Whether the badge counts work still under way, shown green with the pull-request mark: a
+/// diff's added lines, or the pull requests of a running turn. Any other badge names linked
+/// pull requests, shown lavender with the merge mark.
+pub fn Thread.badge_is_active(t: Thread) -> bool {
+    t.pr_count == 0 || (t.pr_count > 1 && t.run is Run.Running)
 }
 
 /// A custom thread group, as its row shows it. A group belongs to one environment: two servers
@@ -201,21 +212,35 @@ pub const OVERSCAN: u64 = 2
 /// The side of a project's monogram badge.
 pub const MONOGRAM: f32 = 18.0
 
+/// The height of one row of the list: a head or a thread.
+pub const ROW_H: f32 = 32.0
+
 priv const TOP_H: f32 = 40.0
 priv const TOOLS_H: f32 = 34.0
 priv const DRAWER_H: f32 = 30.0
 priv const ENVIRONMENT_H: f32 = 36.0
 priv const LIST_PAD: f32 = 4.0
 priv const INSET: f32 = 8.0
-priv const NESTED: f32 = 22.0
+/// Where a nested row's tree guide stands: under the middle of its head's chevron.
+priv const GUIDE_AT: f32 = 13.5
+/// A nested row's indent: the guide, its one point and the gap after it.
+priv const NESTED: f32 = 22.5
 priv const AGE_W: f32 = 26.0
 priv const PILL_MIN: f32 = 48.0
 priv const PILL_GAP: f32 = 4.0
 /// The least width of the `+N` pill for the environments that do not fit.
 priv const MORE_MIN: f32 = 28.0
 priv const GEAR: f32 = 24.0
+/// The footer's left inset, which puts the gear under the sidebar toggle's icon.
+priv const BAR_LEFT: f32 = 9.0
 /// Below this width a finished thread shows the check without the word.
 priv const NARROW: f32 = 220.0
+/// The side of the marks drawn in a row: the check, the spinner, the pull-request mark, the pin.
+priv const CHECK: f32 = 14.0
+priv const MARK: f32 = 12.0
+/// The Project Manager's tile: white on red, 4.8:1 in both themes.
+priv const PM_INK: u32 = 0xffffff
+priv const PM_TILE: u32 = 0xdc2626
 
 priv const NO_GROUP: u64 = std.u64.MAX
 /// Sort keys of project folders start here, after every custom group.
@@ -430,13 +455,13 @@ pub fn Sidebar.can_start(m: Sidebar) -> bool {
     }
 }
 
-priv fn chrome_height() -> f32 { TOP_H + TOOLS_H + DRAWER_H + 1.0 + ENVIRONMENT_H }
+priv fn chrome_height() -> f32 { TOP_H + TOOLS_H + DRAWER_H + ENVIRONMENT_H }
 
 /// The height left for the list once the fixed parts are placed.
 pub fn Sidebar.list_height(m: Sidebar) -> f32 { ui.nonneg_f32(m.height - chrome_height()) }
 
 priv fn Sidebar.max_scroll(m: Sidebar) -> f32 {
-    ui.nonneg_f32(m.rows.len().to_f32() * s2blood.views.ROW_H - m.list_height())
+    ui.nonneg_f32(m.rows.len().to_f32() * ROW_H - m.list_height())
 }
 
 priv fn Sidebar.clamp_scroll(mut m: Sidebar) {
@@ -452,7 +477,7 @@ pub fn Sidebar.scroll_by(mut m: Sidebar, dy: f32) {
 
 /// The rows to declare this frame. Its size depends on the viewport alone, not on the data.
 pub fn Sidebar.window(m: Sidebar) -> Window {
-    let h = s2blood.views.ROW_H
+    let h = ROW_H
     let n = m.rows.len()
     if n == 0 { return Window { first: 0, end: 0, anchor: 0, top: 0.0 } }
     let anchor = std.num.min((m.scroll / h).to_u64(), n - 1)
@@ -620,7 +645,7 @@ pub fn Sidebar.reveal(mut m: Sidebar, thread: u64) {
     m.reindex()
     for i in 0..m.rows.len() {
         if m.rows[i] is Row.Thread { section: _, thread: t } && t == thread {
-            let h = s2blood.views.ROW_H
+            let h = ROW_H
             let top = i.to_f32() * h
             if top < m.scroll { m.scroll = top }
             else if top + h > m.scroll + m.list_height() { m.scroll = top + h - m.list_height() }
@@ -642,7 +667,7 @@ pub fn update(mut m: Sidebar, move msg: Msg) -> Intent {
             m.reindex()
             // The drawer's rows come after every other, so opening it brings them into view.
             if section is Section.Settled && m.is_open(.Settled) {
-                m.scroll = m.settled_at.to_f32() * s2blood.views.ROW_H
+                m.scroll = m.settled_at.to_f32() * ROW_H
                 m.clamp_scroll()
             }
             Intent.None
@@ -751,18 +776,57 @@ pub fn initials(name: str) -> str {
     if out.is_empty() { "#" } else { out }
 }
 
-/// A project's badge: its initials on a square in the hue its `id` picks, or its name without one.
+/// The ink and the tile of a badge with `letters`, as packed sRGB.
+priv fn tile_inks(letters: str, hue: str, theme: ui.tokens.Theme) -> (u32, u32) {
+    if letters == "PM" { return (PM_INK, PM_TILE) }
+    let (fg, bg) = s2blood.tokens.monogram_colors(hue, theme is .Dark)
+    (fg.raw() & 0xffffff, bg.raw() & 0xffffff)
+}
+
+/// The ink and the tile of a project's badge, as packed sRGB: the hue its `id` picks, or its
+/// name without one. A project whose initials are `PM` is white on red in both themes, as
+/// S2Code shows the Project Manager.
+pub fn monogram_inks(name: str, id: str, theme: ui.tokens.Theme) -> (u32, u32) {
+    tile_inks(initials(name), if id != "" { id } else { name }, theme)
+}
+
+/// A project's badge: its initials on a rounded tile. The tile is a container and the initials
+/// are its child, because a text leaf's own fill is never painted.
 pub fn monogram<M>(mut v: ui.View<M>, key: str, name: str, id: str, theme: ui.tokens.Theme) {
-    let (fg, bg) = s2blood.tokens.monogram_colors(if id != "" { id } else { name }, theme is .Dark)
-    let st = v.style(ui.Style {
+    let letters = initials(name)
+    let (fg, bg) = tile_inks(letters, if id != "" { id } else { name }, theme)
+    let tile = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(bg, 1.0)), radius: 4.5 })
+    let ink = v.style(ui.Style {
         font: ui.Font.aligned(8.5, ui.FACE_SEMIBOLD, .Center)
         text_trim: .Cap
-        color: .Some(ui.Color.from_rgb(fg.raw() & 0xffffff, 1.0))
-        bg: .Some(ui.Color.from_rgb(bg.raw() & 0xffffff, 1.0))
-        radius: 5.0
+        color: .Some(ui.Color.from_rgb(fg, 1.0))
     })
-    v.text_box(key, initials(name), .Fixed(MONOGRAM), .Fixed(MONOGRAM), st)
-    v.decorative()
+    v.row(key, ui.Box { style: tile, w: .Fixed(MONOGRAM), h: .Fixed(MONOGRAM), align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        v.text_box("initials", letters, .Fixed(MONOGRAM), .Fixed(MONOGRAM), ink)
+        v.decorative()
+    }
+}
+
+/// An environment's name as the bar shows it. A name that is only a URL is cut to its host,
+/// without any sign-in part, and a loopback address reads `Local :PORT`.
+pub fn short_label(name: str) -> str {
+    let from: u64 = if name.starts_with("http://") { 7 } else if name.starts_with("https://") { 8 } else { return name.clone() }
+    let b: [u8] = name
+    let end = from
+    while end < b.len && b[end] != '/' && b[end] != '?' && b[end] != '#' { end += 1 }
+    let host = from
+    for i in from..end { if b[i] == '@' { host = i + 1 } }
+    // The port follows the last colon, unless that colon is inside an IPv6 address.
+    let colon = end
+    for i in host..end {
+        if b[i] == ':' { colon = i } else if b[i] == ']' { colon = end }
+    }
+    let address = name[host..colon]
+    if !(address == "127.0.0.1" || address == "localhost" || address == "[::1]") {
+        return if host < end { name[host..end].clone() } else { name.clone() }
+    }
+    if colon + 1 < end { "Local :${name[colon + 1..end]}" } else { "Local" }
 }
 
 /// Style ids and inks for the list rows, interned once a frame and shared by every row.
@@ -771,19 +835,20 @@ priv struct Looks {
     chosen: ui.StyleId
     lead: ui.StyleId
     nested: ui.StyleId
+    guide: ui.StyleId
     label: ui.StyleId
     name: ui.StyleId
     title: ui.StyleId
     fresh: ui.StyleId
     count: ui.StyleId
     time: ui.StyleId
-    link: ui.StyleId
+    linked: ui.StyleId
     added: ui.StyleId
-    done: ui.StyleId
     done_word: ui.StyleId
     actions: ui.StyleId
     tray: ui.StyleId
     ok: ui.Color
+    merged: ui.Color
 }
 
 priv fn small_digits() -> ui.Font { ui.Font { tabular_digits: true, ..ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_REGULAR) } }
@@ -794,42 +859,49 @@ priv fn looks(mut v: ui.View<Msg>, theme: ui.tokens.Theme, p: s2blood.views.Colo
     let t = s2blood.tokens.S2Tokens.of(theme)
     let text = s2blood.views.TEXT_PT
     let ok = ui.Color.from_rgb(t.ok, 1.0)
-    let row = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 5.0 }
+    let merged = ui.Color.from_rgb(t.pr_merged, 1.0)
+    let row = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0 }
     Looks {
         row: v.style(row)
         chosen: v.style(ui.Style { bg: .Some(p.selected), hover_bg: .Some(p.selected), ..row })
         lead: v.style(ui.Style { pad: ui.Insets { left: INSET, right: INSET } })
-        nested: v.style(ui.Style { pad: ui.Insets { left: NESTED, right: INSET } })
+        nested: v.style(ui.Style { pad: ui.Insets { left: GUIDE_AT, right: INSET } })
+        guide: v.style(ui.Style { bg: .Some(p.border) })
         label: v.style(ui.Style { font: label_font(), color: .Some(p.faint) })
         name: v.style(ui.Style { font: name_font(), color: .Some(p.muted) })
         title: v.style(ui.Style { font: ui.Font.sized(text, ui.FACE_REGULAR), color: .Some(p.muted) })
         fresh: v.style(ui.Style { font: ui.Font.sized(text, ui.FACE_MEDIUM), color: .Some(p.text) })
         count: v.style(ui.Style { font: small_digits(), color: .Some(p.faint) })
         time: v.style(ui.Style { font: ui.Font { align: .Right, ..small_digits() }, color: .Some(p.faint) })
-        link: v.style(ui.Style { font: small_digits(), color: .Some(ui.Color.from_rgb(t.chip_thread_fg, 1.0)) })
+        linked: v.style(ui.Style { font: small_digits(), color: .Some(merged) })
         added: v.style(ui.Style { font: small_digits(), color: .Some(ok) })
-        done: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.ok_bg, 1.0)), corners: .Capsule, pad: ui.Insets.xy(6.0, 0.0) })
         done_word: v.style(ui.Style { font: label_font(), color: .Some(ok) })
         actions: v.style(ui.Style { pad: ui.Insets { right: 4.0 } })
         // Hidden until the pointer is on the row; no rebuild is needed to show it.
-        tray: v.style(ui.Style { bg: .Some(p.hover), radius: 5.0, opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+        tray: v.style(ui.Style { bg: .Some(p.hover), radius: 6.0, opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
         ok
+        merged
     }
 }
 
-/// A square icon that is its own button: one node. Without a message it is shown disabled.
-priv fn tool(mut v: ui.View<Msg>, key: str, label: str, symbol: str, side: f32, on: bool, p: s2blood.views.Colors, move msg: Option<Msg>) {
+/// A square icon button: a tile `side` points across that carries the fill, the hover and the
+/// press, with the icon drawn `glyph` points across in its middle as `<key>/<mark>`. The tile is
+/// a container, because an icon leaf's own fill is never painted. Without a message it is shown
+/// disabled.
+priv fn tile(mut v: ui.View<Msg>, key: str, mark: str, label: str, icon: s2blood.views.S2Icon, side: f32, glyph: f32, on: bool, p: s2blood.views.Colors, move msg: Option<Msg>) {
     let id = v.scope_id().child(key)
     let live = msg is .Some(_)
     let st = v.style(ui.Style {
         bg: .Some(if on { p.selected } else { ui.Color.clear() })
         hover_bg: if live { .Some(p.pressed) } else { .None }
         pressed_bg: if live { .Some(p.border) } else { .None }
-        radius: 5.0
+        radius: 6.0
         focus_for: id
     })
     let ink = if !live { p.faint } else if on { p.text } else { p.muted }
-    v.system_symbol_styled(key, symbol, side, 12.0, ui.FACE_MEDIUM, .Color { color: ink }, st)
+    v.row(key, ui.Box { style: st, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v =>
+        s2blood.views.draw_icon(mut v, mark, icon, glyph, ink)
+    }
     v.describe_label(label)
     match move msg {
         .Some(m) => {
@@ -840,28 +912,34 @@ priv fn tool(mut v: ui.View<Msg>, key: str, label: str, symbol: str, side: f32, 
     }
 }
 
-/// A row's hover action, addressed as `<key>/action`.
-priv fn action(mut v: ui.View<Msg>, key: str, label: str, symbol: str, p: s2blood.views.Colors, move msg: Msg) {
-    v.stack(key, ui.Box { w: .Fixed(22.0), h: .Fixed(22.0) }) { mut v =>
-        tool(mut v, "action", label, symbol, 22.0, false, p, .Some(move msg))
-    }
+/// A button of the brand bar, the search row or the footer, with its icon as `<key>/icon`.
+priv fn tool(mut v: ui.View<Msg>, key: str, label: str, icon: s2blood.views.S2Icon, side: f32, glyph: f32, on: bool, p: s2blood.views.Colors, move msg: Option<Msg>) {
+    tile(mut v, key, "icon", label, icon, side, glyph, on, p, move msg)
+}
+
+/// A row's hover action. The button is the tile `<key>`; its icon is `<key>/action`, so a
+/// pointer aimed at the icon presses the tile around it.
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, icon: s2blood.views.S2Icon, p: s2blood.views.Colors, move msg: Msg) {
+    tile(mut v, key, "action", label, icon, 22.0, 13.0, false, p, .Some(move msg))
 }
 
 priv fn chevron(mut v: ui.View<Msg>, open: bool, p: s2blood.views.Colors) {
-    v.system_symbol("fold", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, ui.FACE_REGULAR, .Color { color: p.faint })
-    v.decorative()
+    let icon: s2blood.views.S2Icon = if open { .ChevronDown } else { .ChevronRight }
+    s2blood.views.draw_icon(mut v, "fold", icon, MARK, p.faint)
 }
 
-/// The head of Working, or of the Inbox when `section` is one of its sections.
+/// The head of Working, or of the Inbox when `section` is one of its sections. The Inbox is
+/// a plain label while open; folded, a chevron says its threads are out of sight.
 priv fn section_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, count: u64, p: s2blood.views.Colors, k: Looks) {
     let open = m.is_open(section)
-    v.row_at("section", fold_bit(section), ui.Box { style: k.row, h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+    let inbox = section.is_inbox()
+    v.row_at("section", fold_bit(section), ui.Box { style: k.row, h: .Fixed(ROW_H) }) { mut v =>
         v.on_click(Msg.ToggleSection { section })
-        v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, if inbox { "${s2blood.views.grouped(count)} threads" } else { "" })
         v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
-            v.text_box("label", if section.is_inbox() { "Inbox" } else { section.label() }, .Fill, .Fixed(14.0), k.label)
-            v.text("count", s2blood.views.grouped(count), k.count)
-            chevron(mut v, open, p)
+            v.text_box("label", if inbox { "Inbox" } else { section.label() }, .Fill, .Fixed(14.0), k.label)
+            if !inbox { v.text("count", s2blood.views.grouped(count), k.count) }
+            if !inbox || !open { chevron(mut v, open, p) }
         }
     }
 }
@@ -869,22 +947,26 @@ priv fn section_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, count: u6
 priv fn group_row(m: Sidebar, mut v: ui.View<Msg>, group: u64, count: u64, p: s2blood.views.Colors, k: Looks) {
     let g = m.groups[group]
     let open = m.is_group_open(group) && count > 0
-    v.row_at("group", group, ui.Box { style: k.row, h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+    v.row_at("group", group, ui.Box { style: k.row, h: .Fixed(ROW_H) }) { mut v =>
         v.on_click(Msg.ToggleGroup { group })
         v.describe(if open { ui.EXPANDED } else { 0u8 }, if g.unfinished == 0 { "all done" } else { "" })
         v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
             chevron(mut v, open, p)
-            let prs = if g.prs > 0 { "⎇ ${s2blood.views.grouped(g.prs)}" } else { "" }
+            let prs = if g.prs > 0 { s2blood.views.grouped(g.prs) } else { "" }
             let tally = if g.unfinished == 0 { "" } else { s2blood.views.grouped(count) }
             // Row insets, the chevron and the gaps around what follows the name.
             let room = m.width - 2.0 * LIST_PAD - 2.0 * INSET - 18.0
-            if prs != "" { room -= v.measure_text(prs, small_digits()) + 6.0 }
-            room -= (if tally == "" { 14.0 } else { v.measure_text(tally, small_digits()) }) + 6.0
+            if prs != "" { room -= MARK + 3.0 + v.measure_text(prs, small_digits()) + 6.0 }
+            room -= (if tally == "" { CHECK } else { v.measure_text(tally, small_digits()) }) + 6.0
             v.text_box("name", s2blood.views.fit_title(mut v, g.name, name_font(), room), .Fill, .Fixed(16.0), k.name)
-            if prs != "" { v.text("prs", prs, k.count) }
+            if prs != "" {
+                v.row("prs", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    s2blood.views.draw_icon(mut v, "mark", .GitPr, MARK, p.faint)
+                    v.text("count", prs, k.count)
+                }
+            }
             if tally == "" {
-                v.system_symbol("done", "checkmark.circle.fill", 14.0, 11.0, ui.FACE_MEDIUM, .Color { color: k.ok })
-                v.decorative()
+                s2blood.views.draw_icon(mut v, "done", .CheckCircle, CHECK, k.ok)
             } else {
                 v.text("count", tally, k.count)
             }
@@ -896,7 +978,7 @@ priv fn project_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, project: 
     let open = m.is_unfolded(section, project)
     let pr = m.projects[project]
     let writable = pr.environment < m.environments.len() && !m.environments[pr.environment].read_only
-    v.stack_at("project", fold_key(section, project), ui.Box { style: k.row, h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+    v.stack_at("project", fold_key(section, project), ui.Box { style: k.row, h: .Fixed(ROW_H) }) { mut v =>
         v.on_click(Msg.ToggleProject { section, project })
         v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
         v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
@@ -909,7 +991,7 @@ priv fn project_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, project: 
         if writable {
             v.row("actions", ui.Box { style: k.actions, h: .Fill, align: .Center, justify: .End }) { mut v =>
                 v.row("tray", ui.Box { style: k.tray, w: .Hug, h: .Hug }) { mut v =>
-                    action(mut v, "new", "New thread in ${pr.name}", "plus", p, Msg.NewThread { project: .Some(project) })
+                    action(mut v, "new", "New thread in ${pr.name}", .Plus, p, Msg.NewThread { project: .Some(project) })
                 }
             }
         }
@@ -930,47 +1012,60 @@ priv fn thread_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, thread: u6
     let t = m.threads[thread]
     let chosen = m.selected == .Some(thread)
     let writable = m.is_writable(thread)
-    // Under a group or folder head the row is indented; flat lists are not.
+    // Under a group or folder head the row is indented behind a tree guide; flat lists are not.
     let under = section is Section.Settled || (section is Section.Active && (t.group_name != "" || !m.flat))
     let done = t.run is Run.Done && !t.settled
-    let live: Option<ui.Color> = match t.run {
-        Run.Running => .Some(p.accent)
+    let running = t.run is Run.Running
+    // A thread that waits on the person or failed keeps a light; a running one shows the spinner.
+    let light: Option<ui.Color> = match t.run {
         Run.Waiting => .Some(p.warn)
         Run.Failed => .Some(p.danger)
         _ => .None
     }
-    v.stack_at("thread", thread, ui.Box { style: if chosen { k.chosen } else { k.row }, h: .Fixed(s2blood.views.ROW_H) }) { mut v =>
+    v.stack_at("thread", thread, ui.Box { style: if chosen { k.chosen } else { k.row }, h: .Fixed(ROW_H) }) { mut v =>
         v.on_click(Msg.Open { thread })
         v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, t.run.word(t.unread))
         v.row("in", ui.Box { style: if under { k.nested } else { k.lead }, h: .Fill, gap: 8.0, align: .Center }) { mut v =>
             let badge = t.badge()
-            let wide = m.width >= NARROW
+            // A root row has room to say Done; a nested or narrow one shows the check alone.
+            let word = done && !under && m.width >= NARROW
             // What is left for the title once the insets, the monogram and what trails it are placed.
             let room = m.width - 2.0 * LIST_PAD - INSET - (if under { NESTED } else { INSET }) - MONOGRAM - 8.0
-            if t.pinned { room -= 20.0 }
-            if badge != "" { room -= v.measure_text(badge, small_digits()) + 8.0 }
-            room -= 8.0 + (if done { if wide { 29.0 + v.measure_text("Done", label_font()) } else { 14.0 } } else if live is .Some(_) { 7.0 } else { AGE_W })
+            if t.pinned { room -= MARK + 8.0 }
+            if badge != "" { room -= MARK + 3.0 + v.measure_text(badge, small_digits()) + 8.0 }
+            room -= 8.0 + (if word { CHECK + 4.0 + v.measure_text("Done", label_font()) }
+                else if done || running { CHECK }
+                else if light is .Some(_) { 7.0 }
+                else { AGE_W })
 
+            if under {
+                v.rect("guide", ui.Box { style: k.guide, w: .Fixed(1.0), h: .Fill })
+                v.decorative()
+            }
             if t.project < m.projects.len() {
                 monogram(mut v, "monogram", m.projects[t.project].name, m.projects[t.project].id, m.theme)
             }
-            if t.pinned {
-                v.system_symbol("pin", "pin.fill", 12.0, 9.0, ui.FACE_REGULAR, .Color { color: p.faint })
-                v.decorative()
-            }
+            if t.pinned { s2blood.views.draw_icon(mut v, "pin", .Pin, MARK, p.faint) }
             let font = ui.Font.sized(s2blood.views.TEXT_PT, if t.unread || chosen { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
             v.text_box("title", s2blood.views.fit_title(mut v, t.title, font, room), .Fill, .Fixed(16.0), if t.unread || chosen { k.fresh } else { k.title })
-            if badge != "" { v.text("badge", badge, if t.pr_count > 0 { k.link } else { k.added }) }
-            if done && wide {
-                v.row("done", ui.Box { style: k.done, w: .Hug, h: .Fixed(18.0), gap: 3.0, align: .Center }) { mut v =>
-                    v.system_symbol("check", "checkmark.circle.fill", 14.0, 11.0, ui.FACE_MEDIUM, .Color { color: k.ok })
-                    v.decorative()
+            if badge != "" {
+                let active = t.badge_is_active()
+                v.row("badge", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    let mark: s2blood.views.S2Icon = if active { .GitPr } else { .GitMerge }
+                    s2blood.views.draw_icon(mut v, "mark", mark, MARK, if active { k.ok } else { k.merged })
+                    v.text("count", badge, if active { k.added } else { k.linked })
+                }
+            }
+            if word {
+                v.row("done", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    s2blood.views.draw_icon(mut v, "check", .CheckCircle, CHECK, k.ok)
                     v.text("word", "Done", k.done_word)
                 }
             } else if done {
-                v.system_symbol("done", "checkmark.circle.fill", 14.0, 11.0, ui.FACE_MEDIUM, .Color { color: k.ok })
-                v.decorative()
-            } else if live is .Some(color) {
+                s2blood.views.draw_icon(mut v, "done", .CheckCircle, CHECK, k.ok)
+            } else if running {
+                s2blood.views.draw_icon(mut v, "status", .SpinnerDash, CHECK, p.muted)
+            } else if light is .Some(color) {
                 s2blood.views.dot(mut v, "status", 7.0, color)
             } else {
                 v.text_box("time", s2blood.views.age(m.now_s, t.updated_s), .Fixed(AGE_W), .Fixed(14.0), k.time)
@@ -979,10 +1074,10 @@ priv fn thread_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, thread: u6
         if writable {
             v.row("actions", ui.Box { style: k.actions, h: .Fill, align: .Center, justify: .End }) { mut v =>
                 v.row("tray", ui.Box { style: k.tray, w: .Hug, h: .Hug }) { mut v =>
-                    if t.settled { action(mut v, "settle", "Reopen", "arrow.counterclockwise", p, Msg.Settle { thread }) }
-                    else { action(mut v, "settle", "Settle", "checkmark", p, Msg.Settle { thread }) }
-                    action(mut v, "pin", if t.pinned { "Unpin" } else { "Pin" }, if t.pinned { "pin.fill" } else { "pin" }, p, Msg.Pin { thread })
-                    action(mut v, "archive", "Archive", "tray", p, Msg.Archive { thread })
+                    if t.settled { action(mut v, "settle", "Reopen", .Refresh, p, Msg.Settle { thread }) }
+                    else { action(mut v, "settle", "Settle", .CheckCircle, p, Msg.Settle { thread }) }
+                    action(mut v, "pin", if t.pinned { "Unpin" } else { "Pin" }, .Pin, p, Msg.Pin { thread })
+                    action(mut v, "archive", "Archive", .Folder, p, Msg.Archive { thread })
                 }
             }
         }
@@ -993,21 +1088,23 @@ priv fn thread_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, thread: u6
 priv fn top(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     let pad = v.style(ui.Style { pad: ui.Insets { left: INSET, right: INSET } })
     v.row("top", ui.Box { style: pad, h: .Fixed(TOP_H), gap: 2.0, align: .Center }) { mut v =>
-        tool(mut v, "toggle", "Hide sidebar", "sidebar.left", 28.0, false, p, .Some(Msg.ToggleSidebar))
+        tool(mut v, "toggle", "Hide sidebar", .Sidebar, 28.0, 16.0, false, p, .Some(Msg.ToggleSidebar))
         let brand = v.style(ui.Style { pad: ui.Insets { left: 6.0, right: 6.0 } })
         v.row("brand", ui.Box { style: brand, w: .Hug, gap: 4.0, align: .Center }) { mut v =>
             v.text("mark", "S2", s2blood.views.ink(mut v, 13.0, ui.FACE_SEMIBOLD, p.text))
             v.text("name", "Code", s2blood.views.ink(mut v, 13.0, ui.FACE_REGULAR, p.muted))
         }
-        tool(mut v, "back", "Back", "arrow.left", 26.0, false, p, if m.can_back { .Some(Msg.NavBack) } else { .None })
-        tool(mut v, "forward", "Forward", "arrow.right", 26.0, false, p, if m.can_forward { .Some(Msg.NavForward) } else { .None })
+        tool(mut v, "back", "Back", .ArrowLeft, 26.0, 14.0, false, p, if m.can_back { .Some(Msg.NavBack) } else { .None })
+        tool(mut v, "forward", "Forward", .ArrowRight, 26.0, 14.0, false, p, if m.can_forward { .Some(Msg.NavForward) } else { .None })
     }
 }
 
-/// The search row: the filter field, the folders toggle and New Thread.
+/// The search row: the search mark and the filter field, the folders toggle and New Thread.
 priv fn tools(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let pad = v.style(ui.Style { pad: ui.Insets { left: INSET, right: INSET } })
+    // The search mark stands under the sidebar toggle's icon.
+    let pad = v.style(ui.Style { pad: ui.Insets { left: INSET + 6.0, right: INSET } })
     v.row("tools", ui.Box { style: pad, h: .Fixed(TOOLS_H), gap: 4.0, align: .Center }) { mut v =>
+        s2blood.views.draw_icon(mut v, "search", .Search, 14.0, p.faint)
         let id = v.scope_id().child("filter")
         let field = v.style(ui.Style {
             font: ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_REGULAR)
@@ -1015,8 +1112,8 @@ priv fn tools(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             color: .Some(if m.query.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.accent), focus_for: id
         })
         v.field("filter", "Search", m.query, ui.FieldSpec { h: .Fixed(26.0), style: field }) { move text => Msg.Filter { text: move text } }
-        tool(mut v, "folders", "Group by project", "line.3.horizontal", 24.0, !m.flat, p, .Some(Msg.ToggleFolders))
-        tool(mut v, "new", "New thread", "square.and.pencil", 24.0, false, p, if m.can_start() { .Some(Msg.NewThread { project: .None }) } else { .None })
+        tool(mut v, "folders", "Group by project", .Filter, 24.0, 14.0, !m.flat, p, .Some(Msg.ToggleFolders))
+        tool(mut v, "new", "New thread", .Compose, 24.0, 14.0, false, p, if m.can_start() { .Some(Msg.NewThread { project: .None }) } else { .None })
     }
 }
 
@@ -1062,15 +1159,19 @@ priv fn drawer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     }
 }
 
-/// The environments as pills: a link light, the name where it fits, and `RO`. Picking one
-/// filters the list to it. As many as fit are shown, always with the picked one among them; when
-/// some do not fit, a `+N` pill steps to the next of those, so every environment can be reached.
+/// The footer: Settings, then the environments as a compact switcher. Each pill is a link
+/// light and a short name; picking one filters the list to it. As many as fit are shown, always
+/// with the picked one among them; when some do not fit, a `+N` pill steps to the next of those,
+/// so every environment can be reached. The conversation header says when the open thread is
+/// read-only, so a pill only tells a screen reader.
 priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
-    let pad = v.style(ui.Style { pad: ui.Insets { left: INSET, right: 6.0 } })
+    // The gear stands under the sidebar toggle's icon.
+    let pad = v.style(ui.Style { pad: ui.Insets { left: BAR_LEFT, right: INSET } })
     v.row("environment", ui.Box { style: pad, h: .Fixed(ENVIRONMENT_H), gap: PILL_GAP, align: .Center }) { mut v =>
+        tool(mut v, "settings", "Settings", .Settings, GEAR, 14.0, false, p, .Some(Msg.Settings))
         let n = m.environments.len()
         let font = ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)
-        let room = ui.nonneg_f32(m.width - INSET - 6.0 - GEAR - PILL_GAP)
+        let room = ui.nonneg_f32(m.width - BAR_LEFT - INSET - GEAR - PILL_GAP)
         let shown = std.num.min(n, std.num.max(1u64, ((room + PILL_GAP) / (PILL_MIN + PILL_GAP)).to_u64()))
         // The pill for the rest takes its width from the others, which may leave room for one fewer.
         let more_w: f32 = 0.0
@@ -1088,20 +1189,20 @@ priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
         let rest = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, pad: ui.Insets.xy(6.0, 0.0) }
         let off = v.style(rest)
         let on = v.style(ui.Style { bg: .Some(p.selected), hover_bg: .Some(p.selected), ..rest })
-        let ro = v.measure_text("RO", font) + 10.0
         for i in first..first + shown {
             let e = m.environments[i]
             let chosen = m.environment == .Some(i)
-            // The pill's share of the bar, less its padding, the light and the badge.
-            let space = (room - (shown - 1).to_f32() * PILL_GAP) / shown.to_f32() - 12.0 - 7.0 - (if e.read_only { ro + 5.0 } else { 0.0 })
-            let label = if space >= 21.0 { s2blood.views.fit_title(mut v, e.name, font, space - 5.0) } else { "" }
+            let short = short_label(e.name)
+            // The pill's share of the bar, less its padding and the light.
+            let space = (room - (shown - 1).to_f32() * PILL_GAP) / shown.to_f32() - 12.0 - 7.0
+            let label = if space >= 21.0 { s2blood.views.fit_title(mut v, short, font, space - 5.0) } else { "" }
             v.row_ix(i, ui.Box { style: if chosen { on } else { off }, h: .Fixed(24.0), gap: 5.0, align: .Center, justify: if label == "" { .Center } else { .Start } }) { mut v =>
                 v.on_click(Msg.PickEnvironment { environment: i })
-                v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${e.link.label()}, ${s2blood.views.grouped(m.per_environment[i])} threads")
-                v.describe_label(e.name)
+                let access = if e.read_only { ", read-only" } else { "" }
+                v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${e.link.label()}$access, ${s2blood.views.grouped(m.per_environment[i])} threads")
+                v.describe_label(short)
                 s2blood.views.dot(mut v, "link", 7.0, p.link(e.link))
                 if label != "" { v.text_box("name", label, .Fill, .Fixed(14.0), if chosen { picked } else { name }) }
-                if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
             }
         }
         if shown < n {
@@ -1109,17 +1210,16 @@ priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             let next = (first + shown) % n
             v.row("more", ui.Box { style: off, w: .Fixed(more_w), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
                 v.on_click(Msg.PickEnvironment { environment: next })
-                v.describe_label("${n - shown} more environments, next: ${m.environments[next].name}")
+                v.describe_label("${n - shown} more environments, next: ${short_label(m.environments[next].name)}")
                 v.text("count", "+${n - shown}", name)
             }
         }
         if n == 0 { v.text_box("none", "Not connected", .Fill, .Fixed(14.0), v.style(ui.Style { font, color: .Some(p.faint) })) }
-        tool(mut v, "settings", "Settings", "gearshape", GEAR, false, p, .Some(Msg.Settings))
     }
 }
 
-/// Declares the sidebar: the brand bar, search, the virtual list, the Settled drawer, the
-/// environment bar.
+/// Declares the sidebar: the brand bar, search, the virtual list, the Settled drawer and the
+/// footer. Nothing is ruled off: the footer sits on the same well as the list.
 pub fn draw(m: Sidebar, mut v: ui.View<Msg>) {
     let p = s2blood.views.Colors.of(m.theme)
     let well = v.style(ui.Style { bg: .Some(p.well) })
@@ -1128,7 +1228,6 @@ pub fn draw(m: Sidebar, mut v: ui.View<Msg>) {
         tools(m, mut v, p)
         list(m, mut v, p)
         drawer(m, mut v, p)
-        s2blood.views.rule(mut v, "rule", p.border)
         environments(m, mut v, p)
     }
 }

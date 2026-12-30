@@ -6,7 +6,10 @@ const HEADER_H: f32 = 40.0
 
 priv const HEADER_PAD: f32 = 12.0
 priv const HEADER_GAP: f32 = 6.0
+/// The space on each side of a breadcrumb's slash.
+priv const HEADER_SLASH_GAP: f32 = 9.0
 priv const HEADER_TOGGLE: f32 = 26.0
+priv const HEADER_ICON: f32 = 15.0
 priv const HEADER_TITLE_PT: f32 = 13.0
 /// The least width worth giving a crumb; below it the crumb is left out.
 priv const HEADER_CRUMB_MIN: f32 = 44.0
@@ -43,15 +46,23 @@ fn Header.of(side: s2blood.views.sidebar.Sidebar, thread: u64, parent_title: str
 
 priv fn header_title_font() -> ui.Font { ui.Font.sized(HEADER_TITLE_PT, ui.FACE_MEDIUM) }
 priv fn header_crumb_font() -> ui.Font { ui.Font.sized(HEADER_TITLE_PT, ui.FACE_REGULAR) }
+priv fn header_slash_font() -> ui.Font { ui.Font.aligned(HEADER_TITLE_PT, ui.FACE_REGULAR, .Center) }
 
-/// A pane toggle: a square icon that is its own button, shown raised while its pane is open.
-priv fn header_toggle<M>(mut v: ui.View<M>, key: str, label: str, symbol: str, on: bool, p: s2blood.views.Colors, move msg: M) {
+/// A pane toggle: a square tile that is the button, with its icon drawn inside as `<key>/icon`.
+/// While its pane is open the tile is raised: filled, and rimmed in `rim`. The tile is a
+/// container, because an icon leaf's own fill is never painted.
+priv fn header_toggle<M>(mut v: ui.View<M>, key: str, label: str, icon: s2blood.views.S2Icon, on: bool, p: s2blood.views.Colors, rim: ui.Color, move msg: M) {
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(if on { p.selected } else { ui.Color.clear() })
-        hover_bg: .Some(p.pressed), pressed_bg: .Some(p.border), radius: 5.0, focus_for: id
+        hover_bg: .Some(if on { p.selected } else { p.pressed }), pressed_bg: .Some(p.border)
+        border: if on { .Some(rim) } else { .None }
+        border_w: if on { 1.0 } else { 0.0 }
+        radius: 6.0, focus_for: id
     })
-    v.system_symbol_styled(key, symbol, HEADER_TOGGLE, 13.0, ui.FACE_MEDIUM, .Color { color: if on { p.text } else { p.muted } }, st)
+    v.row(key, ui.Box { style: st, w: .Fixed(HEADER_TOGGLE), h: .Fixed(HEADER_TOGGLE), align: .Center, justify: .Center }) { mut v =>
+        s2blood.views.draw_icon(mut v, "icon", icon, HEADER_ICON, if on { p.text } else { p.muted })
+    }
     v.describe_label(label)
     v.on_click(move msg)
     if on { v.describe(ui.CHECKED, "") }
@@ -59,11 +70,14 @@ priv fn header_toggle<M>(mut v: ui.View<M>, key: str, label: str, symbol: str, o
 
 /// Declares the header, `width` points wide. The thread's title keeps its room first; the
 /// crumbs before it share what is left, the middle one going first when there is too little.
+/// A read-only thread gets one `RO` badge, between the title and the toggles.
 fn draw_conversation_header<M>(mut v: ui.View<M>, h: Header, theme: ui.tokens.Theme, width: f32, move inspector: M, move side_chat: M) {
     let p = s2blood.views.Colors.of(theme)
     let pad = v.style(ui.Style { pad: ui.Insets { left: HEADER_PAD, right: HEADER_PAD } })
     v.row("header", ui.Box { style: pad, h: .Fixed(HEADER_H), gap: HEADER_GAP, align: .Center }) { mut v =>
-        let slash = v.measure_text("/", header_crumb_font()) + 2.0 * HEADER_GAP
+        // A slash stands in a box wide enough to keep its space from the crumbs beside it.
+        let slash_w = v.measure_text("/", header_crumb_font()) + 2.0 * (HEADER_SLASH_GAP - HEADER_GAP)
+        let slash = slash_w + 2.0 * HEADER_GAP
         // What the crumbs and the title share: the row less its padding, the toggles and the badges.
         let room = width - 2.0 * HEADER_PAD - 2.0 * HEADER_TOGGLE - 2.0 * HEADER_GAP
         if h.project != "" { room -= s2blood.views.sidebar.MONOGRAM + HEADER_GAP }
@@ -90,22 +104,23 @@ fn draw_conversation_header<M>(mut v: ui.View<M>, h: Header, theme: ui.tokens.Th
         let title = s2blood.views.fit_title(mut v, h.title, header_title_font(), room - used)
 
         let crumb = v.style(ui.Style { font: header_crumb_font(), color: .Some(p.muted) })
-        let mark = v.style(ui.Style { font: header_crumb_font(), color: .Some(p.faint) })
+        let mark = v.style(ui.Style { font: header_slash_font(), color: .Some(p.faint) })
         if h.project != "" { s2blood.views.sidebar.monogram(mut v, "monogram", h.project, h.project_id, theme) }
         if project != "" {
             v.text("project", project, crumb)
-            v.text("slash-project", "/", mark)
+            v.text_box("slash-project", "/", .Fixed(slash_w), .Hug, mark)
             v.decorative()
         }
         if parent != "" {
             v.text("parent", parent, crumb)
-            v.text("slash-parent", "/", mark)
+            v.text_box("slash-parent", "/", .Fixed(slash_w), .Hug, mark)
             v.decorative()
         }
         v.text_box("title", title, .Fill, .Fixed(17.0), v.style(ui.Style { font: header_title_font(), color: .Some(p.text) }))
         if h.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
-        header_toggle(mut v, "side-chat", "Side chat", "text.alignleft", h.side_chat_open, p, move side_chat)
-        header_toggle(mut v, "inspector", "Inspector", "rectangle.split.2x1.fill", h.inspector_open, p, move inspector)
+        let rim = ui.Color.from_rgb(s2blood.tokens.S2Tokens.of(theme).border_strong, 1.0)
+        header_toggle(mut v, "side-chat", "Side chat", .Chat, h.side_chat_open, p, rim, move side_chat)
+        header_toggle(mut v, "inspector", "Inspector", .Inspector, h.inspector_open, p, rim, move inspector)
     }
 }
 
@@ -234,4 +249,137 @@ test "conversation header: built from the sidebar's thread, its parent or its gr
     let mirror = Header.of(side, 1, "")
     assert mirror.project == "web-client" && mirror.parent == "" && mirror.read_only
     assert Header.of(side, 9, "").title == ""
+}
+
+/// Characters that once stood in for the toggles' icons. They are drawn now.
+priv const HEADER_GLYPHS: [str; 6] = ["☰", "◫", "□", "◆", "⎇", "▾"]
+
+/// How many times `needle` is in `hay`.
+priv fn header_count(hay: [u8], needle: str) -> u64 {
+    let n: [u8] = needle
+    if n.len == 0 || n.len > hay.len { return 0 }
+    let found: u64 = 0
+    for at in 0..hay.len - n.len + 1 {
+        let same = for k in 0..n.len {
+            if hay[at + k] != n[k] { break false }
+        } else { true }
+        if same { found += 1 }
+    }
+    found
+}
+
+/// The fill `id` declares, if it is a row: a text or icon leaf's own fill is never painted.
+priv fn header_fill(scene: ui.Scene<HeaderProbeMsg>, id: ui.Id) -> Option<ui.Color> {
+    let .Some(node) = scene.slab.v.decl.find(id) else { return .None }
+    let i = node.to_u64()
+    if !(scene.slab.v.decl.kind[i] is ui.engine.Kind.Row { align: _ }) { return .None }
+    scene.slab.v.decl.style_of(i).bg
+}
+
+priv fn header_close(a: f32, b: f32) -> bool { a - b < 0.01 && b - a < 0.01 }
+
+priv fn header_drawn(scene: ui.Scene<HeaderProbeMsg>, id: ui.Id) -> bool {
+    let .Some(node) = scene.slab.v.decl.find(id) else { return false }
+    for c in scene.slab.v.decl.canvases {
+        if c.node == node && c.to > c.from { return true }
+    }
+    false
+}
+
+test "conversation header: the monogram and the toggles are painted tiles with drawn icons" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let p = s2blood.views.Colors.of(theme)
+        let app = HeaderProbe { h: Header { project: "Project Manager", project_id: "pm", title: "PM: Project Manager *", inspector_open: true }, theme }
+        let scene = ui.Scene.open<HeaderProbeMsg>(256, 720.0, 200.0)
+        let sh = ui.Window.headless(theme)
+        let _ = scene.step_with(app, mut sh, ui.OutlineText {}, header_probe_draw)
+
+        // Nothing asks the system for a symbol, and no text carries a stand-in character.
+        assert scene.slab.v.decl.icons.len() == 0
+        for glyph in HEADER_GLYPHS { assert header_count(scene.slab.v.decl.bytes, glyph) == 0 }
+
+        // The open pane's toggle is raised: filled and rimmed. The other is a clear tile.
+        let raised = header_id("inspector")
+        let flat = header_id("side-chat")
+        assert header_fill(scene, raised) == .Some(p.selected)
+        assert header_fill(scene, flat) == .Some(ui.Color.clear())
+        let .Some(on) = scene.slab.v.decl.find(raised) else { assert false; return }
+        let .Some(off) = scene.slab.v.decl.find(flat) else { assert false; return }
+        let lifted = scene.slab.v.decl.style_of(on.to_u64())
+        let plain = scene.slab.v.decl.style_of(off.to_u64())
+        assert lifted.radius == 6.0 && lifted.border_w == 1.0 && lifted.border is .Some(_)
+        assert plain.radius == 6.0 && plain.border_w == 0.0 && plain.hover_bg is .Some(_)
+        for id in [raised, flat] {
+            let .Some(tile) = scene.rect_of(id) else { assert false; return }
+            let .Some(icon) = scene.rect_of(id.child("icon")) else { assert false; return }
+            assert tile.w == HEADER_TOGGLE && tile.h == HEADER_TOGGLE
+            assert icon.w == HEADER_ICON && icon.h == HEADER_ICON && header_drawn(scene, id.child("icon"))
+            // The icon sits in the middle of its tile, and the tile owns the name.
+            assert header_close(icon.x - tile.x, tile.x + tile.w - icon.x - icon.w)
+            assert header_close(icon.y - tile.y, tile.y + tile.h - icon.y - icon.h)
+            assert scene.a11y.node(id.child("icon")) is .None && scene.a11y.node(id) is .Some(_)
+        }
+
+        // The monogram is a tile with the initials inside: red for the Project Manager.
+        let badge = header_id("monogram")
+        let (_, tile) = s2blood.views.sidebar.monogram_inks("Project Manager", "pm", theme)
+        assert (tile >> 16) >= 0xc0 && ((tile >> 8) & 0xff) <= 0x50 && (tile & 0xff) <= 0x50
+        assert header_fill(scene, badge) == .Some(ui.Color.from_rgb(tile, 1.0))
+        let .Some(square) = scene.rect_of(badge) else { assert false; return }
+        let .Some(letters) = scene.rect_of(badge.child("initials")) else { assert false; return }
+        assert square.w == s2blood.views.sidebar.MONOGRAM && square.h == s2blood.views.sidebar.MONOGRAM
+        assert letters.x >= square.x && letters.x + letters.w <= square.x + square.w
+        scene.close()
+
+        // Any other project keeps the hue its ID picks.
+        let other = HeaderProbe { h: Header { project: "S2Blood", project_id: "s2", title: "Lead: S2Blood *" }, theme }
+        let again = ui.Scene.open<HeaderProbeMsg>(256, 720.0, 200.0)
+        let _ = again.step_with(other, mut sh, ui.OutlineText {}, header_probe_draw)
+        let (_, hue) = s2blood.views.sidebar.monogram_inks("S2Blood", "s2", theme)
+        assert hue != tile && header_fill(again, badge) == .Some(ui.Color.from_rgb(hue, 1.0))
+        again.close()
+    }
+}
+
+/// A bare slash in the crumbs' font, to learn how wide its ink is.
+priv fn header_slash_probe(_: u8, mut v: ui.View<HeaderProbeMsg>) {
+    v.row("probe", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        v.text("slash", "/", v.style(ui.Style { font: header_crumb_font() }))
+    }
+}
+
+test "conversation header: slashes keep eight to ten points on each side, and RO is shown once" {
+    let h = Header { project: "Project Manager", project_id: "pm", parent: "PM: Project Manager (2026-12-24..12-27)", title: "PM: Project Manager *", read_only: true }
+    let app = HeaderProbe { h, width: 1152.0 }
+    let scene = ui.Scene.open<HeaderProbeMsg>(256, 1152.0, 200.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, header_probe_draw)
+    let .Some(project) = scene.rect_of(header_id("project")) else { assert false; return }
+    let .Some(first) = scene.rect_of(header_id("slash-project")) else { assert false; return }
+    let .Some(parent) = scene.rect_of(header_id("parent")) else { assert false; return }
+    let .Some(second) = scene.rect_of(header_id("slash-parent")) else { assert false; return }
+    let .Some(title) = scene.rect_of(header_id("title")) else { assert false; return }
+    let bare = ui.Scene.open<HeaderProbeMsg>(16, 200.0, 100.0)
+    let _ = bare.step_with(0u8, mut sh, ui.OutlineText {}, header_slash_probe)
+    let .Some(ink) = bare.rect_of(ui.key("probe").child("slash")) else { assert false; return }
+    bare.close()
+    assert ink.w > 0.0
+
+    // Between two crumbs there is the slash's ink, in the middle, and eight to ten points on
+    // each side of it.
+    for (before, slash, after) in [(project, first, parent), (parent, second, title)] {
+        let space = after.x - (before.x + before.w) - ink.w
+        assert space >= 2.0 * 8.0 - 0.01 && space <= 2.0 * 10.0 + 0.01
+        assert header_close(slash.x - (before.x + before.w), after.x - (slash.x + slash.w))
+        // It stands on the crumbs' line.
+        let off = (slash.y + slash.h * 0.5) - (before.y + before.h * 0.5)
+        assert off < 0.5 && off > 0.0 - 0.5
+    }
+
+    // One badge says read-only, between the title and the toggles.
+    assert header_count(scene.slab.v.decl.bytes, "RO") == 1
+    let .Some(ro) = scene.rect_of(header_id("ro")) else { assert false; return }
+    let .Some(chat) = scene.rect_of(header_id("side-chat")) else { assert false; return }
+    assert ro.x >= title.x + title.w && ro.x + ro.w <= chat.x
+    scene.close()
 }
