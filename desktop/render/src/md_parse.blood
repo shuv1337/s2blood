@@ -465,6 +465,36 @@ priv fn is_workspace_file_path(path: str) -> bool {
     std.text.ends_with(base, ".sql")
 }
 
+priv fn is_safe_relative_md_path(text: str) -> bool {
+    let n = text.len()
+    if n < 4u64 { return false }
+    for i in 0u64..n {
+        let b = byte_at(text, i)
+        let ok = std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8
+        if !ok { return false }
+    }
+    if byte_at(text, 0u64) == 47u8 { return false }
+    let lower = std.text.ascii_lower_str(text)
+    let base = path_basename(text)
+    let is_mdx = std.text.ends_with(lower, ".mdx")
+    let is_md = std.text.ends_with(lower, ".md")
+    if !is_md && !is_mdx { return false }
+    let suffix_len: u64 = if is_mdx { 4u64 } else { 3u64 }
+    if base.len() <= suffix_len { return false }
+    let seg_start = 0u64
+    for i in 0u64..n + 1u64 {
+        if i == n || byte_at(text, i) == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 { return false }
+            if seg_len == 2u64 && byte_at(text, seg_start) == 46u8 && byte_at(text, seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    true
+}
+
 priv fn clean_thread_id(raw: str) -> str {
     let s = std.text.trim(raw)
     if find_char_from(s, 0u64, 35u8) is .Some(h) {
@@ -577,7 +607,13 @@ pub fn parse_inline(text: str) -> Vec<InlineSpan> {
                 if i > plain_start {
                     push_span(mut spans, .Plain, text[plain_start..i].clone(), "")
                 }
-                push_span(mut spans, .Code, text[i + 1u64..end].clone(), "")
+                let code_text = text[i + 1u64..end].clone()
+                if is_safe_relative_md_path(code_text) {
+                    let shown = path_basename(code_text)
+                    push_span(mut spans, .FileChip { label: shown.clone(), path: code_text.clone(), line: 0u64 }, shown, code_text)
+                } else {
+                    push_span(mut spans, .Code, code_text, "")
+                }
                 i = end + 1u64
                 plain_start = i
                 continue
@@ -1549,7 +1585,7 @@ pub fn render_markdown_flow<Msg: std.Storable>(
                     render_code_block(mut v, "code-${bi}", lang, code, closed, is_copied, move msg, p)
                 }
                 .BulletList { items } => {
-                    v.col("ul-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.col("ul-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                         for li in 0u64..items.len() {
                             let item = items[li]
                             let pad_left: f32 = 8.0 + (item.indent.to_f32() * 14.0)
@@ -1565,7 +1601,7 @@ pub fn render_markdown_flow<Msg: std.Storable>(
                     }
                 }
                 .OrderedList { items } => {
-                    v.col("ol-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.col("ol-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                         for li in 0u64..items.len() {
                             let item = items[li]
                             let pad_left: f32 = 6.0 + (item.indent.to_f32() * 14.0)

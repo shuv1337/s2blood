@@ -1,0 +1,179 @@
+/// Regression tests for the composer view, its compact read-only bar, and toolbar vector polish.
+namespace s2blood.views.composer_tests
+
+priv struct Host {
+    c: s2blood.views.composer.Composer
+    compact: bool = false
+    card_w: f32 = 0.0
+}
+
+priv fn hdraw(h: Host, mut v: ui.View<s2blood.views.composer.Msg>) {
+    let cap: f32 = if h.card_w > 0.0 { h.card_w } else { 860.0 }
+    v.col("wrap", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("dock", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 0.0), justify: .Center }) { mut v =>
+            v.col("card", ui.Box { w: .Fill, max_w: cap }) { mut v =>
+                s2blood.views.composer.draw(h.c, mut v, h.compact, h.card_w)
+            }
+        }
+    }
+}
+
+priv fn hon(mut h: Host, move msg: s2blood.views.composer.Msg, move cmds: ui.Cmds<s2blood.views.composer.Msg>) -> ui.Cmds<s2blood.views.composer.Msg> {
+    let _ = s2blood.views.composer.update(mut h.c, move msg)
+    cmds
+}
+
+priv fn audit(scene: ui.Scene<s2blood.views.composer.Msg>, vw: f32, vh: f32, theme: ui.tokens.Theme, tag: str) -> u64 {
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, vw, vh)
+        theme
+        check_text_below_6pt: true
+    })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+    let bad = 0u64
+    for f in findings {
+        let th = if theme is .Dark { "dark" } else { "light" }
+        let _ = dbg("composer_audit[$tag $th ${vw}x${vh}]: ${f.rule.slug()} — ${f.detail} (${f.measured} vs ${f.limit})")
+        bad += 1u64
+    }
+    bad
+}
+
+test "R3-B: read-only composer collapses to a compact single-row bar with lock, label and mode chip" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let c = s2blood.views.composer.Composer.new([])
+        c.theme = theme
+        c.workspace = s2blood.views.composer.Workspace { branch: "main", thread_modes: "full-access · default" }
+        c.set_read_only(true)
+        let h = Host { c: move c }
+        let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh = ui.Window.headless(theme)
+        let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+
+        let root = ui.key("wrap").child("dock").child("card").child("composer")
+        let .Some(cr) = scene.rect_of(root) else { assert false; return }
+        assert cr.h >= 42.0 && cr.h <= 46.5
+
+        let .Some(lr) = scene.rect_of(root.child("text").child("ro-notice").child("lock")) else { assert false; return }
+        assert lr.w == 13.0 && lr.h == 13.0
+        let .Some(mr) = scene.rect_of(root.child("text").child("ro-notice").child("msg")) else { assert false; return }
+        assert mr.w > 80.0
+        assert scene.rect_of(root.child("bar").child("ro")) is .Some(rr) && rr.w == 0.0 && rr.h == 0.0
+        assert scene.rect_of(root.child("ro-modes").child("thread-modes")) is .Some(_)
+        assert scene.rect_of(root.child("bar").child("attach")) is .None
+        assert scene.rect_of(root.child("bar").child("stop")) is .None
+        assert scene.rect_of(root.child("bar").child("choice")) is .None
+        let .Some(send) = scene.a11y.node(root.child("bar").child("send")) else { assert false; return }
+        assert (send.flags & ui.DISABLED) != 0u8
+
+        let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert std.text.contains(decl, "Read-only environment")
+        assert std.text.contains(decl, "Full access")
+        assert !std.text.contains(decl, "No provider")
+        assert !std.text.contains(decl, "Ask anything")
+
+        assert audit(scene, 960.0, 640.0, theme, "ro-collapsed") == 0u64
+    }
+}
+
+test "R3-B: compact read-only thread modes render default and plan untruncated at 960pt" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for raw in ["approval-required · default", "approval-required · plan"] {
+            let plan = raw == "approval-required · plan"
+            let c = s2blood.views.composer.Composer.new([])
+            c.theme = theme
+            c.workspace = s2blood.views.composer.Workspace {
+                branch: "feature/long-ro-branch"
+                worktree: "wt-ro"
+                thread_modes: raw.clone()
+            }
+            c.set_read_only(true)
+            let h = Host { c: move c, compact: true }
+            let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 960.0, 640.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh = ui.Window.headless(theme)
+            let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+
+            let root = ui.key("wrap").child("dock").child("card").child("composer")
+            let .Some(cr) = scene.rect_of(root) else { assert false; return }
+            assert cr.h >= 42.0 && cr.h <= 46.5
+            assert scene.rect_of(root.child("bar").child("branch")) is .Some(br) && br.w > 0.0
+            assert scene.rect_of(root.child("ro-modes").child("thread-modes")) is .Some(mr) && mr.w > 40.0
+            let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+            assert std.text.contains(decl, "Read-only environment")
+            if plan {
+                assert std.text.contains(decl, "Ask for approval · Plan")
+                assert !std.text.contains(decl, "default")
+            } else {
+                assert std.text.contains(decl, "Ask for approval")
+                assert !std.text.contains(decl, "approval-required · default")
+            }
+            assert audit(scene, 960.0, 640.0, theme, "ro-modes") == 0u64
+        }
+    }
+}
+
+test "R3-B: narrow compact read-only mode chip keeps the plan distinction" {
+    let c = s2blood.views.composer.Composer.new([])
+    c.workspace = s2blood.views.composer.Workspace { thread_modes: "approval-required · plan" }
+    c.set_read_only(true)
+    let h = Host { c: move c, compact: true, card_w: 300.0 }
+    let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, 332.0, 300.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+    let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert std.text.contains(decl, "Ask for approval · Plan")
+    assert !std.text.contains(decl, "default")
+    assert audit(scene, 332.0, 300.0, .Dark, "ro-narrow") == 0u64
+}
+
+test "R3-B: toolbar branch icon and provider glyph render with zero lint findings across viewports" {
+    let total_bad = 0u64
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for (vw, vh) in [(1440.0f32, 900.0f32), (1280.0f32, 800.0f32), (1024.0f32, 768.0f32), (960.0f32, 640.0f32)] {
+            let card = std.num.min<f32>(860.0, vw - 32.0)
+            let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+            c.theme = theme
+            c.workspace = s2blood.views.composer.Workspace { branch: "main" }
+            let h = Host { c: move c, card_w: card }
+            let scene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, vw, vh)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh = ui.Window.headless(theme)
+            let _ = scene.step_with(h, mut sh, ui.OutlineText {}, hdraw)
+            let root = ui.key("wrap").child("dock").child("card").child("composer")
+            let .Some(ir) = scene.rect_of(root.child("bar").child("branch").child("icon")) else { assert false; return }
+            assert ir.w == 12.0 && ir.h == 12.0
+            let .Some(gr) = scene.rect_of(root.child("bar").child("choice").child("provider")) else { assert false; return }
+            assert gr.w == 12.0 && gr.h == 12.0
+            let .Some(cr) = scene.rect_of(root) else { assert false; return }
+            assert cr.h >= 93.5 && cr.h <= 98.5
+            let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+            assert std.text.contains(decl, "main")
+            assert std.text.contains(decl, "Codex · GPT-5.2 Codex")
+            total_bad += audit(scene, vw, vh, theme, "writable")
+
+            let rc = s2blood.views.composer.Composer.new([])
+            rc.theme = theme
+            rc.workspace = s2blood.views.composer.Workspace { branch: "main", thread_modes: "full-access · default" }
+            rc.set_read_only(true)
+            let rh = Host { c: move rc, compact: vw <= 1024.0, card_w: card }
+            let rscene = ui.Scene.open<s2blood.views.composer.Msg>(256u64, vw, vh)
+            defer rscene.close()
+            rscene.prefer(.Instant)
+            let rsh = ui.Window.headless(theme)
+            let _ = rscene.step_with(rh, mut rsh, ui.OutlineText {}, hdraw)
+            let .Some(rr) = rscene.rect_of(root) else { assert false; return }
+            assert rr.h >= 42.0 && rr.h <= 46.5
+            let rdecl = std.text.from_utf8_lossy(rscene.slab.v.decl.bytes.view_of())
+            assert std.text.contains(rdecl, "Full access")
+            total_bad += audit(rscene, vw, vh, theme, "readonly")
+        }
+    }
+    assert total_bad == 0u64
+}
