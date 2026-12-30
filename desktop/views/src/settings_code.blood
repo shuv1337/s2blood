@@ -84,6 +84,65 @@ pub struct ForgeHostAccount {
     pub connected: bool = false
 }
 
+/// Strip embedded URL userinfo (`user:pass@` or `token@`), query credentials, and raw tokens
+/// from repository remote URLs before storing or rendering in Projects -> Repositories.
+pub fn sanitize_remote_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let base = trimmed.clone()
+    // Strip query string and fragment if present (`?token=...`) so URL tokens never display.
+    let cut_at = base.len
+    if (try base.find("?")) is .Ok(q) && q < cut_at { cut_at = q }
+    if (try base.find("#")) is .Ok(h) && h < cut_at { cut_at = h }
+    if cut_at < base.len {
+        base = base[0..cut_at].clone()
+    }
+
+    if (try base.find("://")) is .Ok(scheme_sep) {
+        let auth_start = scheme_sep + 3
+        let auth_end = if (try base.find_from("/", auth_start)) is .Ok(sl) { sl } else { base.len }
+        let authority = base[auth_start..auth_end]
+        if (try authority.rfind("@")) is .Ok(at_rel) {
+            let clean = base[0..auth_start].clone()
+            clean.push(base[auth_start + at_rel + 1..base.len])
+            base = move clean
+        }
+    } else if (try base.find("@")) is .Ok(at_pos) {
+        let slash_pos = if (try base.find("/")) is .Ok(sl) { sl } else { base.len }
+        if at_pos < slash_pos {
+            let userinfo = base[0..at_pos].clone()
+            let lower_user = std.text.ascii_lower_str(userinfo)
+            if userinfo.contains(":")
+                || lower_user.contains("ghp_")
+                || lower_user.contains("gho_")
+                || lower_user.contains("ghu_")
+                || lower_user.contains("ghs_")
+                || lower_user.contains("github_pat_")
+                || lower_user.contains("glpat-")
+                || lower_user.contains("token")
+                || lower_user.contains("oauth") {
+                base = base[at_pos + 1..base.len].clone()
+            }
+        }
+    }
+
+    let lower = std.text.ascii_lower_str(base)
+    if lower.contains("ghp_")
+        || lower.contains("gho_")
+        || lower.contains("ghu_")
+        || lower.contains("ghs_")
+        || lower.contains("github_pat_")
+        || lower.contains("glpat-")
+        || lower.contains("lin_api_")
+        || lower.contains("sk-")
+        || lower.contains("token=")
+        || lower.contains("secret=")
+        || lower.contains("password=") {
+        return "[redacted remote]"
+    }
+    base
+}
+
 /// Strip or replace any accidental token/secret material in forge or tracker status labels.
 pub fn sanitize_forge_status(raw: str) -> str {
     let trimmed = raw.trim()
@@ -309,7 +368,28 @@ pub fn CodeSettings.sync_selected_project_fields(mut s: CodeSettings) {
 }
 
 pub fn CodeSettings.set_projects(mut s: CodeSettings, move projects: Vec<ProjectConfigItem>) {
-    s.projects = move projects
+    let cleaned: Vec<ProjectConfigItem> = []
+    for p in projects {
+        let repos: Vec<ProjectRepoItem> = []
+        for r in p.repositories {
+            repos.push(ProjectRepoItem {
+                id: r.id.clone()
+                name: r.name.clone()
+                path: r.path.clone()
+                remote_url: sanitize_remote_url(r.remote_url)
+            })
+        }
+        cleaned.push(ProjectConfigItem {
+            id: p.id.clone()
+            name: p.name.clone()
+            default_model: p.default_model.clone()
+            runtime_mode: p.runtime_mode
+            default_branch: p.default_branch.clone()
+            actions: p.actions.clone()
+            repositories: move repos
+        })
+    }
+    s.projects = move cleaned
     s.sync_selected_project_fields()
 }
 
@@ -664,7 +744,8 @@ pub fn draw_projects(s: CodeSettings, mut v: ui.View<CodeMsg>, p: s2blood.views.
                                 s2blood.views.draw_icon(mut v, "icon", .GitBranch, 15.0, p.muted)
                                 v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
                                     v.text("name", repo.name, s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
-                                    let detail = if repo.remote_url.is_empty() { repo.path.clone() } else { "${repo.path} · ${repo.remote_url}" }
+                                    let safe_remote = sanitize_remote_url(repo.remote_url)
+                                    let detail = if safe_remote.is_empty() { repo.path.clone() } else { "${repo.path} · $safe_remote" }
                                     v.text_box("path", detail, .Fill, .Hug,
                                         s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted))
                                 }

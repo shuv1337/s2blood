@@ -24,6 +24,7 @@ pub struct ProviderInstance {
     pub home_path: str = ""
     pub shadow_home_path: str = ""
     pub launch_args: str = ""
+    pub launch_args_redacted: bool = false
 }
 
 pub struct McpServerStatus {
@@ -109,20 +110,48 @@ pub struct ScheduledTaskItem {
     pub running: bool = false
 }
 
-/// Scrub accidental token/secret substrings from runtime argument or status text
-/// so provider fields never retain or echo credentials.
+/// Detect embedded `scheme://user@host` or `scheme://user:pass@host` credentials anywhere in `text`.
+pub fn has_embedded_url_userinfo(text: str) -> bool {
+    let cursor: u64 = 0
+    while cursor < text.len {
+        let .Ok(rel) = (try text.find_from("://", cursor)) else { break }
+        let auth_start = rel + 3
+        let auth_end = text.len
+        for delim in ["/", "?", "#", " ", "\t", "\"", "'"] {
+            if (try text.find_from(delim, auth_start)) is .Ok(d) && d < auth_end {
+                auth_end = d
+            }
+        }
+        if auth_end > auth_start {
+            let authority = text[auth_start..auth_end]
+            if authority.contains("@") { return true }
+        }
+        cursor = auth_start
+    }
+    false
+}
+
+/// Scrub accidental token/secret substrings and embedded URL userinfo from runtime
+/// argument or status text so provider fields never retain or echo credentials.
 pub fn scrub_provider_text(raw: str) -> str {
     let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
     let lower = std.text.ascii_lower_str(trimmed)
     if lower.contains("sk-")
         || lower.contains("ghp_")
-        || lower.contains("glpat-")
+        || lower.contains("gho_")
+        || lower.contains("ghu_")
+        || lower.contains("ghs_")
         || lower.contains("github_pat_")
+        || lower.contains("glpat-")
+        || lower.contains("lin_api_")
         || lower.contains("bearer ")
         || lower.contains("api_key=")
         || lower.contains("apikey=")
         || lower.contains("token=")
-        || lower.contains("password=") {
+        || lower.contains("secret=")
+        || lower.contains("password=")
+        || has_embedded_url_userinfo(trimmed) {
         return "[redacted]"
     }
     trimmed.clone()
@@ -217,6 +246,7 @@ pub enum AgentsIntent {
         home_path: str
         shadow_home_path: str
         launch_args: str
+        update_launch_args: bool
     }
     SetMcpServerEnabled { name: str, enabled: bool }
     SaveThreadTitleInstructions { instructions: str }
@@ -253,6 +283,7 @@ pub struct AgentsSettings {
     priv provider_home_field: ui.TextField = ui.TextField {}
     priv provider_shadow_field: ui.TextField = ui.TextField {}
     priv provider_args_field: ui.TextField = ui.TextField {}
+    pub launch_args_dirty: bool = false
     pub next_provider_seq: u64 = 1
     // Tools
     pub mcp_servers: Vec<McpServerStatus> = []
@@ -307,6 +338,7 @@ pub fn AgentsSettings.new() -> AgentsSettings {
 }
 
 pub fn AgentsSettings.sync_selected_provider_fields(mut s: AgentsSettings) {
+    s.launch_args_dirty = false
     if s.providers.is_empty() {
         s.selected_provider = 0
         s.provider_name_field.set("")
@@ -330,6 +362,8 @@ pub fn AgentsSettings.sync_selected_provider_fields(mut s: AgentsSettings) {
 pub fn AgentsSettings.set_providers(mut s: AgentsSettings, move providers: Vec<ProviderInstance>) {
     let cleaned: Vec<ProviderInstance> = []
     for p in providers {
+        let scrubbed_args = scrub_provider_text(p.launch_args)
+        let args_redacted = p.launch_args_redacted || scrubbed_args == "[redacted]"
         cleaned.push(ProviderInstance {
             instance_id: p.instance_id.clone()
             driver: p.driver.clone()
@@ -342,11 +376,51 @@ pub fn AgentsSettings.set_providers(mut s: AgentsSettings, move providers: Vec<P
             binary_path: scrub_provider_text(p.binary_path)
             home_path: scrub_provider_text(p.home_path)
             shadow_home_path: scrub_provider_text(p.shadow_home_path)
-            launch_args: scrub_provider_text(p.launch_args)
+            launch_args: scrubbed_args
+            launch_args_redacted: args_redacted
         })
     }
     s.providers = move cleaned
     s.sync_selected_provider_fields()
+}
+
+priv fn ag_parse_task_seq(id: str) -> Option<u64> {
+    if !id.starts_with("task-") || id.len <= 5 { return .None }
+    let suffix = id[5..id.len]
+    let bytes: [u8] = suffix
+    let acc: u64 = 0
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        let digit = (b - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_614u64 - digit) / 10u64 { return .None }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+priv fn AgentsSettings.has_task_id(s: AgentsSettings, candidate: str) -> bool {
+    for task in s.scheduled_tasks {
+        if task.id == candidate { return true }
+    }
+    false
+}
+
+pub fn AgentsSettings.advance_task_seq_past_existing(mut s: AgentsSettings) {
+    if s.next_task_seq == 0 { s.next_task_seq = 1 }
+    for task in s.scheduled_tasks {
+        if ag_parse_task_seq(task.id) is .Some(n) && n >= s.next_task_seq {
+            s.next_task_seq = n + 1
+        }
+    }
+    while s.has_task_id("task-${s.next_task_seq}") {
+        s.next_task_seq += 1
+    }
+}
+
+pub fn AgentsSettings.set_scheduled_tasks(mut s: AgentsSettings, move tasks: Vec<ScheduledTaskItem>) {
+    s.scheduled_tasks = move tasks
+    s.advance_task_seq_past_existing()
 }
 
 pub fn AgentsSettings.set_thread_title_instructions(mut s: AgentsSettings, text: str) {
@@ -459,23 +533,40 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
         }
         .EditProviderLaunchArgs { change } => {
             if s.read_only { return .None }
+            let before = s.provider_args_field.rev
             let _ = s.provider_args_field.apply_change(change)
+            if s.provider_args_field.rev != before {
+                s.launch_args_dirty = true
+            }
             .None
         }
         .SaveProviderConfig => {
             if s.read_only || s.selected_provider >= s.providers.len() { return .None }
             let idx = s.selected_provider
             let name_clean = scrub_provider_text(s.provider_name_field.value)
-            let display_name = if name_clean.is_empty() { s.providers[idx].display_name.clone() } else { name_clean }
+            let display_name = if name_clean.is_empty() || name_clean == "[redacted]" {
+                s.providers[idx].display_name.clone()
+            } else {
+                name_clean
+            }
             let binary_path = scrub_provider_text(s.provider_binary_field.value)
             let home_path = scrub_provider_text(s.provider_home_field.value)
             let shadow_home_path = scrub_provider_text(s.provider_shadow_field.value)
-            let launch_args = scrub_provider_text(s.provider_args_field.value)
+            let raw_args = s.provider_args_field.value.trim()
+            let scrubbed_args = scrub_provider_text(raw_args)
+            let was_redacted = s.providers[idx].launch_args_redacted || s.providers[idx].launch_args == "[redacted]"
+            // Never overwrite existing server launch arguments with `[redacted]`.
+            let preserve_existing_args = (!s.launch_args_dirty && was_redacted) || scrubbed_args == "[redacted]"
+            let update_launch_args = !preserve_existing_args
+            let emitted_args = if preserve_existing_args { "" } else { scrubbed_args.clone() }
             s.providers[idx].display_name = display_name.clone()
             s.providers[idx].binary_path = binary_path.clone()
             s.providers[idx].home_path = home_path.clone()
             s.providers[idx].shadow_home_path = shadow_home_path.clone()
-            s.providers[idx].launch_args = launch_args.clone()
+            if update_launch_args {
+                s.providers[idx].launch_args = emitted_args.clone()
+                s.providers[idx].launch_args_redacted = false
+            }
             s.sync_selected_provider_fields()
             .SaveProviderConfig {
                 instance_id: s.providers[idx].instance_id.clone()
@@ -483,7 +574,8 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
                 binary_path
                 home_path
                 shadow_home_path
-                launch_args
+                launch_args: emitted_args
+                update_launch_args
             }
         }
         .ToggleMcpServer { index } => {
@@ -630,7 +722,9 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
                 s.task_error = "Enter a task title, Pacific schedule, and prompt."
                 return .None
             }
-            let id = if s.editing_task_id.is_empty() {
+            let creating_new = s.editing_task_id.is_empty()
+            let id = if creating_new {
+                s.advance_task_seq_past_existing()
                 let seq = s.next_task_seq
                 s.next_task_seq += 1
                 "task-$seq"
@@ -638,13 +732,15 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
                 s.editing_task_id.clone()
             }
             let updated = false
-            for i in 0..s.scheduled_tasks.len() {
-                if s.scheduled_tasks[i].id == id {
-                    s.scheduled_tasks[i].title = title.clone()
-                    s.scheduled_tasks[i].schedule = schedule.clone()
-                    s.scheduled_tasks[i].prompt = prompt.clone()
-                    updated = true
-                    break
+            if !creating_new {
+                for i in 0..s.scheduled_tasks.len() {
+                    if s.scheduled_tasks[i].id == id {
+                        s.scheduled_tasks[i].title = title.clone()
+                        s.scheduled_tasks[i].schedule = schedule.clone()
+                        s.scheduled_tasks[i].prompt = prompt.clone()
+                        updated = true
+                        break
+                    }
                 }
             }
             if !updated {

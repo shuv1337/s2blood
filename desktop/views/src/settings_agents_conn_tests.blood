@@ -663,7 +663,8 @@ test "settings S3: Environments and Secrets enforce zero secret retention and ne
     // Verify rendered text slab and a11y speech never contain the canary secret
     let decl = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
     assert !decl.contains(canary)
-    assert decl.contains(SECRET_MASK)
+    assert decl.contains(bullet_mask_for(canary))
+    assert app.state.transient_secret_display_mask() == bullet_mask_for(canary)
     let val_input = ui.key("outer")
         .child("dialog")
         .child("viewport")
@@ -728,16 +729,345 @@ test "settings S3: Environments and Secrets enforce zero secret retention and ne
     let _ = env_scene.step_with(env_app, mut sh, ui.OutlineText {}, draw_conn_scene)
     let env_decl = std.text.from_utf8_lossy(env_scene.slab.v.decl.bytes.view_of())
     assert !env_decl.contains(env_canary)
-    assert env_decl.contains(SECRET_MASK)
+    assert env_decl.contains(bullet_mask_for(env_canary))
+    assert env_app.state.env_secret_display_mask() == bullet_mask_for(env_canary)
     let ro_submit = update_connections(mut env_app.state, .SubmitEnvironment)
     assert ro_submit == ConnectionsIntent.AddReadOnlyEnvironment {
         address: "https://new-mirror.example.test"
         token: env_canary
     }
     assert !env_app.state.has_pending_env_secret()
+    assert env_app.state.env_secret_display_mask() == ""
 
     // 4. Source control & Providers scrub accidental raw tokens
     assert !sanitize_forge_status("ghp_exampleRawTokenValue123456789").contains("ghp_")
     assert !sanitize_forge_status("Bearer super_secret_token_value").contains("super_secret")
     assert !scrub_provider_text("--api-key token=secret123").contains("secret123")
+}
+
+test "settings S3 R2: set_read_only(true) wipes env_secret_buf while keeping client-local Environments operable" {
+    let cn = sample_conn_state(false)
+    cn.fill_environment("https://pair.example.test", "PAIR-SECRET-XYZ")
+    cn.fill_secret_input("op://Vault/Item/key", "VAULT-SECRET-ABC")
+    assert cn.has_pending_env_secret() && cn.has_pending_secret_input()
+    assert cn.env_secret_display_mask() == bullet_mask_for("PAIR-SECRET-XYZ")
+
+    cn.set_read_only(true)
+    assert !cn.has_pending_env_secret()
+    assert !cn.has_pending_secret_input()
+    assert cn.env_secret_display_mask() == ""
+    assert cn.transient_secret_display_mask() == ""
+
+    // Even while connected to a read-only environment (e.g. :13773), local client connection
+    // management in Environments can still add/remove local connections.
+    cn.fill_environment("https://writable-peer.example.test", "PAIR-NEW-4455")
+    assert update_connections(mut cn, .SubmitEnvironment) == ConnectionsIntent.PairEnvironment {
+        address: "https://writable-peer.example.test"
+        code: "PAIR-NEW-4455"
+    }
+    assert !cn.has_pending_env_secret()
+}
+
+test "settings S3 R2: dynamic bullet mask preserves 1:1 cursor offsets for 16+ char incremental typing and backspace" {
+    let cn = sample_conn_state(false)
+    cn.add_open = true
+    let _ = update_connections(mut cn, .SetEnvironmentAccess { access: .ReadOnly })
+    cn.env_address_field.set("https://token-edit.example.test")
+
+    // Type a 22-character token incrementally in three chunks (> 8 and >= 16 chars)
+    for chunk in ["tok_alpha_", "012345", "6789XY"] {
+        let at = cn.env_secret_display_caret()
+        let _ = update_connections(mut cn, .EditEnvironmentSecret {
+            change: ui.FieldChange {
+                operation: .Type
+                text: chunk.clone()
+                selection: .{ anchor: at, caret: at }
+            }
+        })
+    }
+    assert secret_char_count(cn.env_secret_display_mask()) == 22
+    assert cn.env_secret_display_mask() == bullet_mask_for("tok_alpha_0123456789XY")
+
+    // Backspace the trailing two characters ("XY") using the display field's caret offset
+    for _ in 0..2 {
+        let at = cn.env_secret_display_caret()
+        let _ = update_connections(mut cn, .EditEnvironmentSecret {
+            change: ui.FieldChange {
+                operation: .Backspace
+                text: ""
+                selection: .{ anchor: at, caret: at }
+            }
+        })
+    }
+    assert secret_char_count(cn.env_secret_display_mask()) == 20
+    assert cn.env_secret_display_mask() == bullet_mask_for("tok_alpha_0123456789")
+
+    // Append "ZZ" at the updated caret -> exact 22-char token "tok_alpha_0123456789ZZ"
+    let caret_end = cn.env_secret_display_caret()
+    let _ = update_connections(mut cn, .EditEnvironmentSecret {
+        change: ui.FieldChange {
+            operation: .Type
+            text: "ZZ"
+            selection: .{ anchor: caret_end, caret: caret_end }
+        }
+    })
+    assert secret_char_count(cn.env_secret_display_mask()) == 22
+
+    let submitted = update_connections(mut cn, .SubmitEnvironment)
+    assert submitted == ConnectionsIntent.AddReadOnlyEnvironment {
+        address: "https://token-edit.example.test"
+        token: "tok_alpha_0123456789ZZ"
+    }
+    assert !cn.has_pending_env_secret() && cn.env_secret_display_mask() == ""
+
+    // Also verify live `ui.Scene` typing + `.Key { key: .Backspace }` on the Secrets masked field
+    let sec_app = ConnSceneApp { state: sample_conn_state(false), panel: 2, theme: .Dark }
+    let sh = ui.Window.headless(.Dark)
+    let sec_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 900.0)
+    defer sec_scene.close()
+    let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    let sec_field_id = ui.key("outer")
+        .child("dialog")
+        .child("viewport")
+        .child("secrets-panel")
+        .child("secret-input-card")
+        .child("card")
+        .child("value-block")
+        .child("secret-value-input")
+    sec_scene.input_with(mut sec_app, .Focus { id: sec_field_id }, draw_conn_scene, on_conn_scene)
+    let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    for part in ["sec_value_", "123456789X"] {
+        let pos = sec_app.state.transient_secret_display_caret()
+        assert sec_scene.edit_field_with(mut sec_app, sec_field_id, ui.FieldChange {
+            operation: .Type
+            text: part.clone()
+            selection: .{ anchor: pos, caret: pos }
+        }, draw_conn_scene, on_conn_scene)
+        let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    }
+    assert secret_char_count(sec_app.state.transient_secret_display_mask()) == 20
+    let decl_20 = std.text.from_utf8_lossy(sec_scene.slab.v.decl.bytes.view_of())
+    assert !decl_20.contains("sec_value_") && decl_20.contains(bullet_mask_for("sec_value_123456789X"))
+
+    let back_pos = sec_app.state.transient_secret_display_caret()
+    assert sec_scene.edit_field_with(mut sec_app, sec_field_id, ui.FieldChange {
+        operation: .Backspace
+        text: ""
+        selection: .{ anchor: back_pos, caret: back_pos }
+    }, draw_conn_scene, on_conn_scene)
+    let _ = sec_scene.step_with(sec_app, mut sh, ui.OutlineText {}, draw_conn_scene)
+    assert secret_char_count(sec_app.state.transient_secret_display_mask()) == 19
+    let decl_19 = std.text.from_utf8_lossy(sec_scene.slab.v.decl.bytes.view_of())
+    assert !decl_19.contains("sec_value_") && decl_19.contains(bullet_mask_for("sec_value_123456789"))
+    let saved_sec = update_connections(mut sec_app.state, .SaveSecretCredential)
+    assert saved_sec == ConnectionsIntent.SaveSecretCredential {
+        provider_id: "local_store"
+        reference: "op://Engineering/Agent/credential"
+        secret: "sec_value_123456789"
+    }
+    assert !sec_app.state.has_pending_secret_input() && sec_app.state.transient_secret_display_mask() == ""
+
+    // Verify mid-string backspace and multi-byte UTF-8 character 1:1 bullet mapping
+    cn.fill_secret_input("op://Engineering/Agent/utf8", "sample_é_aaaaaaaaaa")
+    assert secret_char_count(cn.transient_secret_display_mask()) == 19
+    // Delete character index 7 (`é`), where bullet #8 ends at byte offset `8 * 3 = 24`
+    let _ = update_connections(mut cn, .EditTransientSecret {
+        change: ui.FieldChange {
+            operation: .Backspace
+            text: ""
+            selection: .{ anchor: 24, caret: 24 }
+        }
+    })
+    assert secret_char_count(cn.transient_secret_display_mask()) == 18
+    assert update_connections(mut cn, .SaveSecretCredential) == ConnectionsIntent.SaveSecretCredential {
+        provider_id: "local_store"
+        reference: "op://Engineering/Agent/utf8"
+        secret: "sample__aaaaaaaaaa"
+    }
+}
+
+test "settings S3 R2: failed pairing never echoes submitted pairing code and Cancel resets waiting state" {
+    let cn = sample_conn_state(false)
+    let code = "PAIR-ECHO-CODE-9876"
+    cn.fill_environment("https://echo.example.test", code)
+    let intent = update_connections(mut cn, .SubmitEnvironment)
+    assert intent == ConnectionsIntent.PairEnvironment {
+        address: "https://echo.example.test"
+        code: code.clone()
+    }
+    assert cn.env_waiting && !cn.has_pending_env_secret()
+
+    // Even after `env_secret_buf` is wiped on submit, an untrusted server error echoing `code`
+    // must never expose `code` in `environment_failure()` or the rendered scene.
+    cn.environment_failed("Invalid pairing code $code rejected by host")
+    assert !cn.env_waiting
+    assert !cn.environment_failure().contains(code)
+    assert !cn.environment_failure().is_empty()
+
+    // If a connection attempt hangs (`env_waiting = true`), CancelAddEnvironment clears `env_waiting`.
+    cn.fill_environment("https://hanging.example.test", "PAIR-HANG-1111")
+    let _ = update_connections(mut cn, .SubmitEnvironment)
+    assert cn.env_waiting
+    assert update_connections(mut cn, .CancelAddEnvironment) is .None
+    assert !cn.env_waiting && !cn.add_open && !cn.has_pending_env_secret()
+}
+
+test "settings S3 R2: set_secret_providers removal or index shift wipes transient secret draft" {
+    let cn = sample_conn_state(false)
+    // Select index 1 (`one_password`) and type a pending secret draft
+    let _ = update_connections(mut cn, .CycleTargetSecretProvider)
+    assert cn.target_provider_id() == "one_password"
+    cn.fill_secret_input("op://Vault/Item/field", "pending-draft-aaaa")
+    assert cn.has_pending_secret_input()
+
+    // Shift `one_password` from index 1 to index 0 via `set_secret_providers` -> draft wiped
+    cn.set_secret_providers([
+        SecretProviderEntry {
+            id: "one_password"
+            name: "1Password CLI"
+            kind_label: "Vault references"
+            enabled: true
+            removable: true
+        },
+        SecretProviderEntry {
+            id: "local_store"
+            name: "Encrypted local store"
+            kind_label: "Local files"
+            enabled: true
+            removable: false
+        },
+    ])
+    assert cn.target_provider_index == 0 && cn.target_provider_id() == "one_password"
+    assert !cn.has_pending_secret_input() && cn.transient_secret_display_mask() == ""
+
+    // Remove `one_password` entirely via `set_secret_providers` -> resets target and wipes draft
+    cn.fill_secret_input("op://Vault/Item/field", "pending-draft-bbbb")
+    assert cn.has_pending_secret_input()
+    cn.set_secret_providers([
+        SecretProviderEntry {
+            id: "local_store"
+            name: "Encrypted local store"
+            kind_label: "Local files"
+            enabled: true
+            removable: false
+        },
+    ])
+    assert cn.target_provider_index == 0 && cn.target_provider_id() == "local_store"
+    assert !cn.has_pending_secret_input() && cn.transient_secret_display_mask() == ""
+}
+
+test "settings S3 R2: untouched redacted launch_args are preserved on save, URL userinfo is scrubbed, and task IDs never collide" {
+    // 1. Provider with redacted launch_args does NOT clobber server args with `[redacted]` when saving other fields
+    let ag = AgentsSettings.new()
+    ag.set_providers([
+        ProviderInstance {
+            instance_id: "codex-work"
+            driver: "codex"
+            display_name: "Codex"
+            version: "v0.180.0"
+            launch_args: "--endpoint https://user:secret_pass@proxy.example.test/v1"
+        },
+    ])
+    assert ag.providers[0].launch_args == "[redacted]" && ag.providers[0].launch_args_redacted
+    assert !ag.launch_args_dirty
+
+    let _ = update_agents(mut ag, .EditProviderDisplayName {
+        change: ui.FieldChange {
+            operation: .Type
+            text: " Work"
+            selection: .{ anchor: 5, caret: 5 }
+        }
+    })
+    let saved = update_agents(mut ag, .SaveProviderConfig)
+    assert saved == AgentsIntent.SaveProviderConfig {
+        instance_id: "codex-work"
+        display_name: "Codex Work"
+        binary_path: ""
+        home_path: ""
+        shadow_home_path: ""
+        launch_args: ""
+        update_launch_args: false
+    }
+
+    // Explicitly replacing launch_args with clean flags sets `update_launch_args: true`
+    let prev_len = ag.providers[0].launch_args.len
+    let _ = update_agents(mut ag, .EditProviderLaunchArgs {
+        change: ui.FieldChange {
+            operation: .Type
+            text: "--model gpt-5.2-codex"
+            selection: .{ anchor: 0, caret: prev_len }
+        }
+    })
+    assert ag.launch_args_dirty
+    let saved_clean = update_agents(mut ag, .SaveProviderConfig)
+    assert saved_clean == AgentsIntent.SaveProviderConfig {
+        instance_id: "codex-work"
+        display_name: "Codex Work"
+        binary_path: ""
+        home_path: ""
+        shadow_home_path: ""
+        launch_args: "--model gpt-5.2-codex"
+        update_launch_args: true
+    }
+
+    // Extended `scrub_provider_text` parity with `sanitize_forge_status` + URL userinfo
+    for sensitive in [
+        "gho_oauthTokenSample123",
+        "ghu_userTokenSample123",
+        "ghs_serverTokenSample123",
+        "lin_api_linearKeySample123",
+        "https://oauth2:secret_val@git.example.test/org/repo",
+        "--proxy http://tok_val@proxy.example.test:8080",
+    ] {
+        assert scrub_provider_text(sensitive) == "[redacted]"
+    }
+    assert scrub_provider_text("~/.codex-s2/personal") == "~/.codex-s2/personal"
+
+    // 2. Repository `remote_url` strips embedded credentials before storing and rendering
+    assert sanitize_remote_url("https://builder:super_secret_pw@example.test/org/repo.git?token=abc")
+        == "https://example.test/org/repo.git"
+    let cd = CodeSettings.new()
+    cd.set_projects([
+        ProjectConfigItem {
+            id: "p1"
+            name: "core"
+            repositories: [
+                ProjectRepoItem {
+                    id: "r1"
+                    name: "core"
+                    path: "~/workspace/core"
+                    remote_url: "https://deploy_user:EMBEDDED_REPO_PASS_77@example.test/org/core.git"
+                },
+            ]
+        },
+    ])
+    assert cd.projects[0].repositories[0].remote_url == "https://example.test/org/core.git"
+    let cd_app = CodeSceneApp { state: move cd, panel: 0, theme: .Dark }
+    let sh = ui.Window.headless(.Dark)
+    let cd_scene = ui.Scene.open<CodeMsg>(1024, 1000.0, 900.0)
+    defer cd_scene.close()
+    let _ = cd_scene.step_with(cd_app, mut sh, ui.OutlineText {}, draw_code_scene)
+    let cd_decl = std.text.from_utf8_lossy(cd_scene.slab.v.decl.bytes.view_of())
+    assert !cd_decl.contains("EMBEDDED_REPO_PASS_77")
+    assert cd_decl.contains("https://example.test/org/core.git")
+
+    // 3. Scheduled task ID sequence advances strictly past existing `task-<N>` IDs
+    ag.set_scheduled_tasks([
+        ScheduledTaskItem { id: "task-1", title: "Existing one", schedule: "08:00", prompt: "Check A" },
+        ScheduledTaskItem { id: "task-9", title: "Existing nine", schedule: "18:00", prompt: "Check B" },
+    ])
+    assert ag.next_task_seq == 10
+    let _ = update_agents(mut ag, .OpenNewTask)
+    ag.fill_task_draft("Fresh ten", "10:15", "Check C")
+    let created_task = update_agents(mut ag, .SaveTask)
+    assert created_task == AgentsIntent.UpsertScheduledTask {
+        id: "task-10"
+        title: "Fresh ten"
+        schedule: "10:15"
+        prompt: "Check C"
+    }
+    assert ag.scheduled_tasks.len() == 3
+    assert ag.scheduled_tasks[0].title == "Existing one"
+    assert ag.scheduled_tasks[1].title == "Existing nine"
+    assert ag.scheduled_tasks[2].id == "task-10"
 }

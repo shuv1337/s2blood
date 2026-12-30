@@ -2,15 +2,34 @@
 /// pairing/read-only form), Sharing & access, and Secrets.
 ///
 /// Security invariants:
-/// 1. Secret values in Environments and Secrets are never rendered as plaintext in UI nodes.
-/// 2. Transient secret buffers are wiped immediately on submit, access-mode switch, cancel,
-///    panel close, or transition to read-only.
-/// 3. Validation and server failure messages scrub secret/token substrings and never echo inputs.
-/// 4. All server-mutating controls in Access and Secrets (including `Check secret source`)
-///    are disabled (`ui.DISABLED`) and emit `ConnectionsIntent.None` when `read_only` is true.
+/// 1. Secret values in Environments and Secrets are never rendered as plaintext in UI nodes;
+///    inputs display a dynamic bullet mask matching the secret's character count 1:1.
+/// 2. Transient secret buffers and display fields are wiped immediately on submit, access-mode
+///    switch, provider removal/shift, cancel, panel close, or transition to `read_only = true`.
+/// 3. Validation and server failure messages map untrusted error text to safe static descriptions
+///    and scrub secret/token substrings so submitted pairing codes or tokens are never echoed.
+/// 4. `Environments` manages the local desktop client's connection directory (`!Section.scoped()`),
+///    so a user connected only to a read-only server (e.g. `:13773`) can still add, pair, reconnect,
+///    or remove local client environments, whereas server-scoped `Sharing & access` and `Secrets`
+///    (including `Check secret source`) are strictly fenced and disabled when `read_only` is true.
 namespace s2blood.views.settings
 
-pub const SECRET_MASK: str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+/// Static indicator for server-stored credential slots whose values never leave the server.
+pub const STORED_SECRET_MASK: str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+
+/// Count Unicode scalar values in `secret`.
+pub fn secret_char_count(secret: str) -> u64 {
+    let count: u64 = 0
+    for _ in secret.chars() { count += 1 }
+    count
+}
+
+/// Build a dynamic bullet mask (`•` per character) matching `secret`'s character length 1:1.
+pub fn bullet_mask_for(secret: str) -> str {
+    let out = ""
+    for _ in secret.chars() { out.push("\u{2022}") }
+    out
+}
 
 @derive(Copy, Eq, Show)
 pub enum EnvironmentsViewMode {
@@ -45,6 +64,68 @@ pub struct SecretSlotEntry {
     pub configured: bool = false
 }
 
+/// Map untrusted server failure text to safe static descriptions so an error response
+/// that echoes a submitted pairing code, bearer token, or vault secret can never display
+/// the credential in the UI even after the local secret buffer has already been wiped.
+pub fn sanitize_connection_failure(raw: str, is_secret_check: bool = false) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.contains("expired") {
+        return if is_secret_check {
+            "Secret provider session expired. Sign in again and retry."
+        } else {
+            "Pairing code expired. Generate a fresh code on the server and try again."
+        }
+    }
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return if is_secret_check {
+            "Secret source check timed out."
+        } else {
+            "Connection timed out. Check the server address and network reachability."
+        }
+    }
+    if lower.contains("refused") || lower.contains("unreachable") || lower.contains("offline") || lower.contains("disconnect") {
+        return if is_secret_check {
+            "Secret provider could not be reached."
+        } else {
+            "Could not reach the server. Verify the address and confirm the server is running."
+        }
+    }
+    if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") {
+        return "TLS handshake failed. Verify the server certificate and HTTPS address."
+    }
+    if lower.contains("rate") || lower.contains("too many") {
+        return "Too many attempts. Wait a moment and try again."
+    }
+    if lower.contains("not found") || lower.contains("404") || lower.contains("missing") {
+        return if is_secret_check {
+            "Secret reference was not found in the selected provider."
+        } else {
+            "Server endpoint was not found at that address."
+        }
+    }
+    if lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("invalid")
+        || lower.contains("rejected")
+        || lower.contains("denied")
+        || lower.contains("auth") {
+        return if is_secret_check {
+            "Secret source rejected the verification request."
+        } else {
+            "Authentication failed. Verify your pairing code or token and try again."
+        }
+    }
+    if is_secret_check {
+        "Secret source check failed. Verify the provider configuration and reference path."
+    } else {
+        "Could not connect to environment. Check the server address and credential."
+    }
+}
+
 /// Scrub any secret value or recognizable token/credential pattern from error text
 /// so failure banners never echo user secrets.
 pub fn scrub_secret_from_error(raw: str, transient_a: str = "", transient_b: str = "") -> str {
@@ -56,18 +137,7 @@ pub fn scrub_secret_from_error(raw: str, transient_a: str = "", transient_b: str
     if !transient_b.trim().is_empty() && clean.contains(transient_b.trim()) {
         return "Secret verification failed. Check the reference and try again."
     }
-    let lower = std.text.ascii_lower_str(clean)
-    if lower.contains("bearer ")
-        || lower.contains("sk-")
-        || lower.contains("ghp_")
-        || lower.contains("glpat-")
-        || lower.contains("github_pat_")
-        || lower.contains("token=")
-        || lower.contains("secret=")
-        || lower.contains("password=") {
-        return "Request rejected by server. Credentials were not retained."
-    }
-    clean
+    sanitize_connection_failure(clean, false)
 }
 
 pub enum ConnectionsMsg {
@@ -145,7 +215,7 @@ pub fn ConnectionsIntent.is_server_mutating(intent: ConnectionsIntent) -> bool {
 
 pub struct ConnectionsSettings {
     pub read_only: bool = false
-    // Environments
+    // Environments (client-local connection directory: stays operable even when the active server is RO)
     pub view_mode: EnvironmentsViewMode = .Map
     priv env_filter_field: ui.TextField = ui.TextField {}
     pub environments: Vec<Card> = []
@@ -153,10 +223,11 @@ pub struct ConnectionsSettings {
     pub env_access: Access = .Pairing
     priv env_address_field: ui.TextField = ui.TextField {}
     priv env_secret_buf: str = ""
+    priv env_secret_field: ui.TextField = ui.TextField {}
     pub env_problem: Problem = .None
     priv env_failure: str = ""
     pub env_waiting: bool = false
-    // Sharing & access
+    // Sharing & access (server-scoped: strictly disabled when `read_only == true`)
     pub host_name: str = "Local workstation"
     pub server_version: str = "0.1.26"
     pub server_url: str = "http://127.0.0.1:13785/"
@@ -166,11 +237,12 @@ pub struct ConnectionsSettings {
     pub preview_tunnel: bool = true
     pub permissions_summary: str = "Owner session · Full orchestration & settings access"
     pub authorized_client_count: u64 = 2
-    // Secrets
+    // Secrets (server-scoped: strictly disabled when `read_only == true`)
     pub secret_providers: Vec<SecretProviderEntry> = []
     pub target_provider_index: u64 = 0
     priv secret_ref_field: ui.TextField = ui.TextField {}
     priv transient_secret_buf: str = ""
+    priv transient_secret_field: ui.TextField = ui.TextField {}
     priv secret_feedback: str = ""
     pub secret_feedback_ok: bool = true
     pub secret_slots: Vec<SecretSlotEntry> = []
@@ -217,10 +289,20 @@ pub fn ConnectionsSettings.new(move environments: Vec<Card> = []) -> Connections
     s
 }
 
-/// Immediately wipes every transient secret buffer across Environments and Secrets.
-pub fn ConnectionsSettings.forget_secrets(mut s: ConnectionsSettings) {
+priv fn ConnectionsSettings.wipe_env_secret(mut s: ConnectionsSettings) {
     s.env_secret_buf = ""
+    s.env_secret_field.set("")
+}
+
+priv fn ConnectionsSettings.wipe_transient_secret(mut s: ConnectionsSettings) {
     s.transient_secret_buf = ""
+    s.transient_secret_field.set("")
+}
+
+/// Immediately wipes every transient secret buffer and masked display field across Environments and Secrets.
+pub fn ConnectionsSettings.forget_secrets(mut s: ConnectionsSettings) {
+    s.wipe_env_secret()
+    s.wipe_transient_secret()
     s.env_problem = .None
 }
 
@@ -230,6 +312,22 @@ pub fn ConnectionsSettings.has_pending_env_secret(s: ConnectionsSettings) -> boo
 
 pub fn ConnectionsSettings.has_pending_secret_input(s: ConnectionsSettings) -> bool {
     !s.transient_secret_buf.is_empty()
+}
+
+pub fn ConnectionsSettings.env_secret_display_mask(s: ConnectionsSettings) -> view str {
+    s.env_secret_field.value
+}
+
+pub fn ConnectionsSettings.env_secret_display_caret(s: ConnectionsSettings) -> u64 {
+    s.env_secret_field.selection.caret
+}
+
+pub fn ConnectionsSettings.transient_secret_display_mask(s: ConnectionsSettings) -> view str {
+    s.transient_secret_field.value
+}
+
+pub fn ConnectionsSettings.transient_secret_display_caret(s: ConnectionsSettings) -> u64 {
+    s.transient_secret_field.selection.caret
 }
 
 pub fn ConnectionsSettings.environment_failure(s: ConnectionsSettings) -> view str {
@@ -248,13 +346,55 @@ pub fn ConnectionsSettings.secret_reference(s: ConnectionsSettings) -> view str 
     s.secret_ref_field.value
 }
 
+/// Transitioning to `read_only = true` wipes pending secret inputs across both Secrets and
+/// Environments. Local client connection management in `Environments` remains available so a
+/// client connected only to a read-only server (e.g. `:13773`) can still add or remove local
+/// connections, while `Sharing & access` and `Secrets` fail closed.
 pub fn ConnectionsSettings.set_read_only(mut s: ConnectionsSettings, read_only: bool) {
     s.read_only = read_only
     if read_only {
-        s.transient_secret_buf = ""
+        s.wipe_transient_secret()
+        s.wipe_env_secret()
+        s.env_problem = .None
         s.permissions_summary = "Read-only token · orchestration:read (mutations disabled)"
     } else {
         s.permissions_summary = "Owner session · Full orchestration & settings access"
+    }
+}
+
+/// Replace the secret provider list; if the currently targeted provider was removed or shifted
+/// in position, wipe any pending transient credential draft so it cannot target another provider.
+pub fn ConnectionsSettings.set_secret_providers(mut s: ConnectionsSettings, move providers: Vec<SecretProviderEntry>) {
+    let had_prev = s.target_provider_index < s.secret_providers.len()
+    let prev_id = if had_prev { s.secret_providers[s.target_provider_index].id.clone() } else { "" }
+    let prev_index = s.target_provider_index
+    s.secret_providers = move providers
+    if s.secret_providers.is_empty() || !had_prev {
+        s.target_provider_index = 0
+        s.wipe_transient_secret()
+        s.secret_feedback = ""
+        return
+    }
+    let found: Option<u64> = .None
+    for i in 0..s.secret_providers.len() {
+        if s.secret_providers[i].id == prev_id {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(new_idx) => {
+            s.target_provider_index = new_idx
+            if new_idx != prev_index {
+                s.wipe_transient_secret()
+                s.secret_feedback = ""
+            }
+        }
+        .None => {
+            s.target_provider_index = 0
+            s.wipe_transient_secret()
+            s.secret_feedback = ""
+        }
     }
 }
 
@@ -262,24 +402,32 @@ pub fn ConnectionsSettings.fill_environment(mut s: ConnectionsSettings, address:
     s.add_open = true
     s.env_address_field.set(address)
     s.env_secret_buf = secret.clone()
+    let mask = bullet_mask_for(secret)
+    let end = mask.len
+    s.env_secret_field.set(mask)
+    s.env_secret_field.select(end, end)
     s.env_problem = .None
     s.env_failure = ""
 }
 
 pub fn ConnectionsSettings.fill_secret_input(mut s: ConnectionsSettings, reference: str, secret: str) {
     if s.read_only {
-        s.transient_secret_buf = ""
+        s.wipe_transient_secret()
         return
     }
     s.secret_ref_field.set(reference)
     s.transient_secret_buf = secret.clone()
+    let mask = bullet_mask_for(secret)
+    let end = mask.len
+    s.transient_secret_field.set(mask)
+    s.transient_secret_field.select(end, end)
     s.secret_feedback = ""
 }
 
 pub fn ConnectionsSettings.environment_added(mut s: ConnectionsSettings, move card: Card) {
     s.environments.push(move card)
     s.env_address_field.set("")
-    s.env_secret_buf = ""
+    s.wipe_env_secret()
     s.env_waiting = false
     s.env_failure = ""
     s.env_problem = .None
@@ -287,17 +435,21 @@ pub fn ConnectionsSettings.environment_added(mut s: ConnectionsSettings, move ca
 }
 
 pub fn ConnectionsSettings.environment_failed(mut s: ConnectionsSettings, reason: str) {
-    let scrubbed = scrub_secret_from_error(reason, s.env_secret_buf, s.transient_secret_buf)
-    s.env_secret_buf = ""
+    let safe_msg = sanitize_connection_failure(reason, false)
+    s.wipe_env_secret()
     s.env_waiting = false
-    s.env_failure = move scrubbed
+    s.env_failure = move safe_msg
 }
 
 pub fn ConnectionsSettings.set_secret_check_result(mut s: ConnectionsSettings, ok: bool, message: str) {
-    let scrubbed = scrub_secret_from_error(message, s.transient_secret_buf, s.env_secret_buf)
-    s.transient_secret_buf = ""
+    let safe_msg = if ok {
+        if message.trim().is_empty() { "" } else { "Secret source verified." }
+    } else {
+        sanitize_connection_failure(message, true)
+    }
+    s.wipe_transient_secret()
     s.secret_feedback_ok = ok
-    s.secret_feedback = move scrubbed
+    s.secret_feedback = move safe_msg
 }
 
 pub fn ConnectionsSettings.check_environment(s: ConnectionsSettings) -> Problem {
@@ -344,12 +496,46 @@ priv fn cn_avail(read_only: bool) -> Availability {
     if read_only { .ReadOnly } else { .Editable }
 }
 
-priv fn cn_apply_masked_edit(current: str, change: ui.FieldChange) -> str {
+priv fn cn_chars_before_byte(text: str, byte_offset: u64) -> u64 {
+    let end = text.floor_char_boundary(std.num.min(byte_offset, text.len))
+    secret_char_count(text[0..end])
+}
+
+priv fn cn_char_idx_to_byte(text: str, target_char: u64) -> u64 {
+    if target_char == 0 { return 0 }
+    let bytes: [u8] = text
+    let seen_chars: u64 = 0
+    for i in 0..bytes.len {
+        // UTF-8 continuation bytes have top two bits `10xxxxxx` (`0x80..0xBF`).
+        if (bytes[i] & 0xC0u8) != 0x80u8 {
+            if seen_chars == target_char { return i }
+            seen_chars += 1
+        }
+    }
+    text.len
+}
+
+priv fn cn_apply_masked_edit(mut mask_field: ui.TextField, current: str, change: ui.FieldChange) -> str {
+    let anchor_char = cn_chars_before_byte(mask_field.value, change.selection.anchor)
+    let caret_char = cn_chars_before_byte(mask_field.value, change.selection.caret)
+    let secret_anchor = cn_char_idx_to_byte(current, anchor_char)
+    let secret_caret = cn_char_idx_to_byte(current, caret_char)
+
     let scratch = ui.TextField {}
     scratch.set(current)
-    let _ = scratch.apply_change(change)
+    scratch.select(secret_anchor, secret_caret)
+    let mapped = ui.FieldChange {
+        selection: .{ anchor: secret_anchor, caret: secret_caret }
+        ..change.clone()
+    }
+    let _ = scratch.apply_change(mapped)
     let next = scratch.value.clone()
+    let next_anchor_char = cn_chars_before_byte(scratch.value, scratch.selection.anchor)
+    let next_caret_char = cn_chars_before_byte(scratch.value, scratch.selection.caret)
     scratch.set("")
+
+    mask_field.set(bullet_mask_for(next))
+    mask_field.select(next_anchor_char * 3, next_caret_char * 3)
     next
 }
 
@@ -374,7 +560,8 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         .ToggleAddEnvironment => {
             s.add_open = !s.add_open
             if !s.add_open {
-                s.env_secret_buf = ""
+                s.wipe_env_secret()
+                s.env_waiting = false
                 s.env_problem = .None
                 s.env_failure = ""
             }
@@ -382,7 +569,8 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .CancelAddEnvironment => {
             s.add_open = false
-            s.env_secret_buf = ""
+            s.wipe_env_secret()
+            s.env_waiting = false
             s.env_problem = .None
             s.env_failure = ""
             .None
@@ -390,7 +578,7 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         .SetEnvironmentAccess { access } => {
             if !(s.env_access == access) {
                 s.env_access = access
-                s.env_secret_buf = ""
+                s.wipe_env_secret()
                 s.env_problem = .None
                 s.env_failure = ""
             }
@@ -403,26 +591,26 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
             .None
         }
         .EditEnvironmentSecret { change } => {
-            s.env_secret_buf = cn_apply_masked_edit(s.env_secret_buf, change)
+            s.env_secret_buf = cn_apply_masked_edit(mut s.env_secret_field, s.env_secret_buf, change)
             s.env_problem = .None
             s.env_failure = ""
             .None
         }
         .SubmitEnvironment => {
             if s.env_waiting {
-                s.env_secret_buf = ""
+                s.wipe_env_secret()
                 return .None
             }
             s.env_problem = s.check_environment()
             s.env_failure = ""
             if !(s.env_problem is Problem.None) {
-                s.env_secret_buf = ""
+                s.wipe_env_secret()
                 return .None
             }
             let address = normal_address(s.env_address_field.value)
             let secret = s.env_secret_buf.trim().clone()
-            // Zero retention: wipe form secret buffer before returning intent.
-            s.env_secret_buf = ""
+            // Zero retention: wipe form secret buffer and display field before returning intent.
+            s.wipe_env_secret()
             s.env_waiting = true
             match s.env_access {
                 Access.Pairing => .PairEnvironment { address, code: move secret }
@@ -484,9 +672,20 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
             if s.read_only { return .None }
             for i in 0..s.secret_providers.len() {
                 if s.secret_providers[i].id == id && s.secret_providers[i].removable {
+                    let prev_idx = s.target_provider_index
                     let _ = try s.secret_providers.remove(i)
-                    if s.target_provider_index >= s.secret_providers.len() {
+                    if i == prev_idx || s.secret_providers.is_empty() {
                         s.target_provider_index = 0
+                        s.wipe_transient_secret()
+                        s.secret_feedback = ""
+                    } else if i < prev_idx {
+                        s.target_provider_index = prev_idx - 1
+                        s.wipe_transient_secret()
+                        s.secret_feedback = ""
+                    } else if s.target_provider_index >= s.secret_providers.len() {
+                        s.target_provider_index = 0
+                        s.wipe_transient_secret()
+                        s.secret_feedback = ""
                     }
                     return .RemoveSecretProvider { id }
                 }
@@ -495,7 +694,12 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .CycleTargetSecretProvider => {
             if s.read_only || s.secret_providers.is_empty() { return .None }
-            s.target_provider_index = (s.target_provider_index + 1) % s.secret_providers.len()
+            let next_idx = (s.target_provider_index + 1) % s.secret_providers.len()
+            if next_idx != s.target_provider_index {
+                s.target_provider_index = next_idx
+                s.wipe_transient_secret()
+                s.secret_feedback = ""
+            }
             .None
         }
         .EditSecretReference { change } => {
@@ -506,22 +710,22 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .EditTransientSecret { change } => {
             if s.read_only {
-                s.transient_secret_buf = ""
+                s.wipe_transient_secret()
                 return .None
             }
-            s.transient_secret_buf = cn_apply_masked_edit(s.transient_secret_buf, change)
+            s.transient_secret_buf = cn_apply_masked_edit(mut s.transient_secret_field, s.transient_secret_buf, change)
             s.secret_feedback = ""
             .None
         }
         .SaveSecretCredential => {
             if s.read_only {
-                s.transient_secret_buf = ""
+                s.wipe_transient_secret()
                 return .None
             }
             let reference = s.secret_ref_field.value.trim().clone()
             let secret = s.transient_secret_buf.trim().clone()
-            // Wipe transient buffer unconditionally on submit.
-            s.transient_secret_buf = ""
+            // Wipe transient buffer and masked display field unconditionally on submit.
+            s.wipe_transient_secret()
             if reference.is_empty() || secret.is_empty() {
                 s.secret_feedback_ok = false
                 s.secret_feedback = "Enter a reference path and credential value before saving."
@@ -536,17 +740,17 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
             }
         }
         .CancelSecretInput => {
-            s.transient_secret_buf = ""
+            s.wipe_transient_secret()
             s.secret_feedback = ""
             .None
         }
         .CheckSecretSource => {
             // `server.checkSecretSource` requires `settings:write` + `providers:manage`.
             if s.read_only {
-                s.transient_secret_buf = ""
+                s.wipe_transient_secret()
                 return .None
             }
-            s.transient_secret_buf = ""
+            s.wipe_transient_secret()
             let reference = s.secret_ref_field.value.trim().clone()
             if reference.is_empty() {
                 s.secret_feedback_ok = false
@@ -572,6 +776,7 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .CloseConnections => {
             s.forget_secrets()
+            s.env_waiting = false
             s.add_open = false
             .Close
         }
@@ -580,12 +785,6 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
 
 pub fn ConnectionsSettings.update(mut s: ConnectionsSettings, move msg: ConnectionsMsg) -> ConnectionsIntent {
     update_connections(mut s, move msg)
-}
-
-priv fn cn_masked_field(has_value: bool) -> ui.TextField {
-    let tf = ui.TextField {}
-    if has_value { tf.set(SECRET_MASK) }
-    tf
 }
 
 priv fn cn_draw_link_canvas(mut v: ui.View<ConnectionsMsg>, key: str, color: ui.Color) {
@@ -627,10 +826,9 @@ priv fn cn_draw_add_environment_form(s: ConnectionsSettings, mut v: ui.View<Conn
 
             v.col("secret-col", ui.Box { gap: 4.0 }) { mut v =>
                 v.text("label", if pairing { "Pairing code (masked)" } else { "Read-only bearer token (masked)" }, label_st)
-                let masked = cn_masked_field(s.has_pending_env_secret())
                 text_input(mut v, "secret-input",
                     if pairing { "Enter pairing code" } else { "Enter read-only token (16+ chars)" },
-                    masked, true, state, p) { move change =>
+                    s.env_secret_field, true, state, p) { move change =>
                     ConnectionsMsg.EditEnvironmentSecret { change: move change }
                 }
             }
@@ -1008,8 +1206,7 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
                 v.text("title", "Credential value (masked)", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
                 v.text_box("desc", "Plaintext is never shown and transient input is wiped immediately on save or close.",
                     .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
-                let masked = cn_masked_field(s.has_pending_secret_input())
-                text_input(mut v, "secret-value-input", "Enter credential (stored masked)", masked, true, state, p) { move change =>
+                text_input(mut v, "secret-value-input", "Enter credential (stored masked)", s.transient_secret_field, true, state, p) { move change =>
                     ConnectionsMsg.EditTransientSecret { change: move change }
                 }
             }
@@ -1036,7 +1233,7 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
                     s2blood.views.draw_icon(mut v, "icon", .Lock, 14.0, if slot.configured { p.ok } else { p.muted })
                     v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
                         v.text("label", slot.label, s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
-                        let masked_state = if slot.configured { "${slot.source_label} · $SECRET_MASK" } else { "Not configured" }
+                        let masked_state = if slot.configured { "${slot.source_label} · $STORED_SECRET_MASK" } else { "Not configured" }
                         v.text("state", masked_state, s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
                     }
                     s2blood.views.button(mut v, "clear-slot", "Clear", .Quiet, !s.read_only && slot.configured, p,
