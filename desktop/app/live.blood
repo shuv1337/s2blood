@@ -120,9 +120,10 @@ fn Live.sync_access(mut s: Live) {
     let locked = !s.writable(s.opened.slot)
     s.timeline.read_only = locked
     s.inspector.read_only = locked
-    s.side.set_read_only(locked)
-    s.side_timeline.read_only = locked
-    if s.side_composer.is_read_only() != locked { s.side_composer.set_read_only(locked) }
+    let side_locked = locked || s.side.active_tab() is .Some(.SideChat { thread_id: "", .. })
+    s.side.set_read_only(side_locked)
+    s.side_timeline.read_only = side_locked
+    if s.side_composer.is_read_only() != side_locked { s.side_composer.set_read_only(side_locked) }
     s.desk.sync_composer()
     if locked && s.opened.slot != 0 && !s.desk.composer.is_read_only() { s.desk.composer.set_read_only(true) }
 }
@@ -945,9 +946,7 @@ fn Live.preview_side_chat(mut s: Live) {
     if s.side_open || s.opened.slot == 0 { return }
     s.side_open = true
     let _ = s.side.open_tab(.SideChat { thread_id: "", title: "Side chat", done: false })
-    s.side.set_read_only(true)
-    s.side_timeline.read_only = true
-    s.side_composer.set_read_only(true)
+    s.sync_access()
     s.layout()
 }
 
@@ -980,7 +979,10 @@ fn Live.demo_shot(mut s: Live) {
     }) })
 }
 
-fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, width_pt: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, signed_width: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+    // Decode CliOptions.live_shot_size before passing dimensions to the UI.
+    let four_panes = signed_width < 0.0
+    let width_pt = std.f32.abs(signed_width)
     let mode = ui.SurfaceMode.Headless { scale: .Retina2x }
     let sh = ui.Window.open(width_pt, height_pt, "Blood Rune", theme, mode)
     defer sh.close()
@@ -991,8 +993,6 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
 
     let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
     let expected = all.len()
-    // The network wrapper forwards the two fixed CLI capture presets by size.
-    let four_panes = width_pt == SIDE_CHAT_SHOT.w && height_pt == SIDE_CHAT_SHOT.h
     s.desk.inspector_open = width_pt >= 1360.0
     s.resize(width_pt, height_pt)
     if expected == 0 {

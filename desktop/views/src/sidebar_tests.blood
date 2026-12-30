@@ -506,13 +506,16 @@ test "sidebar: the footer opens Settings, switches environments and marks read-o
         assert strip.h == 36.0 && strip.y + strip.h == 640.0
         assert strip.y == drawer.y + drawer.h
         assert w.rect_of(side().child("rule")) is .None
-        // Settings leads, and every environment has a pill after it.
+        // Settings leads; at the narrowest width the third pill moves to +1.
         let .Some(gear) = w.rect_of(bar.child("settings")) else { assert false; return }
-        for i in 0..3u64 {
+        let shown = if width == 200.0 { 2u64 } else { 3u64 }
+        assert (w.rect_of(bar.child("more")) is .Some(_)) == (shown < 3)
+        for i in 0..shown {
             let .Some(pill) = w.rect_of(bar.index(i)) else { assert false; return }
             assert pill.x >= gear.x + gear.w && pill.x + pill.w <= width
+            assert w.rect_of(bar.index(i).child("name")) is .Some(label) && label.w > 0.0
+            assert (w.rect_of(bar.index(i).child("ro")) is .Some(_)) == (i == 1)
         }
-        for i in 0..3u64 { assert (w.rect_of(bar.index(i).child("ro")) is .Some(_)) == (i == 1) }
         assert w.a11y.speak(bar.index(1)).contains("read-only")
         assert !w.a11y.speak(bar.index(0)).contains("read-only")
 
@@ -643,8 +646,35 @@ test "sidebar: two environments with the same group ID have a group each" {
     assert !m.is_dirty()
 }
 
+test "sidebar: a 236 point footer keeps names and RO badges visible as +1 cycles" {
+    let envs = environments(3)
+    for i in 0..3u64 { envs[i].read_only = true }
+    let app = Probe { m: s2blood.views.sidebar.Sidebar.new(move envs, projects(3, 3), [], NOW_S) }
+    app.m.width = 236.0
+    app.m.set_height(640.0)
+    let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, 236.0, 640.0)
+    defer w.close()
+    let sh = ui.Window.headless(.Dark)
+    let bar = side().child("environment")
+    let more = bar.child("more")
+    for first in [0u64, 1u64, 0u64] {
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
+        let .Some(rest) = w.rect_of(more) else { assert false; return }
+        assert rest.x + rest.w <= 236.0 && w.a11y.speak(more).contains("1 more")
+        assert w.rect_of(bar.index((first + 2) % 3)) is .None
+        for i in first..first + 2 {
+            let .Some(label) = w.rect_of(bar.index(i).child("name")) else { assert false; return }
+            let .Some(badge) = w.rect_of(bar.index(i).child("ro")) else { assert false; return }
+            assert label.w > 12.0 && label.x + label.w <= badge.x
+            assert badge.w == 20.0 && badge.x + badge.w <= rest.x
+        }
+        w.input_with(mut app, .Activate { id: more }, probe_draw, probe_on)
+        assert app.m.environment() == .Some((first + 2) % 3)
+    }
+}
+
 test "sidebar: environments that do not fit are reached through the +N pill" {
-    for (width, fits) in [(200.0f32, 2u64), (236.0f32, 3u64), (256.0f32, 4u64)] {
+    for (width, fits) in [(200.0f32, 2u64), (236.0f32, 2u64), (256.0f32, 3u64), (300.0f32, 4u64)] {
         let app = Probe { m: corpus(8, 80, 4) }
         app.m.width = width
         app.m.set_height(640.0)

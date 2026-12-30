@@ -226,7 +226,9 @@ priv const GUIDE_AT: f32 = 13.5
 /// A nested row's indent: the guide, its one point and the gap after it.
 priv const NESTED: f32 = 22.5
 priv const AGE_W: f32 = 26.0
-priv const PILL_MIN: f32 = 48.0
+/// Padding, link light, gap and at least 22 points for the name.
+priv const PILL_MIN: f32 = 46.0
+priv const RO_SPACE: f32 = 25.0
 priv const PILL_GAP: f32 = 4.0
 /// The least width of the `+N` pill for the environments that do not fit.
 priv const MORE_MIN: f32 = 28.0
@@ -1173,17 +1175,27 @@ priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
         let font = ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)
         let room = ui.nonneg_f32(m.width - BAR_LEFT - INSET - GEAR - PILL_GAP)
         let shown = std.num.min(n, std.num.max(1u64, ((room + PILL_GAP) / (PILL_MIN + PILL_GAP)).to_u64()))
-        // The pill for the rest takes its width from the others, which may leave room for one fewer.
+        // Reserve each visible badge before sharing space between names. As
+        // the window shrinks, keep the selected environment within it.
         let more_w: f32 = 0.0
-        if shown < n {
-            more_w = std.num.max(MORE_MIN, v.measure_text("+${n - 1}", font) + 12.0)
-            room = ui.nonneg_f32(room - more_w - PILL_GAP)
-            shown = std.num.min(n - 1, std.num.max(1u64, ((room + PILL_GAP) / (PILL_MIN + PILL_GAP)).to_u64()))
+        let selected = m.environment ?? 0
+        let first = 0u64
+        let share = 0.0f32
+        while shown > 0 {
+            if shown < n && more_w == 0.0 {
+                more_w = std.num.max(MORE_MIN, v.measure_text("+${n - 1}", font) + 12.0)
+                room = ui.nonneg_f32(room - more_w - PILL_GAP)
+            }
+            first = if selected >= shown { selected + 1 - shown } else { 0 }
+            let available = room - (shown - 1).to_f32() * PILL_GAP
+            for i in first..first + shown {
+                if m.environments[i].read_only { available -= RO_SPACE }
+            }
+            share = available / shown.to_f32()
+            if share >= PILL_MIN || shown == 1 { break }
+            shown -= 1
         }
-        let first = match m.environment {
-            .Some(e) => if e >= shown { e + 1 - shown } else { 0 }
-            .None => 0
-        }
+        let space = share - 12.0 - 7.0 - 5.0
         let name = v.style(ui.Style { font, color: .Some(p.muted) })
         let picked = v.style(ui.Style { font, color: .Some(p.text) })
         let rest = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, pad: ui.Insets.xy(6.0, 0.0) }
@@ -1192,16 +1204,14 @@ priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
         for i in first..first + shown {
             let e = m.environments[i]
             let chosen = m.environment == .Some(i)
+            let pill_w = if e.read_only { share + RO_SPACE } else { share }
             let short = short_label(e.name)
-            // The pill's share of the bar, less its padding and the light.
-            let space = (room - (shown - 1).to_f32() * PILL_GAP) / shown.to_f32() - 12.0 - 7.0
-            if e.read_only { space -= 25.0 }
             // Preserve the distinguishing port when the badge crowds a local name.
-            let display = if short.starts_with("Local :") && v.measure_text(short, font) > space - 5.0 {
+            let display = if short.starts_with("Local :") && v.measure_text(short, font) > space {
                 short[6..short.len].clone()
             } else { short.clone() }
-            let label = if space >= 21.0 { s2blood.views.fit_title(mut v, display, font, space - 5.0) } else { "" }
-            v.row_ix(i, ui.Box { style: if chosen { on } else { off }, h: .Fixed(24.0), gap: 5.0, align: .Center, justify: if label == "" { .Center } else { .Start } }) { mut v =>
+            let label = s2blood.views.fit_title(mut v, display, font, space)
+            v.row_ix(i, ui.Box { style: if chosen { on } else { off }, w: .Fixed(pill_w), h: .Fixed(24.0), gap: 5.0, align: .Center, justify: if label == "" { .Center } else { .Start } }) { mut v =>
                 v.on_click(Msg.PickEnvironment { environment: i })
                 let access = if e.read_only { ", read-only" } else { "" }
                 v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "${e.link.label()}$access, ${s2blood.views.grouped(m.per_environment[i])} threads")

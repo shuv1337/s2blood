@@ -152,6 +152,36 @@ test "side-chat is a headless-only capture option" {
     assert parse_cli_args(["--demo", "--headless-shot", "out.png", "--side-chat"]) is .Ok(CliOptions { demo: true, side_chat: true, .. })
 }
 
+test "capture dimensions override each default independently of the side-chat request" {
+    let .Ok(normal) = parse_cli_args(["--width", "1680", "--headless-shot=out.png", "--height=960"]) else { assert false; return }
+    assert !normal.side_chat && normal.live_shot_size().w == 1680.0 && normal.live_shot_size().h == 960.0
+    let .Ok(side) = parse_cli_args(["--side-chat", "--width=1820.5", "--height", "1024", "--headless-shot", "out.png"]) else { assert false; return }
+    assert side.side_chat && side.shot_size().w == 1820.5 && side.shot_size().h == 1024.0
+    assert side.live_shot_size().w == -1820.5 && side.live_shot_size().h == 1024.0
+    let .Ok(demo) = parse_cli_args(["--demo", "--headless-shot=out.png", "--width=960"]) else { assert false; return }
+    assert demo.shot_size().w == MIN_WINDOW_WIDTH && demo.shot_size().h == DEFAULT_WINDOW_HEIGHT
+    let .Ok(tall) = parse_cli_args(["--demo", "--headless-shot=out.png", "--side-chat", "--height", "4096"]) else { assert false; return }
+    assert tall.shot_size().w == SIDE_CHAT_SHOT.w && tall.shot_size().h == 4096.0
+    let .Ok(wide) = parse_cli_args(["--headless-shot=out.png", "--height=640", "--width=4096"]) else { assert false; return }
+    assert wide.shot_size().w == 4096.0 && wide.shot_size().h == MIN_WINDOW_HEIGHT
+}
+
+test "capture dimensions reject missing, malformed and out-of-range values without echoing input" {
+    assert parse_cli_args(["--width", "1600"]) is .Err(_)
+    assert parse_cli_args(["--height=900"]) is .Err(_)
+    assert parse_cli_args(["--headless-shot=out.png", "--width"]) is .Err(_)
+    assert parse_cli_args(["--headless-shot=out.png", "--height", "--side-chat"]) is .Err(_)
+    assert parse_cli_args(["--headless-shot=out.png", "--width="]) is .Err(_)
+    assert parse_cli_args(["--headless-shot=out.png", "--height="]) is .Err(_)
+    assert parse_cli_args(["--headless-shot=out.png", "--width=959.99"]) is .Err(_)
+    assert parse_cli_args(["--headless-shot=out.png", "--height", "639.99"]) is .Err(_)
+    for bad in ["0", "-1000", "4096.01", "NaN", "inf", "1e999", "1234invalid"] {
+        let .Err(w) = parse_cli_args(["--headless-shot=out.png", "--width", bad.clone()]) else { assert false; return }
+        let .Err(h) = parse_cli_args(["--headless-shot=out.png", "--height=$bad"]) else { assert false; return }
+        assert !w.contains(bad) && !h.contains(bad)
+    }
+}
+
 test "four-pane capture uses an unbound local tab without a fork or writes" {
     provide { ui.WindowHost } {
         for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
@@ -160,7 +190,9 @@ test "four-pane capture uses an unbound local tab without a fork or writes" {
                 s.resize(SIDE_CHAT_SHOT.w, SIDE_CHAT_SHOT.h)
                 s.receive(Notice { slot: 1, thread: "t", change: .Family { lineage: [], chats: [] } })
                 s.preview_side_chat()
+                s.sync_access()
                 assert s.side_open && s.side.read_only && !s.binding.is_active()
+                assert s.side_timeline.read_only && s.timeline.read_only == ro && s.inspector.read_only == ro
                 assert s.side_composer.is_read_only() && s.desk.composer.is_read_only() == ro
                 let panes = s.panes(s.width, s.height)
                 assert panes.inspector_mode is .Inline && panes.side_w > 0.0 && panes.sidebar_w > 0.0 && panes.center_w > 0.0
@@ -174,7 +206,7 @@ test "four-pane capture uses an unbound local tab without a fork or writes" {
             let demo = Live.new(theme, 0)
             demo.demo_shot()
             demo.preview_side_chat()
-            assert lint_live(mut demo, SIDE_CHAT_SHOT.w, SIDE_CHAT_SHOT.h, "offline side chat") == 0
+            assert lint_live(mut demo, 1820.5, 1024.0, "offline side chat") == 0
             assert demo.pending.is_empty()
         }
     }

@@ -16,12 +16,22 @@ pub struct CliOptions {
     pub ro_env_url: str = ""
     pub headless_shot: str = ""
     pub side_chat: bool = false
+    pub width: Option<f32> = .None
+    pub height: Option<f32> = .None
     pub theme_override: Option<ThemeMode> = .None
     pub show_help: bool = false
 }
 
 fn CliOptions.shot_size(opts: CliOptions) -> ui.Size {
-    if opts.side_chat { SIDE_CHAT_SHOT } else { ui.Size { w: DEFAULT_WINDOW_WIDTH, h: DEFAULT_WINDOW_HEIGHT } }
+    let defaults = if opts.side_chat { SIDE_CHAT_SHOT } else { ui.Size { w: DEFAULT_WINDOW_WIDTH, h: DEFAULT_WINDOW_HEIGHT } }
+    ui.Size { w: opts.width ?? defaults.w, h: opts.height ?? defaults.h }
+}
+
+// The worker bridge forwards only two dimensions. Reserve the width sign for
+// the side-chat request; live_headless_shot restores it before opening a window.
+fn CliOptions.live_shot_size(opts: CliOptions) -> ui.Size {
+    let size = opts.shot_size()
+    ui.Size { w: if opts.side_chat { -size.w } else { size.w }, h: size.h }
 }
 
 priv fn split_eq_flag(arg: str, prefix: str) -> Option<str> {
@@ -92,6 +102,23 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
         } else if arg == "--side-chat" {
             opts.side_chat = true
             i += 1
+        } else if arg == "--width" || arg == "--height" || arg.starts_with("--width=") || arg.starts_with("--height=") {
+            let width = arg.starts_with("--width")
+            let raw = if arg == "--width" || arg == "--height" {
+                if missing_flag_value(args, i + 1) { return .Err("missing capture dimension") }
+                i += 1
+                args[i]
+            } else {
+                let start = if width { "--width=".len() } else { "--height=".len() }
+                arg[start..arg.len]
+            }
+            let .Ok(pt) = try std.num.parse_f64(raw) else { return .Err("invalid capture dimension") }
+            let minimum = if width { MIN_WINDOW_WIDTH } else { MIN_WINDOW_HEIGHT }
+            if !std.f64.is_finite(pt) || pt < minimum.to_f64() || pt > 4096.0 {
+                return .Err("capture dimension outside supported range")
+            }
+            if width { opts.width = .Some(pt.to_f32()) } else { opts.height = .Some(pt.to_f32()) }
+            i += 1
         } else if arg == "--headless-shot" {
             if missing_flag_value(args, i + 1u64) {
                 return .Err("missing value for --headless-shot <path>")
@@ -113,6 +140,9 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
     let live = opts.env_url != "" || opts.ro_env_url != "" || opts.config != ""
     if live && opts.demo { return .Err("demo is offline only") }
     if opts.side_chat && opts.headless_shot == "" { return .Err("--side-chat requires --headless-shot") }
+    if opts.headless_shot == "" && (opts.width is .Some(_) || opts.height is .Some(_)) {
+        return .Err("--width and --height require --headless-shot")
+    }
     if opts.pair_code != "" && opts.token_file != "" { return .Err("choose one credential source") }
     if opts.env_url == "" && (opts.pair_code != "" || opts.token_file != "") { return .Err("missing --env") }
     if opts.ro_env_url == "" && opts.ro_token_file != "" { return .Err("missing --ro-env") }
@@ -120,7 +150,7 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
 }
 
 pub fn usage_text() -> str {
-    "Usage: s2blood-desktop [--env http://host:port [--token-file path | --pair-code code]] [--ro-env http://host:port [--ro-token-file path]] [--config path] [--dark|--light] [--headless-shot path [--side-chat]]\nCredentials: S2BLOOD_TOKEN and S2BLOOD_RO_TOKEN. Use --config to keep pairing codes off argv. Only use trusted local HTTP or a protected tunnel.\nOffline: --demo [--headless-shot path [--side-chat]]\n--side-chat: capture four panes at 1680x960 pt, using a local preview when there is no side chat.\n"
+    "Usage: s2blood-desktop [--env http://host:port [--token-file path | --pair-code code]] [--ro-env http://host:port [--ro-token-file path]] [--config path] [--dark|--light] [--headless-shot path [--side-chat] [--width pt] [--height pt]]\nCredentials: S2BLOOD_TOKEN and S2BLOOD_RO_TOKEN. Use --config to keep pairing codes off argv. Only use trusted local HTTP or a protected tunnel.\nOffline: --demo [--headless-shot path [--side-chat] [--width pt] [--height pt]]\n--side-chat: capture a side chat (default 1680x960 pt), using a local preview when there is no side chat.\nCapture size: --width 960–4096 pt, --height 640–4096 pt.\n"
 }
 
 struct Connection {
@@ -250,7 +280,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         return 2u8
                     } }
                     if opts.headless_shot != "" {
-                        let size = opts.shot_size()
+                        let size = opts.live_shot_size()
                         let rc = run_live_headless_shot(move all, theme.to_ui_theme(), opts.headless_shot, size.w, size.h)
                         if rc == 2u8 {
                             std.sys.Stdio.eprintln("s2blood-desktop: headless GPU surface unavailable on this host build")
@@ -264,7 +294,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 let state = demo_state()
                 state.theme = theme
                 if opts.headless_shot != "" {
-                    let rc = render_headless_shot(state, opts.headless_shot, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                    let size = opts.shot_size()
+                    let rc = render_headless_shot(state, opts.headless_shot, size.w, size.h)
                     if rc == 2u8 {
                         std.sys.Stdio.eprintln("s2blood-desktop: headless GPU surface unavailable on this host build")
                     } else if rc != 0u8 {
