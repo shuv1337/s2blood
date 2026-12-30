@@ -33,13 +33,15 @@ fn run_state(status: str) -> s2blood.views.sidebar.Run {
 }
 
 /// A thread's pull requests: how many, and the number of the first. Anything but a list is none.
+/// A link the person dismissed from a stack stays in the list as a tombstone, and is not one.
 fn pull_requests(c: std.json.Cursor) -> (u64, u64) fails { std.json.Bad } {
     if !(c.kind()? is .Array) { return (0, 0) }
     let links = c
     let count: u64 = 0
     let first: u64 = 0
     while links.next_elem()? is .Some(link) {
-        if count == 0 && link.kind()? is .Object { first = number_at(link, "number") }
+        if !(link.kind()? is .Object) || string_at(link, "source") == "stack-dismissed" { continue }
+        if count == 0 { first = number_at(link, "number") }
         count += 1
     }
     (count, first)
@@ -165,10 +167,23 @@ test "shell rows carry their group, pull requests and lineage" {
          "lineage":{"parentThreadId":null,"rootThreadId":"lead","relationshipToParent":null,"sideChat":false}},
         {"id":"side","projectId":"p","title":"Side question","lineage":{"parentThreadId":"lead","rootThreadId":"lead","sideChat":true}},
         {"id":"plain","projectId":"p","title":"Plain","group":null,"pullRequests":[],"lineage":null},
-        {"id":"bare","projectId":"p","title":"Bare"}
+        {"id":"bare","projectId":"p","title":"Bare"},
+        {"id":"stack","projectId":"p","title":"Stacked","pullRequests":[
+            {"number":90,"source":"stack-dismissed","url":"https://git.example.test/sample/app/pull/90"},
+            null, 91,
+            {"number":92,"source":"stack","url":"https://git.example.test/sample/app/pull/92"},
+            {"number":93,"source":"stack-dismissed"},
+            {"number":94}]},
+        {"id":"gone","projectId":"p","title":"Dismissed","pullRequests":[{"number":95,"source":"stack-dismissed"}]}
     ]}"#
     let .Ok(shell) = (try shell_data(std.json.Cursor.new(json))) else { assert false; return }
-    assert shell.rows.len() == 4 && shell.older_settled == 0
+    assert shell.rows.len() == 6 && shell.older_settled == 0
+
+    // Dismissed links and stray values are not pull requests: neither counted nor the first.
+    let stack: view s2blood.views.sidebar.Thread = shell.rows[4].view
+    assert stack.pr_count == 2 && stack.pr_number == 92
+    let gone: view s2blood.views.sidebar.Thread = shell.rows[5].view
+    assert gone.pr_count == 0 && gone.pr_number == 0 && gone.badge() == ""
 
     let lead: view s2blood.views.sidebar.Thread = shell.rows[0].view
     assert lead.group_id == "g-1" && lead.group_name == "Projects"
@@ -200,7 +215,7 @@ test "shell rows carry their group, pull requests and lineage" {
             listed += 1
         }
     }
-    assert listed == 3
+    assert listed == 5
     assert m.groups().len() == 1 && m.groups()[0].name == "Projects" && m.groups()[0].prs == 2
 }
 

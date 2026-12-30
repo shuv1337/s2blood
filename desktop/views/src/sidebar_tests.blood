@@ -261,7 +261,8 @@ test "sidebar: 12,000 threads with groups and monograms draw one viewport of nod
     let big = Probe { m: corpus(74, 12_000, 3) }
     small.m.set_height(720.0)
     big.m.set_height(720.0)
-    assert big.m.groups().len() == 5
+    // Five group IDs, in each of the three environments.
+    assert big.m.groups().len() == 15
     // Open every fold, so the list holds a row for each of the 11,961 listed threads.
     let _ = s2blood.views.sidebar.update(mut big.m, .ToggleSection { section: .Settled })
     let listed: u64 = 0
@@ -350,15 +351,16 @@ test "sidebar: rows after in-place thread changes match a sidebar built from the
         seed = (seed * 1103515245 + 12345) % 2147483648
         let i = (seed >> 8) % 600
         let t = m.threads()[i].clone()
-        // Mostly what a live turn sends: a status and a newer time. Sometimes more.
-        t.run = runs[(seed >> 20) % 5]
-        t.updated_s = NOW_S - (seed >> 4) % 50_000
+        // Mostly what a live turn sends: a newer time, which alone must not misplace a row.
+        // Sometimes more: a status, which can move the thread to another section.
+        if step % 5 == 0 { t.run = runs[(seed >> 20) % 5] }
+        // Every third time comes from a handful, so threads often tie and the index decides.
+        t.updated_s = NOW_S - (seed >> 4) % (if step % 3 == 0 { 8 } else { 50_000 })
         if step % 7 == 0 { t.unread = !t.unread }
         if step % 11 == 0 { t.settled = !t.settled }
         if step % 13 == 0 { t.pr_count = (seed >> 12) % 4 }
         if step % 17 == 0 { t.group_name = if t.group_name == "" { "Personal" } else { "" } }
         m.set_thread(i, move t)
-        if step % 40 != 39 { continue }
 
         let ts: Vec<s2blood.views.sidebar.Thread> = []
         for t in m.threads() { ts.push(t.clone()) }
@@ -405,9 +407,11 @@ test "sidebar: no layout or contrast findings in Dark and Light at 256, 236 and 
             failures += lint(mut few, theme, width, 640.0, "small")
             let one = Probe { m: corpus(6, 60, 1) }
             failures += lint(mut one, theme, width, 640.0, "one environment")
+            // Four do not fit below 256 points: the `+N` pill takes the place of the rest.
             let four = Probe { m: corpus(6, 60, 4) }
-            let _ = s2blood.views.sidebar.update(mut four.m, .PickEnvironment { environment: 3 })
             failures += lint(mut four, theme, width, 640.0, "four environments")
+            let _ = s2blood.views.sidebar.update(mut four.m, .PickEnvironment { environment: 3 })
+            failures += lint(mut four, theme, width, 640.0, "fourth environment")
             let none = Probe { m: corpus(0, 0, 0) }
             failures += lint(mut none, theme, width, 640.0, "empty")
         }
@@ -523,4 +527,141 @@ test "sidebar: the Settled drawer stays under the list and shows what the server
     assert (open.flags & ui.EXPANDED) != 0u8
     assert w.rect_of(list_id().child("thread").index(6)) is .Some(_)
     w.close()
+}
+
+/// Three threads in one folder, at 100, 200 and 300 seconds.
+priv fn trio() -> s2blood.views.sidebar.Sidebar {
+    let ts: Vec<s2blood.views.sidebar.Thread> = [
+        s2blood.views.sidebar.Thread { title: "First", updated_s: 100 },
+        s2blood.views.sidebar.Thread { title: "Second", updated_s: 200 },
+        s2blood.views.sidebar.Thread { title: "Third", updated_s: 300 },
+    ]
+    s2blood.views.sidebar.Sidebar.new(environments(1), projects(1, 1), move ts, NOW_S)
+}
+
+test "sidebar: a thread whose time ties a neighbour's is listed by its index, as a rebuild lists it" {
+    // The oldest catches up with the one above it: of two as new, the lower index leads.
+    let up = trio()
+    assert up.rows()[1] == thread_row(.Active, 2) && up.rows()[2] == thread_row(.Active, 1) && up.rows()[3] == thread_row(.Active, 0)
+    up.set_thread(0, s2blood.views.sidebar.Thread { updated_s: 200, ..up.threads()[0].clone() })
+    assert up.rows()[1] == thread_row(.Active, 2) && up.rows()[2] == thread_row(.Active, 0) && up.rows()[3] == thread_row(.Active, 1)
+
+    // The newest falls back to the one below it: the higher index follows.
+    let down = trio()
+    down.set_thread(2, s2blood.views.sidebar.Thread { updated_s: 200, ..down.threads()[2].clone() })
+    assert down.rows()[1] == thread_row(.Active, 1) && down.rows()[2] == thread_row(.Active, 2) && down.rows()[3] == thread_row(.Active, 0)
+
+    // A tie that already stands in index order moves nothing.
+    let still = trio()
+    still.stage_thread(1, s2blood.views.sidebar.Thread { updated_s: 300, ..still.threads()[1].clone() })
+    assert still.is_dirty()
+    let _ = still.flush_reindex()
+    assert still.rows()[1] == thread_row(.Active, 1) && still.rows()[2] == thread_row(.Active, 2)
+    still.stage_thread(2, s2blood.views.sidebar.Thread { title: "Third, renamed", ..still.threads()[2].clone() })
+    assert !still.is_dirty()
+}
+
+test "sidebar: two environments with the same group ID have a group each" {
+    let ps: Vec<s2blood.views.sidebar.Project> = [
+        s2blood.views.sidebar.Project { name: "Sandbox app", environment: 0, id: "p" },
+        s2blood.views.sidebar.Project { name: "Mirror app", environment: 1, id: "p" },
+    ]
+    let ts: Vec<s2blood.views.sidebar.Thread> = [
+        s2blood.views.sidebar.Thread { title: "Sandbox lead", project: 0, group_id: "group-1", group_name: "Projects", pr_count: 3, updated_s: NOW_S - 10 },
+        s2blood.views.sidebar.Thread { title: "Sandbox helper", project: 0, run: .Done, group_id: "group-1", group_name: "Projects", updated_s: NOW_S - 20 },
+        s2blood.views.sidebar.Thread { title: "Mirror lead", project: 1, run: .Done, group_id: "group-1", group_name: "Projects", pr_count: 5, updated_s: NOW_S - 15 },
+    ]
+    let m = s2blood.views.sidebar.Sidebar.new(environments(2), move ps, move ts, NOW_S)
+
+    // One group per environment, each with its own members, pull requests and check.
+    assert m.groups().len() == 2
+    let sandbox = m.groups()[0]
+    let mirror = m.groups()[1]
+    assert sandbox.environment == 0 && sandbox.members == 2 && sandbox.prs == 3 && sandbox.unfinished == 1
+    assert mirror.environment == 1 && mirror.members == 1 && mirror.prs == 5 && mirror.unfinished == 0
+    let expect: Vec<s2blood.views.sidebar.Row> = [
+        s2blood.views.sidebar.Row.Group { group: 0, count: 2 },
+        thread_row(.Active, 0),
+        thread_row(.Active, 1),
+        s2blood.views.sidebar.Row.Group { group: 1, count: 1 },
+        thread_row(.Active, 2),
+    ]
+    assert m.rows().len == expect.len()
+    for i in 0..expect.len() { assert m.rows()[i] == expect[i] }
+
+    // Folding one leaves the other open, and revealing a thread opens only its own.
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleGroup { group: 0 })
+    assert !m.is_group_open(0) && m.is_group_open(1)
+    assert m.rows().len == 3 && m.rows()[2] == thread_row(.Active, 2)
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleGroup { group: 1 })
+    m.reveal(2)
+    assert !m.is_group_open(0) && m.is_group_open(1)
+
+    // Picking an environment leaves only its group, still folded as it was.
+    let _ = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 0 })
+    assert m.groups().len() == 1 && m.groups()[0].environment == 0 && !m.is_group_open(0)
+
+    // A thread whose time passes one in the other environment's group keeps its place.
+    let _ = s2blood.views.sidebar.update(mut m, .PickEnvironment { environment: 0 })
+    let _ = s2blood.views.sidebar.update(mut m, .ToggleGroup { group: 0 })
+    m.stage_thread(2, s2blood.views.sidebar.Thread { updated_s: NOW_S - 30, ..m.threads()[2].clone() })
+    assert !m.is_dirty()
+}
+
+test "sidebar: environments that do not fit are reached through the +N pill" {
+    for (width, fits) in [(200.0f32, 2u64), (236.0f32, 3u64), (256.0f32, 4u64)] {
+        let app = Probe { m: corpus(8, 80, 4) }
+        app.m.width = width
+        app.m.set_height(640.0)
+        let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, width, 640.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, probe_draw)
+        let bar = side().child("environment")
+        let more = bar.child("more")
+
+        // The first pills that fit are shown, and the pill for the rest only when some are left.
+        for i in 0..4u64 { assert (w.rect_of(bar.index(i)) is .Some(_)) == (i < fits) }
+        if fits == 4 {
+            assert w.rect_of(more) is .None
+            w.close()
+            continue
+        }
+        let .Some(gear) = w.rect_of(bar.child("settings")) else { assert false; return }
+        let .Some(pill) = w.rect_of(more) else { assert false; return }
+        assert pill.w >= 16.0 && pill.x + pill.w <= gear.x
+        assert w.a11y.speak(more).contains("${4 - fits} more")
+
+        // Every environment can be picked from the bar as it first shows: by its own pill, or by
+        // pressing `+N` until its pill comes into view.
+        w.close()
+        for target in 0..4u64 {
+            let app = Probe { m: corpus(8, 80, 4) }
+            app.m.width = width
+            app.m.set_height(640.0)
+            let w = ui.Scene.open<s2blood.views.sidebar.Msg>(512, width, 640.0)
+            let _ = w.step_with(app, mut sh, text, probe_draw)
+            let presses: u64 = 0
+            while w.rect_of(bar.index(target)) is .None && presses < 4 {
+                w.input_with(mut app, .Activate { id: more }, probe_draw, probe_on)
+                // Each press picks the next environment out of view and brings its pill in.
+                let .Some(e) = app.m.environment() else { assert false; return }
+                assert app.last == s2blood.views.sidebar.Intent.Environment { environment: .Some(e) }
+                let _ = w.step_with(app, mut sh, text, probe_draw)
+                let .Some(at) = w.rect_of(bar.index(e)) else { assert false; return }
+                let .Some(rest) = w.rect_of(more) else { assert false; return }
+                assert at.x >= 0.0 && at.x + at.w <= rest.x
+                presses += 1
+            }
+            assert (presses == 0) == (target < fits)
+            if app.m.environment() != .Some(target) {
+                w.input_with(mut app, .Activate { id: bar.index(target) }, probe_draw, probe_on)
+                let _ = w.step_with(app, mut sh, text, probe_draw)
+            }
+            assert app.m.environment() == .Some(target)
+            let .Some(node) = w.a11y.node(bar.index(target)) else { assert false; return }
+            assert (node.flags & ui.SELECTED) != 0u8
+            w.close()
+        }
+    }
 }

@@ -110,10 +110,12 @@ pub fn Thread.badge(t: Thread) -> str {
     else { "" }
 }
 
-/// A custom thread group, as its row shows it.
+/// A custom thread group, as its row shows it. A group belongs to one environment: two servers
+/// that use the same group ID have two groups.
 pub struct Group {
     pub id: str
     pub name: str
+    pub environment: u64 = 0
     /// Listed threads in the group, whichever section each is in.
     pub members: u64 = 0
     /// Members listed under the group's own row: those in no other section.
@@ -126,7 +128,9 @@ pub struct Group {
     priv resting: u64 = 0
 }
 
-priv fn group_key(id: str, name: str) -> str { if id != "" { id.clone() } else { name.clone() } }
+/// What tells groups apart, and what a fold is kept by: the environment, then the server's ID,
+/// or the name where there is none.
+priv fn group_key(environment: u64, id: str, name: str) -> str { "$environment:${if id != "" { id } else { name }}" }
 
 /// One line of the list.
 @derive(Copy, Eq, Show)
@@ -207,6 +211,8 @@ priv const NESTED: f32 = 22.0
 priv const AGE_W: f32 = 26.0
 priv const PILL_MIN: f32 = 48.0
 priv const PILL_GAP: f32 = 4.0
+/// The least width of the `+N` pill for the environments that do not fit.
+priv const MORE_MIN: f32 = 28.0
 priv const GEAR: f32 = 24.0
 /// Below this width a finished thread shows the check without the word.
 priv const NARROW: f32 = 220.0
@@ -317,25 +323,36 @@ priv fn Sidebar.moves(m: Sidebar, thread: u64, next: Thread) -> bool {
     next.group_name != "" && (was.pr_count != next.pr_count || was.is_finished() != next.is_finished())
 }
 
+/// The key of the group `t` is in. Call it only for a thread with a group and a listed project.
+priv fn Sidebar.group_of(m: Sidebar, t: Thread) -> str { group_key(m.projects[t.project].environment, t.group_id, t.group_name) }
+
 /// Whether two threads listed in `section` are sorted together. Only Active splits its threads
 /// by custom group; a flat list can put one group's last row against an ungrouped one.
-priv fn together(section: Section, a: Thread, b: Thread) -> bool {
+priv fn Sidebar.together(m: Sidebar, section: Section, a: Thread, b: Thread) -> bool {
     if !(section is Section.Active) { return true }
     if a.group_name == "" || b.group_name == "" { return a.group_name == b.group_name }
-    group_key(a.group_id, a.group_name) == group_key(b.group_id, b.group_name)
+    m.group_of(a) == m.group_of(b)
 }
 
-/// Whether `thread`'s row still sits between its neighbours, newest first. A thread behind a
-/// fold has no row to misplace.
+/// Whether thread `a` is listed before thread `b` when the two are sorted together: the newer
+/// first, and of two as new the one with the lower index, as `Key` orders them.
+priv fn Sidebar.leads(m: Sidebar, a: u64, b: u64) -> bool {
+    let x = m.threads[a].updated_s
+    let y = m.threads[b].updated_s
+    x > y || (x == y && a < b)
+}
+
+/// Whether `thread`'s row still sits between its neighbours. A thread behind a fold has no row
+/// to misplace.
 priv fn Sidebar.in_order(m: Sidebar, thread: u64) -> bool {
     let t = m.threads[thread]
     for i in 0..m.rows.len() {
         if m.rows[i] is Row.Thread { section, thread: at } && at == thread {
             if i > 0 && m.rows[i - 1] is Row.Thread { section: s, thread: above } && s == section {
-                if together(section, m.threads[above], t) && m.threads[above].updated_s < t.updated_s { return false }
+                if m.together(section, m.threads[above], t) && !m.leads(above, thread) { return false }
             }
             if i + 1 < m.rows.len() && m.rows[i + 1] is Row.Thread { section: s, thread: below } && s == section {
-                if together(section, m.threads[below], t) && m.threads[below].updated_s > t.updated_s { return false }
+                if m.together(section, m.threads[below], t) && !m.leads(thread, below) { return false }
             }
             return true
         }
@@ -390,7 +407,7 @@ pub fn Sidebar.is_unfolded(m: Sidebar, section: Section, project: u64) -> bool {
 }
 
 pub fn Sidebar.is_group_open(m: Sidebar, group: u64) -> bool {
-    group < m.groups.len() && !m.folded_groups.contains(group_key(m.groups[group].id, m.groups[group].name))
+    group < m.groups.len() && !m.folded_groups.contains(group_key(m.groups[group].environment, m.groups[group].id, m.groups[group].name))
 }
 
 /// Whether the thread's environment accepts changes.
@@ -498,10 +515,10 @@ priv fn Sidebar.reindex(mut m: Sidebar) {
         let s = t.section()
         let group = NO_GROUP
         if t.group_name != "" {
-            let key = group_key(t.group_id, t.group_name)
+            let key = group_key(p.environment, t.group_id, t.group_name)
             if found.lookup(key) is .Some(g) { group = g } else {
                 group = groups.len()
-                groups.push(Group { id: t.group_id.clone(), name: t.group_name.clone() })
+                groups.push(Group { id: t.group_id.clone(), name: t.group_name.clone(), environment: p.environment })
                 found.insert(move key, group)
             }
             groups[group].members += 1
@@ -518,12 +535,14 @@ priv fn Sidebar.reindex(mut m: Sidebar) {
         buckets[s.index()].push(Key { group: fold, newest: std.u64.MAX - t.updated_s, thread: i })
     }
 
-    // Groups go by name, so a group's key becomes its place in that order.
+    // Groups go by name, then by environment, so a group's key becomes its place in that order.
     let order: Vec<u64> = []
     for g in 0..groups.len() { order.push(g) }
     order.sort_by { a, b =>
         let by_name = cmp_folded(groups[a].name, groups[b].name)
-        if by_name is .Equal { std.text.cmp(groups[a].id, groups[b].id) } else { by_name }
+        if !(by_name is .Equal) { by_name }
+        else if groups[a].environment != groups[b].environment { if groups[a].environment < groups[b].environment { .Less } else { .Greater } }
+        else { std.text.cmp(groups[a].id, groups[b].id) }
     }
     let rank = Vec.filled(groups.len(), 0u64)
     m.groups.clear()
@@ -594,7 +613,7 @@ pub fn Sidebar.reveal(mut m: Sidebar, thread: u64) {
     let section = m.threads[thread].section()
     if !(section is Section.Active) { m.closed = m.closed & ~(1u64 << fold_bit(section)) }
     if section is Section.Active && m.threads[thread].group_name != "" {
-        let _ = m.folded_groups.remove(group_key(m.threads[thread].group_id, m.threads[thread].group_name))
+        let _ = m.folded_groups.remove(m.group_of(m.threads[thread]))
     } else {
         let _ = m.folded.remove(fold_key(section, project))
     }
@@ -636,7 +655,7 @@ pub fn update(mut m: Sidebar, move msg: Msg) -> Intent {
         }
         Msg.ToggleGroup { group } => {
             if group >= m.groups.len() { return Intent.None }
-            let key = group_key(m.groups[group].id, m.groups[group].name)
+            let key = group_key(m.groups[group].environment, m.groups[group].id, m.groups[group].name)
             if !m.folded_groups.remove(key) { let _ = m.folded_groups.insert(move key) }
             m.reindex()
             Intent.None
@@ -1044,19 +1063,26 @@ priv fn drawer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 }
 
 /// The environments as pills: a link light, the name where it fits, and `RO`. Picking one
-/// filters the list to it. As many as fit are shown, always with the picked one among them.
+/// filters the list to it. As many as fit are shown, always with the picked one among them; when
+/// some do not fit, a `+N` pill steps to the next of those, so every environment can be reached.
 priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     let pad = v.style(ui.Style { pad: ui.Insets { left: INSET, right: 6.0 } })
     v.row("environment", ui.Box { style: pad, h: .Fixed(ENVIRONMENT_H), gap: PILL_GAP, align: .Center }) { mut v =>
         let n = m.environments.len()
-        let room = m.width - INSET - 6.0 - GEAR - PILL_GAP
-        let fit = std.num.max(1u64, ((room + PILL_GAP) / (PILL_MIN + PILL_GAP)).to_u64())
-        let shown = std.num.min(n, fit)
+        let font = ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)
+        let room = ui.nonneg_f32(m.width - INSET - 6.0 - GEAR - PILL_GAP)
+        let shown = std.num.min(n, std.num.max(1u64, ((room + PILL_GAP) / (PILL_MIN + PILL_GAP)).to_u64()))
+        // The pill for the rest takes its width from the others, which may leave room for one fewer.
+        let more_w: f32 = 0.0
+        if shown < n {
+            more_w = std.num.max(MORE_MIN, v.measure_text("+${n - 1}", font) + 12.0)
+            room = ui.nonneg_f32(room - more_w - PILL_GAP)
+            shown = std.num.min(n - 1, std.num.max(1u64, ((room + PILL_GAP) / (PILL_MIN + PILL_GAP)).to_u64()))
+        }
         let first = match m.environment {
             .Some(e) => if e >= shown { e + 1 - shown } else { 0 }
             .None => 0
         }
-        let font = ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)
         let name = v.style(ui.Style { font, color: .Some(p.muted) })
         let picked = v.style(ui.Style { font, color: .Some(p.text) })
         let rest = ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 6.0, pad: ui.Insets.xy(6.0, 0.0) }
@@ -1076,6 +1102,15 @@ priv fn environments(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
                 s2blood.views.dot(mut v, "link", 7.0, p.link(e.link))
                 if label != "" { v.text_box("name", label, .Fill, .Fixed(14.0), if chosen { picked } else { name }) }
                 if e.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
+            }
+        }
+        if shown < n {
+            // The environment after the last one shown, round to the first again.
+            let next = (first + shown) % n
+            v.row("more", ui.Box { style: off, w: .Fixed(more_w), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(Msg.PickEnvironment { environment: next })
+                v.describe_label("${n - shown} more environments, next: ${m.environments[next].name}")
+                v.text("count", "+${n - shown}", name)
             }
         }
         if n == 0 { v.text_box("none", "Not connected", .Fill, .Fixed(14.0), v.style(ui.Style { font, color: .Some(p.faint) })) }
