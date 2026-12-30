@@ -14,6 +14,7 @@ pub struct Automation {
     pub title: str
     pub enabled: bool
     pub schedule: str
+    pub is_webhook: bool = false
     pub running: bool = false
     pub failed: bool = false
 }
@@ -95,9 +96,10 @@ pub fn update(mut m: Inspector, move msg: Msg) -> Intent {
 
 priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
-priv fn row(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, active: bool) -> ui.Box {
+priv fn row(mut v: ui.View<Msg>, key: str, t: s2blood.tokens.S2Tokens, active: bool) -> ui.Box {
     let st = if active {
-        v.style(ui.Style { radius: 6.0, hover_bg: .Some(rgb(t.hover_bg)), pressed_bg: .Some(rgb(t.pressed_bg)) })
+        let id = v.scope_id().child(key)
+        v.style(ui.Style { focus_for: id, radius: 6.0, hover_bg: .Some(rgb(t.hover_bg)), pressed_bg: .Some(rgb(t.pressed_bg)) })
     } else { ui.StyleId.none() }
     ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, style: st }
 }
@@ -121,7 +123,7 @@ priv fn action(mut v: ui.View<Msg>, enabled: bool, name: str, move msg: Msg) {
 
 priv fn item(mut v: ui.View<Msg>, key: str, icon: str, text: str, width: f32, t: s2blood.tokens.S2Tokens,
              enabled: bool = false, move intent: Intent = .None) {
-    let b = row(mut v, t, enabled)
+    let b = row(mut v, key, t, enabled)
     v.row(key, b) { mut v =>
         if !(intent is .None) { action(mut v, enabled, text, .Request(intent.clone())) }
         symbol(mut v, icon, t.text_muted)
@@ -140,7 +142,7 @@ priv fn workspace(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens,
     v.spacer("git-gap", .Fill, .Fixed(16.0))
     if !m.read_only && m.changes is .Some(g) {
         item(mut v, "branch", "⑂", g.branch, width, t)
-        let b = row(mut v, t, true)
+        let b = row(mut v, "changes", t, true)
         v.row("changes", b) { mut v =>
             action(mut v, true, "Changes vs ${g.base}, ${g.insertions} insertions, ${g.deletions} deletions", .Request(.OpenDiffTab))
             symbol(mut v, "doc.text", t.text_muted)
@@ -161,7 +163,10 @@ priv fn workspace(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens,
 
 priv fn orange_switch(mut v: ui.View<Msg>, a: Automation, enabled: bool, t: s2blood.tokens.S2Tokens) {
     let checked = a.enabled
+    let id = v.scope_id().child("switch")
     let st = v.style(ui.Style {
+        focus_for: if enabled { id } else { ui.NO_KEY }
+        opacity: if enabled { 1.0 } else { 0.55 }
         radius: 9.0, bg: .Some(rgb(if checked { t.accent } else { t.switch_off_bg }))
         hover_bg: if enabled && checked { .Some(rgb(t.accent_hover)) } else { .None }
     })
@@ -174,7 +179,7 @@ priv fn orange_switch(mut v: ui.View<Msg>, a: Automation, enabled: bool, t: s2bl
 }
 
 priv fn icon_action(mut v: ui.View<Msg>, key: str, name: str, icon: str, enabled: bool, t: s2blood.tokens.S2Tokens, move intent: Intent) {
-    let b = row(mut v, t, enabled)
+    let b = row(mut v, key, t, enabled)
     v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), justify: .Center, ..b }) { mut v =>
         action(mut v, enabled, name, .Request(intent.clone()))
         symbol(mut v, icon, if enabled { t.text_primary } else { t.text_faint })
@@ -194,14 +199,14 @@ priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Token
                 label(mut v, "title", a.title, width - 94.0, t.text_primary)
                 label(mut v, "when", a.schedule, width - 94.0, t.text_muted, true)
             }
-            icon_action(mut v, "run", "Run ${a.title} now", "▷", !m.read_only && !a.running, t, .RunAutomation { id: a.id.clone() })
+            icon_action(mut v, "run", "Run ${a.title} now", "▷", !m.read_only && !a.running && !a.is_webhook, t, .RunAutomation { id: a.id.clone() })
             orange_switch(mut v, a, !m.read_only, t)
         }
     }
 }
 
 priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, title: str, open: bool, threads: Vec<Thread>, move toggle: Msg) {
-    let b = row(mut v, t, true)
+    let b = row(mut v, "heading", t, true)
     v.row("heading", b) { mut v =>
         action(mut v, true, title, toggle.clone())
         v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
@@ -210,7 +215,9 @@ priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, titl
     }
     if !open { return }
     for thread in threads {
-        v.row("thread-${thread.thread_id}", b) { mut v =>
+        let key = "thread-${thread.thread_id}"
+        let entry = row(mut v, key, t, true)
+        v.row(key, entry) { mut v =>
             action(mut v, true, thread.title, .Request(.OpenSideThread { thread_id: thread.thread_id.clone() }))
             symbol(mut v, "💬", t.text_muted)
             let status = match thread.run {
@@ -236,8 +243,8 @@ priv fn compact(n: u64) -> str {
     if tenths == 0 { "${n / unit}$suffix" } else { "${n / unit}.$tenths$suffix" }
 }
 
-priv fn bar(mut v: ui.View<Msg>, width: f32, ratio: f32, fg: ui.Color, bg: ui.Color, radius: f32) {
-    let track = v.style(ui.Style { bg: .Some(bg), radius })
+priv fn bar(mut v: ui.View<Msg>, width: f32, ratio: f32, fg: ui.Color, bg: ui.Color, radius: f32, rim: Option<ui.Color> = .None) {
+    let track = v.style(ui.Style { bg: .Some(bg), radius, border: rim, border_w: if rim is .Some(_) { 1.0 } else { 0.0 } })
     let fill = v.style(ui.Style { bg: .Some(fg), radius })
     v.row("track", ui.Box { style: track, h: .Fill }) { mut v =>
         v.decorative()
@@ -248,13 +255,22 @@ priv fn bar(mut v: ui.View<Msg>, width: f32, ratio: f32, fg: ui.Color, bg: ui.Co
     }
 }
 
+priv fn meter_colors(t: s2blood.tokens.S2Tokens, left: f32) -> (u32, u32, u32) {
+    let (track, rim) = if left <= 10.0 { (t.danger_bg, t.danger) }
+        else if left <= 20.0 { (t.warn_bg, t.warn) }
+        else { (t.meter_track_bg, t.border_strong) }
+    // The dark warning background is too close to the fill. Keep the
+    // warning rim and use the regular track when the pair falls below 3:1.
+    let bg = if ui.tokens.contrast_ratio(t.meter_fill_bg, track) >= 3.0 { track } else { t.meter_track_bg }
+    (t.meter_fill_bg, bg, rim)
+}
+
 priv fn meter(mut v: ui.View<Msg>, key: str, t: s2blood.tokens.S2Tokens, width: f32, m: Meter) {
     let left = std.num.clamp<f32>(m.remaining, 0.0, 100.0)
     let value = "${(left + 0.5).to_u64()}%"
-    let track = rgb(if left <= 10.0 { t.danger_bg } else if left <= 20.0 { t.warn_bg } else { t.meter_track_bg })
-    let fill = ui.Color.over_srgb(track, rgb(t.meter_fill_bg), 0.32)
+    let (fill, track, rim) = meter_colors(t, left)
     v.stack(key, ui.Box { w: .Fill, h: .Fixed(31.0) }) { mut v =>
-        bar(mut v, width, left / 100.0, fill, track, 6.0)
+        bar(mut v, width, left / 100.0, rgb(fill), rgb(track), 6.0, .Some(rgb(rim)))
         v.row("legend", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(7.0, 0.0), gap: 3.0 }) { mut v =>
             let font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
             label(mut v, "name", m.label, width - 18.0 - v.measure_text(value, font), t.text_primary, true)
@@ -274,7 +290,7 @@ priv fn quota(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, wid
     let p = m.providers[index]
     let can_pick = m.providers.len() > 1
     v.row("provider", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
-        let b = row(mut v, t, can_pick)
+        let b = row(mut v, "pick", t, can_pick)
         v.row("pick", b) { mut v =>
             if can_pick {
                 action(mut v, true, "Choose provider: ${p.label}", .ToggleProviders)
@@ -286,9 +302,10 @@ priv fn quota(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, wid
         icon_action(mut v, "refresh", "Refresh ${p.label} quota", "arrow.clockwise", !m.read_only, t, .RefreshProvider { instance_id: p.id.clone() })
     }
     if can_pick && m.picking {
-        let b = row(mut v, t, true)
         for choice in m.providers {
-            v.row("choose-${choice.id}", b) { mut v =>
+            let key = "choose-${choice.id}"
+            let b = row(mut v, key, t, true)
+            v.row(key, b) { mut v =>
                 action(mut v, true, choice.label, .Choose { id: choice.id.clone() })
                 label(mut v, "name", choice.label, width - 24.0, t.text_primary)
                 if choice.id == p.id { symbol(mut v, "checkmark", t.ok) }

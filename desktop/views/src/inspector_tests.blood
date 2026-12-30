@@ -10,7 +10,7 @@ priv fn sample(theme: ui.tokens.Theme, width: f32, ro: bool) -> Fixture {
             Automation { id: "a", title: "Daily build and integration report", schedule: "Daily at 17:00", enabled: true },
             Automation { id: "b", title: "Release", schedule: "Once, Jan 1, 2027", enabled: false },
             Automation { id: "c", title: "Tests", schedule: "Every 30 min", enabled: true, running: true },
-            Automation { id: "d", title: "Import", schedule: "Webhook", enabled: true, failed: true },
+            Automation { id: "d", title: "Import", schedule: "Webhook", is_webhook: true, enabled: true, failed: true },
         ]
         lineage: [Thread { thread_id: "root", title: "Parent", run: .Running }]
         side_chats: [Thread { thread_id: "s", title: "Review", run: .Done }]
@@ -62,6 +62,10 @@ priv fn check_panel(theme: ui.tokens.Theme, w: f32, h: f32, ro: bool) {
     assert scene.a11y.node(toggle) is .Some(on) && (on.flags & ui.CHECKED) != 0u8
     assert scene.a11y.node(tasks.child("task-b").child("switch")) is .Some(off) && (off.flags & ui.CHECKED) == 0u8
     assert scene.a11y.node(tasks.child("task-c").child("run")) is .Some(busy) && (busy.flags & ui.DISABLED) != 0u8
+    let webhook = tasks.child("task-d").child("run")
+    assert scene.a11y.node(webhook) is .Some(hook) && (hook.flags & ui.DISABLED) != 0u8
+    scene.input_with(mut s, .Activate { id: webhook }, render, handle)
+    assert s.last is .None
     for id in [toggle, run, editor] {
         assert scene.a11y.node(id) is .Some(node) && ((node.flags & ui.DISABLED) != 0u8) == ro
         scene.input_with(mut s, .Activate { id }, render, handle)
@@ -89,6 +93,19 @@ test "inspector: layout, contrast, scrolling and read-only controls" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
         for (w, h) in [(280.0f32, 840.0f32), (260.0f32, 620.0f32), (240.0f32, 540.0f32)] {
             for ro in [false, true] { check_panel(theme, w, h, ro) }
+        }
+    }
+}
+
+test "inspector: quota meters contrast with track and text at each severity" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let t = s2blood.tokens.S2Tokens.of(theme)
+        for left in [94.0f32, 20.0f32, 10.0f32, 0.0f32] {
+            let (fill, track, rim) = meter_colors(t, left)
+            assert ui.tokens.contrast_ratio(fill, track) >= 3.0
+            assert ui.tokens.contrast_ratio(t.text_primary, fill) >= 4.5
+            assert ui.tokens.contrast_ratio(t.text_primary, track) >= 4.5
+            assert rim != t.card_bg
         }
     }
 }

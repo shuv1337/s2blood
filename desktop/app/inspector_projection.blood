@@ -16,16 +16,21 @@ pub fn inspector_vcs(c: std.json.Cursor, previous: InspectorVcs = InspectorVcs {
         result.summary.behind = number_at(remote, "behindCount")
     }
     let local = c.field("local") ?? return result
-    if local.kind()? is .Null || !(local.bool_or("isRepo", true)?) { return InspectorVcs {} }
+    if local.kind()? is .Null || !(local.bool_or("isRepo", true) ?? true) { return InspectorVcs {} }
     result.summary.branch = string_at(local, "refName", "Detached HEAD")
-    result.summary.dirty = local.bool_or("hasWorkingTreeChanges", false)?
-    let diff = if (try local.field("branchChanges")) is .Ok(branch) && branch.kind()? is .Object {
-        branch
-    } else { local.field("workingTree")? }
-    result.changes = .Some(s2blood.views.inspector.Changes {
-        branch: result.summary.branch.clone(), base: string_at(diff, "baseRef", "HEAD")
-        insertions: number_at(diff, "insertions"), deletions: number_at(diff, "deletions")
-    })
+    result.summary.dirty = local.bool_or("hasWorkingTreeChanges", false) ?? false
+    let changes = s2blood.views.inspector.Changes {
+        branch: result.summary.branch.clone(), base: "HEAD", insertions: 0, deletions: 0
+    }
+    for key in ["branchChanges", "workingTree"] {
+        let diff = local.field(key) ?? continue
+        if !(diff.kind()? is .Object) { continue }
+        changes.base = string_at(diff, "baseRef", "HEAD")
+        changes.insertions = number_at(diff, "insertions")
+        changes.deletions = number_at(diff, "deletions")
+        break
+    }
+    result.changes = .Some(move changes)
     result
 }
 
@@ -38,7 +43,7 @@ priv fn schedule_label(schedule: std.json.Cursor, zone: str) -> str fails { std.
         }
         "fixed_time" => {
             let days = ""
-            if (try schedule.field("weekdays")) is .Ok(values) {
+            if (try schedule.field("weekdays")) is .Ok(values) && values.kind()? is .Array {
                 let weekdays = values
                 let names: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
                 while weekdays.next_elem()? is .Some(day) {
@@ -66,6 +71,7 @@ priv fn schedule_label(schedule: std.json.Cursor, zone: str) -> str fails { std.
 pub struct InspectorAutomation {
     pub row: AutomationRow
     pub schedule: str
+    pub is_webhook: bool
     pub thread_id: Option<str>
     pub last_run_status: str
     pub last_run_in_progress: bool
@@ -76,15 +82,17 @@ pub fn inspector_automations(c: std.json.Cursor) -> Vec<InspectorAutomation> fai
     let out: Vec<InspectorAutomation> = []
     let zone = string_at(c, "timeZone")
     while tasks.next_elem()? is .Some(a) {
+        let schedule = a.field("schedule")?
         out.push(InspectorAutomation {
             row: AutomationRow {
                 id: a.field("id")?.as_str()?, title: a.field("title")?.as_str()?
                 enabled: a.field("enabled")?.as_bool()?, next_run_at: a.opt_str("nextRunAt")?
             }
-            schedule: schedule_label(a.field("schedule")?, zone)?
+            schedule: schedule_label(schedule, zone)?
+            is_webhook: string_at(schedule, "type") == "webhook"
             thread_id: a.opt_str("threadId")?
             last_run_status: string_at(a, "lastRunStatus", "never")
-            last_run_in_progress: a.bool_or("lastRunInProgress", false)?
+            last_run_in_progress: a.bool_or("lastRunInProgress", false) ?? false
         })
     }
     out
@@ -95,9 +103,9 @@ pub fn inspector_quotas(c: std.json.Cursor) -> Vec<QuotaGroup> fails { std.json.
     let groups: Vec<QuotaGroup> = []
     while providers.next_elem()? is .Some(p) {
         let id = string_at(p, "instanceId", string_at(p, "id"))
-        if id == "" || !p.bool_or("enabled", true)? { continue }
+        if id == "" || !(p.bool_or("enabled", true) ?? true) { continue }
         let group = QuotaGroup { provider_id: id.clone(), label: string_at(p, "displayName", string_at(p, "name", id)) }
-        if (try p.field("usageLimits")) is .Ok(limits) && (try limits.field("windows")) is .Ok(array) {
+        if (try p.field("usageLimits")) is .Ok(limits) && (try limits.field("windows")) is .Ok(array) && array.kind()? is .Array {
             let windows = array
             while windows.next_elem()? is .Some(w) {
                 let used = w.field("usedPercent") ?? continue
@@ -157,7 +165,7 @@ pub fn inspector_family(c: std.json.Cursor, env: str, current: str, mut panel: s
         let side = false
         if (try t.field("lineage")) is .Ok(l) && l.kind()? is .Object {
             row.parent_thread_id = l.opt_str("parentThreadId")?
-            side = l.bool_or("sideChat", false)?
+            side = l.bool_or("sideChat", false) ?? false
         }
         let view = s2blood.views.inspector.Thread { thread_id: id, title: row.title.clone(), run: run_state(string_at(t, "status")) }
         if side { result.side_chats.push(move row); chats.push(move view) }
@@ -175,6 +183,7 @@ pub fn inspector_tasks(mut panel: s2blood.views.inspector.Inspector, c: std.json
     for a in move tasks {
         panel.automations.push(s2blood.views.inspector.Automation {
             id: a.row.id.clone(), title: a.row.title.clone(), enabled: a.row.enabled, schedule: a.schedule
+            is_webhook: a.is_webhook
             running: a.last_run_in_progress || a.last_run_status == "running", failed: a.last_run_status == "failed"
         })
         rows.push(move a.row)
@@ -189,6 +198,7 @@ pub fn inspector_context(snapshot: std.json.Cursor) -> ContextMeter fails { std.
     let thread = c.field("thread")?
     let active = string_at(thread, "activeProviderThreadId")
     let turns = c.field("providerTurns") ?? return meter
+    if !(turns.kind()? is .Array) { return meter }
     while turns.next_elem()? is .Some(turn) {
         if active != "" && string_at(turn, "providerThreadId") != active { continue }
         let usage = turn.field("tokenUsage") ?? continue
@@ -208,7 +218,7 @@ pub fn inspector_workspace(mut panel: s2blood.views.inspector.Inspector, project
     let worktree = string_at(thread, "worktreePath")
     let meter = inspector_context(c)?
     let scripts: Vec<s2blood.views.inspector.Script> = []
-    if (try project.field("scripts")) is .Ok(list) {
+    if (try project.field("scripts")) is .Ok(list) && list.kind()? is .Array {
         let items = list
         while items.next_elem()? is .Some(s) {
             scripts.push(s2blood.views.inspector.Script { id: s.field("id")?.as_str()?, title: s.field("name")?.as_str()? })
@@ -221,9 +231,15 @@ pub fn inspector_workspace(mut panel: s2blood.views.inspector.Inspector, project
     panel.side_chats.clear()
     panel.used_tokens = meter.used_tokens
     panel.max_tokens = meter.max_tokens
-    panel.selected_provider = string_at(thread, "providerInstanceId")
-    if (try thread.field("modelSelection")) is .Ok(model) {
-        panel.selected_provider = string_at(model, "instanceId", panel.selected_provider)
+    let selected = false
+    for provider in panel.providers {
+        if provider.id == panel.selected_provider { selected = true; break }
+    }
+    if !selected {
+        panel.selected_provider = string_at(thread, "providerInstanceId")
+        if (try thread.field("modelSelection")) is .Ok(model) {
+            panel.selected_provider = string_at(model, "instanceId", panel.selected_provider)
+        }
     }
     if panel.worktree { worktree } else { string_at(project, "workspaceRoot") }
 }
@@ -282,4 +298,34 @@ test "inspector: workspace selection follows the active provider turn and resets
     assert panel.selected_provider == "alpha" && panel.used_tokens == 474000 && panel.max_tokens == 1000000
     assert inspector_workspace(mut panel, project, std.json.Cursor.new(r#"{"thread":{"worktreePath":null}}"#))? == "project"
     assert !panel.worktree && panel.max_tokens == 0
+}
+
+test "inspector: null optional arrays and missing working tree preserve usable rows" {
+    let panel = s2blood.views.inspector.Inspector {}
+    let tasks = std.json.Cursor.new(r#"{"tasks":[{"id":"a","title":"A","enabled":true,"schedule":{"type":"fixed_time","timeOfDay":"09:00","weekdays":null},"lastRunInProgress":null},{"id":"b","title":"B","enabled":true,"schedule":{"type":"fixed_time","timeOfDay":"17:00","weekdays":[]}},{"id":"c","title":"C","enabled":true,"schedule":{"type":"webhook","signature":null}}]}"#)
+    let _ = inspector_tasks(mut panel, tasks)?
+    assert panel.automations[0].schedule == "Daily at 09:00" && !panel.automations[0].running
+    assert panel.automations[1].schedule == "Daily at 17:00" && !panel.automations[1].is_webhook
+    assert panel.automations[2].is_webhook
+    let groups = inspector_quotas(std.json.Cursor.new(r#"{"providers":[{"instanceId":"a","enabled":null,"usageLimits":{"windows":null}}]}"#))?
+    assert groups.len() == 1 && groups[0].windows.len() == 0
+    let project = std.json.Cursor.new(r#"{"workspaceRoot":"root","scripts":null}"#)
+    let snapshot = std.json.Cursor.new(r#"{"thread":{},"providerTurns":null}"#)
+    assert inspector_workspace(mut panel, project, snapshot)? == "root"
+    assert panel.scripts.len() == 0 && panel.max_tokens == 0
+    let vcs = inspector_vcs(std.json.Cursor.new(r#"{"local":{"refName":"main","hasWorkingTreeChanges":null}}"#))?
+    assert !vcs.summary.dirty && vcs.changes is .Some(d) && d.branch == "main" && d.insertions == 0 && d.deletions == 0
+}
+
+test "inspector: keep the selected quota provider until it leaves the catalog" {
+    let panel = s2blood.views.inspector.Inspector {}
+    let project = std.json.Cursor.new("{}")
+    let snapshot = std.json.Cursor.new(r#"{"thread":{"modelSelection":{"instanceId":"default"}}}"#)
+    inspector_config(mut panel, std.json.Cursor.new(r#"{"type":"snapshot","config":{"providers":[{"instanceId":"default"},{"instanceId":"manual"}]}}"#))?
+    let _ = s2blood.views.inspector.update(mut panel, .Choose { id: "manual" })
+    let _ = inspector_workspace(mut panel, project, snapshot)?
+    assert panel.selected_provider == "manual"
+    inspector_config(mut panel, std.json.Cursor.new(r#"{"type":"providerStatuses","payload":{"providers":[{"instanceId":"default"}]}}"#))?
+    let _ = inspector_workspace(mut panel, project, snapshot)?
+    assert panel.selected_provider == "default"
 }
