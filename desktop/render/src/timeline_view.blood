@@ -145,21 +145,35 @@ priv fn count_text_lines(s: str) -> u64 {
     lines
 }
 
+priv const TIMELINE_MAX_COL_W: f32 = 860.0
+
+/// Formats an ISO-8601 turn timestamp into a local 12-hour proportional clock label (`"2:53 AM"`,
+/// or `"Sep 22, 9:58 PM"` when `now_s > 0` falls on a different Pacific calendar day).
+/// Non-ISO labels are returned unchanged.
+pub fn format_timeline_timestamp(raw_iso: str, now_s: u64 = 0u64) -> str {
+    if raw_iso.len() == 0u64 { return "" }
+    if now_s == 0u64 {
+        s2blood.tokens.format_turn_time(raw_iso)
+    } else {
+        s2blood.tokens.format_turn_time_with_date(raw_iso, now_s)
+    }
+}
+
 /// Estimates an entry's vertical height in points for `ui.VList` Fenwick-tree virtualization
-/// (including the 10pt per-row bottom spacing). Long expanded payloads are never arbitrarily capped
+/// (including the 12pt per-row bottom spacing). Long expanded payloads are never arbitrarily capped
 /// so all lines remain reachable, and `TimelineState.reconcile_measured` refines rows to exact laid-out heights.
 pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
-    let row_gap: f32 = 10.0
+    let row_gap: f32 = 12.0
     let body_h: f32 = match entry.item {
         .UserMessage { text } => {
             let lines = count_text_lines(text).to_f32()
-            std.num.max<f32>(44.0, 24.0 + lines * 20.0)
+            std.num.max<f32>(44.0, 24.0 + lines * 22.0)
         }
         .AssistantMessage { text, streaming, model_label } => {
             let _ = model_label
             let lines = count_text_lines(text).to_f32()
             let extra = if streaming { 24.0 } else { 0.0 }
-            std.num.max<f32>(62.0, 38.0 + lines * 20.0 + extra)
+            std.num.max<f32>(64.0, 42.0 + lines * 22.0 + extra)
         }
         .SubagentReport { child_thread_id, child_title, summary, markdown, expanded } => {
             let _ = child_thread_id
@@ -224,6 +238,7 @@ pub struct TimelineState {
     pub entries: Vec<TimelineEntry>
     pub theme: ui.tokens.Theme = .Dark
     pub read_only: bool = false
+    pub now_s: u64 = 0u64
     pub vlist: ui.VList
     pub vlist_cap: u64 = 128u64
     pub viewport_h: f32 = 640.0
@@ -726,11 +741,11 @@ priv fn render_tool_call(
     let err_txt_st = v.style(ui.Style { color: .Some(p.danger), font: ui.Font.sized(11.5, ui.FACE_MONO) })
     let dur = fmt_duration(call.duration_ms)
 
-    v.col(key, ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, style: card_st }) { mut v =>
         // Clickable header toggles expansion
         v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: hdr_st }) { mut v =>
             v.on_click(.ToggleEntry { index: entry_index })
-            v.text("chev", if call.expanded { "▾" } else { "▸" }, muted_st)
+            draw_render_icon(mut v, "chev", if call.expanded { .ChevronDown } else { .ChevronRight }, 12.0, p.text_muted)
             v.row("badge", ui.Box { w: .Hug, h: .Hug, style: tag_st, align: .Center }) { mut v =>
                 v.text("b", tool_kind_badge(call.kind), tag_txt)
             }
@@ -917,7 +932,7 @@ priv fn render_approval_card(
         .Declined => "DECLINED"
     }
 
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
         v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.text("eyebrow", status_lbl, eyebrow_st)
             v.space()
@@ -994,7 +1009,7 @@ priv fn render_question_card(
     })
     let submit_txt = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
 
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
         v.text("eyebrow", if card.submitted { "ANSWER SUBMITTED" } else { "QUESTION" }, eyebrow_st)
         v.text("prompt", card.prompt, prompt_st)
         v.col("options", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
@@ -1077,8 +1092,6 @@ priv fn render_subagent_report_card(
     })
     let thread_chip_st = if has_thread_target { thread_chip_btn_st } else { thread_chip_idle_st }
     let chip_font = ui.Font.sized(11.5, ui.FACE_MEDIUM)
-    let glyph_font = ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
-    let thread_glyph_st = v.style(ui.Style { color: .Some(p.chip_thread_fg), font: glyph_font })
     let thread_lbl_st = v.style(ui.Style { color: .Some(p.chip_thread_fg), font: chip_font })
 
     let toggle_st = v.style(ui.Style {
@@ -1090,7 +1103,7 @@ priv fn render_subagent_report_card(
     let sum_txt_st = v.style(ui.Style { color: .Some(p.text_muted), font: sum_font })
     let sep_st = v.style(ui.Style { bg: .Some(p.border) })
 
-    let gw = v.measure_text("💬", glyph_font)
+    let icon_w: f32 = 12.0
     let title_raw = if child_title.len() > 0u64 {
         child_title.clone()
     } else if child_thread_id.len() > 0u64 {
@@ -1098,11 +1111,10 @@ priv fn render_subagent_report_card(
     } else {
         "Subagent"
     }
-    let chip_max_lbl = std.num.max<f32>(36.0, hdr_inner_w * 0.46 - gw - 18.0)
+    let chip_max_lbl = std.num.max<f32>(36.0, hdr_inner_w * 0.46 - icon_w - 18.0)
     let shown_title = fit_inline_text(mut v, title_raw, chip_font, chip_max_lbl)
 
-    let chev = if expanded { "▴" } else { "⌄" }
-    let chev_w = v.measure_text(chev, sum_font)
+    let chev_w: f32 = 12.0
     let sum_raw = if summary.len() > 0u64 { summary.clone() } else { "Agent report" }
     let sum_max = std.num.max<f32>(40.0, hdr_inner_w * 0.52 - chev_w - 18.0)
     let shown_sum = fit_inline_text(mut v, sum_raw, sum_font, sum_max)
@@ -1110,7 +1122,7 @@ priv fn render_subagent_report_card(
     let card_w: ui.Sizing = if expanded { .Fixed(max_card_w) } else { .Hug }
     let hdr_w: ui.Sizing = if expanded { .Fill } else { .Hug }
 
-    v.row("subagent-row", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+    v.row("subagent-row", ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, justify: .End }) { mut v =>
         v.col("subagent-report", ui.Box { w: card_w, h: .Hug, gap: 7.0, style: card_st }) { mut v =>
             v.row("hdr", ui.Box { w: hdr_w, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 v.row("thread-chip", ui.Box {
@@ -1125,8 +1137,7 @@ priv fn render_subagent_report_card(
                     if has_thread_target {
                         v.on_click(.OpenThreadChip { thread_id: child_thread_id.clone() })
                     }
-                    v.text("g", "💬", thread_glyph_st)
-                    v.decorative()
+                    draw_render_icon(mut v, "g", .Chat, icon_w, p.chip_thread_fg)
                     v.text("title", shown_title, thread_lbl_st)
                 }
                 if expanded {
@@ -1143,8 +1154,7 @@ priv fn render_subagent_report_card(
                 }) { mut v =>
                     v.on_click(.ToggleEntry { index: entry_index })
                     v.text("summary", shown_sum, sum_txt_st)
-                    v.text("chev", chev, sum_txt_st)
-                    v.decorative()
+                    draw_render_icon(mut v, "chev", if expanded { .ChevronUp } else { .ChevronDown }, chev_w, p.text_muted)
                 }
             }
             if expanded && markdown.len() > 0u64 {
@@ -1176,6 +1186,7 @@ priv fn render_timeline_entry(
     entry: TimelineEntry,
     copied_key: str,
     read_only: bool,
+    now_s: u64,
     col_w: f32,
     p: RenderPalette
 ) {
@@ -1187,7 +1198,7 @@ priv fn render_timeline_entry(
     let assistant_card_st = v.style(ui.Style {
         pad: ui.Insets.xy(4.0, 6.0)
     })
-    let time_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+    let time_st = v.style(ui.Style { color: .Some(p.text_faint), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     let cursor_bar_st = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
     let stream_txt_st = v.style(ui.Style { color: .Some(p.accent), font: ui.Font.sized(10.5, ui.FACE_MEDIUM) })
     let think_card_st = v.style(ui.Style {
@@ -1211,32 +1222,18 @@ priv fn render_timeline_entry(
     let cb = copied_block_for(copied_key, eid)
     let turn_copied = copied_key == "${eid}:turn"
 
-    let action_btn_font = ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
-    let copy_turn_st = v.style(ui.Style {
-        font: action_btn_font
-        text_trim: .Cap
-        color: .Some(if turn_copied { p.ok } else { p.text_faint })
-        hover_color: .Some(if turn_copied { p.ok } else { p.text })
+    let footer_icon_btn_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(p.surface_alt_bg)
-        radius: 4.0
-        pad: ui.Insets.xy(6.0, 0.0)
-    })
-    let fork_turn_st = v.style(ui.Style {
-        font: action_btn_font
-        text_trim: .Cap
-        color: .Some(p.text_faint)
-        hover_color: .Some(p.text)
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(p.surface_alt_bg)
-        radius: 4.0
-        pad: ui.Insets.xy(6.0, 0.0)
+        radius: 5.0
+        pad: ui.Insets.zero()
     })
 
     v.col("entry-${entry.id}", ui.Box {
         w: .Fill
         h: .Hug
-        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 }
+        align: .Center
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 }
     }) { mut v =>
         match entry.item {
             .UserMessage { text } => {
@@ -1248,7 +1245,7 @@ priv fn render_timeline_entry(
                     _ => false
                 })
                 let card_w: ui.Sizing = if single_row { .Hug } else { .Fixed(max_bubble_w) }
-                v.row("user-row", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                v.row("user-row", ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, justify: .End }) { mut v =>
                     v.col("user", ui.Box { w: card_w, h: .Hug, min_w: 44.0, gap: 4.0, style: user_card_st }) { mut v =>
                         render_markdown_flow(
                             mut v,
@@ -1269,7 +1266,8 @@ priv fn render_timeline_entry(
                 let prose_w = std.num.max<f32>(96.0, col_w - 8.0)
                 let model_font = ui.Font.sized(11.0, ui.FACE_REGULAR)
                 let model_st = v.style(ui.Style { color: .Some(p.text_faint), font: model_font })
-                v.col("assistant", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: assistant_card_st }) { mut v =>
+                let shown_ts = format_timeline_timestamp(entry.timestamp, now_s)
+                v.col("assistant", ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, gap: 8.0, style: assistant_card_st }) { mut v =>
                     let doc = parse_markdown(text)
                     render_markdown_flow(
                         mut v,
@@ -1288,35 +1286,47 @@ priv fn render_timeline_entry(
                             v.text("hint", "Generating…", time_st)
                         }
                     }
-                    // Permanent-height turn action footer prevents HoverLayoutShift
-                    v.row("footer", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
-                        v.button_box(
-                            "copy-turn",
-                            if turn_copied { "Copied" } else { "Copy" },
-                            .Hug,
-                            .Fixed(20.0),
-                            copy_turn_st,
-                            .CopyTurnText { entry_id: eid.clone(), text: text.clone() }
-                        )
-                        if !read_only {
-                            v.button_box(
-                                "fork-turn",
-                                "Fork",
-                                .Hug,
-                                .Fixed(20.0),
-                                fork_turn_st,
-                                .ForkFromTurn { entry_id: eid.clone() }
+                    // Permanent 24pt turn action footer prevents HoverLayoutShift and stays left-aligned with prose
+                    v.row("footer", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
+                        v.row("copy-turn", ui.Box {
+                            w: .Fixed(24.0)
+                            h: .Fixed(24.0)
+                            align: .Center
+                            justify: .Center
+                            style: footer_icon_btn_st
+                        }) { mut v =>
+                            v.on_click(.CopyTurnText { entry_id: eid.clone(), text: text.clone() })
+                            v.describe_label(if turn_copied { "Copied turn" } else { "Copy turn" })
+                            draw_render_icon(
+                                mut v,
+                                "icon",
+                                .Copy,
+                                13.5,
+                                if turn_copied { p.ok } else { p.text_faint }
                             )
                         }
-                        if entry.timestamp.len() > 0u64 {
-                            v.text("ts", entry.timestamp, time_st)
+                        if !read_only {
+                            v.row("fork-turn", ui.Box {
+                                w: .Fixed(24.0)
+                                h: .Fixed(24.0)
+                                align: .Center
+                                justify: .Center
+                                style: footer_icon_btn_st
+                            }) { mut v =>
+                                v.on_click(.ForkFromTurn { entry_id: eid.clone() })
+                                v.describe_label("Fork from turn")
+                                draw_render_icon(mut v, "icon", .Fork, 13.5, p.text_faint)
+                            }
+                        }
+                        if shown_ts.len() > 0u64 {
+                            v.text("ts", shown_ts, time_st)
                         }
                         if model_label.len() > 0u64 {
-                            if entry.timestamp.len() > 0u64 {
+                            if shown_ts.len() > 0u64 {
                                 v.text("model-sep", "·", model_st)
                                 v.decorative()
                             }
-                            let model_budget = std.num.max<f32>(48.0, prose_w - 160.0)
+                            let model_budget = std.num.max<f32>(48.0, prose_w - 168.0)
                             let shown_model = fit_inline_text(mut v, model_label, model_font, model_budget)
                             if shown_model.len() > 0u64 {
                                 v.text("model", shown_model, model_st)
@@ -1343,10 +1353,10 @@ priv fn render_timeline_entry(
             .ThinkingBlock { summary, body, duration_ms, expanded, streaming } => {
                 let dur = fmt_duration(duration_ms)
                 let think_w = std.num.max<f32>(96.0, col_w - 26.0)
-                v.col("thinking", ui.Box { w: .Fill, h: .Hug, style: think_card_st }) { mut v =>
+                v.col("thinking", ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, style: think_card_st }) { mut v =>
                     v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, style: think_hdr_st }) { mut v =>
                         v.on_click(.ToggleEntry { index: entry_index })
-                        v.text("chev", if expanded { "▾" } else { "▸" }, think_lbl_st)
+                        draw_render_icon(mut v, "chev", if expanded { .ChevronDown } else { .ChevronRight }, 12.0, p.text_muted)
                         let hdr_text = if summary.len() > 0u64 { summary }
                             else if streaming { "Thinking…" }
                             else { "Thought process" }
@@ -1444,11 +1454,11 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
             } else {
                 s.content_w
             }
-            let effective_col_w = std.num.max<f32>(120.0, std.num.min<f32>(s.content_w, vp_col_w))
+            let effective_col_w = std.num.max<f32>(120.0, std.num.min<f32>(TIMELINE_MAX_COL_W, std.num.min<f32>(s.content_w, vp_col_w)))
 
             v.list("entries", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 14.0), style: list_st }, safe_at) { mut v =>
                 for idx in first_clamped..end_clamped {
-                    render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, s.read_only, effective_col_w, p)
+                    render_timeline_entry(mut v, idx, s.entries[idx], s.copied_key, s.read_only, s.now_s, effective_col_w, p)
                 }
             }
             v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
@@ -1474,7 +1484,7 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
                     border_w: 1.0
                     border: .Some(p.border_strong)
                     corners: .Capsule
-                    pad: ui.Insets.xy(13.0, 6.0)
+                    pad: ui.Insets.xy(12.0, 6.0)
                     shadow_blur: 12.0
                     shadow_dy: 3.0
                     shadow_alpha: 0.28
@@ -1484,14 +1494,15 @@ pub fn draw_timeline(s: TimelineState, mut v: ui.View<TimelineAction>) {
                     font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
                 })
                 let label = if s.unread_below > 0u64 {
-                    "⌄ Scroll to end · ${s.unread_below}"
+                    "Scroll to end · ${s.unread_below}"
                 } else {
-                    "⌄ Scroll to end"
+                    "Scroll to end"
                 }
 
                 v.col("jump-overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: overlay_wrap_st }) { mut v =>
-                    v.row("jump-pill", ui.Box { w: .Hug, h: .Hug, min_h: 28.0, style: pill_st, align: .Center }) { mut v =>
+                    v.row("jump-pill", ui.Box { w: .Hug, h: .Hug, min_h: 28.0, gap: 5.0, style: pill_st, align: .Center }) { mut v =>
                         v.on_click(.JumpToLatest)
+                        draw_render_icon(mut v, "chev", .ChevronDown, 12.0, p.text)
                         v.text("lbl", label, pill_txt)
                     }
                 }
