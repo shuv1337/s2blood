@@ -21,7 +21,13 @@ pub struct RenderPalette {
     pub text_muted: ui.Color
     pub text_faint: ui.Color
     pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub on_accent: ui.Color
     pub accent_soft: ui.Color
+    pub chip_file_fg: ui.Color
+    pub chip_file_bg: ui.Color
+    pub chip_thread_fg: ui.Color
+    pub chip_thread_bg: ui.Color
     pub ok: ui.Color
     pub ok_bg: ui.Color
     pub ok_gutter: ui.Color
@@ -66,7 +72,13 @@ pub fn RenderPalette.for_theme(theme: ui.tokens.Theme) -> RenderPalette {
         text_muted: rgb(t.text_muted)
         text_faint: rgb(t.text_faint)
         accent: rgb(t.accent)
+        accent_hover: rgb(t.accent_hover)
+        on_accent: rgb(t.on_accent)
         accent_soft: ui.Color.over_srgb(rgb(t.canvas_bg), rgb(t.accent), 0.08)
+        chip_file_fg: rgb(t.chip_file_fg)
+        chip_file_bg: rgb(t.chip_file_bg)
+        chip_thread_fg: rgb(t.chip_thread_fg)
+        chip_thread_bg: rgb(t.chip_thread_bg)
         ok: rgb(t.ok)
         ok_bg: rgb(t.ok_bg)
         ok_gutter: ui.Color.over_srgb(rgb(t.ok_bg), rgb(t.ok), 0.08)
@@ -182,7 +194,7 @@ pub fn CodeLang.label(lang: CodeLang) -> str {
 // Markdown AST
 // ---------------------------------------------------------------------------
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum InlineKind {
     Plain
     Bold
@@ -191,8 +203,11 @@ pub enum InlineKind {
     Strike
     Code
     Link
+    FileChip { label: str, path: str, line: u64 }
+    ThreadChip { label: str, thread_id: str }
 }
 
+@derive(Eq, Show)
 pub struct InlineSpan {
     pub kind: InlineKind
     pub text: str
@@ -315,7 +330,7 @@ priv fn is_blank(s: str) -> bool {
 // Inline Markdown parser (streaming-safe: unclosed delimiters degrade to plain)
 // ---------------------------------------------------------------------------
 
-priv fn push_span(mut spans: Vec<InlineSpan>, kind: InlineKind, move text: str, move url: str) {
+priv fn push_span(mut spans: Vec<InlineSpan>, move kind: InlineKind, move text: str, move url: str) {
     if text.len() == 0u64 { return }
     if kind == .Plain && spans.len() > 0u64 {
         let last = spans.len() - 1u64
@@ -324,7 +339,183 @@ priv fn push_span(mut spans: Vec<InlineSpan>, kind: InlineKind, move text: str, 
             return
         }
     }
-    spans.push(InlineSpan { kind, text: move text, url: move url })
+    spans.push(InlineSpan { kind: move kind, text: move text, url: move url })
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    let end = n
+    while end > 1u64 && (byte_at(path, end - 1u64) == 47u8 || byte_at(path, end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    let last_sep = 0u64
+    let i = 0u64
+    while i < end {
+        let b = byte_at(path, i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i + 1u64
+        }
+        i += 1u64
+    }
+    if last_sep < end { path[last_sep..end].clone() } else { path.clone() }
+}
+
+priv fn parse_bounded_digits(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let val = 0u64
+    for i in 0u64..n {
+        let b = byte_at(s, i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        if val < 999_999_999u64 {
+            val = val * 10u64 + (b - 48u8).to_u64()
+        }
+    }
+    .Some(val)
+}
+
+priv fn parse_hash_line(frag: str) -> u64 {
+    let n = frag.len()
+    if n == 0u64 { return 0u64 }
+    let i = 0u64
+    let b0 = byte_at(frag, 0u64)
+    if b0 == 76u8 || b0 == 108u8 {
+        i = 1u64
+    }
+    let start = i
+    while i < n && std.text.is_ascii_digit(byte_at(frag, i)) {
+        i += 1u64
+    }
+    if i == start { return 0u64 }
+    parse_bounded_digits(frag[start..i].clone()) ?? 0u64
+}
+
+priv fn split_file_path_and_line(raw: str) -> (str, u64) {
+    let base = raw.clone()
+    let line = 0u64
+    if find_char_from(base, 0u64, 35u8) is .Some(hash_ix) {
+        let frag = base[hash_ix + 1u64..base.len()].clone()
+        line = parse_hash_line(frag)
+        base = base[0u64..hash_ix].clone()
+    }
+    if line == 0u64 && base.len() > 2u64 {
+        // Check trailing :<line> or :<line>:<col>
+        let last_colon: Option<u64> = .None
+        for j in 1u64..base.len() {
+            if byte_at(base, j) == 58u8 { last_colon = .Some(j) }
+        }
+        if last_colon is .Some(c2) && c2 + 1u64 < base.len() {
+            if parse_bounded_digits(base[c2 + 1u64..base.len()].clone()) is .Some(num2) {
+                let prev_colon: Option<u64> = .None
+                for k in 1u64..c2 {
+                    if byte_at(base, k) == 58u8 { prev_colon = .Some(k) }
+                }
+                if prev_colon is .Some(c1) && c1 + 1u64 < c2 {
+                    if parse_bounded_digits(base[c1 + 1u64..c2].clone()) is .Some(num1) {
+                        return (base[0u64..c1].clone(), num1)
+                    }
+                }
+                return (base[0u64..c2].clone(), num2)
+            }
+        }
+    }
+    (move base, line)
+}
+
+priv fn has_external_scheme(url: str) -> bool {
+    if find_delim_from(url, 0u64, "://") is .Some(ix) {
+        if ix == 0u64 { return true }
+        for i in 0u64..ix {
+            let b = byte_at(url, i)
+            let ok = std.text.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8
+            if !ok { return false }
+        }
+        return true
+    }
+    std.text.starts_with(url, "mailto:") || std.text.starts_with(url, "tel:") || std.text.starts_with(url, "data:")
+}
+
+priv fn is_workspace_file_path(path: str) -> bool {
+    if path.len() == 0u64 { return false }
+    let base = std.text.ascii_lower_str(path_basename(path))
+    std.text.ends_with(base, ".md") ||
+    std.text.ends_with(base, ".mdx") ||
+    std.text.ends_with(base, ".mdfx") ||
+    std.text.ends_with(base, ".blood") ||
+    std.text.ends_with(base, ".bl") ||
+    std.text.ends_with(base, ".ts") ||
+    std.text.ends_with(base, ".tsx") ||
+    std.text.ends_with(base, ".js") ||
+    std.text.ends_with(base, ".jsx") ||
+    std.text.ends_with(base, ".mjs") ||
+    std.text.ends_with(base, ".cjs") ||
+    std.text.ends_with(base, ".sh") ||
+    std.text.ends_with(base, ".bash") ||
+    std.text.ends_with(base, ".zsh") ||
+    std.text.ends_with(base, ".rs") ||
+    std.text.ends_with(base, ".py") ||
+    std.text.ends_with(base, ".json") ||
+    std.text.ends_with(base, ".toml") ||
+    std.text.ends_with(base, ".yaml") ||
+    std.text.ends_with(base, ".yml") ||
+    std.text.ends_with(base, ".css") ||
+    std.text.ends_with(base, ".html") ||
+    std.text.ends_with(base, ".c") ||
+    std.text.ends_with(base, ".h") ||
+    std.text.ends_with(base, ".sql")
+}
+
+priv fn clean_thread_id(raw: str) -> str {
+    let s = std.text.trim(raw)
+    if find_char_from(s, 0u64, 35u8) is .Some(h) {
+        s = s[0u64..h].clone()
+    }
+    if find_char_from(s, 0u64, 63u8) is .Some(q) {
+        s = s[0u64..q].clone()
+    }
+    while s.len() > 0u64 && byte_at(s, s.len() - 1u64) == 47u8 {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    move s
+}
+
+priv fn classify_markdown_link(label: str, url: str) -> (InlineKind, str) {
+    let u = std.text.trim(url)
+    if std.text.starts_with(u, "conversation://") {
+        let tid = clean_thread_id(u[15u64..u.len()].clone())
+        if tid.len() > 0u64 {
+            let shown = if label.len() > 0u64 { label.clone() } else { tid.clone() }
+            return (.ThreadChip { label: shown.clone(), thread_id: move tid }, move shown)
+        }
+    }
+    if std.text.starts_with(u, "t3-thread://") {
+        let tid = clean_thread_id(u[12u64..u.len()].clone())
+        if tid.len() > 0u64 {
+            let shown = if label.len() > 0u64 { label.clone() } else { tid.clone() }
+            return (.ThreadChip { label: shown.clone(), thread_id: move tid }, move shown)
+        }
+    }
+    if std.text.starts_with(u, "file://") {
+        let rest = if std.text.starts_with(u, "file://localhost/") {
+            u[16u64..u.len()].clone()
+        } else {
+            u[7u64..u.len()].clone()
+        }
+        let (clean_path, line) = split_file_path_and_line(rest)
+        if clean_path.len() > 0u64 {
+            let shown = if label.len() > 0u64 { label.clone() } else { path_basename(clean_path) }
+            return (.FileChip { label: shown.clone(), path: move clean_path, line }, move shown)
+        }
+    }
+    if !has_external_scheme(u) && !std.text.starts_with(u, "#") && u.len() > 0u64 {
+        let (clean_path, line) = split_file_path_and_line(u)
+        if is_workspace_file_path(clean_path) {
+            let shown = if label.len() > 0u64 { label.clone() } else { path_basename(clean_path) }
+            return (.FileChip { label: shown.clone(), path: move clean_path, line }, move shown)
+        }
+    }
+    let shown = if label.len() > 0u64 { label.clone() } else { url.clone() }
+    (.Link, move shown)
 }
 
 priv fn find_delim_from(s: str, from: u64, needle: str) -> Option<u64> {
@@ -471,8 +662,8 @@ pub fn parse_inline(text: str) -> Vec<InlineSpan> {
                         }
                         let label = text[i + 1u64..close_br].clone()
                         let url = text[close_br + 2u64..close_p].clone()
-                        let shown = if label.len() > 0u64 { move label } else { url.clone() }
-                        push_span(mut spans, .Link, move shown, move url)
+                        let (kind, shown) = classify_markdown_link(label, url)
+                        push_span(mut spans, move kind, move shown, move url)
                         i = close_p + 1u64
                         plain_start = i
                         continue
@@ -1144,7 +1335,7 @@ pub fn format_inline_flowing(spans: Vec<InlineSpan>) -> str {
                 b.push_str(sp.text)
                 b.push_str("~")
             }
-            .Link => {
+            .Link | .FileChip { .. } | .ThreadChip { .. } => {
                 b.push_str(sp.text)
             }
             .Plain | .Bold | .Italic | .BoldItalic => {
@@ -1155,52 +1346,30 @@ pub fn format_inline_flowing(spans: Vec<InlineSpan>) -> str {
     b.finish()
 }
 
-/// Renders parsed inline Markdown spans as a single flowing full-width text block so
-/// multi-line paragraphs, list items, and blockquotes wrap naturally in one column.
-pub fn render_inline_spans<Msg>(
+/// Renders parsed inline Markdown spans using the greedy multi-span inline flow layout
+/// (bordered `.Code` pills, `.FileChip`s, `.ThreadChip`s, and styled runs).
+pub fn render_inline_spans<Msg: std.Storable>(
     mut v: ui.View<Msg>,
     key: str,
     spans: Vec<InlineSpan>,
     p: RenderPalette,
     size_pt: f32,
     base_face: u8,
-    base_color: ui.Color
+    base_color: ui.Color,
+    avail_w: f32 = 640.0
 ) {
-    if spans.len() == 0u64 {
-        return
-    }
-    let lh: f32 = size_pt * 1.42
-    let base_font = ui.Font { line_height: lh, ..ui.Font.sized(size_pt, base_face) }
-
-    if spans.len() == 1u64 {
-        let sp = spans[0u64]
-        let st = match sp.kind {
-            .Plain => v.style(ui.Style { color: .Some(base_color), font: base_font })
-            .Bold | .BoldItalic => v.style(ui.Style {
-                color: .Some(base_color)
-                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_SEMIBOLD) }
-            })
-            .Italic => v.style(ui.Style {
-                color: .Some(p.text_muted)
-                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_LIGHT) }
-            })
-            .Strike => v.style(ui.Style { color: .Some(p.text_faint), font: base_font })
-            .Link => v.style(ui.Style {
-                color: .Some(p.accent)
-                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_MEDIUM) }
-            })
-            .Code => v.style(ui.Style {
-                color: .Some(p.syn_type)
-                font: ui.Font { line_height: lh, ..ui.Font.sized(size_pt - 1.0, ui.FACE_MONO) }
-            })
-        }
-        v.text_box(key, sp.text, .Fill, .Hug, st)
-        return
-    }
-
-    let plain_st = v.style(ui.Style { color: .Some(base_color), font: base_font })
-    let flowing = format_inline_flowing(spans)
-    v.text_box(key, flowing, .Fill, .Hug, plain_st)
+    draw_inline_flow(
+        mut v,
+        key,
+        spans,
+        avail_w,
+        p,
+        size_pt,
+        base_face,
+        base_color,
+        |_path, _line| { .None },
+        |_tid| { .None }
+    )
 }
 
 /// Renders a syntax-highlighted code block with header bar, language tag, optional streaming badge,
@@ -1297,15 +1466,21 @@ pub fn render_code_block<Msg: std.Storable>(
     }
 }
 
-/// Renders a parsed `MdDocument` into `v`, calling `make_copy(block_index, code)` for code-block copy buttons.
-pub fn render_markdown<Msg: std.Storable>(
+/// Renders a parsed `MdDocument` into `v` with available column width `avail_w`,
+/// code-block copy callback `make_copy`, and interactive file/thread chip callbacks.
+pub fn render_markdown_flow<Msg: std.Storable>(
     mut v: ui.View<Msg>,
     key: str,
     doc: MdDocument,
     p: RenderPalette,
     copied_block: Option<u64>,
-    make_copy: |u64, str| -> Option<Msg>
+    avail_w: f32,
+    make_copy: |u64, str| -> Option<Msg>,
+    on_file_chip: |str, u64| -> Option<Msg>,
+    on_thread_chip: |str| -> Option<Msg>,
+    hug_single_line: bool = false
 ) {
+    let col_w = if std.f32.is_finite(avail_w) && avail_w > 24.0 { avail_w } else { 640.0 }
     let hr_st = v.style(ui.Style { bg: .Some(p.border) })
     let bq_bar_st = v.style(ui.Style { bg: .Some(p.border_strong), radius: 1.5 })
     let bq_box_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 2.0) })
@@ -1338,7 +1513,18 @@ pub fn render_markdown<Msg: std.Storable>(
         font: ui.Font.sized(12.5, ui.FACE_REGULAR)
     })
 
-    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+    let outer_w: ui.Sizing = if hug_single_line && doc.blocks.len() == 1u64 {
+        match doc.blocks[0u64] {
+            .Paragraph { spans } => {
+                if inline_spans_fit_single_row(mut v, spans, col_w, 13.5, ui.FACE_REGULAR) { .Hug } else { .Fill }
+            }
+            _ => .Fill
+        }
+    } else {
+        .Fill
+    }
+
+    v.col(key, ui.Box { w: outer_w, h: .Hug, gap: 8.0 }) { mut v =>
         for bi in 0u64..doc.blocks.len() {
             let blk = doc.blocks[bi]
             match blk {
@@ -1347,10 +1533,10 @@ pub fn render_markdown<Msg: std.Storable>(
                         else if level == 2u8 { 16.5 }
                         else if level == 3u8 { 14.5 }
                         else { 13.5 }
-                    render_inline_spans(mut v, "h-${bi}", spans, p, sz, ui.FACE_SEMIBOLD, p.text)
+                    draw_inline_flow(mut v, "h-${bi}", spans, col_w, p, sz, ui.FACE_SEMIBOLD, p.text, on_file_chip, on_thread_chip)
                 }
                 .Paragraph { spans } => {
-                    render_inline_spans(mut v, "p-${bi}", spans, p, 13.5, ui.FACE_REGULAR, p.text)
+                    draw_inline_flow(mut v, "p-${bi}", spans, col_w, p, 13.5, ui.FACE_REGULAR, p.text, on_file_chip, on_thread_chip, outer_w is .Hug)
                 }
                 .CodeBlock { lang, code, closed } => {
                     let is_copied = match copied_block {
@@ -1366,9 +1552,10 @@ pub fn render_markdown<Msg: std.Storable>(
                             let item = items[li]
                             let pad_left: f32 = 8.0 + (item.indent.to_f32() * 14.0)
                             let row_pad = ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 }
+                            let item_w = std.num.max<f32>(96.0, col_w - pad_left - 20.0)
                             v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start, pad: row_pad }) { mut v =>
                                 v.text("dot", "•", bullet_st)
-                                render_inline_spans(mut v, "item", item.spans, p, 13.5, ui.FACE_REGULAR, p.text)
+                                draw_inline_flow(mut v, "item", item.spans, item_w, p, 13.5, ui.FACE_REGULAR, p.text, on_file_chip, on_thread_chip)
                             }
                         }
                     }
@@ -1379,19 +1566,21 @@ pub fn render_markdown<Msg: std.Storable>(
                             let item = items[li]
                             let pad_left: f32 = 6.0 + (item.indent.to_f32() * 14.0)
                             let row_pad = ui.Insets { left: pad_left, top: 0.0, right: 0.0, bottom: 0.0 }
+                            let item_w = std.num.max<f32>(96.0, col_w - pad_left - 26.0)
                             v.row_ix(li, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start, pad: row_pad }) { mut v =>
                                 v.text("num", "${item.number}.", bullet_st)
-                                render_inline_spans(mut v, "item", item.spans, p, 13.5, ui.FACE_REGULAR, p.text)
+                                draw_inline_flow(mut v, "item", item.spans, item_w, p, 13.5, ui.FACE_REGULAR, p.text, on_file_chip, on_thread_chip)
                             }
                         }
                     }
                 }
                 .Blockquote { lines } => {
+                    let bq_w = std.num.max<f32>(96.0, col_w - 24.0)
                     v.row("bq-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
                         v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, min_h: 18.0, style: bq_bar_st })
                         v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: bq_box_st }) { mut v =>
                             for qi in 0u64..lines.len() {
-                                render_inline_spans(mut v, "q-${qi}", lines[qi], p, 13.0, ui.FACE_REGULAR, p.text_muted)
+                                draw_inline_flow(mut v, "q-${qi}", lines[qi], bq_w, p, 13.0, ui.FACE_REGULAR, p.text_muted, on_file_chip, on_thread_chip)
                             }
                         }
                     }
@@ -1406,11 +1595,22 @@ pub fn render_markdown<Msg: std.Storable>(
                         tracks.push(ui.GridTrack.Fr { n: 1.0 })
                     }
                     let _ = aligns
+                    let cell_w = if cols > 0u64 {
+                        std.num.max<f32>(24.0, (col_w - 22.0 - (cols - 1u64).to_f32() * 8.0) / cols.to_f32())
+                    } else {
+                        col_w
+                    }
                     v.col("tbl-${bi}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: table_st }) { mut v =>
                         if cols > 0u64 {
                             v.grid("thead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: th_row_st }, tracks.view_of()) { mut v =>
                                 for ci in 0u64..cols {
-                                    v.text("th-${ci}", spans_to_plain(headers[ci]), th_txt_st)
+                                    v.col("th-${ci}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                        if headers[ci].len() == 0u64 {
+                                            v.text("empty", " ", th_txt_st)
+                                        } else {
+                                            draw_inline_flow(mut v, "flow", headers[ci], cell_w, p, 12.0, ui.FACE_SEMIBOLD, p.text, on_file_chip, on_thread_chip)
+                                        }
+                                    }
                                 }
                             }
                             for ri in 0u64..rows.len() {
@@ -1418,8 +1618,13 @@ pub fn render_markdown<Msg: std.Storable>(
                                 let row_st = if (ri % 2u64) == 1u64 { td_alt_st } else { td_row_st }
                                 v.grid("tr-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: row_st }, tracks.view_of()) { mut v =>
                                     for ci in 0u64..cols {
-                                        let cell_txt = if ci < row.cells.len() { spans_to_plain(row.cells[ci]) } else { "" }
-                                        v.text("td-${ci}", cell_txt, td_txt_st)
+                                        v.col("td-${ci}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                            if ci < row.cells.len() && row.cells[ci].len() > 0u64 {
+                                                draw_inline_flow(mut v, "flow", row.cells[ci], cell_w, p, 12.5, ui.FACE_REGULAR, p.text_muted, on_file_chip, on_thread_chip)
+                                            } else {
+                                                v.text("empty", " ", td_txt_st)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1429,4 +1634,26 @@ pub fn render_markdown<Msg: std.Storable>(
             }
         }
     }
+}
+
+/// Renders a parsed `MdDocument` into `v`, calling `make_copy(block_index, code)` for code-block copy buttons.
+pub fn render_markdown<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    doc: MdDocument,
+    p: RenderPalette,
+    copied_block: Option<u64>,
+    make_copy: |u64, str| -> Option<Msg>
+) {
+    render_markdown_flow(
+        mut v,
+        key,
+        doc,
+        p,
+        copied_block,
+        640.0,
+        make_copy,
+        |_path, _line| { .None },
+        |_tid| { .None }
+    )
 }

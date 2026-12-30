@@ -835,3 +835,393 @@ test "headless 400pt viewport wraps multi-line inline-formatted paragraph in one
     // Wrapped across multiple lines (single line is ~19pt; 300+ chars at 360pt wraps to >= 4 lines)
     assert r.h > 60.0
 }
+
+// ---------------------------------------------------------------------------
+// 5. Parity P2: Inline code pills, clickable file/thread chips, user bubbles,
+//    turn action footers, collapsible SubagentReport cards, centered scroll pill,
+//    and ui.lint_layout / ui.lint_contrast audits across Dark & Light (960x640, 1440x900)
+// ---------------------------------------------------------------------------
+
+test "inline parser classifies file chips, thread chips, inline code pills, and external links" {
+    let md = std.text.Builder.new()
+    md.push_str("Check `sync:preflight`, ")
+    md.push_str("[CUTOVER-RECEIPT.md](file:///workspace/docs/CUTOVER-RECEIPT.md), ")
+    md.push_str("[md_parse.blood](file:///workspace/desktop/render/src/md_parse.blood#L42-L60), ")
+    md.push_str("[deploy.sh](scripts/deploy.sh:17), ")
+    md.push_str("[client.ts](src/client.ts#L9), ")
+    md.push_str("[Lead: s2code](conversation://th-lead-01), ")
+    md.push_str("[Worker P2](t3-thread://th-worker-p2), and ")
+    md.push_str("[external spec](https://example.test/report.md).")
+    let spans = parse_inline(md.finish())
+
+    let saw_code = false
+    let saw_md_chip = false
+    let saw_blood_chip = false
+    let saw_sh_chip = false
+    let saw_ts_chip = false
+    let saw_conv_chip = false
+    let saw_t3_chip = false
+    let saw_ext_link = false
+
+    for sp in spans {
+        match sp.kind {
+            .Code => {
+                if sp.text == "sync:preflight" { saw_code = true }
+            }
+            .FileChip { label, path, line } => {
+                if label == "CUTOVER-RECEIPT.md" && path == "/workspace/docs/CUTOVER-RECEIPT.md" && line == 0u64 {
+                    assert file_chip_glyph(path) == "M↓"
+                    saw_md_chip = true
+                }
+                if label == "md_parse.blood" && path == "/workspace/desktop/render/src/md_parse.blood" && line == 42u64 {
+                    assert file_chip_glyph(path) == "BL"
+                    saw_blood_chip = true
+                }
+                if label == "deploy.sh" && path == "scripts/deploy.sh" && line == 17u64 {
+                    assert file_chip_glyph(path) == "SH"
+                    saw_sh_chip = true
+                }
+                if label == "client.ts" && path == "src/client.ts" && line == 9u64 {
+                    assert file_chip_glyph(path) == "📄"
+                    saw_ts_chip = true
+                }
+            }
+            .ThreadChip { label, thread_id } => {
+                if label == "Lead: s2code" && thread_id == "th-lead-01" { saw_conv_chip = true }
+                if label == "Worker P2" && thread_id == "th-worker-p2" { saw_t3_chip = true }
+            }
+            .Link => {
+                if sp.text == "external spec" && sp.url == "https://example.test/report.md" {
+                    saw_ext_link = true
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert saw_code
+    assert saw_md_chip && saw_blood_chip && saw_sh_chip && saw_ts_chip
+    assert saw_conv_chip && saw_t3_chip
+    assert saw_ext_link
+}
+
+test "headless clickable file chips, thread chips, turn footer actions, user bubbles, and centered scroll pill" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "u-short"
+        timestamp: "1:20 AM"
+        item: .UserMessage { text: "Ship the release report." }
+    })
+    entries.push(TimelineEntry {
+        id: "a-rich"
+        timestamp: "1:21 AM"
+        item: .AssistantMessage {
+            text: "Updated `v2.7.0` receipt in [CUTOVER-RECEIPT.md](file:///workspace/docs/CUTOVER-RECEIPT.md#L18) and notified [Lead: s2code](conversation://th-lead-01)."
+        }
+    })
+    for k in 0u64..18u64 {
+        entries.push(TimelineEntry {
+            id: "pad-${k}"
+            timestamp: "1:22 AM"
+            item: .AssistantMessage { text: "Follow-up status line #${k} with `ok` badge." }
+        })
+    }
+
+    let state = TimelineState.from_entries(move entries, .Dark, 520.0)
+    state.scroll_to_top()
+    let scene = ui.Scene.open<TimelineAction>(4096u64, 960.0, 520.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    // 1. User bubble is right-aligned, max_w <= 520pt, with no redundant "You" eyebrow
+    let user_card = ui.key("timeline-root").child("entries").child("entry-u-short").child("user-row").child("user")
+    let .Some(ur) = scene.rect_of(user_card) else { assert false; return }
+    assert ur.w <= 520.0
+    assert ur.right() > 900.0
+    assert scene.rect_of(user_card.child("meta")) is .None
+
+    // 2. Inline code pill has symmetric left/right padding
+    let para_row0 = ui.key("timeline-root").child("entries").child("entry-a-rich").child("assistant").child("md").child("p-0").index(0u64)
+    let code_pill = para_row0.child("s-1")
+    let code_txt = code_pill.child("c")
+    let .Some(pr) = scene.rect_of(code_pill) else { assert false; return }
+    let .Some(cr) = scene.rect_of(code_txt) else { assert false; return }
+    let left_pad = cr.x - pr.x
+    let right_pad = pr.right() - cr.right()
+    let diff_pad = if left_pad >= right_pad { left_pad - right_pad } else { right_pad - left_pad }
+    assert left_pad >= 4.5 && right_pad >= 4.5 && diff_pad <= 0.5
+
+    // 3. Click FileChip -> dispatches OpenFileChip with path & line
+    let file_chip = para_row0.child("s-3")
+    scene.input_with(mut state, .Activate { id: file_chip }, draw_timeline, timeline_on)
+    assert state.last_opened_file == "/workspace/docs/CUTOVER-RECEIPT.md"
+    assert state.last_opened_line == 18u64
+
+    // 4. Click ThreadChip -> dispatches OpenThreadChip with thread_id
+    let thread_chip = para_row0.child("s-5")
+    scene.input_with(mut state, .Activate { id: thread_chip }, draw_timeline, timeline_on)
+    assert state.last_opened_thread == "th-lead-01"
+
+    // 5. Permanent-height turn action footer: Copy & Fork actions + zero hover layout shift
+    let footer = ui.key("timeline-root").child("entries").child("entry-a-rich").child("assistant").child("footer")
+    let copy_btn = footer.child("copy-turn")
+    let fork_btn = footer.child("fork-turn")
+    let .Some(fr_before) = scene.rect_of(footer) else { assert false; return }
+    assert fr_before.h == 22.0
+
+    let watched: [ui.Id; 3] = [footer, copy_btn, fork_btn]
+    let snap_before = ui.snapshot_rects(scene, watched)
+    let .Some(cbr) = scene.rect_of(copy_btn) else { assert false; return }
+    scene.input_with(mut state, .Move { x: cbr.x + cbr.w * 0.5, y: cbr.y + cbr.h * 0.5 }, draw_timeline, timeline_on)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let snap_after = ui.snapshot_rects(scene, watched)
+    let shift_findings = Vec<ui.LayoutFinding>.new()
+    ui.lint_layout_invariance(snap_before.view_of(), snap_after.view_of(), 0.5, mut shift_findings)
+    assert shift_findings.len() == 0u64
+
+    scene.input_with(mut state, .Activate { id: copy_btn }, draw_timeline, timeline_on)
+    assert state.copied_key == "a-rich:turn"
+    assert std.text.contains(state.last_copied_turn, "CUTOVER-RECEIPT.md")
+    scene.input_with(mut state, .Activate { id: fork_btn }, draw_timeline, timeline_on)
+    assert state.last_forked_entry == "a-rich"
+
+    // 6. Floating "⌄ Scroll to end" pill is centered horizontally when scrolled up
+    let jump_pill = ui.key("timeline-root").child("jump-overlay").child("jump-pill")
+    let .Some(jr) = scene.rect_of(jump_pill) else { assert false; return }
+    let pill_center_x = jr.x + jr.w * 0.5
+    let center_delta = if pill_center_x >= 480.0 { pill_center_x - 480.0 } else { 480.0 - pill_center_x }
+    assert center_delta <= 2.0
+}
+
+test "headless collapsible SubagentReport card opens thread chip and toggles Markdown body" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "sr-1"
+        item: .SubagentReport {
+            child_thread_id: "th-subagent-debloat"
+            child_title: "Blood Debloat: Scan Scripts & Daemons"
+            summary: "[Agent report: Wave 1 Complete]"
+            markdown: "- Migrated `executor-mcp` to **4.28 MiB** PSS\n- Verified [timeline_view.blood](desktop/render/src/timeline_view.blood#L90)"
+            expanded: false
+        }
+    })
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    let scene = ui.Scene.open<TimelineAction>(2048u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    let card_id = ui.key("timeline-root").child("entries").child("entry-sr-1").child("subagent-row").child("subagent-report")
+    let chip_id = card_id.child("hdr").child("thread-chip")
+    let toggle_id = card_id.child("hdr").child("toggle")
+    let body_id = card_id.child("body")
+
+    // Right-aligned collapsed card initially
+    let .Some(collapsed_rect) = scene.rect_of(card_id) else { assert false; return }
+    assert collapsed_rect.right() > 900.0
+    assert scene.rect_of(body_id) is .None
+    let h_collapsed = state.total_height_units()
+
+    // Clicking ThreadChip dispatches OpenThreadChip without expanding body
+    scene.input_with(mut state, .Activate { id: chip_id }, draw_timeline, timeline_on)
+    assert state.last_opened_thread == "th-subagent-debloat"
+    assert scene.rect_of(body_id) is .None
+
+    // Clicking disclosure toggle expands Markdown body and resizes VList height
+    scene.input_with(mut state, .Activate { id: toggle_id }, draw_timeline, timeline_on)
+    assert state.total_height_units() > h_collapsed
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(body_id) is .Some(_)
+
+    // Clicking file chip inside expanded SubagentReport Markdown body works
+    let inner_file_chip = body_id.child("md").child("ul-0").index(1u64).child("item").index(0u64).child("s-1")
+    scene.input_with(mut state, .Activate { id: inner_file_chip }, draw_timeline, timeline_on)
+    assert state.last_opened_file == "desktop/render/src/timeline_view.blood"
+    assert state.last_opened_line == 90u64
+
+    // Clicking disclosure toggle again collapses body and restores compact height
+    scene.input_with(mut state, .Activate { id: toggle_id }, draw_timeline, timeline_on)
+    assert state.total_height_units() == h_collapsed
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(body_id) is .None
+}
+
+priv fn build_parity_p2_fixture(theme: ui.tokens.Theme, viewport_h: f32) -> TimelineState {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "p2-u1"
+        timestamp: "1:18 AM"
+        item: .UserMessage {
+            text: "Write this to a markdown report that I can download for review please"
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "p2-a1"
+        timestamp: "1:20 AM"
+        item: .AssistantMessage {
+            text: "Newly dispatched (`d1643d26`) to existing [Lead: s2code *](conversation://th-lead-s2code) (run ordinal `153`, `starting`):\n\n1. **Sync PR** (`integration-v2`): `sync:preflight` -> merge upstream `v2.7.0` -> `--apply` -> `--gate`.\n2. **Verify scripts**: check [deploy.sh](scripts/deploy.sh:24), [client.ts](src/client.ts#L12), and [md_parse.blood](file:///workspace/desktop/render/src/md_parse.blood#L80).\n3. **Docs**: full receipt in [CUTOVER-RECEIPT.md](file:///workspace/docs/CUTOVER-RECEIPT.md) and [portal](https://example.test/docs)."
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "p2-sr-collapsed"
+        timestamp: "1:21 AM"
+        item: .SubagentReport {
+            child_thread_id: "th-debloat-scan"
+            child_title: "Blood Debloat: Scan Scripts & Daemons"
+            summary: "[Agent report: Blood Debloat Wave 1 Complete]"
+            markdown: "All 6 services verified."
+            expanded: false
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "p2-sr-expanded"
+        timestamp: "1:21 AM"
+        item: .SubagentReport {
+            child_thread_id: "th-audit-wave"
+            child_title: "Wave 2 Memory & Contrast Audit"
+            summary: "[Agent report: Zero findings across viewports]"
+            markdown: "- **daemon-proxy**: Node `18.8 MB` RSS -> **2.54 MiB** RSS (`200` in `10.4 ms`)\n- **worker-mcp**: Bun `75 MiB` PSS -> **4.28 MiB** PSS ([executor](t3-thread://th-exec) untouched)"
+            expanded: true
+        }
+    })
+    for i in 0u64..12u64 {
+        entries.push(TimelineEntry {
+            id: "p2-tail-${i}"
+            timestamp: "1:22 AM"
+            item: .AssistantMessage {
+                text: "Stage #${i} verified cleanly with `0` layout or contrast findings in [timeline_view.blood](desktop/render/src/timeline_view.blood)."
+            }
+        })
+    }
+    TimelineState.from_entries(move entries, theme, viewport_h)
+}
+
+priv fn audit_timeline_scene(mut state: TimelineState, vw: f32, vh: f32, theme: ui.tokens.Theme) -> u64 {
+    state.set_viewport(vh)
+    let win = ui.Window.headless(theme)
+    let text = ui.OutlineText {}
+    let scene = ui.Scene.open<TimelineAction>(4096u64, vw, vh)
+    defer scene.close()
+    scene.prefer(.Instant)
+
+    for _ in 0..3 {
+        scene.invalidate()
+        let _ = scene.step_with(state, mut win, text, draw_timeline)
+        if !state.reconcile_measured(scene) { break }
+    }
+
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, vw, vh)
+        theme
+        check_viewport_read: false
+        check_text_below_6pt: true
+        flags: ui.LINT_CONCENTRIC_RADIUS
+    })
+    ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+    let bad = 0u64
+    for f in findings {
+        if f.rule is .ViewportRead { continue }
+        let th_lbl = if theme is .Dark { "dark" } else { "light" }
+        let _ = dbg("render_audit[$th_lbl ${vw}x${vh}]: ${f.rule.slug()} — ${f.detail} (${f.measured} vs ${f.limit})")
+        bad += 1u64
+    }
+    bad
+}
+
+test "ui.lint_layout == 0 and ui.lint_contrast == 0 in Dark and Light across 960x640, 1440x900, and narrow 398pt center column" {
+    let total_bad = 0u64
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        for (vw, vh) in [(960.0f32, 640.0f32), (1440.0f32, 900.0f32), (398.0f32, 640.0f32)] {
+            // Audit at top (shows user bubble, rich inline pills/chips, collapsed & expanded SubagentReport, and centered Scroll to end pill)
+            let st_top = build_parity_p2_fixture(theme, vh)
+            st_top.scroll_to_top()
+            total_bad += audit_timeline_scene(mut st_top, vw, vh, theme)
+
+            // Audit pinned to bottom
+            let st_bot = build_parity_p2_fixture(theme, vh)
+            total_bad += audit_timeline_scene(mut st_bot, vw, vh, theme)
+        }
+    }
+    assert total_bad == 0u64
+}
+
+test "headless read_only hides and blocks Fork, empty child_thread_id is non-clickable, model_label renders, and table cells wrap without truncation" {
+    let entries = Vec<TimelineEntry>.new()
+    entries.push(TimelineEntry {
+        id: "a-attr"
+        timestamp: "2:05 PM"
+        item: .AssistantMessage {
+            text: "| Key | Symbol |\n|:----|:-------|\n| `orchestration_v2_projection_provider_turns_token_usage` | super_long_unbroken_identifier_for_table_cell_wrapping_verification |"
+            model_label: "gemini-4-neon"
+        }
+    })
+    entries.push(TimelineEntry {
+        id: "sr-empty-cid"
+        item: .SubagentReport {
+            child_thread_id: ""
+            child_title: "Standalone Audit"
+            summary: "[Agent report: Standalone Audit]"
+            markdown: "Checked standalone report."
+            expanded: false
+        }
+    })
+
+    let state = TimelineState.from_entries(move entries, .Dark, 640.0)
+    state.scroll_to_top()
+    let scene = ui.Scene.open<TimelineAction>(2048u64, 420.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+
+    let footer_id = ui.key("timeline-root").child("entries").child("entry-a-attr").child("assistant").child("footer")
+    let fork_id = footer_id.child("fork-turn")
+    let model_id = footer_id.child("model")
+
+    // 1. Model attribution is mounted next to timestamp and Fork is shown when writable
+    assert scene.rect_of(model_id) is .Some(_)
+    assert scene.rect_of(fork_id) is .Some(_)
+
+    // 2. Table cells wrap long identifiers across multiple rows instead of truncating with ellipsis
+    let tbl_id = ui.key("timeline-root").child("entries").child("entry-a-attr").child("assistant").child("md").child("tbl-0")
+    let td0_flow = tbl_id.child("tr-0").child("td-0").child("flow")
+    let td1_flow = tbl_id.child("tr-0").child("td-1").child("flow")
+    // At 420pt viewport (~170pt per column), both 55+ char identifiers wrap onto >= 2 rows (index 1 exists)
+    assert scene.rect_of(td0_flow.index(0u64)) is .Some(_)
+    assert scene.rect_of(td0_flow.index(1u64)) is .Some(_)
+    assert scene.rect_of(td1_flow.index(0u64)) is .Some(_)
+    assert scene.rect_of(td1_flow.index(1u64)) is .Some(_)
+
+    // 3. Empty child_thread_id SubagentReport header chip is non-clickable and preserves prior last_opened_thread
+    state.last_opened_thread = "th-prior"
+    let empty_chip = ui.key("timeline-root").child("entries").child("entry-sr-empty-cid").child("subagent-row").child("subagent-report").child("hdr").child("thread-chip")
+    assert scene.rect_of(empty_chip) is .Some(_)
+    scene.input_with(mut state, .Activate { id: empty_chip }, draw_timeline, timeline_on)
+    assert state.last_opened_thread == "th-prior"
+
+    // 4. Setting read_only = true hides fork-turn (keeping permanent 22pt footer height) and blocks ForkFromTurn
+    state.read_only = true
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert scene.rect_of(fork_id) is .None
+    let .Some(fr_ro) = scene.rect_of(footer_id) else { assert false; return }
+    assert fr_ro.h == 22.0
+    timeline_update(mut state, .ForkFromTurn { entry_id: "a-attr" })
+    assert state.last_forked_entry == ""
+
+    // 5. Verify zero layout & contrast findings on wrapped table + model attribution + read-only footer, including 5-column table at 420pt (~65pt/cell)
+    state.push_entry(TimelineEntry {
+        id: "tbl-5col"
+        item: .AssistantMessage {
+            text: "| ColOne | ColTwo | ColThree | ColFour | ColFive |\n|---|---|---|---|---|\n| alpha_identifier_long | `beta_code_identifier` | gamma_value_cell | delta_token_metric | epsilon_final_column |"
+        }
+    })
+    assert audit_timeline_scene(mut state, 420.0, 640.0, .Dark) == 0u64
+    state.theme = .Light
+    assert audit_timeline_scene(mut state, 420.0, 640.0, .Light) == 0u64
+}
