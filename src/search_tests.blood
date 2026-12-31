@@ -1,0 +1,41 @@
+namespace t3.search
+
+priv fn rpc_call(tag: str, input: str) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let c = t3.rpc.Call { slot: 0, rid: "1", tag: tag.clone(), session: t3.rpc.Session {} }
+    t3.search.rpc(c, std.json.Cursor.new(std.bytes.of_str(input)))?
+}
+
+test "S2Code project-dispatch threads stay searchable while delegated tasks are excluded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("search-dispatch-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/statev2.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "env", label: "Local", machine: "laptop", started: "", env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            t3.store.tx({ db =>
+                let _ = db.exec(r###"insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p', 'Project', '/w', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')"###, [])?
+                let _ = db.exec(r###"insert into orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json) values
+                    ('thread:delegated-task:command%3Amcp%3Aproject-dispatch%253Apelican', 'p', 'Assignment', 'codex', 'full-access', 'default', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{"id":"thread:delegated-task:command%3Amcp%3Aproject-dispatch%253Apelican","projectId":"p","title":"Assignment","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","delegatedFrom":{"environmentId":"env","threadId":"parent","title":"Parent"}}'),
+                    ('thread:delegated-task:regular', 'p', 'Delegated', 'codex', 'full-access', 'default', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{"id":"thread:delegated-task:regular","projectId":"p","title":"Delegated","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","delegatedFrom":{"environmentId":"env","threadId":"parent","title":"Parent"}}')"###, [])?
+                let _ = db.exec(r###"insert into orchestration_v2_projection_messages (rowid, message_id, thread_id, role, streaming, created_at, updated_at, payload_json) values
+                    (1, 'm1', 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253Apelican', 'assistant', 0, '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z', '{"id":"m1","threadId":"thread:delegated-task:command%3Amcp%3Aproject-dispatch%253Apelican","role":"assistant","text":"dispatch release notes","streaming":false,"createdAt":"2026-01-01T00:00:01.000Z","updatedAt":"2026-01-01T00:00:01.000Z"}'),
+                    (2, 'm2', 'thread:delegated-task:regular', 'assistant', 0, '2026-01-01T00:00:02.000Z', '2026-01-01T00:00:02.000Z', '{"id":"m2","threadId":"thread:delegated-task:regular","role":"assistant","text":"dispatch release notes","streaming":false,"createdAt":"2026-01-01T00:00:02.000Z","updatedAt":"2026-01-01T00:00:02.000Z"}')"###, [])?
+                // The index trigger excludes the regular delegated thread, so index its message directly
+                // to prove the search SQL excludes it too.
+                let _ = db.exec(r###"insert into orchestration_v2_message_search (rowid, text) values (2, 'dispatch release notes')"###, [])?
+            })?
+            let reply = rpc_call("orchestration.searchThreads", "{\"query\":\"dispatch\",\"limit\":10}")?
+            match reply {
+                .Ok(b) => {
+                    let result = std.json.Value.parse_bytes(b.view_of()) ?? .Null
+                    let matches = t3.dom.items(result, "matches")
+                    assert matches.len() == 1
+                    assert t3.dom.text(matches[0], "threadId") == "thread:delegated-task:command%3Amcp%3Aproject-dispatch%253Apelican"
+                    assert t3.dom.text(matches[0], "messageId") == "m1"
+                }
+                _ => assert false
+            }
+        }
+    }
+}
