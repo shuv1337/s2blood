@@ -1,5 +1,42 @@
 namespace t3.usage_scan
 
+test "an unchanged usage scan does not rewrite records or found rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-usage-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        std.sys.Fs.make_dir_all("$dir/p")?
+        let conns = t3.store.Connections.open("$dir/userdata/a.sqlite")?
+        defer { conns.close(); let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            let db = open()?
+            defer db.close()
+            let file = "$dir/p/s.jsonl"
+            let text = r#"{"type":"assistant","sessionId":"s","timestamp":"2026-12-01T00:00:00.000Z","requestId":"a","message":{"id":"a","model":"m","usage":{"input_tokens":5,"output_tokens":2}}}"#
+            assert looked(db, dir, file, .Some("$text\n"))? == 1
+            let d = Dir { provider: "opencode", dir: "$dir/p", roots: ["$dir/p"], lines: false }
+            let found: Vec<(str, str)> = [(file.clone(), t3.store.text(db, "select recs from files", [])? ?? "")]
+            d.settle(db, found, 0.0)?
+            let before = version(db)?
+            db.script("""
+                create trigger records_rewritten before update of recs, tail on files
+                begin select raise(abort, 'rewrote transcript records'); end;
+                create trigger found_rewritten before delete on found
+                begin select raise(abort, 'rewrote found records'); end;
+                """)?
+            let transcripts = Dir { provider: "claude", dir: "$dir/p", roots: ["$dir/p"] }
+            let live = transcripts.scan(db, 0.0)?
+            assert live.contains(file)
+            d.settle(db, found, 0.0)?
+            assert version(db)? == before
+
+            // A metadata-only change can cause a reread; identical record bytes still need no UPDATE.
+            db.script("update files set mtime = 0")?
+            let _ = transcripts.scan(db, 0.0)?
+            assert t3.store.int(db, "select mtime from files", [])? > 0
+        }
+    }
+}
+
 test "a grown session file is read on, a rewritten one anew, a deleted one is remembered" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = "/tmp/t3b-usage-${std.sys.Clock.wall().ns}"

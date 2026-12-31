@@ -1,20 +1,33 @@
 # Blood Rune desktop
 
-This standalone Blood 0.0.26 workspace builds the native S2Blood client. Run
-these commands from `desktop/`:
+This workspace builds the native S2Blood client with Blood 0.0.28 or 0.0.26.
+Run these commands from `desktop/`:
 
 ```sh
-blood check
-blood test
-blood build --release -o s2blood-desktop
+./build.sh check
+./build.sh test
+./build.sh --release -o s2blood-desktop
 ./s2blood-desktop
 ```
 
+From the repo root, use `./desktop/build.sh`. The wrapper prefers installed
+Blood 0.0.28, then 0.0.26, then `blood` on `PATH`; set `BLOOD` to choose a
+specific binary.
+
 On Linux, install Clang 19 or newer, a Vulkan driver, wgpu-native v29 and the
 development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and
-Fontconfig. Make the wgpu-native headers and library available in the system
-include and library paths **before building**. Headless tests can pass on a
-build without the renderer. To verify rendering, run:
+Fontconfig. The wrapper uses `tools/wgpu-clang` unless `BLOOD_CC` is set.
+It finds `webgpu/webgpu.h`, `webgpu/wgpu.h` and `libwgpu_native` via
+`WGPU_NATIVE_INCLUDE_DIR` and `WGPU_NATIVE_LIB_DIR`, `WGPU_NATIVE_PREFIX`,
+the system prefixes (`/usr/local`, `/usr`), `pkg-config wgpu-native`, or
+`~/.local/wgpu-native`. A prefix needs `include/` and `lib/` or `lib64/`.
+For the fetched UI package, Blood accepts headers in system include roots:
+if a custom install produces an “outside package root” error, install the
+headers in `/usr/include` or `/usr/local/include` rather than symlinking them
+from outside those roots. The library can still be selected separately with
+`WGPU_NATIVE_LIB_DIR` and `WGPU_NATIVE_INCLUDE_DIR`.
+`S2BLOOD_ALLOW_HEADLESS_STUB=1` allows builds without WebGPU for tests that
+do not render. To verify the real renderer, run:
 
 ```sh
 ./s2blood-desktop --demo --headless-shot demo.png
@@ -23,7 +36,7 @@ build without the renderer. To verify rendering, run:
 ## Connect
 
 Launching without arguments opens Settings. Add a pairing code for write
-access or a read-only bearer token for browsing. Credentials are visible
+access or a read-only bearer token for browsing. Both fields mask credentials
 while typing. Settings changes last for this session. Reconnect fetches a new
 ticket, reloads the shell and reopens the selected thread without replaying
 writes. Remove closes that connection.

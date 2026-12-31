@@ -102,7 +102,7 @@ The tests run through `ui.Window.headless`, so they open no window and need no G
 
 ## Limits
 
-- `ui` 0.0.26 has no masked text field, so a pairing code or token is readable while it is typed.
+- The connection form masks pairing codes and tokens while they are typed.
 - The composer keeps the draft as one text field per line. A long line scrolls sideways rather
   than wrapping, and a selection cannot span lines.
 - On Linux `ui` draws system symbols as plain glyphs, so the hover actions show as `✓`, `◆` and `=`.

@@ -1,5 +1,31 @@
 namespace t3.provider_store
 
+test "an identical provider cache snapshot is not replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-provider-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/userdata/a.sqlite")?
+        defer { conns.close(); let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            let path = "$dir/caches/codex.json"
+            let snapshot = t3.dom.parse(r#"{"instanceId":"codex","status":"ready"}"#)
+            put(snapshot, true)
+            let first = std.sys.Fs.stat(path)?
+            t3.dom.set(mut snapshot, "workspaceRescannedAt", t3.dom.of_str("now"))
+            put(snapshot, true)
+            let same = std.sys.Fs.stat(path)?
+            assert same.inode == first.inode
+            assert same.modified.ns == first.modified.ns
+            assert t3.dom.text(one("codex"), "workspaceRescannedAt") == "now"
+
+            t3.dom.set(mut snapshot, "status", t3.dom.of_str("warning"))
+            put(snapshot, true)
+            assert std.sys.Fs.stat(path)?.inode != same.inode
+            assert t3.dom.text(t3.dom.parse(std.sys.Fs.read_text(path)?), "status") == "warning"
+        }
+    }
+}
+
 test "a failed check keeps the models, signing out does not" {
     let old = t3.dom.parse("{\"driver\":\"codex\",\"enabled\":true,\"installed\":true,\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\"},\"models\":[{\"slug\":\"m\",\"name\":\"M\"}],\"workspaceSnapshots\":[{\"cwd\":\"/x\"}]}")
     let new = t3.dom.parse("{\"driver\":\"codex\",\"enabled\":true,\"installed\":true,\"status\":\"error\",\"auth\":{\"status\":\"unknown\"},\"models\":[]}")

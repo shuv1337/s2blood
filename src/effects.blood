@@ -65,6 +65,12 @@ fn next_due(db: t3.sqlite.Db, own: str, live: str, now: str) -> str needs { t3.s
     t3.store.text(db, "$eligible $first", [.Text(now.clone())])? ?? ""
 }
 
+priv fn has_due(own: str, live: str, now: str) -> bool needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    next_due(db, own, live, now)?.len > 0
+}
+
 /// Starts the next due effect of any lane that has room.
 priv fn claim() -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
     let lanes: Vec<(str, i64)> = [("effect_type in ($CONTROL)", 16), ("effect_type in ($TURNS)", 64), ("effect_type in ($TITLES)", 3), (housekeeping(), 8)]
@@ -73,7 +79,9 @@ priv fn claim() -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
         if busy >= most { continue }
         let live = if own == "effect_type in ($TURNS)" && room()? <= 0 { "and ${living()}" } else { "" }
         let now = t3.core.now_iso()
+        if !has_due(own, live, now)? { continue }
         let id = t3.store.tx { db =>
+            // Eligibility may have changed while waiting for the writer.
             let got = next_due(db, own, live, now)?
             if got.len > 0 { db.exec("update orchestration_v2_effect_outbox set status='running', attempt_count=attempt_count+1, lease_owner='t3b', updated_at=?, last_error=null where effect_id=?", [.Text(now.clone()), .Text(got.clone())])? }
             got
