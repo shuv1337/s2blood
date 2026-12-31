@@ -249,6 +249,8 @@ pub struct ConnectDeviceRow {
 }
 
 pub struct AuthAccessSnapshot {
+    pub authorized_client_count: u64 = 0
+    pub has_client_count: bool = false
     pub client_sessions: Vec<ClientSessionRow> = []
     pub pairing_links: Vec<PairingLinkRow> = []
     pub connect_devices: Vec<ConnectDeviceRow> = []
@@ -1609,14 +1611,18 @@ pub fn parse_auth_access_snapshot(text: str) -> AuthAccessSnapshot {
     if !sp_is_object(root) { return out }
     let doc = sp_first_obj(root, ["payload", "access", "auth"]) ?? root
 
-    // 1. Client sessions
+    // 1. Client sessions + numeric count fallback
+    let has_sessions_array = false
+    let raw_session_elem_count: u64 = 0
     for key in ["clientSessions", "authorizedClients", "clients"] {
         let .Some(list) = sp_opt_field(doc, key) else { continue }
         if !sp_is_array(list) { continue }
+        has_sessions_array = true
         let it = list
         loop {
             let got: Option<Option<std.json.Cursor>> = try it.next_elem()
             let elem = (got ?? .None) ?? break
+            raw_session_elem_count += 1
             if !sp_is_object(elem) { continue }
             let sid = sp_first_str(elem, ["sessionId", "id"], "").trim().clone()
             if sid == "" { continue }
@@ -1641,6 +1647,27 @@ pub fn parse_auth_access_snapshot(text: str) -> AuthAccessSnapshot {
             })
         }
         break
+    }
+
+    let count_keys = ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"]
+    let explicit_count: Option<u64> = {
+        let found: Option<u64> = .None
+        for key in count_keys {
+            if sp_opt_u64(doc, key) is .Some(n) { found = .Some(n); break }
+        }
+        if found is .None {
+            for key in count_keys {
+                if sp_opt_u64(root, key) is .Some(n) { found = .Some(n); break }
+            }
+        }
+        found
+    }
+    if explicit_count is .Some(n) {
+        out.has_client_count = true
+        out.authorized_client_count = std.num.max<u64>(n, out.client_sessions.len())
+    } else if has_sessions_array {
+        out.has_client_count = true
+        out.authorized_client_count = std.num.max<u64>(raw_session_elem_count, out.client_sessions.len())
     }
 
     // 2. Pairing links (separating pending Connect device approval requests from standard pairing links)
@@ -1742,15 +1769,32 @@ pub fn parse_created_pairing_link(text: str) -> Option<CreatedPairingLink> {
     })
 }
 
+priv fn is_loopback_origin(origin: ParsedOrigin) -> bool {
+    if origin.bracketed_ipv6 {
+        if std.text.ascii_lower_str(origin.host) == "::1" { return true }
+        if (try std.sys.SocketAddr.parse("[${origin.host}]:80")) is .Ok(addr) {
+            return addr.text() == "[::1]:80"
+        }
+        return false
+    }
+    let low = std.text.ascii_lower_str(origin.host)
+    low == "127.0.0.1" || low == "localhost"
+}
+
 /// Builds `<origin>/pair#token=<percent-encoded>` so pairing tokens stay in the URL fragment
 /// and are never sent in HTTP `Referer` headers or query logs.
+/// Without an active HTTPS tunnel, `http://` pairing URLs are restricted strictly to loopback
+/// (`127.0.0.1`, `localhost`, `[::1]`) so remote cleartext HTTP origins never emit shareable URLs.
 pub fn format_pairing_url(server_url: str, tunnel_hostname: str, tunnel_active: bool, credential: str) -> str {
     let code = credential.trim()
     if code == "" { return "" }
     let clean_tunnel = sanitize_tunnel_hostname(tunnel_hostname)
     let base = if tunnel_active && clean_tunnel != "" {
         "https://$clean_tunnel"
-    } else if parse_env_origin(server_url) is .Some(_) {
+    } else if parse_env_origin(server_url) is .Some(origin) {
+        if !origin.tls && !is_loopback_origin(origin) {
+            return ""
+        }
         s2blood.views.settings.normal_address(server_url)
     } else {
         return ""
@@ -2196,7 +2240,14 @@ test "parse_auth_access_snapshot, parse_created_pairing_link and format_pairing_
     for bad in ["", "null", "[]", "{bad", r#"{"payload":"wrong"}"#] {
         let empty = parse_auth_access_snapshot(bad)
         assert empty.client_sessions.is_empty() && empty.pairing_links.is_empty() && empty.connect_devices.is_empty()
+        assert !empty.has_client_count && empty.authorized_client_count == 0
     }
+
+    // Numeric count and anonymous row fallbacks are preserved when session rows lack IDs or are omitted
+    let count_only = parse_auth_access_snapshot(r#"{"type":"snapshot","payload":{"authorizedClientCount":4,"pairingLinks":[]}}"#)
+    assert count_only.has_client_count && count_only.authorized_client_count == 4 && count_only.client_sessions.is_empty()
+    let anon_rows = parse_auth_access_snapshot(r#"{"type":"snapshot","payload":{"clientSessions":[{},{},{}]}}"#)
+    assert anon_rows.has_client_count && anon_rows.authorized_client_count == 3 && anon_rows.client_sessions.is_empty()
 
     let .Some(created) = parse_created_pairing_link(r#"{"id":"lnk-9","credential":"PAIR-7788-EFGH","expiresAt":"2026-12-30T19:00:00Z"}"#) else { assert false; return }
     assert created.id == "lnk-9" && created.credential == "PAIR-7788-EFGH"
@@ -2207,4 +2258,18 @@ test "parse_auth_access_snapshot, parse_created_pairing_link and format_pairing_
         == "https://env-1.example.test/pair#token=PAIR-7788"
     assert format_pairing_url("https://dev.example.test:8443/", "env-1.example.test", false, "A+B")
         == "https://dev.example.test:8443/pair#token=A%2BB"
+    // Loopback HTTP origins are allowed when no managed tunnel is active
+    assert format_pairing_url("http://127.0.0.1:3773/", "", false, "PAIR-1")
+        == "http://127.0.0.1:3773/pair#token=PAIR-1"
+    assert format_pairing_url("http://localhost:3773/", "", false, "PAIR-2")
+        == "http://localhost:3773/pair#token=PAIR-2"
+    assert format_pairing_url("http://[::1]:3773/", "", false, "PAIR-3")
+        == "http://[::1]:3773/pair#token=PAIR-3"
+    // Non-loopback cleartext HTTP origins without a managed HTTPS tunnel emit empty URL
+    assert format_pairing_url("http://remote.example.test:3773/", "", false, "PAIR-4") == ""
+    assert format_pairing_url("http://198.51.100.7:3773/", "", false, "PAIR-5") == ""
+    assert format_pairing_url("http://127.0.0.2:3773/", "", false, "PAIR-6") == ""
+    // Remote HTTP origin WITH active managed tunnel safely emits the HTTPS tunnel pairing URL
+    assert format_pairing_url("http://remote.example.test:3773/", "env-1.example.test", true, "PAIR-7")
+        == "https://env-1.example.test/pair#token=PAIR-7"
 }

@@ -998,6 +998,9 @@ test "settings: live loopback hydrates the dialog and sends zero mutating frames
                     let _ = jobs.send(Job.Settings { slot: 1, epoch: s.settings_epoch,
                         request: .Model { project: .None, instance: "a", model: "sample" } })
                     assert out.recv()?.change is .Settings { result: .Failed, .. }
+                    let _ = jobs.send(Job.Settings { slot: 1, epoch: s.settings_epoch,
+                        request: .CreatePairing { generation: 1 } })
+                    assert out.recv()?.change is .Settings { result: .Failed, .. }
                 } else {
                     assert s.pending.len() == 2
                     flush_jobs(mut s, jobs)
@@ -1556,4 +1559,151 @@ test "settings: live Sharing & Access (--settings access) hydrates S2 Connect an
             wait_for(mut s, out, { x => !x.pending.is_empty() })
         }
     }
+}
+
+test "settings: delayed PairingCreated is dropped across section switch, dismiss, revoke-others, env switch and disconnect, and numeric client count is retained" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    s.desk.open_settings(.Access)
+    s.sync_settings()
+    s.pending.clear()
+
+    // 1. Late PairingCreated after switching away from .Access (even within the same settings_epoch
+    //    and even if navigating back to .Access before the notice arrives) is dropped.
+    update_live(mut s, settings_msg(.Connections(.CreateShareLink)), mut cmds)
+    let gen1 = s.pairing_pending_gen
+    assert gen1 > 0 && s.pending.len() == 1
+    assert s.pending[0] is .Settings { request: .CreatePairing { generation }, .. } && generation == gen1
+    let epoch = s.settings_epoch
+    s.pending.clear()
+    update_live(mut s, settings_msg(.Navigate { section: .Secrets }), mut cmds)
+    assert s.settings_epoch == epoch && s.pairing_pending_gen == 0 && s.pairing_generation > gen1
+    s.receive(Notice {
+        slot: 1,
+        change: .Settings {
+            epoch,
+            result: .PairingCreated {
+                generation: gen1,
+                created: CreatedPairingLink { id: "late-1", credential: "LATE-SECRET-1" },
+            },
+        },
+    })
+    assert !s.desk.settings.connections.has_created_pairing_secret()
+    update_live(mut s, settings_msg(.Navigate { section: .Access }), mut cmds)
+    s.receive(Notice {
+        slot: 1,
+        change: .Settings {
+            epoch,
+            result: .PairingCreated {
+                generation: gen1,
+                created: CreatedPairingLink { id: "late-1b", credential: "LATE-SECRET-1B" },
+            },
+        },
+    })
+    assert !s.desk.settings.connections.has_created_pairing_secret()
+
+    // 2. Late PairingCreated after DismissCreatedPairingLink or RevokeOtherClients is dropped.
+    update_live(mut s, settings_msg(.Connections(.CreateShareLink)), mut cmds)
+    let gen2 = s.pairing_pending_gen
+    assert gen2 > 1
+    s.pending.clear()
+    update_live(mut s, settings_msg(.Connections(.DismissCreatedPairingLink)), mut cmds)
+    assert s.pairing_pending_gen == 0
+    s.receive(Notice {
+        slot: 1,
+        change: .Settings {
+            epoch,
+            result: .PairingCreated {
+                generation: gen2,
+                created: CreatedPairingLink { id: "late-2", credential: "LATE-SECRET-2" },
+            },
+        },
+    })
+    assert !s.desk.settings.connections.has_created_pairing_secret()
+
+    update_live(mut s, settings_msg(.Connections(.CreateShareLink)), mut cmds)
+    let gen3 = s.pairing_pending_gen
+    s.pending.clear()
+    update_live(mut s, settings_msg(.Connections(.RevokeOtherClients)), mut cmds)
+    assert s.pairing_pending_gen == 0
+    s.receive(Notice {
+        slot: 1,
+        change: .Settings {
+            epoch,
+            result: .PairingCreated {
+                generation: gen3,
+                created: CreatedPairingLink { id: "late-3", credential: "LATE-SECRET-3" },
+            },
+        },
+    })
+    assert !s.desk.settings.connections.has_created_pairing_secret()
+
+    // 3. Matching active generation on .Access succeeds once, and duplicate/older generations are ignored.
+    update_live(mut s, settings_msg(.Connections(.CreateShareLink)), mut cmds)
+    let stale_gen = s.pairing_pending_gen
+    update_live(mut s, settings_msg(.Connections(.CreateShareLink)), mut cmds)
+    let active_gen = s.pairing_pending_gen
+    assert active_gen > stale_gen
+    s.pending.clear()
+    s.receive(Notice {
+        slot: 1,
+        change: .Settings {
+            epoch,
+            result: .PairingCreated {
+                generation: stale_gen,
+                created: CreatedPairingLink { id: "stale", credential: "STALE-CODE" },
+            },
+        },
+    })
+    assert !s.desk.settings.connections.has_created_pairing_secret()
+    s.receive(Notice {
+        slot: 1,
+        change: .Settings {
+            epoch,
+            result: .PairingCreated {
+                generation: active_gen,
+                created: CreatedPairingLink { id: "ok", credential: "FRESH-CODE-42" },
+            },
+        },
+    })
+    assert s.desk.settings.connections.has_created_pairing_secret()
+    assert s.desk.settings.connections.created_pairing_code_text() == "FRESH-CODE-42"
+    // Disconnect (.Offline) wipes the active pairing credential and invalidates pending requests
+    s.receive(Notice { slot: 1, change: .Offline })
+    assert !s.desk.settings.connections.has_created_pairing_secret() && s.pairing_pending_gen == 0
+
+    // Environment switch invalidates in-flight pairing requests even if re-entering .Access
+    s.receive(Notice { slot: 1, change: .Online })
+    s.add(Connection { url: "http://localhost:81", label: "Peer", read_only: false })
+    s.receive(Notice { slot: 2, change: .Online })
+    s.desk.open_settings(.Access)
+    s.sync_settings()
+    update_live(mut s, settings_msg(.Connections(.CreateShareLink)), mut cmds)
+    let env_gen = s.pairing_pending_gen
+    let env_epoch = s.settings_epoch
+    update_live(mut s, settings_msg(.SwitchEnvironment { environment: 1 }), mut cmds)
+    assert s.pairing_pending_gen == 0 && s.settings_slot == 2
+    s.receive(Notice {
+        slot: 1,
+        change: .Settings {
+            epoch: env_epoch,
+            result: .PairingCreated {
+                generation: env_gen,
+                created: CreatedPairingLink { id: "env-late", credential: "ENV-LATE-CODE" },
+            },
+        },
+    })
+    assert !s.desk.settings.connections.has_created_pairing_secret()
+
+    // 4. Numeric authorizedClientCount and anonymous session rows are retained without clobbering to zero
+    s.desk.open_settings(.Access)
+    s.sync_settings()
+    s.apply_settings(settings_result(.Access, r#"{"type":"snapshot","payload":{"authorizedClientCount":5}}"#)?)
+    assert s.desk.settings.connections.authorized_client_count == 5 && s.desk.settings.connections.client_sessions.is_empty()
+    // Partial snapshot without clientSessions or explicit count retains 5
+    s.apply_settings(settings_result(.Access, r#"{"type":"snapshot","payload":{"pairingLinks":[]}}"#)?)
+    assert s.desk.settings.connections.authorized_client_count == 5
+    // Anonymous session rows without sessionId still report exact array count
+    s.apply_settings(settings_result(.Access, r#"{"type":"snapshot","payload":{"clientSessions":[{},{}]}}"#)?)
+    assert s.desk.settings.connections.authorized_client_count == 2
 }

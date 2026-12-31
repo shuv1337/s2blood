@@ -208,29 +208,22 @@ priv fn flush_plain(fd: std.os.Fd, mut tx: std.bytes.Bytes, until: Option<u64>) 
     true
 }
 
+/// Advance `tx` by `moved` accepted plaintext bytes, preserving any unwritten tail.
+/// Returns `false` if zero bytes were accepted for a non-empty buffer.
+fn consume_tls_moved(mut tx: std.bytes.Bytes, moved: u64) -> bool {
+    if tx.len() == 0 { return true }
+    if moved == 0 { return false }
+    if moved >= tx.len() {
+        tx.clear()
+    } else {
+        tx.consume(moved)
+    }
+    true
+}
+
 priv fn flush_tls(move s: tls.io.Stream, mut tx: std.bytes.Bytes, until: Option<u64>) -> (tls.io.Stream, Result<bool, Error>) needs { SocketIo } {
     let cur = move s
-    while cur.wants_write() {
-        if until is .Some(end) && std.perf.now_ns() >= end { return (cur, .Err(.Io(.TimedOut))) }
-        match cur.flush() {
-            .Done => break
-            .Pending => {
-                let .Some(end) = until else { return (cur, .Ok(false)) }
-                if (try ready_fd(cur.borrow_fd(), false, true, end)) is .Err(e) { return (cur, .Err(e)) }
-            }
-            .Failed { error } => return (cur, .Err(tls_fail(error)))
-        }
-    }
-    if tx.len() > 0 {
-        if until is .Some(end) && std.perf.now_ns() >= end { return (cur, .Err(.Io(.TimedOut))) }
-        let (next, flow) = cur.write(tx.view_of())
-        cur = move next
-        match flow {
-            .Moved { .. } => tx.clear()
-            .Blocked => return (cur, .Ok(false))
-            .Ended => return (cur, .Err(.Disconnected))
-            .Failed { error } => return (cur, .Err(tls_fail(error)))
-        }
+    while tx.len() > 0 || cur.wants_write() {
         while cur.wants_write() {
             if until is .Some(end) && std.perf.now_ns() >= end { return (cur, .Err(.Io(.TimedOut))) }
             match cur.flush() {
@@ -241,6 +234,21 @@ priv fn flush_tls(move s: tls.io.Stream, mut tx: std.bytes.Bytes, until: Option<
                 }
                 .Failed { error } => return (cur, .Err(tls_fail(error)))
             }
+        }
+        if tx.len() == 0 { break }
+        if until is .Some(end) && std.perf.now_ns() >= end { return (cur, .Err(.Io(.TimedOut))) }
+        let (next, flow) = cur.write(tx.view_of())
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if !consume_tls_moved(mut tx, n) { return (cur, .Err(.Disconnected)) }
+            }
+            .Blocked => {
+                let .Some(end) = until else { return (cur, .Ok(false)) }
+                if (try ready_fd(cur.borrow_fd(), false, true, end)) is .Err(e) { return (cur, .Err(e)) }
+            }
+            .Ended => return (cur, .Err(.Disconnected))
+            .Failed { error } => return (cur, .Err(tls_fail(error)))
         }
     }
     (cur, .Ok(true))

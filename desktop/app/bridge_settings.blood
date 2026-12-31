@@ -5,6 +5,7 @@ namespace s2blood.desktop
 enum SettingsRequest {
     Load
     Action(s2blood.views.settings.Intent)
+    CreatePairing { generation: u64 }
     Model { project: Option<str>, instance: str, model: str }
 }
 
@@ -45,7 +46,7 @@ enum SettingsResult {
     ConnectLink(ConnectLinkState)
     ConnectReachabilityResult(ConnectReachability)
     RelayStatus(RelayClientStatus)
-    PairingCreated(CreatedPairingLink)
+    PairingCreated { generation: u64, created: CreatedPairingLink }
     Archive(Vec<s2blood.views.settings.ArchivedThread>)
     Checked { sequence: u64, provider: str, ok: bool }
     Saved
@@ -80,12 +81,16 @@ fn Live.settings_models(mut s: Live, i: u64, selected: str) {
 }
 
 fn Live.sync_settings(mut s: Live) {
+    if s.pairing_pending_gen != 0 && !(s.desk.page is .Settings && s.desk.settings.section is .Access) {
+        s.invalidate_pairing_requests()
+    }
     s.desk.settings_fallback = s.index(s.destination())
     let i = s.desk.settings_environment()
     let online = i < s.servers.len() && s.servers[i].view.link is .Online
     s.desk.sidebar.settings_attention = online && s.servers[i].settings_attention
     let slot = if online && s.desk.page is .Settings { s.servers[i].slot } else { 0u64 }
     if slot == s.settings_slot { return }
+    s.invalidate_pairing_requests()
     s.settings_epoch += 1
     s.settings_slot = slot
     s.settings_waiting = 0
@@ -164,6 +169,23 @@ fn Live.settings_action(mut s: Live, move intent: s2blood.views.settings.Intent)
     }
     s.desk.settings.notice = ""
     if intent is .Connections(.SaveSecretCredential { .. }) { return }
+    if intent is .Connections(.RevokeOtherClients) {
+        s.invalidate_pairing_requests()
+    }
+    if intent is .Connections(.CreateShareLink) {
+        if !(s.desk.settings.section is .Access) {
+            s.invalidate_pairing_requests()
+            return
+        }
+        s.pairing_generation += 1
+        s.pairing_pending_gen = s.pairing_generation
+        s.pending.push(.Settings {
+            slot,
+            epoch: s.settings_epoch,
+            request: .CreatePairing { generation: s.pairing_generation },
+        })
+        return
+    }
     // Resolve the selection against this environment's catalog. Labels are
     // never decoded as wire IDs or trusted as raw JSON.
     if intent is .Agents(.SetTextGeneratorModel { .. }) | .Code(.SetProjectDefaultModel { .. }) {
@@ -214,6 +236,14 @@ fn dispatch_settings(
         } else {
             r.track_settings(epoch, c.update_settings("{\"textGenerationModelSelection\":${value.encode()}}", r.read_only)?, .Saved)
         }
+        return
+    }
+    if request is .CreatePairing { generation } {
+        if !can_dispatch_write(r.read_only, .MutateAccess) || generation == 0 { fail .Auth }
+        let body = c.create_pairing_link(r.read_only)?
+        let created = parse_created_pairing_link(body) ?? fail s2blood.net.Error.Protocol
+        notify(out, r, .Settings { epoch, result: .PairingCreated { generation, created: move created } })
+        r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
         return
     }
     let .Action(intent) = move request else {
@@ -283,7 +313,7 @@ fn dispatch_settings(
         .Connections(.CreateShareLink) => {
             let body = c.create_pairing_link(ro)?
             let created = parse_created_pairing_link(body) ?? fail s2blood.net.Error.Protocol
-            notify(out, r, .Settings { epoch, result: .PairingCreated(move created) })
+            notify(out, r, .Settings { epoch, result: .PairingCreated { generation: 0, created: move created } })
             r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
         }
         .Connections(.RevokeOtherClients) => {
@@ -669,7 +699,12 @@ priv fn apply_connect_link(mut cn: s2blood.views.settings.ConnectionsSettings, s
 }
 
 priv fn apply_auth_access_snapshot(mut cn: s2blood.views.settings.ConnectionsSettings, move snap: AuthAccessSnapshot) {
-    cn.authorized_client_count = snap.client_sessions.len()
+    let session_len = snap.client_sessions.len()
+    if snap.has_client_count {
+        cn.authorized_client_count = std.num.max<u64>(snap.authorized_client_count, session_len)
+    } else if session_len > 0 {
+        cn.authorized_client_count = session_len
+    }
     let sessions: Vec<s2blood.views.settings.AuthorizedClientItem> = []
     for row in move snap.client_sessions {
         let scopes = if row.scope_count == 1 { "1 scope" } else if row.scope_count > 1 { "${row.scope_count} scopes" } else { "" }
@@ -761,7 +796,9 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
                 s.desk.settings.connections.hosted_connect = access.hosted_connect
             }
             s.desk.settings.connections.preview_tunnel = access.preview_tunnel
-            if access.authorized_client_count > 0 && s.desk.settings.connections.client_sessions.is_empty() {
+            if access.authorized_client_count > 0
+                && s.desk.settings.connections.authorized_client_count == 0
+                && s.desk.settings.connections.client_sessions.is_empty() {
                 s.desk.settings.connections.authorized_client_count = access.authorized_client_count
             }
             s.configured_mcp = move failures
@@ -830,7 +867,16 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
                 s.desk.settings.connections.connect.relay_client_source = relay.source
             }
         }
-        .PairingCreated(created) => {
+        .PairingCreated { generation, created } => {
+            if generation == 0
+                || generation != s.pairing_pending_gen
+                || !(s.desk.page is .Settings)
+                || !(s.desk.settings.section is .Access)
+                || !s.writable(s.settings_slot) {
+                s.desk.settings.connections.wipe_created_pairing_link()
+                return
+            }
+            s.pairing_pending_gen = 0
             let tunnel_active = (s.desk.settings.connections.connect.status is .Linked)
                 && s.desk.settings.connections.connect.managed_tunnel_active
             let url = format_pairing_url(

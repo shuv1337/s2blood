@@ -763,3 +763,21 @@ test "Endpoint Host/Origin formatting, loopback TLS 1.3 HTTPS + WSS + SNI, and C
         }
     }
 }
+
+test "consume_tls_moved preserves unwritten tail bytes across partial TLS writes and rejects zero progress" {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("POST /api/auth/pairing-token HTTP/1.1\r\n\r\n{\"label\":\"tail\"}")
+    let total = tx.len()
+    assert !consume_tls_moved(mut tx, 0)
+    assert tx.len() == total
+
+    assert consume_tls_moved(mut tx, 12)
+    assert tx.to_str_range(0, tx.len())? == "th/pairing-token HTTP/1.1\r\n\r\n{\"label\":\"tail\"}"
+
+    assert consume_tls_moved(mut tx, 29)
+    assert tx.to_str_range(0, tx.len())? == "{\"label\":\"tail\"}"
+
+    assert consume_tls_moved(mut tx, tx.len())
+    assert tx.len() == 0
+    assert consume_tls_moved(mut tx, 0)
+}
