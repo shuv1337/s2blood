@@ -1,19 +1,42 @@
 /// The relay client: which `cloudflared` this server uses, and installing the pinned one.
 namespace t3.cloud
 
-pub const CLIENT_VERSION: str = "2026.10.4"
+pub const CLIENT_VERSION: str = "2026.12.2"
 priv const CLIENT_OLDEST: str = "2026.10.3"
-// ponytail: 64-bit ARM only; other targets need their own archive and checksum here.
-priv const TARGET: str = "${t3.here.OS}-arm64"
-/// The program itself on Linux.
-priv const ARCHIVE: str = "https://github.com/cloudflare/cloudflared/releases/download/2026.10.4/cloudflared-${if std.os.linux() { "linux-arm64" } else { "darwin-arm64.tgz" }}"
-priv const ARCHIVE_SHA256: str = if std.os.linux() { "2b7203b4fb0ba28a0c1e12f8855ce2c25f76d266a8d5edafac5540b6812acff6" } else { "68b6bc4080ac1330234db2a9002d07f98b000537a1bd531a687b660d4160fa7f" }
+priv const RELEASE: str = "https://github.com/cloudflare/cloudflared/releases/download/$CLIENT_VERSION/cloudflared-"
+priv const CLIENT_PLATFORM: str = if std.os.windows() { "win32" } else { t3.here.OS }
+
+/// host_cpu defaults to x86_64 when detection fails. Never guess for a release download.
+priv fn client_arch() -> str {
+    match std.os.host_arch_raw() { .Some(.X86_64) => "x64", .Some(.Aarch64) => "arm64", .None => "unknown" }
+}
+
+priv struct ReleaseAsset { url: str, sha256: str }
+
+priv fn release_asset(platform: str, arch: str) -> Option<ReleaseAsset> {
+    let (file, sha) = match "$platform-$arch" {
+        "linux-x64" => ("linux-amd64", "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2")
+        "linux-arm64" => ("linux-arm64", "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947")
+        "darwin-x64" => ("darwin-amd64.tgz", "f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97")
+        "darwin-arm64" => ("darwin-arm64.tgz", "9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3")
+        _ => return .None
+    }
+    .Some(ReleaseAsset { url: "$RELEASE$file", sha256: sha })
+}
+
+/// Older Go settings inherited from the server can prevent even `version` from starting.
+priv fn cloudflared_env(extra: [(str, str)]) -> Vec<str> needs { t3.core.Cfg } {
+    let env = t3.child.environment(extra)
+    env.retain { entry => !entry.starts_with("GODEBUG=") }
+    env.push("GODEBUG=")
+    env
+}
 
 pub struct Client { path: str, source: str, version: str }
 
 pub struct NotInstalled { reason: str, message: str }
 
-/// The first `2026.10.4`-shaped word in `text` as three numbers.
+/// The first `2026.12.2`-shaped word in `text` as three numbers.
 pub fn client_version(text: str) -> Option<(i64, i64, i64)> {
     let at: u64 = 0
     while at < text.len {
@@ -54,6 +77,7 @@ priv fn probe(path: str, seconds: u64) -> Option<str> needs { t3.World } {
     let key = "cloud:probe:$path:${st.len}:${st.modified.ns}"
     if t3.memory.Memory.get(key) is .Some(b) { return .Some(std.text.from_utf8_lossy(b.view_of())) }
     let c = std.sys.command(path)
+    c.env = .Some(cloudflared_env([]))
     c.args = ["version"]
     c.stderr = .Null
     c.timeout_ns = seconds * 1_000_000_000
@@ -72,7 +96,7 @@ priv fn usable(path: str, source: str, exact: str) -> Option<Client> needs { t3.
 }
 
 priv fn managed_root() -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().base}/tools/cloudflared" }
-priv fn managed_path(version: str) -> str needs { t3.core.Cfg } { "${managed_root()}/$version/$TARGET/cloudflared" }
+priv fn managed_folder(version: str, arch: str) -> str needs { t3.core.Cfg } { "${managed_root()}/$version/$CLIENT_PLATFORM-$arch" }
 
 /// Managed versions before the pinned one, newest first. Newer ones may be another server's and are left alone.
 priv fn older_managed() -> Vec<str> needs { t3.World } {
@@ -92,18 +116,19 @@ priv fn older_managed() -> Vec<str> needs { t3.World } {
     out
 }
 
-priv fn own_client_path() -> str needs { t3.core.Cfg } { (t3.core.env("T3CODE_CLOUDFLARED_PATH") ?? "").trim().clone() }
+priv fn own_client_path() -> str needs { t3.core.Cfg } { t3.core.public_env("CLOUDFLARED_PATH") ?? "" }
 
 /// The relay client this server would start.
 pub fn client() -> Option<Client> needs { t3.World } {
     let own = own_client_path()
     if own.len > 0 {
         if usable(own, "override", "") is .Some(c) { return .Some(c) }
-        t3.cli.log("WARN", "T3CODE_CLOUDFLARED_PATH must point to cloudflared $CLIENT_OLDEST or newer {\n  executablePath: '$own'\n}")
+        t3.cli.log("WARN", "S2CODE_CLOUDFLARED_PATH must point to cloudflared $CLIENT_OLDEST or newer {\n  executablePath: '$own'\n}")
         return .None
     }
-    if usable(managed_path(CLIENT_VERSION), "managed", "") is .Some(c) { return .Some(c) }
-    for v in older_managed() { if usable(managed_path(v), "managed", "") is .Some(c) { return .Some(c) } }
+    let arch = client_arch()
+    if usable("${managed_folder(CLIENT_VERSION, arch)}/cloudflared", "managed", "") is .Some(c) { return .Some(c) }
+    for v in older_managed() { if usable("${managed_folder(v, arch)}/cloudflared", "managed", "") is .Some(c) { return .Some(c) } }
     for dir in std.text.split(t3.core.env("PATH") ?? return .None, ":") {
         // An empty entry is the working directory.
         let folder = if dir.len == 0 { t3.core.Cfg.get().cwd } else { dir.clone() }
@@ -115,8 +140,15 @@ pub fn client() -> Option<Client> needs { t3.World } {
     .None
 }
 
+priv fn absent_client(platform: str, arch: str) -> str {
+    if release_asset(platform, arch) is .None {
+        return "{\"status\":\"unsupported\",\"platform\":${std.json.encode(platform)},\"arch\":${std.json.encode(arch)},\"version\":\"$CLIENT_VERSION\"}"
+    }
+    "{\"status\":\"missing\",\"version\":\"$CLIENT_VERSION\"}"
+}
+
 pub fn client_json(c: Option<Client>) -> str {
-    let .Some(x) = c else { return "{\"status\":\"missing\",\"version\":\"$CLIENT_VERSION\"}" }
+    let .Some(x) = c else { return absent_client(CLIENT_PLATFORM, client_arch()) }
     "{\"status\":\"available\",\"executablePath\":${std.json.encode(x.path)},\"source\":\"${x.source}\",\"version\":\"${x.version}\"}"
 }
 
@@ -138,15 +170,17 @@ pub fn install(say: (str) -> ()) -> Client needs { t3.World } fails { NotInstall
     defer unlocked("install")
     say("checking")
     let own = own_client_path()
-    if own.len > 0 { return usable(own, "override", "") ?? fail NotInstalled { reason: "override_missing", message: "T3CODE_CLOUDFLARED_PATH must point to cloudflared $CLIENT_OLDEST or newer." } }
-    let target = managed_path(CLIENT_VERSION)
+    if own.len > 0 { return usable(own, "override", "") ?? fail NotInstalled { reason: "override_missing", message: "S2CODE_CLOUDFLARED_PATH must point to cloudflared $CLIENT_OLDEST or newer." } }
+    let arch = client_arch()
+    let folder = managed_folder(CLIENT_VERSION, arch)
+    let target = "$folder/cloudflared"
     if usable(target, "managed", CLIENT_VERSION) is .Some(c) { return c }
-    let folder = "${managed_root()}/$CLIENT_VERSION/$TARGET"
+    let asset = release_asset(CLIENT_PLATFORM, arch) ?? fail NotInstalled { reason: "unsupported_platform", message: "S2Code does not provide a managed relay client binary for $CLIENT_PLATFORM-$arch." }
     std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => fail unwritten("Could not create the relay client tool directory.") }
     say("waiting_for_lock")
     let owner = "${std.sys.Process.pid()}-${t3.core.uuid()}"
     hold("$target.lock", owner)?
-    let r = try { install_held(folder, target, say)? }
+    let r = try { install_held(folder, target, asset, say)? }
     let _ = try std.sys.Fs.remove("$target.lock/$owner")
     let _ = try std.sys.Fs.remove("$target.lock")
     r?
@@ -181,15 +215,15 @@ priv fn hold(lock: str, owner: str) needs { t3.World } fails { NotInstalled } {
 /// Whether a process of ours with this id exists.
 priv fn alive(pid: i32) -> bool needs { t3.World } { std.sys.ProcSys.kill(pid, 0) == 0 }
 
-priv fn install_held(folder: str, target: str, say: (str) -> ()) -> Client needs { t3.World } fails { NotInstalled } {
+priv fn install_held(folder: str, target: str, asset: ReleaseAsset, say: (str) -> ()) -> Client needs { t3.World } fails { NotInstalled } {
     if usable(target, "managed", CLIENT_VERSION) is .Some(c) { return c }
     let temp = "$folder/.install-${t3.core.uuid()}"
     std.sys.Fs.create_dir(temp) catch { std.sys.IoError { .. } => fail unwritten("Could not install the relay client.") }
     defer remove_quiet(temp)
     say("downloading")
-    let data = download(ARCHIVE)?
+    let data = download(asset.url)?
     say("verifying")
-    if std.enc.hex_str(std.crypto.sha256(data.view_of())) != ARCHIVE_SHA256 { fail NotInstalled { reason: "invalid_checksum", message: "Downloaded relay client checksum did not match the pinned release." } }
+    if std.enc.hex_str(std.crypto.sha256(data.view_of())) != asset.sha256 { fail NotInstalled { reason: "invalid_checksum", message: "Downloaded relay client checksum did not match the pinned release." } }
     say("installing")
     std.sys.Fs.write_atomic("$temp/cloudflared${if std.os.linux() { "" } else { ".tgz" }}", data.view_of()) catch { std.sys.IoError { .. } => fail unwritten("Could not write the relay client download.") }
     unpack(temp, target, CLIENT_VERSION, say)?

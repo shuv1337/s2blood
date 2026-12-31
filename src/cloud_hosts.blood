@@ -83,18 +83,18 @@ priv fn post_host(url: str, base: str, more: std.json.Value, seconds: u64) -> st
     let p = own_pair() catch { BadNote { .. } => fail down("Failed to sign the host request.") }
     let claims = t3.dom.merge(t3.dom.of([("environmentId", .Some(words(environment_id()))), ("environmentPublicKey", .Some(words(p.public.trim())))]), more)
     let proof = note(p, "t3-env-host-request+jwt", 300, claims, base, now_s())
-    let a = t3.web.ask(.Post, url, [("content-type", "application/json"), ("accept", "application/json")], "{\"proof\":${std.json.encode(proof)}}", seconds, 1 << 20) ?? fail down("Could not reach T3 Connect. Check this machine's network connection.")
+    let a = t3.web.ask(.Post, url, [("content-type", "application/json"), ("accept", "application/json")], "{\"proof\":${std.json.encode(proof)}}", seconds, 1 << 20) ?? fail down("Could not reach S2 Connect. Check this machine's network connection.")
     let text = std.text.from_utf8_lossy(a.body.view_of())
     if a.status >= 200 && a.status < 300 {
         let v = stored(VIEW, text)
-        if v is .Null { fail down("T3 Connect returned an unexpected response.") }
+        if v is .Null { fail down("S2 Connect returned an unexpected response.") }
         return v
     }
     let known = trouble(text)
     if known is .Some((e, sentence)) && a.status < 500 && a.status != 408 {
         fail HostRefused { code: text_of(e, "code"), reason: text_of(e, "reason"), status: if text_of(e, "_tag") == "RelayHostRequestConflictError" { text_of(e, "status") } else { "" }, message: sentence.clone() }
     }
-    fail down("T3 Connect is unavailable (HTTP ${a.status}). Retry later.")
+    fail down("S2 Connect is unavailable (HTTP ${a.status}). Retry later.")
 }
 
 priv fn post_action(r: std.json.Value, action: str, seconds: u64 = 15) -> std.json.Value needs { t3.World } fails { HostRefused } {
@@ -181,12 +181,12 @@ pub fn step_host_request() -> str needs { t3.World } fails { HostRefused, Refuse
     if t3.shape.at(v, "challenge") is .Null { return if status == "pending" || status == "approved" { id } else { "" } }
     let r = try link_approved(text_of(r, "relayUrl"), id, text_of(v, "challenge"))
     // Also after a failure: the link itself can be there already.
-    if r is .Ok(true) { say("T3 Connect host request linked") }
+    if r is .Ok(true) { say("S2 Connect host request linked") }
     if !(r is .Ok(false)) { register_after_link() }
     if r is .Ok(_) { return "" }
-    let why = if r is .Err(e) { named(e, "Could not persist desired T3 Connect link state.").message } else { "" }
+    let why = if r is .Err(e) { named(e, "Could not persist desired S2 Connect link state.").message } else { "" }
     note_request(id, .None, .None, .Some(why.clone()))?
-    std.sys.Stdio.eprintln("T3 Connect host enrollment could not link yet: $why")
+    std.sys.Stdio.eprintln("S2 Connect host enrollment could not link yet: $why")
     id
 }
 
