@@ -313,16 +313,28 @@ priv fn lead_supervision() -> str needs { t3.store.Store, t3.sqlite.Lib } fails 
         order by home_environment_id, lead_id, generation desc
       )"###, [])? ?? "[]"
     let edges = t3.store.read_text(r###"select coalesce(json_group_array(json(edge)), '[]') from (
-        select json_object(
-          'child', json(child_json),
-          'parent', case when parent_home_environment_id is not null and parent_lead_id is not null
-            then json_object('homeEnvironmentId', parent_home_environment_id, 'leadId', parent_lead_id) else null end,
-          'previousParent', case when previous_parent_home_environment_id is not null and previous_parent_lead_id is not null
-            then json_object('homeEnvironmentId', previous_parent_home_environment_id, 'leadId', previous_parent_lead_id) else null end,
-          'revision', revision,
-          'ownership', ownership,
-          'changedAt', changed_at
-        ) as edge
+        select case when revalidation_pending_at is not null
+          then json_set(json_object(
+            'child', json(child_json),
+            'parent', case when parent_home_environment_id is not null and parent_lead_id is not null
+              then json_object('homeEnvironmentId', parent_home_environment_id, 'leadId', parent_lead_id) else null end,
+            'previousParent', case when previous_parent_home_environment_id is not null and previous_parent_lead_id is not null
+              then json_object('homeEnvironmentId', previous_parent_home_environment_id, 'leadId', previous_parent_lead_id) else null end,
+            'revision', revision,
+            'ownership', ownership,
+            'changedAt', changed_at
+          ), '$.revalidationPending', json('true'))
+          else json_object(
+            'child', json(child_json),
+            'parent', case when parent_home_environment_id is not null and parent_lead_id is not null
+              then json_object('homeEnvironmentId', parent_home_environment_id, 'leadId', parent_lead_id) else null end,
+            'previousParent', case when previous_parent_home_environment_id is not null and previous_parent_lead_id is not null
+              then json_object('homeEnvironmentId', previous_parent_home_environment_id, 'leadId', previous_parent_lead_id) else null end,
+            'revision', revision,
+            'ownership', ownership,
+            'changedAt', changed_at
+          )
+        end as edge
         from shuv_supervision_edges
         order by child_key
       )"###, [])? ?? "[]"
