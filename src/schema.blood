@@ -828,7 +828,7 @@ CREATE TABLE shuv_supervision_edges (
       revision INTEGER NOT NULL CHECK (revision >= 0),
       ownership TEXT NOT NULL CHECK (ownership IN ('adopted', 'spawned')),
       changed_at TEXT NOT NULL
-    );
+    , revalidation_pending_at TEXT);
 CREATE TABLE shuv_lead_supervision_receipts (
       command_id TEXT PRIMARY KEY NOT NULL,
       command_type TEXT NOT NULL,
@@ -845,7 +845,7 @@ CREATE TABLE shuv_supervisor_deliveries (
       event_kind TEXT NOT NULL CHECK (event_kind IN ('completion', 'question', 'blocked', 'pr-terminal')),
       payload_fingerprint TEXT NOT NULL,
       payload_json TEXT NOT NULL,
-      state TEXT NOT NULL CHECK (state IN ('pending', 'dispatched', 'acknowledged', 'blocked', 'cancelled')),
+      state TEXT NOT NULL CHECK (state IN ('pending', 'dispatched', 'acknowledged', 'blocked', 'cancelling', 'cancelled', 'superseding', 'unresolved')),
       claimed_generation INTEGER CHECK (claimed_generation IS NULL OR claimed_generation >= 1),
       claimed_target_environment_id TEXT,
       claimed_target_thread_id TEXT,
@@ -854,7 +854,31 @@ CREATE TABLE shuv_supervisor_deliveries (
       next_retry_at TEXT,
       last_error TEXT,
       created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      admitted_child_key TEXT,
+      admitted_edge_revision INTEGER,
+      required_runtime_mode TEXT CHECK (required_runtime_mode IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+      required_interaction_mode TEXT CHECK (required_interaction_mode IN ('plan', 'default')),
+      max_runtime_mode TEXT CHECK (max_runtime_mode IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+      max_interaction_mode TEXT CHECK (max_interaction_mode IN ('plan', 'default')),
+      cancellation_kind TEXT CHECK (cancellation_kind IN ('transfer', 'final')),
+      admission_origin TEXT NOT NULL DEFAULT 'local' CHECK (admission_origin IN ('local', 'inbound')),
+      inbound_peer_session_id TEXT,
+      claimed_target_project_id TEXT,
+      claimed_peer_link_id TEXT,
+      pending_retarget_json TEXT,
+      uncertain_replacement_generation INTEGER CHECK (uncertain_replacement_generation >= 1),
+      cancel_requested_at TEXT,
+      cancel_requested_generation INTEGER CHECK (cancel_requested_generation >= 1),
+      CHECK ((admission_origin = 'local') = (inbound_peer_session_id IS NULL))
+    );
+CREATE TABLE shuv_supervisor_inbound_fences (
+      inbound_peer_session_id TEXT NOT NULL,
+      event_key TEXT NOT NULL,
+      fenced_generation INTEGER NOT NULL CHECK (fenced_generation >= 1),
+      reason TEXT NOT NULL CHECK (reason IN ('transfer', 'final')),
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (inbound_peer_session_id, event_key)
     );
 CREATE UNIQUE INDEX idx_orch_events_stream_version
     ON orchestration_events(aggregate_kind, stream_id, stream_version)
@@ -1582,15 +1606,17 @@ CREATE INDEX shuv_supervision_edges_kind_idx
     ON shuv_supervision_edges (child_kind, child_key);
 CREATE INDEX shuv_supervisor_deliveries_pending_retry_idx
     ON shuv_supervisor_deliveries (next_retry_at, created_at)
-    WHERE state = 'pending';
+    WHERE admission_origin = 'local' AND state = 'pending';
 CREATE INDEX shuv_supervisor_deliveries_dispatched_lead_idx
     ON shuv_supervisor_deliveries (recipient_home_environment_id, recipient_lead_id, claimed_generation)
-    WHERE state = 'dispatched';
-CREATE INDEX shuv_supervisor_deliveries_dispatched_target_idx
-    ON shuv_supervisor_deliveries (claimed_target_environment_id, claimed_target_thread_id, delivery_receipt_id)
-    WHERE state = 'dispatched';
+    WHERE admission_origin = 'local' AND state IN ('dispatched', 'cancelling', 'superseding');
+CREATE INDEX shuv_supervisor_deliveries_target_receipt_idx
+    ON shuv_supervisor_deliveries (claimed_target_thread_id, delivery_receipt_id);
 CREATE INDEX shuv_supervisor_deliveries_source_idx
     ON shuv_supervisor_deliveries (source_environment_id, source_thread_id, event_kind, state);
+CREATE INDEX shuv_supervisor_deliveries_retarget_idx
+    ON shuv_supervisor_deliveries (json_extract(pending_retarget_json, '$.receipt'))
+    WHERE admission_origin = 'inbound' AND state = 'superseding';
 CREATE TRIGGER orchestration_v2_turn_item_counts_insert
     AFTER INSERT ON orchestration_v2_projection_turn_items
     BEGIN
@@ -2506,5 +2532,7 @@ INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (9,'ThreadBodyAr
 INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (10,'ProjectAssignmentSearch');
 INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (11,'LeadSupervision');
 INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (12,'SupervisorDelivery');
+INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (13,'SupervisorModeAndQueueFences');
+INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (14,'CrossHostSupervisorDelivery');
 INSERT INTO orchestration_v2_projection_metadata (projection_name,schema_version,last_sequence,updated_at) VALUES ('thread-projections',1,0,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 "###
