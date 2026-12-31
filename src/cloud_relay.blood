@@ -1,10 +1,10 @@
-/// Requests to the T3 Connect relay and what its refusals mean.
+/// Requests to the S2 Connect relay and what its refusals mean.
 namespace t3.cloud
 
-/// Why a T3 Connect step did not happen.
+/// Why an S2 Connect step did not happen.
 pub struct Refused {
     /// `invalid`, `not_linked`, `conflict`, `no_token`, `proof`, `policy`; from the relay `unauthorized`, `forbidden`,
-    /// `rejected`, `unavailable`; `internal`; `endpoint` when the tunnel itself did not start.
+    /// `rejected`, `link_removed`, `unavailable`; `internal`; `endpoint` when the tunnel itself did not start.
     kind: str,
     message: str,
     /// How long the relay asked to be left alone.
@@ -74,7 +74,7 @@ pub fn issuer_of(text: str) -> str {
 const TROUBLES: [(str, str, str, str); 17] = [
     ("RelayAuthInvalidError", "auth_invalid", "reason:'missing_bearer|'invalid_bearer|'invalid_dpop|'not_authorized,dpopFailureReason?:'time_window|'key_mismatch|'request_mismatch|'token_mismatch|'replay|'invalid_proof", "Relay authentication failed: {reason}"),
     ("RelayEnvironmentLinkProofExpiredError", "environment_link_proof_expired", "", "Relay environment link proof expired"),
-    ("RelayEnvironmentLinkProofInvalidError", "environment_link_proof_invalid", "reason:'invalid_signature_or_scope|'descriptor_mismatch|'replayed_nonce|'challenge_invalid|'origin_not_allowed|'endpoint_not_secure|'environment_key_mismatch", "Relay environment link proof is invalid: {reason}"),
+    ("RelayEnvironmentLinkProofInvalidError", "environment_link_proof_invalid", "reason:'invalid_signature_or_scope|'descriptor_mismatch|'replayed_nonce|'challenge_invalid|'origin_not_allowed|'endpoint_not_secure|'environment_key_mismatch|'link_removed", "Relay environment link proof is invalid: {reason}"),
     ("RelayEnvironmentConnectNotAuthorizedError", "environment_connect_not_authorized", "reason?:'client_proof_key_thumbprint_missing|'environment_link_not_found|'endpoint_provider_not_managed|'managed_endpoint_allocation_not_found|'managed_endpoint_base_domain_not_configured|'managed_endpoint_allocation_not_ready|'managed_endpoint_hostname_invalid|'managed_endpoint_mismatch", "Relay environment connection is not authorized: {reason}"),
     ("RelayEnvironmentEndpointUnavailableError", "environment_endpoint_unavailable", "reason:'endpoint_request_failed|'endpoint_response_invalid,endpointFailure?:'tunnel_down|'origin_unreachable|'dns|'tls|'refused|'timeout|'invalid_response|'unknown,endpointStatus?:num", "Relay environment endpoint is unavailable: {reason}"),
     ("RelayEnvironmentEndpointTimedOutError", "environment_endpoint_timed_out", "", "Relay environment endpoint request timed out"),
@@ -109,11 +109,13 @@ pub fn trouble(body: str) -> Option<(std.json.Value, str)> {
 
 priv fn advice(e: std.json.Value) -> str {
     match text_of(e, "_tag") {
-        "RelayEnvironmentLinkLimitExceededError" => "Unlink an unused environment in T3 Connect, then restart T3 Code on this machine."
-        "RelayAuthInvalidError" => "Run `t3 connect login` to check this machine's authorization. If the stored credential was revoked, sign out with `t3 connect logout`, then run `t3 connect` again. Restart T3 Code after signing in."
+        "RelayEnvironmentLinkLimitExceededError" => "Unlink an unused environment in S2 Connect, then restart S2Code on this machine."
+        "RelayAuthInvalidError" => "Run `t3 connect login` to check this machine's authorization. If the stored credential was revoked, sign out with `t3 connect logout`, then run `t3 connect` again. Restart S2Code after signing in."
         "RelayEnvironmentLinkProofInvalidError" | "RelayEnvironmentLinkProofExpiredError" => if text_of(e, "reason") == "environment_key_mismatch" {
-            "T3 Connect already has this environment linked with a different key. Unlink it in T3 Connect, then restart T3 Code on this machine."
-        } else { "Check this machine's date and time, update T3 Code, then restart it." }
+            "S2 Connect already has this environment linked with a different key. Unlink it in S2 Connect, then restart S2Code on this machine."
+        } else if text_of(e, "reason") == "link_removed" {
+            "This machine is no longer on the signed-in S2 Connect account. To add it back, run `t3 connect link`, then restart S2Code."
+        } else { "Check this machine's date and time, update S2Code, then restart it." }
         _ => "Retry when the relay is available. If this continues, include the trace ID when reporting it."
     }
 }
@@ -136,17 +138,18 @@ pub fn refusal_in(status: u16, body: str, ray: str, wait: str, now: i64) -> Refu
     let known = trouble(body)
     let sure = ray.len > 0 && ray.len <= 128
     for i in 0..ray.len { if !std.text.is_ascii_alnum(ray.byte(i)) && ray.byte(i) != '-' { sure = false } }
-    let message = if known is .Some((e, words)) { "T3 Connect: $words. ${advice(e)} Trace ID: ${text_of(e, "traceId")}." } else {
-        "T3 Connect relay returned HTTP $status without a recognized error response. Check relay access and any proxy or firewall restrictions, then restart T3 Code.${if sure { " Cloudflare Ray ID: $ray." } else { "" }}"
+    let message = if known is .Some((e, words)) { "S2 Connect: $words. ${advice(e)} Trace ID: ${text_of(e, "traceId")}." } else {
+        "S2 Connect relay returned HTTP $status without a recognized error response. Check relay access and any proxy or firewall restrictions, then restart S2Code.${if sure { " Cloudflare Ray ID: $ray." } else { "" }}"
     }
     let expired = if known is .Some((e, _)) { text_of(e, "_tag") == "RelayEnvironmentLinkProofExpiredError" } else { false }
     if status == 401 { return Refused { kind: if expired { "unavailable" } else { "unauthorized" }, message } }
     if status == 403 { return Refused { kind: "forbidden", message } }
+    if known is .Some((e, _)) && text_of(e, "_tag") == "RelayEnvironmentLinkProofInvalidError" && text_of(e, "reason") == "link_removed" { return Refused { kind: "link_removed", message } }
     if status >= 400 && status < 500 && status != 408 && status != 429 { return Refused { kind: "rejected", message } }
     Refused { kind: "unavailable", message, retry_ms: retry_after(wait, now) }
 }
 
-priv fn unreachable(why: str) -> Refused { no("unavailable", "Could not complete the T3 Connect relay request. $why Check this machine's network connection and relay availability, then retry.") }
+priv fn unreachable(why: str) -> Refused { no("unavailable", "Could not complete the S2 Connect relay request. $why Check this machine's network connection and relay availability, then retry.") }
 
 /// Sends `body` to the relay with `token` ("" for none) and gives the answer decoded as `want`.
 pub fn relay(method: http.Method, url: str, token: str, body: str, want: str, seconds: u64 = 10) -> std.json.Value needs { t3.World } fails { Refused } {

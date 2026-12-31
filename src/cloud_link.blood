@@ -1,4 +1,4 @@
-/// Linking this environment to a T3 Connect account: what is stored, the proofs the relay asks for,
+/// Linking this environment to an S2 Connect account: what is stored, the proofs the relay asks for,
 /// and the two notes the relay sends when someone connects.
 ///
 /// Everything lives in the secret store, under the original's names. The lock `link` guards changes
@@ -17,6 +17,7 @@ pub const OWED: str = "cloud-agent-activity-pending-removals"
 const HOLD: str = "cloud-hold-webhooks-while-offline"
 const REVOKED: str = "cloud-link-revoked"
 const WANTED: str = "cloud-cli-desired-link"
+pub const LINK_REQUESTED: str = "cloud-cli-link-requested"
 
 const PLACE: str = "(localHttpHost:n,localHttpPort:#1..65535)"
 const ENDPOINT: str = "(httpBaseUrl:n,wsBaseUrl:n,providerKind:'manual|'cloudflare_tunnel|'t3_relay)"
@@ -68,7 +69,10 @@ pub fn wanted_link() -> Option<str> needs { t3.World } {
     let v = secret(WANTED) ?? return .None
     .Some(if v == "publish_only" { "publish_only" } else { "managed" })
 }
-pub fn want_link(mode: Option<str>) needs { t3.World } fails { Refused } { store(WANTED, mode)? }
+pub fn want_link(mode: Option<str>) needs { t3.World } fails { Refused } {
+    store(WANTED, mode)?
+    if mode is .None { drop(LINK_REQUESTED)? }
+}
 
 /// Where this server listens, as a program on this machine reaches it.
 priv fn own_host() -> str needs { t3.core.Cfg } {
@@ -169,15 +173,20 @@ priv fn tunnel_in(p: std.json.Value) -> std.json.Value {
 /// Stores a link and, when the relay already `confirmed` where the tunnel leads, starts it. With `link` locked.
 /// `explicit` when a person asked for this link, which may then replace one the relay no longer accepts.
 priv fn install_link(p: std.json.Value, confirmed: bool, explicit: bool) -> std.json.Value needs { t3.World } fails { Refused } {
-    let url = text_of(p, "relayUrl")
+    let invalid_url = no("invalid", "Relay URL must be the S2 Connect relay this environment is configured for.")
+    let url = fork_origin(text_of(p, "relayUrl")) ?? fail invalid_url
+    if url != ((try relay_url()).ok() ?? "") { fail invalid_url }
     let issuer = if t3.shape.at(p, "relayIssuer") is .Null { url } else { text_of(p, "relayIssuer") }
     let user = text_of(p, "cloudUserId")
     let tunnel = tunnel_in(p)
-    if fork_origin(url) is .None { fail no("invalid", "Relay URL must be a fork-owned secure absolute HTTPS URL.") }
     if fork_origin(issuer) is .None { fail no("invalid", "Relay issuer must be a fork-owned secure absolute HTTPS URL.") }
     if text_of(p, "environmentCredential").trim().len == 0 { fail no("invalid", "Relay environment credential is required.") }
     if user.trim().len == 0 { fail no("invalid", "Cloud user id is required.") }
-    if public_key(text_of(p, "cloudMintPublicKey")) is .None { fail no("invalid", "Cloud mint public key must be a valid Ed25519 public key.") }
+    let invalid_key = no("invalid", "Cloud mint public key must match the key pinned for this environment's S2 Connect relay.")
+    // public_key checks the fixed Ed25519 DER header and returns all remaining bytes.
+    let expected = public_key(t3.core.public_env("CLOUD_MINT_PUBLIC_KEY") ?? "") ?? fail invalid_key
+    let offered = public_key(text_of(p, "cloudMintPublicKey")) ?? fail invalid_key
+    if offered.view_of() != expected.view_of() { fail invalid_key }
     // Before anything can stop a tunnel that works.
     if !(tunnel is .Null) && !is_tunnel(tunnel) { fail not_started(t3.shape.parse("{\"status\":\"unsupported\",\"providerKind\":${std.json.encode(text_of(tunnel, "providerKind"))}}")) }
     // A wrong clock can make a good link look revoked, so only a person's own request replaces it.
@@ -191,8 +200,12 @@ priv fn install_link(p: std.json.Value, confirmed: bool, explicit: bool) -> std.
     let _ = apply_config(.Null)
     drop(CONFIRMED)?
     drop(TUNNEL)?
+    // A partial replacement must never pair the new relay with the previous credential.
+    drop(USER)?
+    drop(CREDENTIAL)?
     set(RELAY_AT, url)?
     set(ISSUER, issuer)?
+    drop(LINK_REQUESTED)?
     set(CREDENTIAL, text_of(p, "environmentCredential"))?
     drop(REVOKED)?
     set(MINT_KEY, text_of(p, "cloudMintPublicKey"))?
@@ -258,10 +271,11 @@ priv fn whole_link() -> Option<(str, str, str, str)> needs { t3.World } {
     .Some((url, secret(USER) ?? return .None, credential, secret(TUNNEL) ?? return .None))
 }
 
-priv fn recovery_proof(action: str, relay: str, user: str, tunnel: Option<str>) -> str needs { t3.World } fails { Refused } {
+priv fn recovery_proof(action: str, relay: str, user: str, tunnel: Option<str>, dns_missing: bool = false) -> str needs { t3.World } fails { Refused } {
     note(signer("Could not sign the managed tunnel recovery request.")?, "t3-env-managed-tunnel-recovery+jwt", 60, t3.dom.of([
         ("environmentId", .Some(words(environment_id()))), ("cloudUserId", .Some(words(user))), ("action", .Some(words(action))),
         ("tunnelId", t3.dom.some_str(tunnel)), ("origin", .Some(own_place())),
+        ("dnsMissing", if action == "recover" && dns_missing { .Some(t3.dom.of_bool(true)) } else { .None }),
     ]), secret(ISSUER) ?? relay, now_s())
 }
 
@@ -273,11 +287,13 @@ pub fn register(patient: bool) -> Registered needs { t3.World } fails { Refused 
     if !is_tunnel(config) { return .NotLinked }
     let id = text_of(config, "tunnelId")
     if id.len == 0 { return .Lost(config) }
+    let requested = secret(LINK_REQUESTED) is .Some(_)
     let body = t3.dom.of([("cloudUserId", .Some(words(user))), ("tunnelId", .Some(words(id))), ("origin", .Some(own_place())), ("proof", .Some(words(recovery_proof("register", url, user, .Some(id.clone()))?)))])
     let r = relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/tunnel/recovery", credential, body.encode(), "(status:'ready|'recovery_required)") catch {
         Refused { kind, message, retry_ms, status } => {
             if kind != "unauthorized" { fail Refused { kind, message, retry_ms, status } }
-            return if mark_revoked(credential)? { .Revoked } else { .Superseded }
+            if !mark_revoked(credential)? { return .Superseded }
+            return if requested { .NotLinked } else { .Revoked }
         }
     }
     if !unrevoke(credential, text)? { return .Superseded }
@@ -291,6 +307,7 @@ priv fn unrevoke(credential: str, text: str) -> bool needs { t3.World } fails { 
     defer unlocked("link")
     if (secret(CREDENTIAL) ?? "") != credential || (secret(TUNNEL) ?? "") != text { return false }
     drop(REVOKED)?
+    drop(LINK_REQUESTED)?
     true
 }
 
@@ -299,17 +316,17 @@ priv fn mark_revoked(credential: str) -> bool needs { t3.World } fails { Refused
     locked("link")
     defer unlocked("link")
     if (secret(CREDENTIAL) ?? "") != credential { return false }
-    std.sys.Stdio.eprintln("T3 Connect no longer accepts this environment's link. Link it again to restore remote access.")
+    std.sys.Stdio.eprintln("S2 Connect no longer accepts this environment's link. Link it again to restore remote access.")
     set(REVOKED, "true")?
     true
 }
 
 /// Asks the relay for a new tunnel in place of the stored one, or of `expected` only. `asked` hears when the relay is.
-pub fn recover(expected: std.json.Value, patient: bool, asked: () -> ()) -> bool needs { t3.World } fails { Refused } {
+pub fn recover(expected: std.json.Value, patient: bool, asked: () -> (), dns_missing: bool = false) -> bool needs { t3.World } fails { Refused } {
     if forbidden() is .Some(_) { return false }
     let (url, user, credential, text) = whole_link() ?? return false
     if !(expected is .Null) && tunnel_key(stored(RUNTIME, text)) != tunnel_key(expected) { return false }
-    let body = t3.dom.of([("cloudUserId", .Some(words(user))), ("origin", .Some(own_place())), ("proof", .Some(words(recovery_proof("recover", url, user, .None)?)))])
+    let body = t3.dom.of([("cloudUserId", .Some(words(user))), ("origin", .Some(own_place())), ("proof", .Some(words(recovery_proof("recover", url, user, .None, dns_missing)?)))])
     asked()
     let r = relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/tunnel", credential, body.encode(), "(endpoint:$ENDPOINT,endpointRuntime:$RUNTIME)", 120) catch {
         Refused { kind, message, retry_ms, status } => {
@@ -318,7 +335,7 @@ pub fn recover(expected: std.json.Value, patient: bool, asked: () -> ()) -> bool
         }
     }
     let config = tunnel_in(r)
-    if !is_tunnel(config) { fail no("internal", "T3 Connect returned an unsupported managed tunnel configuration.") }
+    if !is_tunnel(config) { fail no("internal", "S2 Connect returned an unsupported managed tunnel configuration.") }
     if !replace_tunnel(credential, text, config)? { return false }
     activate(config, config.encode(), patient)? is .Some(_)
 }
@@ -333,6 +350,12 @@ priv fn replace_tunnel(credential: str, old: str, config: std.json.Value) -> boo
     true
 }
 
+/// A restart may renew an existing credential, but only an explicit request can undo a removal.
+priv fn link_body(proof: str, wants: str) -> str needs { t3.World } {
+    let renew = secret(CREDENTIAL) is .Some(_) && secret(LINK_REQUESTED) is .None
+    "{\"proof\":${std.json.encode(proof)},$wants${if renew { ",\"renewOnly\":true" } else { "" }}}"
+}
+
 /// Links as `t3 connect link` asked, with the sign-in this machine holds. `None` when it no longer asks.
 pub fn link_as_wanted() -> Option<str> needs { t3.World } fails { Refused } {
     if forbidden() is .Some(_) { return .None }
@@ -345,7 +368,7 @@ pub fn link_as_wanted() -> Option<str> needs { t3.World } fails { Refused } {
     let wants = "\"notificationsEnabled\":true,\"liveActivitiesEnabled\":true,\"managedTunnelsEnabled\":$managed"
     let c = relay(.Post, "$url/v1/client/environment-link-challenges", token, "{$wants}", "(challenge:n,expiresAt:n)")?
     let proof = own_link_proof(url, text_of(c, "challenge"), managed)?
-    let link = relay(.Post, "$url/v1/client/environment-links", token, "{\"proof\":${std.json.encode(proof)},$wants}", LINKED, 120)?
+    let link = relay(.Post, "$url/v1/client/environment-links", token, link_body(proof, wants), LINKED, 120)?
     want_link(.Some(mode.clone()))?
     let _ = install_link(t3.dom.merge(link, t3.dom.of([("relayUrl", .Some(words(url)))])), true, false)?
     .Some(mode)
@@ -418,8 +441,8 @@ priv fn unlinking() -> (std.json.Value, std.json.Value) needs { t3.World } fails
 }
 
 priv fn hold_webhooks(on: bool) needs { t3.World } fails { Refused } {
-    let (url, credential) = connection() ?? fail no("not_linked", "Link this environment to T3 Connect first.")
-    let _ = relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/link-preferences", credential, "{\"holdWebhooksWhileOffline\":$on}", "(holdWebhooksWhileOffline:bool)") catch { Refused { .. } => fail no("internal", "Could not update T3 Connect webhook settings.") }
+    let (url, credential) = connection() ?? fail no("not_linked", "Link this environment to S2 Connect first.")
+    let _ = relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/link-preferences", credential, "{\"holdWebhooksWhileOffline\":$on}", "(holdWebhooksWhileOffline:bool)") catch { Refused { .. } => fail no("internal", "Could not update S2 Connect webhook settings.") }
 }
 
 /// Saves what may leave this machine. The relay is told first about held webhooks; when it refuses, nothing changes.
@@ -450,7 +473,7 @@ pub fn live_activities(on: bool) -> std.json.Value needs { t3.World } fails { Re
     let (url, credential) = connection() ?? return none
     let user = secret(USER) ?? return none
     if secret(REVOKED) is .Some(_) { return none }
-    relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/live-activity-preference", credential, "{\"cloudUserId\":${std.json.encode(user)},\"liveActivitiesEnabled\":$on}", "(ok:bool)") catch { Refused { .. } => fail no("internal", "Could not update T3 Connect Live Activity preferences.") }
+    relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/live-activity-preference", credential, "{\"cloudUserId\":${std.json.encode(user)},\"liveActivitiesEnabled\":$on}", "(ok:bool)") catch { Refused { .. } => fail no("internal", "Could not update S2 Connect Live Activity preferences.") }
 }
 
 // The relay's two questions. Its note is good once, for five minutes.

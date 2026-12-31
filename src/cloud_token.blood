@@ -60,7 +60,7 @@ pub fn access_token() -> Option<str> needs { t3.World } fails { Refused } {
     locked("token")
     defer unlocked("token")
     let text = secret(TOKEN) ?? return .None
-    let unfresh = no("unavailable", "Could not refresh the T3 Connect CLI credential.")
+    let unfresh = no("unavailable", "Could not refresh the S2 Connect CLI credential.")
     let have = stored(TOKEN_TYPE, text)
     if have is .Null { fail unfresh }
     if (t3.shape.number(t3.shape.at(have, "expiresAtEpochMs")) ?? 0.0) - 300_000.0 > t3.core.now_ms().to_f64() { return .Some(text_of(have, "accessToken")) }
@@ -69,7 +69,7 @@ pub fn access_token() -> Option<str> needs { t3.World } fails { Refused } {
         let code = text_of(t3.shape.parse(std.text.from_utf8_lossy(a.body.view_of())), "error")
         let codes: Vec<str> = ["invalid_grant", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_request", "invalid_scope", "access_denied"]
         let known = codes.contains(code)
-        fail no("no_token", "Could not refresh the T3 Connect CLI credential${if known { " (OAuth error: $code)" } else { "" }}. Run `t3 connect login` to authorize again.")
+        fail no("no_token", "Could not refresh the S2 Connect CLI credential${if known { " (OAuth error: $code)" } else { "" }}. Run `t3 connect login` to authorize again.")
     }
     let fresh = if a.status >= 200 && a.status < 300 { token_in(a, have) } else { std.json.Value.Null }
     if fresh is .Null { fail unfresh }
@@ -79,16 +79,16 @@ pub fn access_token() -> Option<str> needs { t3.World } fails { Refused } {
 
 /// Who is signed in, "" when the sign-in did not say.
 pub fn signed_in_as() -> str needs { t3.World } { text_of(stored(TOKEN_TYPE, secret(TOKEN) ?? ""), "identity") }
-pub fn store_token(t: std.json.Value) needs { t3.World } fails { Refused } { set(TOKEN, t.encode()) catch { Refused { .. } => fail no("internal", "Could not authorize the T3 Connect CLI.") } }
-pub fn clear_token() needs { t3.World } fails { Refused } { drop(TOKEN) catch { Refused { .. } => fail no("internal", "Could not remove the stored T3 Connect CLI credential.") } }
+pub fn store_token(t: std.json.Value) needs { t3.World } fails { Refused } { set(TOKEN, t.encode()) catch { Refused { .. } => fail no("internal", "Could not authorize the S2 Connect CLI.") } }
+pub fn clear_token() needs { t3.World } fails { Refused } { drop(TOKEN) catch { Refused { .. } => fail no("internal", "Could not remove the stored S2 Connect CLI credential.") } }
 
 /// What someone must do on another device to sign this one in.
 pub struct DevicePrompt { address: str, complete: Option<str>, code: str, seconds: i64 }
 
 /// Signs in with a code typed on another device; `show` tells the person what to do. Gives the token to store.
 pub fn device_sign_in(show: (DevicePrompt) -> ()) -> std.json.Value needs { t3.World } fails { Refused } {
-    let failed = no("internal", "Could not authorize the T3 Connect CLI.")
-    let late = no("internal", "Timed out waiting for T3 Connect authorization.")
+    let failed = no("internal", "Could not authorize the S2 Connect CLI.")
+    let late = no("internal", "Timed out waiting for S2 Connect authorization.")
     let a = asked("/oauth/device_authorization", [("scope", "openid profile email offline_access")])? ?? fail failed
     let r = if a.status >= 200 && a.status < 300 { stored("(device_code:s,user_code:s,verification_uri:s,verification_uri_complete?:s,expires_in:num,interval?:num)", std.text.from_utf8_lossy(a.body.view_of())) } else { std.json.Value.Null }
     if r is .Null { fail failed }
@@ -110,7 +110,7 @@ pub fn device_sign_in(show: (DevicePrompt) -> ()) -> std.json.Value needs { t3.W
             "authorization_pending" => {}
             "slow_down" => every += 5000.0
             "expired_token" => fail late
-            "access_denied" => fail no("no_token", "T3 Connect authorization was denied in the browser.")
+            "access_denied" => fail no("no_token", "S2 Connect authorization was denied in the browser.")
             _ => fail failed
         }
     }
@@ -121,7 +121,7 @@ pub fn device_sign_in(show: (DevicePrompt) -> ()) -> std.json.Value needs { t3.W
 pub struct BrowserSignIn { address: str, state: str, verifier: str }
 
 pub fn browser_sign_in() -> BrowserSignIn needs { t3.core.Cfg, std.sys.Random } fails { Refused } {
-    let failed = no("internal", "Could not authorize the T3 Connect CLI.")
+    let failed = no("internal", "Could not authorize the S2 Connect CLI.")
     let .Some(given) = t3.core.public_env("HOSTED_APP_URL") else { fail no("internal", "Hosted Connect is not configured in this build. Use direct or Tailscale pairing instead. Upstream accounts are separate.") }
     let .Some(app) = fork_origin(given, true) else { fail no("internal", "Hosted Connect is not configured in this build. Use direct or Tailscale pairing instead. Upstream accounts are separate.") }
     let (state, verifier) = (std.enc.base64_str((try std.sys.Random.bytes(16)).ok() ?? fail failed, .UrlNoPad), std.enc.base64_str((try std.sys.Random.bytes(32)).ok() ?? fail failed, .UrlNoPad))
@@ -134,13 +134,13 @@ pub fn callback(s: BrowserSignIn, target: str) -> (t3.server.Response, Option<st
     let path = target[0..t3.cut.at(target, target.find("?") ?? target.len)].clone()
     if path != "/callback" { return (t3.server.Response { status: 404, content_type: "", body: std.bytes.Bytes.new() }, .None) }
     let code = t3.core.query(q, "code") ?? ""
-    if (t3.core.query(q, "state") ?? "") != s.state || code.len == 0 { return (t3.assets.plain(400, "Invalid T3 Connect authorization callback."), .None) }
+    if (t3.core.query(q, "state") ?? "") != s.state || code.len == 0 { return (t3.assets.plain(400, "Invalid S2 Connect authorization callback."), .None) }
     (t3.server.Response { status: 200, content_type: "text/html", body: t3.json.bytes(SIGNED_IN_PAGE) }, .Some(code))
 }
 
 /// Trades the code the browser brought back for the token to store.
 pub fn finish_sign_in(s: BrowserSignIn, code: str) -> std.json.Value needs { t3.World } fails { Refused } {
-    let failed = no("internal", "Could not authorize the T3 Connect CLI.")
+    let failed = no("internal", "Could not authorize the S2 Connect CLI.")
     let a = asked("/oauth/token", [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", "http://127.0.0.1:$CALLBACK_PORT/callback"), ("code_verifier", s.verifier.clone())])? ?? fail failed
     let t = if a.status >= 200 && a.status < 300 { token_in(a, .Null) } else { std.json.Value.Null }
     if t is .Null { fail failed }

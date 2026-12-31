@@ -10,6 +10,8 @@ test "what a check of the public address means" {
     assert cause(Probe {}, -1, .None, .None) == "connector_not_running"
     assert cause(Probe { kind: "status", status: 200 }, -1, on, .None) == "reachable"
     assert cause(Probe { kind: "status", status: 502 }, 1, on, .None) == "origin_unreachable"
+    assert unreachable_text(classify(true, on, Probe { kind: "status", status: 502 }, 1, .None, AT)).ends_with("#the-tunnel-works-but-s2code-does-not-answer")
+    assert unreachable_text(classify(true, on, Probe { kind: "dns_failed", public: 0 }, 1, .None, AT)).ends_with("#the-s2-connect-address-does-not-resolve-or-answer")
     assert cause(Probe { kind: "network_error" }, 1, on, .None) == "timeout"
     assert cause(Probe { kind: "status", status: 530, code: "1033" }, 1, on, .None) == "no_connector"
     assert cause(Probe { kind: "status", status: 530, code: "1016" }, 1, on, .None) == "dns_failed"
@@ -38,6 +40,13 @@ test "always on" {
 }
 
 test "what cloudflared says" {
+    let bootstrap = "WRN Bootstrap request failed; retrying error=\"/v1/bootstrap returned HTTP 401\""
+    assert is_rejected(bootstrap) && !is_rejected(bootstrap.replace("401", "503"))
+    assert !is_rejected(bootstrap.replace("Bootstrap request failed", "Origin failed"))
+    let canceled = "ERR Request failed error=\"stream 42 canceled by remote with error code 0\" connIndex=0"
+    assert output_kind(canceled) == "debug" && output_kind(canceled.replace("code 0", "code 1")) == "warning"
+    assert output_kind(canceled.replace("42", "x")) == "warning"
+    assert output_kind("ERR error=\"Incoming request ended abruptly: context canceled\"") == "debug"
     for (e, want) in [("Failed to get tunnel", true), ("Unauthorized: Record for tunnel not found", true), ("Unauthorized: Invalid tunnel secret", true), ("Tunnel not found", true), ("connection timed out", false)] {
         assert is_rejected("2026-06-17T02:00:00Z ERR Register tunnel error from server side error=\"$e\" connIndex=0") == want
     }
@@ -55,6 +64,11 @@ test "what cloudflared says" {
 }
 
 test "the relay's refusals and addresses" {
+    let removed = r#"{"_tag":"RelayEnvironmentLinkProofInvalidError","code":"environment_link_proof_invalid","reason":"link_removed","traceId":"t1"}"#
+    let problem = refusal_in(400, removed, "", "", 0)
+    assert problem.kind == "link_removed" && !worth_retrying(problem) && problem.message.contains("connect link")
+    assert refusal_in(401, removed, "", "", 0).kind == "unauthorized"
+    assert refusal_in(400, removed.replace("traceId", "missing"), "", "", 0).kind == "rejected"
     assert relay_origin(" https://Relay.example.invalid/ ") == .Some("https://relay.example.invalid")
     for bad in ["http://relay.example.invalid", "https://a@relay.example.invalid", "https://relay.example.invalid/x", "https://"] { assert relay_origin(bad) is .None }
     assert retry_after("7", 0) == 7000 && retry_after("99999", 0) == 900_000 && retry_after("9223372036854775", 0) == 900_000 && retry_after("9223372036854775807", 0) == 900_000 && retry_after("soon", 0) == 0
@@ -130,4 +144,138 @@ test "fork-owned cloud endpoints are explicit and never upstream" {
 test "a tunnel's null names are left out" {
     assert tunnel_in(t3.shape.parse("{\"endpointRuntime\":null}")) is .Null
     assert tunnel_in(t3.shape.parse("{\"endpointRuntime\":{\"connectorToken\":\"t\",\"tunnelId\":null,\"tunnelName\":\"n\"}}")).encode() == "{\"connectorToken\":\"t\",\"tunnelName\":\"n\"}"
+}
+
+test "relay config requires the configured relay and mint key before replacing a link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("relay-config")?
+        let cfg = t3.acp_registry.lab(dir)
+        std.sys.Fs.make_dir_all("${cfg.state}/secrets")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        let url = "https://relay.example.invalid"
+        let key = new_pair()?.1
+        let payload = t3.dom.of([("relayUrl", .Some(words(url))), ("cloudMintPublicKey", .Some(words(key))), ("cloudUserId", .Some(words("user"))), ("environmentCredential", .Some(words("current"))), ("endpointRuntime", .Some(std.json.Value.Null))])
+        let setting = "S2CODE_RELAY_URL=$url"
+        let pin = "S2CODE_CLOUD_MINT_PUBLIC_KEY=${key.replace("\n", "\\n")}"
+        provide { t3.hub.Hub.Live, t3.memory.Memory.Live, t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let missing: Vec<Vec<str>> = [[pin.clone()], [setting.clone()], [setting.clone(), "S2CODE_CLOUD_MINT_PUBLIC_KEY=bad"]]
+            for env in missing {
+                cfg.env = env.clone()
+                provide { t3.core.Cfg.Live(cfg.clone()), t3.jobs.Jobs.Live } {
+                    assert (try relay_config(payload)) is .Err(e) && e.kind == "invalid"
+                    assert secret(USER) is .None && secret(CREDENTIAL) is .None
+                }
+            }
+            cfg.env = [setting, pin]
+            provide { t3.core.Cfg.Live(cfg.clone()), t3.jobs.Jobs.Live } {
+                let wants = "\"managedTunnelsEnabled\":true"
+                assert !t3.shape.has(t3.shape.parse(link_body("proof", wants)), "renewOnly")
+                set(LINK_REQUESTED, "true")?
+                assert t3.shape.bool_at(relay_config(payload)?, "ok")
+                assert secret(LINK_REQUESTED) is .None && secret(USER) == .Some("user")
+                assert t3.shape.bool_at(t3.shape.parse(link_body("proof", wants)), "renewOnly")
+                set(LINK_REQUESTED, "true")?
+                assert !t3.shape.has(t3.shape.parse(link_body("proof", wants)), "renewOnly")
+                for (name, value) in [("relayUrl", "https://other.example.invalid"), ("cloudMintPublicKey", new_pair()?.1), ("cloudMintPublicKey", "malformed")] {
+                    let changed = t3.shape.put(payload, name, words(value))
+                    assert (try relay_config(changed)) is .Err(e) && e.kind == "invalid"
+                    assert secret(RELAY_AT) == .Some(url.clone()) && secret(MINT_KEY) == .Some(key.clone()) && secret(LINK_REQUESTED) is .Some(_)
+                }
+                let removed = refusal_in(400, r#"{"_tag":"RelayEnvironmentLinkProofInvalidError","code":"environment_link_proof_invalid","reason":"link_removed","traceId":"test"}"#, "", "", 0)
+                note_removal(removed, .Some("stale"))
+                assert secret(REVOKED) is .None
+                note_removal(removed, secret(CREDENTIAL))
+                assert secret(REVOKED) is .Some(_)
+                set(TUNNEL, "original")?
+                assert !unrevoke("current", "stale")? && secret(LINK_REQUESTED) is .Some(_)
+                assert unrevoke("current", "original")? && secret(LINK_REQUESTED) is .None && secret(REVOKED) is .None
+                // Fail the issuer write after the URL changes. Neither old credential nor user can survive.
+                drop(ISSUER)?
+                std.sys.Fs.make_dir_all("${cfg.state}/secrets/$ISSUER.bin")?
+                assert (try relay_config(payload)) is .Err(e) && e.kind == "store"
+                assert secret(USER) is .None && secret(CREDENTIAL) is .None
+            }
+        }
+        conns.close()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "public DNS repair is signed, delayed per connector, and throttled across restarts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("relay-dns")?
+        let cfg = t3.acp_registry.lab(dir)
+        std.sys.Fs.make_dir_all("${cfg.state}/secrets")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let url = "https://relay.example.invalid"
+            let proof = recovery_proof("recover", url, "user", .None, true)?
+            assert t3.shape.bool_at(verify(proof, own_pair()?.public, "t3-env-managed-tunnel-recovery+jwt", "t3-env:e", url, now_s())?, "dnsMissing")
+            assert !t3.shape.has(peek(recovery_proof("recover", url, "user", .None)?), "dnsMissing")
+            assert !t3.shape.has(peek(recovery_proof("register", url, "user", .Some("id"))?), "dnsMissing")
+            let tunnel = r#"{"providerKind":"cloudflare_tunnel","connectorToken":"sample","tunnelId":"id"}"#
+            set(TUNNEL, tunnel)?
+            let missing = Probe { kind: "dns_failed", public: 0 }
+            recover_missing_dns(1, 1, missing, 1000)
+            recover_missing_dns(1, 1, Probe { kind: "dns_failed", public: 1 }, 301_000)
+            recover_missing_dns(1, 1, missing, 302_000)
+            recover_missing_dns(2, 1, missing, 602_000)
+            recover_missing_dns(2, 1, missing, 901_999)
+            assert mem("cloud:recover") == ""
+            set(REVOKED, "true")?
+            recover_missing_dns(2, 1, missing, 902_000)
+            assert mem("cloud:recover") == ""
+            drop(REVOKED)?
+            recover_missing_dns(2, 1, missing, 903_000)
+            let queued = t3.shape.parse(mem("cloud:recover"))
+            assert t3.shape.bool_at(queued, "dnsMissing") && t3.shape.bool_at(queued, "dnsOnly")
+            request_recovery(t3.shape.parse(tunnel), true)
+            request_recovery(t3.shape.parse(tunnel))
+            let both = t3.shape.parse(mem("cloud:recover"))
+            assert t3.shape.bool_at(both, "dnsMissing") && t3.shape.bool_at(both, "tunnelRejected") && !t3.shape.bool_at(both, "dnsOnly")
+            drop_key("cloud:recover")
+            recover_missing_dns(3, 1, missing, 904_000)
+            recover_missing_dns(3, 1, missing, 2_702_999)
+            assert mem("cloud:recover") == ""
+            recover_missing_dns(3, 1, missing, 2_703_000)
+            assert t3.shape.bool_at(t3.shape.parse(mem("cloud:recover")), "dnsMissing")
+        }
+        conns.close()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "managed cloudflared selects the platform binary and reports unsupported hosts" {
+    let .Some(linux) = release_asset("linux", "x64") else { assert false; return }
+    assert linux.url == "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64"
+    assert linux.sha256 == "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
+    for (os, arch, file) in [("linux", "arm64", "linux-arm64"), ("darwin", "x64", "darwin-amd64.tgz"), ("darwin", "arm64", "darwin-arm64.tgz")] {
+        assert release_asset(os, arch) is .Some(asset) && asset.url.ends_with("cloudflared-$file") && asset.sha256.len == 64
+    }
+    assert t3.shape.same(t3.shape.parse(absent_client("linux", "riscv64")), t3.shape.parse(r#"{"status":"unsupported","platform":"linux","arch":"riscv64","version":"2026.12.2"}"#))
+    let cfg = t3.acp_registry.lab("work")
+    cfg.env = ["GODEBUG=old", "S2CODE_CLOUDFLARED_PATH=custom", "T3CODE_CLOUDFLARED_PATH=legacy"]
+    provide { t3.core.Cfg.Live(cfg) } {
+        assert own_client_path() == "custom"
+        let env = cloudflared_env([("TUNNEL_POST_QUANTUM", "true")])
+        assert env.contains("GODEBUG=") && !env.contains("GODEBUG=old") && env.contains("TUNNEL_POST_QUANTUM=true")
+        if std.os.linux() && std.os.host_arch_raw() is .Some(.X86_64) { assert managed_folder(CLIENT_VERSION, client_arch()).ends_with("/2026.12.2/linux-x64") }
+    }
+}
+
+test "a stalled connector survives a restart but a connection or blocked edge ends the diagnosis" {
+    let c: Option<Connector> = .Some(Connector { pid: 1, ready: 0, hostname: "", origin: "", protocol: "" })
+    let first = stalled_since(true, c, Probe {}, 1, 0, 900, 1000)
+    assert first == 1000 && stalled_since(true, .None, Probe {}, -1, first, 900, 2000) == first
+    assert stalled_since(true, c, Probe {}, 1, first, 900, 181_000) == first
+    assert stalled_since(true, c, Probe {}, 1, first, 180_000, 181_000) == 181_000
+    assert stalled_since(true, c, Probe {}, 0, first, 900, 181_000) == 0
+    assert stalled_since(true, c, Probe { kind: "status", status: 200 }, 1, first, 900, 181_000) == 0
+    assert !text_of(classify(true, c, Probe {}, 1, .None, AT, 179_999), "reason").contains("3 minutes")
+    let result = classify(true, c, Probe {}, 1, .None, AT, 180_000)
+    assert text_of(result, "cause") == "connector_not_ready" && text_of(result, "reason").contains("3 minutes")
+    assert unreachable_text(result).contains("relay-client.ndjson")
+    assert recovery_cooldown(600_000, 1000, true, false) == 120_000
+    assert recovery_cooldown(600_000, 1000, true, true) == 1_200_000
+    assert recovery_cooldown(600_000, 1000, false, false) == 1_200_000
 }

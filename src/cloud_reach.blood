@@ -1,4 +1,4 @@
-/// Whether other devices reach this machine through its T3 Connect address, and whether it is always on.
+/// Whether other devices reach this machine through its S2 Connect address, and whether it is always on.
 namespace t3.cloud
 
 /// What a request to the public address gave.
@@ -12,7 +12,7 @@ pub struct Probe {
     public: i64 = -1,
 }
 
-const RESTART: str = "Restart T3 Code. If it stays, run `t3 connect` again."
+const RESTART: str = "Restart S2Code. If it stays, run `t3 connect` again."
 
 priv fn bad(at: str, cause: str, reason: str, fix: str, hint: str) -> std.json.Value {
     t3.dom.of([("status", .Some(words("unreachable"))), ("checkedAt", .Some(words(at))), ("cause", .Some(words(cause))), ("reason", .Some(words(reason))), ("hint", or_null(if hint.len > 0 { .Some(hint.clone()) } else { .None })), ("fix", .Some(words(fix)))])
@@ -20,10 +20,10 @@ priv fn bad(at: str, cause: str, reason: str, fix: str, hint: str) -> std.json.V
 
 /// The answer clients show. `edge` is whether Cloudflare's tunnel port opens (-1 not tried), `exit` the
 /// Tailscale exit node's name when one is on.
-pub fn classify(linked: bool, c: Option<Connector>, p: Probe, edge: i64, exit: Option<str>, at: str) -> std.json.Value {
+pub fn classify(linked: bool, c: Option<Connector>, p: Probe, edge: i64, exit: Option<str>, at: str, stalled_ms: i64 = 0) -> std.json.Value {
     let hint = if exit is .Some(n) { "Tailscale exit node${if n.len > 0 { " \"$n\"" } else { "" }} is on. Traffic to Cloudflare goes through it." } else { "" }
-    if !linked { return bad(at, "not_linked", "The server has not set up a T3 Connect tunnel.", "Run `t3 connect`, then restart T3 Code so it applies the link.", "") }
-    let .Some(c) = c else { return bad(at, "connector_not_running", "The tunnel client (cloudflared) is not running.", "Restart T3 Code. If it stays down, check the server log for relay client errors.", "") }
+    if !linked { return bad(at, "not_linked", "The server has not set up an S2 Connect tunnel.", "Run `t3 connect`, then restart S2Code so it applies the link.", "") }
+    let .Some(c) = c else { return bad(at, "connector_not_running", "The tunnel client (cloudflared) is not running.", "Restart S2Code. If it stays down, check the server log for relay client errors.", "") }
     if p.status == 200 {
         return t3.dom.of([("status", .Some(words("reachable"))), ("checkedAt", .Some(words(at))), ("readyConnections", .Some(if c.ready >= 0 { t3.dom.of_int(c.ready) } else { std.json.Value.Null })), ("protocol", or_null(if c.protocol.len > 0 { .Some(c.protocol.clone()) } else { .None }))])
     }
@@ -33,19 +33,24 @@ pub fn classify(linked: bool, c: Option<Connector>, p: Probe, edge: i64, exit: O
             if exit is .Some(_) { "tailscale set --exit-node=   (or allow outbound 7844 on that network)" } else { "Allow outbound TCP and UDP port 7844, or turn off the VPN or firewall that blocks it." },
             if hint.len > 0 { hint } else { "A VPN, proxy, or firewall may block it." })
     }
-    if p.status == 502 { return bad(at, "origin_unreachable", "The tunnel is up, but it cannot reach the T3 server on this machine.", "Restart T3 Code so the tunnel uses the port the server listens on.", "") }
+    if p.status == 502 { return bad(at, "origin_unreachable", "The tunnel is up, but it cannot reach the S2Code server on this machine.", "Restart S2Code so the tunnel uses the port the server listens on.", "") }
+    if stalled_ms >= 180_000 {
+        return bad(at, "connector_not_ready", "cloudflared can reach Cloudflare's tunnel port (7844), but has not connected for over 3 minutes.",
+            "Check relay-client.ndjson in S2Code's logs folder. If it shows no error, check any antivirus or proxy that inspects TLS.",
+            "Cloudflare may be rejecting the tunnel, or this machine may be stuck verifying Cloudflare's certificate.")
+    }
     if p.kind.len == 0 || c.ready == 0 { return bad(at, "connector_not_ready", "cloudflared has not connected to Cloudflare yet.", "Wait a minute. If it stays, check the network and the server log.", "") }
     if p.status == 530 && (p.code.len == 0 || p.code == "1033") { return bad(at, "no_connector", "Cloudflare has no live connection from this machine for the tunnel.", RESTART, "") }
     if p.status == 530 && p.code == "1016" {
-        return bad(at, "dns_failed", "The T3 Connect address no longer points to this machine's tunnel (Cloudflare error 1016). T3 Connect may have removed this environment.", "Link this environment again. Turn T3 Connect off and on in Settings > Sharing & access, or run `t3 connect link` and then restart T3 Code.", "")
+        return bad(at, "dns_failed", "The S2 Connect address no longer points to this machine's tunnel (Cloudflare error 1016). S2 Connect may have removed this environment.", "Link this environment again. Turn S2 Connect off and on in Settings > Sharing & access, or run `t3 connect link` and then restart S2Code.", "")
     }
-    if p.kind == "status" { return bad(at, "unexpected_response", "The T3 Connect address answered with HTTP ${p.status}${if p.code.len > 0 { " (Cloudflare error ${p.code})" } else { "" }}.", RESTART, "") }
+    if p.kind == "status" { return bad(at, "unexpected_response", "The S2 Connect address answered with HTTP ${p.status}${if p.code.len > 0 { " (Cloudflare error ${p.code})" } else { "" }}.", RESTART, "") }
     if p.kind == "dns_failed" {
-        if p.public == 1 { return bad(at, "dns_failed", "The T3 Connect address resolves in public DNS, but this network's DNS still has an old cached answer that it does not exist.", "Wait. The cached answer usually clears within about 30 minutes.", hint) }
-        if p.public == 0 { return bad(at, "dns_failed", "The T3 Connect address is missing from public DNS. The relay did not publish it.", RESTART, "") }
-        return bad(at, "dns_failed", "The T3 Connect address does not resolve from this machine.", "Check the DNS settings on this machine or its VPN.", hint)
+        if p.public == 1 { return bad(at, "dns_failed", "The S2 Connect address resolves in public DNS, but this network's DNS still has an old cached answer that it does not exist.", "Wait. The cached answer usually clears within about 30 minutes.", hint) }
+        if p.public == 0 { return bad(at, "dns_failed", "The S2 Connect address is missing from public DNS.", "Wait. S2Code asks S2 Connect to publish it again after 5 minutes, and it can take 30 more to appear. If it stays, turn S2 Connect off and on in Settings.", "") }
+        return bad(at, "dns_failed", "The S2 Connect address does not resolve from this machine.", "Check the DNS settings on this machine or its VPN.", hint)
     }
-    bad(at, "timeout", "The T3 Connect address did not answer from this machine.", "Check the network, VPN, or proxy on this machine.", hint)
+    bad(at, "timeout", "The S2 Connect address did not answer from this machine.", "Check the network, VPN, or proxy on this machine.", hint)
 }
 
 /// What the terminal and the log say about an unreachable result.
@@ -54,11 +59,11 @@ pub fn unreachable_text(r: std.json.Value) -> str {
         "not_linked" => "sign-in-account-or-link-problems"
         "connector_not_running" | "connector_not_ready" | "no_connector" => "the-hosts-tunnel-is-offline"
         "edge_unreachable" => "port-7844-is-blocked-on-the-host"
-        "origin_unreachable" | "unexpected_response" => "the-tunnel-works-but-t3-code-does-not-answer"
-        _ => "the-t3-connect-address-does-not-resolve-or-answer"
+        "origin_unreachable" | "unexpected_response" => "the-tunnel-works-but-s2code-does-not-answer"
+        _ => "the-s2-connect-address-does-not-resolve-or-answer"
     }
     let hint = text_of(r, "hint")
-    "✕ T3 Connect is NOT reachable from other devices\n  ${text_of(r, "reason")}\n${if hint.len > 0 { "  $hint\n" } else { "" }}  Fix: ${text_of(r, "fix")}\n  More info: https://github.com/shuv1337/s2code/blob/main/docs/user/t3-connect-troubleshooting.md#$section"
+    "✕ S2 Connect is NOT reachable from other devices\n  ${text_of(r, "reason")}\n${if hint.len > 0 { "  $hint\n" } else { "" }}  Fix: ${text_of(r, "fix")}\n  More info: https://github.com/shuv1337/s2code/blob/main/docs/user/t3-connect-troubleshooting.md#$section"
 }
 
 /// `Tunnel connected · 4 connections · QUIC`.
@@ -145,6 +150,34 @@ priv fn latest_reach(linked: bool, pid: i64) -> Option<std.json.Value> needs { t
     .Some(t3.shape.at(l, "result"))
 }
 
+/// A process restart can interrupt a stall without ending it. A connection or a new config ends it.
+priv fn stalled_since(linked: bool, c: Option<Connector>, p: Probe, edge: i64, previous: i64, reset: i64, now: i64) -> i64 {
+    if !linked { return 0 }
+    let .Some(x) = c else { return previous }
+    if x.ready > 0 || edge != 1 || (p.kind == "status" && p.status != 530) { return 0 }
+    if previous > 0 && previous >= reset { return previous }
+    if x.ready == 0 { now } else { 0 }
+}
+
+/// With `reach` locked. Only a connected tunnel missing from public DNS merits a repair.
+priv fn recover_missing_dns(pid: i64, ready: i64, p: Probe, now: i64) needs { t3.World } {
+    if pid == 0 || ready <= 0 || p.kind != "dns_failed" || p.public != 0 {
+        drop_key("cloud:dns-pid")
+        return
+    }
+    if number_of(mem("cloud:dns-pid")) != pid {
+        keep("cloud:dns-pid", "$pid")
+        keep("cloud:dns-since", "$now")
+        return
+    }
+    let asked = number_of(mem("cloud:dns-asked"))
+    if now - number_of(mem("cloud:dns-since")) < 300_000 || (asked > 0 && now - asked < 1_800_000) { return }
+    let config = stored(RUNTIME, secret(TUNNEL) ?? return)
+    if !is_tunnel(config) || secret(REVOKED) is .Some(_) { return }
+    keep("cloud:dns-asked", "$now")
+    request_recovery(config, false, true)
+}
+
 /// Looks now. With `again`, comes back once when the cause may pass by itself.
 pub fn check_reach(again: bool) -> std.json.Value needs { t3.World } {
     let order = t3.memory.Memory.add("cloud:checks", 1)
@@ -158,27 +191,32 @@ pub fn check_reach(again: bool) -> std.json.Value needs { t3.World } {
         if p.status != 502 && ready <= 0 && p.kind != "dns_failed" { edge = if opens("region1.v2.argotunnel.com", 7844) == 1 || opens("region2.v2.argotunnel.com", 7844) == 1 { 1 } else { 0 } }
         if edge == 0 || p.kind == "timeout" || p.kind == "network_error" || (p.kind == "dns_failed" && p.public != 0) { exit = exit_now() }
     }
-    let result = classify(linked, c, p, edge, exit, t3.core.now_iso())
-    let good = text_of(result, "status") == "reachable"
-    let cause = text_of(result, "cause")
-    locked("reach")
-    if good && order > number_of(mem("cloud:healthy")) { keep("cloud:healthy", "$order") }
-    unlocked("reach")
-    // Without T3 Connect nothing measures this, so a server that runs counts. A machine that sleeps leaves a gap.
-    if good || cause == "not_linked" { note_uptime() }
     locked("reach")
     let last = t3.shape.parse(mem("cloud:reach"))
     let newest = (t3.shape.at(last, "order").as_i64() ?? 0) <= order
-    if newest { keep("cloud:reach", t3.dom.of([("order", .Some(t3.dom.of_int(order))), ("linked", .Some(t3.dom.of_bool(linked))), ("pid", .Some(t3.dom.of_int(pid))), ("result", .Some(result.clone()))]).encode()) }
+    let now = t3.core.now_ms()
+    let since = stalled_since(linked, c, p, edge, number_of(mem("cloud:stall-since")), number_of(mem("cloud:connected-or-configured")), now)
+    let result = classify(linked, c, p, edge, exit, t3.core.iso(now), if since > 0 { now - since } else { 0 })
+    let good = text_of(result, "status") == "reachable"
+    let cause = text_of(result, "cause")
+    if good && order > number_of(mem("cloud:healthy")) { keep("cloud:healthy", "$order") }
+    if newest {
+        keep("cloud:stall-since", "$since")
+        keep("cloud:reach", t3.dom.of([("order", .Some(t3.dom.of_int(order))), ("linked", .Some(t3.dom.of_bool(linked))), ("pid", .Some(t3.dom.of_int(pid))), ("result", .Some(result.clone()))]).encode())
+        recover_missing_dns(pid, ready, p, now)
+    }
     unlocked("reach")
+    // Without S2 Connect nothing measures this, so a server that runs counts. A machine that sleeps leaves a gap.
+    if good || cause == "not_linked" { note_uptime() }
     if !newest { return result }
     note_address(pid, host, !good)
     let dead = cause == "no_connector" && ready > 0
     watch_dead(if dead { pid } else { 0 }, order)
     if again && (dead || p.kind == "network_unreachable") { keep("cloud:recheck", "$order"); later("cloud.recheck", 15_000) }
     let before = t3.shape.at(last, "result")
-    if cause != "not_linked" && (text_of(before, "status") != text_of(result, "status") || text_of(before, "cause") != cause) {
-        std.sys.Stdio.eprintln(if good { "T3 Connect is reachable from other devices. ${reachable_text(result)}" } else { unreachable_text(result) })
+    let changed = cause == "connector_not_ready" && text_of(before, "reason") != text_of(result, "reason")
+    if cause != "not_linked" && (text_of(before, "status") != text_of(result, "status") || text_of(before, "cause") != cause || changed) {
+        std.sys.Stdio.eprintln(if good { "S2 Connect is reachable from other devices. ${reachable_text(result)}" } else { unreachable_text(result) })
     }
     result
 }
