@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+
+link=yes
+probe=no
+for arg do
+    case "$arg" in
+        -v|--version) exec clang "$@" ;;
+        -c|-E|-S|-M|-MM|-fsyntax-only) link=no ;;
+        '-###') probe=yes ;;
+    esac
+done
+
+use_dirs() {
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    [ -f "$1/webgpu/webgpu.h" ] && [ -f "$1/webgpu/wgpu.h" ] || return 1
+    [ -f "$2/libwgpu_native.so" ] || [ -f "$2/libwgpu_native.a" ] || return 1
+    include=$1
+    lib=$2
+}
+
+use_prefix() {
+    use_dirs "$1/include" "$1/lib" || use_dirs "$1/include" "$1/lib64"
+}
+
+discover() {
+    if [ -n "${WGPU_NATIVE_INCLUDE_DIR:-}${WGPU_NATIVE_LIB_DIR:-}" ]; then
+        use_dirs "${WGPU_NATIVE_INCLUDE_DIR:-}" "${WGPU_NATIVE_LIB_DIR:-}"
+        return
+    fi
+    if [ -n "${WGPU_NATIVE_PREFIX:-}" ]; then
+        use_prefix "$WGPU_NATIVE_PREFIX"
+        return
+    fi
+    # Blood's fetched UI package can only read system or package-owned headers.
+    use_prefix /usr/local && return
+    use_prefix /usr && return
+    # Clang's system search can also find libraries in multiarch directories.
+    for suffix in so a; do
+        library=$(clang "-print-file-name=libwgpu_native.$suffix")
+        case "$library" in
+            /*) use_dirs /usr/include "$(dirname -- "$library")" && return ;;
+        esac
+    done
+    if command -v pkg-config >/dev/null && pkg-config --exists wgpu-native; then
+        use_dirs "$(pkg-config --variable=includedir wgpu-native)" \
+            "$(pkg-config --variable=libdir wgpu-native)" && return
+    fi
+    use_prefix "$HOME/.local/wgpu-native"
+}
+
+if discover; then
+    # Treat installed SDK headers as external to Blood's fetched UI package.
+    set -- -isystem "$include" "$@"
+    if [ "$link" = yes ] || [ "$probe" = yes ]; then
+        set -- "-L$lib" "-Wl,-rpath,$lib" "$@"
+    fi
+elif [ "${S2BLOOD_ALLOW_HEADLESS_STUB:-}" != 1 ]; then
+    echo "wgpu-clang: wgpu-native headers or library missing; install wgpu-native or set WGPU_NATIVE_PREFIX" >&2
+    exit 1
+fi
+
+if [ "${S2BLOOD_ALLOW_HEADLESS_STUB:-}" != 1 ]; then
+    set -- -DUI_LINUX_HAS_WGPU=1 "$@"
+fi
+exec clang "$@"

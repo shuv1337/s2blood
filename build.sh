@@ -4,12 +4,20 @@
 # (t3-VERSION-linux-arm64.tar.gz), which has no parts for formulas in HTML and Cursor agents. The web client and
 # the few JavaScript packages that some features still need are copied from there. OUT is build/t3b-app unless given.
 set -e
+case "${BLOOD:-}" in
+  /*) ;;
+  */*) BLOOD=$PWD/$BLOOD ;;
+esac
 cd "$(dirname "$0")"
 O=$1; OUT=${2:-build/t3b-app}; D=$O/dist; [ -d "$D" ] || D=$O
 [ -f "$D/client/index.html" ] || { echo "usage: ./build.sh ORIGINAL [OUT]   (no web client in $D/client)" >&2; exit 1; }
-# The packages are pinned to this version of the language; a newer one refuses them.
-BLOOD=$HOME/.blood/toolchains/v0.0.19/blood
-[ -x "$BLOOD" ] || { echo "Blood 0.0.19 is needed: blood toolchain install 0.0.19" >&2; exit 1; }
+if [ -z "${BLOOD:-}" ]; then
+  BLOOD=blood
+  for version in 0.0.28 0.0.26; do
+    candidate=$HOME/.blood/toolchains/v$version/blood
+    if [ -x "$candidate" ]; then BLOOD=$candidate; break; fi
+  done
+fi
 # On Linux SQLite goes into the program, so that the folder needs nothing but the C library.
 if [ "$(uname)" = Linux ]; then A=$(${CC:-clang} -print-file-name=libsqlite3.a); [ ! -f "$A" ] || { mkdir -p build/lib; ln -sf "$A" build/lib/; }; fi
 "$BLOOD" build --release -o build/t3b
