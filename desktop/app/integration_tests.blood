@@ -1706,3 +1706,28 @@ test "settings: delayed PairingCreated is dropped across section switch, dismiss
     s.apply_settings(settings_result(.Access, r#"{"type":"snapshot","payload":{"clientSessions":[{},{}]}}"#)?)
     assert s.desk.settings.connections.authorized_client_count == 2
 }
+
+test "settings: persistent HTTP 500 on /api/connect/link-state yields Unavailable with zero Load retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let out = std.sync.Channel.unbounded<Notice>(); defer std.sync.Channel.release(move out)
+        let url = "http://localhost:${std.sys.Net.local_port(l)?}"
+        scope {
+            let srv = fork {
+                mock_http(l, "GET /.well-known/t3/environment", "", r#"{"environmentId":"e500","orchestrationProtocolVersion":2}"#)?
+                let ws = mock_connect(l, "tok")?; defer std.sys.Net.close_quiet(move ws)
+                mock_http(l, "GET /api/connect/link-state", "tok", "{}", 500)?
+                for _ in 0..9 { let _ = frame_in(ws)? }; let _ = frame_in(ws, true)?
+            }
+            defer { assert std.tasks.Task.join(move srv) is .Ok(_) }
+            let m = s2blood.net.Manager.new(); defer m.close()
+            let r = add_connection(mut m, 1, Connection { url, label: "S", read_only: false, bearer: "tok" }, out)?
+            while out.try_recv() is .Ok(_) {}
+            let s = live_fixture(.Dark, false)?; s.desk.open_settings(.Access); s.sync_settings(); s.pending.clear()
+            dispatch_settings(mut m.clients[0], mut r, s.settings_epoch, .Load, out)?
+            let n = out.recv()?; assert n.change is .Settings { result: .Unavailable, .. }
+            s.receive(move n); assert s.pending.is_empty() && s.desk.settings.notice == ""
+        }
+    }
+}
