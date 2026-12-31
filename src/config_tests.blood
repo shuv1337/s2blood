@@ -68,3 +68,76 @@ test "a config's digest ignores the times of checks" {
     assert config_digest(config_at(1, "")) == config_digest(config_at(2, ""))
     assert config_digest(config_at(1, "")) != config_digest(config_at(1, ",\"status\":\"error\""))
 }
+
+priv fn rpc_call(tag: str, input: str) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let c = t3.rpc.Call { slot: 0, rid: "1", tag: tag.clone(), session: t3.rpc.Session {} }
+    t3.config.rpc(c, std.json.Cursor.new(std.bytes.of_str(input)))?
+}
+
+priv fn reply_json(b: std.bytes.Bytes) -> std.json.Value { std.json.Value.parse_bytes(b.view_of()) ?? .Null }
+
+test "S2Code 0.1.19 lead supervision reads bindings and edges as JSON objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("config-lead-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "env", label: "Local", machine: "laptop", started: "", env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            t3.store.tx({ db =>
+                let _ = db.exec(r###"insert into shuv_lead_bindings (home_environment_id, lead_id, generation, role, target_environment_id, target_project_id, target_thread_id, state, bound_at, retired_at) values
+                    ('env-home', 'lead-a', 1, 'lead', 'env-target', 'project-a', 'thread-a', 'retired', '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z'),
+                    ('env-home', 'lead-a', 2, 'lead', 'env-target', 'project-a', 'thread-a', 'active', '2026-01-02T00:00:00.000Z', null)"###, [])?
+                let _ = db.exec(r###"insert into shuv_supervision_edges (child_key, child_kind, child_environment_id, child_thread_id, child_json, parent_home_environment_id, parent_lead_id, previous_parent_home_environment_id, previous_parent_lead_id, revision, ownership, changed_at) values
+                    ('a', 'lead', null, null, '{"kind":"lead","lead":{"homeEnvironmentId":"env-home","leadId":"lead-a"}}', null, null, null, null, 0, 'adopted', '2026-01-02T00:00:00.000Z'),
+                    ('b', 'worker', 'env-target', 'thread-w', '{"kind":"worker","environmentId":"env-target","projectId":"project-a","threadId":"thread-w"}', 'env-home', 'lead-a', 'env-home', 'lead-old', 2, 'spawned', '2026-01-03T00:00:00.000Z')"###, [])?
+            })?
+            let reply = rpc_call("server.getLeadSupervision", "{}")?
+            match reply {
+                .Ok(b) => {
+                    let snap = reply_json(b)
+                    let bindings = t3.dom.items(snap, "bindings")
+                    let edges = t3.dom.items(snap, "edges")
+                    assert bindings.len() == 2 && edges.len() == 2
+                    let active = bindings[0].clone()
+                    let retired = bindings[1].clone()
+                    let lead_edge = edges[0].clone()
+                    let worker_edge = edges[1].clone()
+                    assert active is .Object { .. } && retired is .Object { .. }
+                    assert lead_edge is .Object { .. } && worker_edge is .Object { .. }
+                    assert t3.shape.str_at(active, "state") == "active" && !t3.dom.has(active, "retiredAt")
+                    assert t3.dom.text(t3.dom.path(active, "lead"), "leadId") == "lead-a"
+                    assert t3.dom.text(t3.dom.path(active, "target"), "threadId") == "thread-a"
+                    assert t3.shape.str_at(retired, "state") == "retired" && t3.dom.text(retired, "retiredAt") == "2026-01-02T00:00:00.000Z"
+                    assert t3.dom.text(t3.dom.path(lead_edge, "child"), "kind") == "lead"
+                    assert t3.dom.text(t3.dom.path(worker_edge, "child"), "kind") == "worker"
+                    assert t3.dom.text(t3.dom.path(worker_edge, "parent"), "leadId") == "lead-a"
+                    assert t3.dom.text(t3.dom.path(worker_edge, "previousParent"), "leadId") == "lead-old"
+                }
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "S2Code 0.1.19 orchestrator weights stream fails while project orchestration is disabled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("config-weights-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "env", label: "Local", machine: "laptop", started: "", env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let reply = rpc_call("server.subscribeOrchestratorWeights", "{}")?
+            match reply {
+                .Fail(b) => {
+                    let e = reply_json(b)
+                    assert t3.shape.str_at(e, "_tag") == "OrchestratorWeightsError"
+                    assert t3.shape.str_at(e, "reason") == "disabled"
+                    assert t3.shape.str_at(e, "detail").contains("Settings → Labs")
+                }
+                _ => assert false
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-/// What T3 Connect does by itself: bring the tunnel up when the server starts, get a new one when it
+/// What S2 Connect does by itself: bring the tunnel up when the server starts, get a new one when it
 /// is lost, notice when it leads somewhere else, and give it back when the server stops.
 namespace t3.cloud
 
@@ -21,7 +21,7 @@ priv fn register_patiently(started: bool) -> Option<Registered> needs { t3.World
         let r = try register(true)
         let e = match move r {
             .Ok(done) => {
-                if done is .Ready(_) { say("T3 Connect managed tunnel recovery registered") }
+                if done is .Ready(_) { say("S2 Connect managed tunnel recovery registered") }
                 return .Some(done)
             }
             .Err(e) => e
@@ -32,29 +32,38 @@ priv fn register_patiently(started: bool) -> Option<Registered> needs { t3.World
             if pause(ms) { continue }
             return .None
         }
-        say("Failed to register T3 Connect managed tunnel recovery: ${e.message}")
+        say("Failed to register S2 Connect managed tunnel recovery: ${e.message}")
         return .None
     }
 }
 
-priv fn start_quietly() -> bool needs { t3.World } { start_confirmed() catch { Refused { message, .. } => { say("Failed to start the confirmed T3 Connect tunnel: $message"); false } } }
+priv fn start_quietly() -> bool needs { t3.World } { start_confirmed() catch { Refused { message, .. } => { say("Failed to start the confirmed S2 Connect tunnel: $message"); false } } }
+
+/// Check the original credential after reconciliation releases the link lock.
+priv fn note_removal(e: Refused, linked: Option<str>) needs { t3.World } {
+    if e.kind == "link_removed" && linked is .Some(credential) {
+        if (try mark_revoked(credential)) is .Err(err) { say(err.message) }
+    }
+}
 
 /// Links as `t3 connect` asked. Past ten minutes it goes on only while the relay itself is down.
 priv fn link_patiently() -> Option<str> needs { t3.World } {
     let (began, wait, past) = (t3.core.now_ms(), 1000i64, false)
     loop {
+        let linked = secret(CREDENTIAL)
         let r = try link_as_wanted()
         let e = match move r {
-            .Ok(mode) => { if mode is .Some(_) { say("T3 Connect desired link reconciled on startup") }; return mode }
+            .Ok(mode) => { if mode is .Some(_) { say("S2 Connect desired link reconciled on startup") }; return mode }
             .Err(e) => e
         }
+        note_removal(e, linked)
         if if past { e.kind == "unavailable" } else { worth_retrying(e) } {
             let ms = next_pause(mut wait, e)
             let ends = !past && t3.core.now_ms() - began + ms >= WINDOW
-            if ends { past = true; if e.kind == "unavailable" { say("T3 Connect relay is still unavailable; retrying the desired link in the background") } }
+            if ends { past = true; if e.kind == "unavailable" { say("S2 Connect relay is still unavailable; retrying the desired link in the background") } }
             if !ends || e.kind == "unavailable" { if pause(ms) { continue }; return .None }
         }
-        say("Failed to reconcile T3 Connect desired link on startup: ${e.message}")
+        say("Failed to reconcile S2 Connect desired link on startup: ${e.message}")
         return .None
     }
 }
@@ -78,33 +87,54 @@ priv fn startup() needs { t3.World } {
     }
 }
 
+const BASE_COOLDOWN: i64 = 120_000
+
+/// The first rejection bypasses accumulated local failures. Repeated rejections back off normally.
+priv fn recovery_cooldown(cool: i64, since: i64, rejected: bool, tried: bool) -> i64 {
+    if (rejected && !tried) || since >= cool + 600_000 { return BASE_COOLDOWN }
+    std.num.min(cool * 2, 1_800_000)
+}
+
 /// Gets a new tunnel for the one named in `cloud:recover`. Requests that follow each other closely wait
 /// two minutes, then twice as long each time up to half an hour: a new tunnel does not help a broken network.
 priv fn recovery() needs { t3.World } {
     locked("recovery")
     defer unlocked("recovery")
-    let text = mem("cloud:recover")
+    locked("recovery-queue")
+    let request = t3.shape.parse(mem("cloud:recover"))
     drop_key("cloud:recover")
-    if text.len == 0 { return }
+    unlocked("recovery-queue")
+    if request is .Null { return }
+    let config = t3.shape.at(request, "config")
+    let rejected = t3.shape.bool_at(request, "tunnelRejected")
+    let tried = mem("cloud:rejection-tried") == "true"
+    let dns_missing = t3.shape.bool_at(request, "dnsMissing")
+    let dns_only = t3.shape.bool_at(request, "dnsOnly")
     let last = number_of(mem("cloud:recovered-at"))
-    let cool = if last == 0 { 120_000 } else { number_of(mem("cloud:cooldown")) }
+    let cool = if last == 0 { BASE_COOLDOWN } else { number_of(mem("cloud:cooldown")) }
     let since = t3.core.now_ms() - last
-    let next = if since >= cool + 600_000 { 120_000 } else if cool * 2 > 1_800_000 { 1_800_000 } else { cool * 2 }
-    if since < next && !pause(next - since) { return }
+    let next = recovery_cooldown(cool, since, rejected, tried)
+    if since < next && !pause(next - since, !tried && next > BASE_COOLDOWN) { return }
     keep("cloud:recovery-asked", "")
     let wait = 1000i64
     loop {
-        let r = try recover(t3.shape.parse(text), true, { => keep("cloud:recovery-asked", "1") })
+        let r = try recover(config, true, { => keep("cloud:recovery-asked", "1") }, dns_missing)
+        // DNS repair provisions a full tunnel. Never repeat it on a relay retry.
+        dns_missing = false
         if r is .Err(e) {
-            if worth_retrying(e) && e.kind != "endpoint" {
+            if !dns_only && worth_retrying(e) && e.kind != "endpoint" {
                 let ms = next_pause(mut wait, e)
                 if pause(if ms < 120_000 { 120_000 } else { ms }) { continue }
                 return
             }
-            say("Failed to recover the T3 Connect managed tunnel: ${e.message}")
+            say("Failed to recover the S2 Connect managed tunnel: ${e.message}")
         }
-        if r is .Ok(true) { say("T3 Connect managed tunnel recovered") }
-        if r is .Err(_) || r is .Ok(true) || mem("cloud:recovery-asked").len > 0 { keep("cloud:cooldown", "$next"); keep("cloud:recovered-at", "${t3.core.now_ms()}") }
+        if r is .Ok(true) { say("S2 Connect managed tunnel recovered") }
+        if r is .Err(_) || r is .Ok(true) || mem("cloud:recovery-asked").len > 0 {
+            if next == BASE_COOLDOWN { keep("cloud:rejection-tried", "$rejected") }
+            keep("cloud:cooldown", "$next")
+            keep("cloud:recovered-at", "${t3.core.now_ms()}")
+        }
         return
     }
 }
@@ -118,11 +148,11 @@ priv fn watch_origin() needs { t3.World } {
         let mine = "http://${own_host()}:${t3.core.Cfg.get().port}"
         let theirs = if (try http.parse_url(x.origin)) is .Ok(u) { t3.web.origin(u) } else { "" }
         if theirs == mine { wait = 60_000 } else {
-            say("T3 Connect routes this server's tunnel to another origin; registering this server again")
+            say("S2 Connect routes this server's tunnel to another origin; registering this server again")
             if (wanted_link() ?? "") != "publish_only" {
                 let r = try register(false)
                 if r is .Ok(.Lost(config)) { request_recovery(config) }
-                if r is .Err(e) { say("Failed to register this server's T3 Connect origin again: ${e.message}") }
+                if r is .Err(e) { say("Failed to register this server's S2 Connect origin again: ${e.message}") }
             }
             wait = if wait * 2 > 1_800_000 { 1_800_000 } else { wait * 2 }
         }

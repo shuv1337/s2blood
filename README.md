@@ -98,11 +98,12 @@ What the numbers don't say:
 
 ## Try it
 
-You need a Mac with Apple silicon, Apple's command line tools, and [Blood](https://blood-lang.org) with its version 0.0.19. The web client is
-not in this repository: the build takes it from the original's own release.
+You need a Mac with Apple silicon, Apple's command line tools, and [Blood](https://blood-lang.org) 0.0.28 or 0.0.26.
+`build.sh` prefers an installed 0.0.28; set `BLOOD` to select a different binary.
+The web client comes from the original's release.
 
 ```sh
-blood toolchain install 0.0.19
+blood toolchain install 0.0.28
 
 V=0.1.18-nightly.20261221.6559
 curl -fLO https://github.com/pingdotgg/t3code/releases/download/v$V/t3-$V-darwin-arm64.tar.gz

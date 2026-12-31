@@ -802,6 +802,60 @@ CREATE TABLE orchestration_v2_body_archive (
     last_error_category TEXT,
     updated_at TEXT NOT NULL
   );
+CREATE TABLE shuv_lead_bindings (
+      home_environment_id TEXT NOT NULL,
+      lead_id TEXT NOT NULL,
+      generation INTEGER NOT NULL CHECK (generation >= 1),
+      role TEXT NOT NULL CHECK (role IN ('pm', 'lead')),
+      target_environment_id TEXT NOT NULL,
+      target_project_id TEXT NOT NULL,
+      target_thread_id TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('active', 'retired')),
+      bound_at TEXT NOT NULL,
+      retired_at TEXT,
+      PRIMARY KEY (home_environment_id, lead_id, generation)
+    );
+CREATE TABLE shuv_supervision_edges (
+      child_key TEXT PRIMARY KEY NOT NULL,
+      child_kind TEXT NOT NULL CHECK (child_kind IN ('lead', 'worker')),
+      child_environment_id TEXT,
+      child_thread_id TEXT,
+      child_json TEXT NOT NULL,
+      parent_home_environment_id TEXT,
+      parent_lead_id TEXT,
+      previous_parent_home_environment_id TEXT,
+      previous_parent_lead_id TEXT,
+      revision INTEGER NOT NULL CHECK (revision >= 0),
+      ownership TEXT NOT NULL CHECK (ownership IN ('adopted', 'spawned')),
+      changed_at TEXT NOT NULL
+    );
+CREATE TABLE shuv_lead_supervision_receipts (
+      command_id TEXT PRIMARY KEY NOT NULL,
+      command_type TEXT NOT NULL,
+      payload_fingerprint TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+CREATE TABLE shuv_supervisor_deliveries (
+      event_key TEXT PRIMARY KEY NOT NULL,
+      recipient_home_environment_id TEXT NOT NULL,
+      recipient_lead_id TEXT NOT NULL,
+      source_environment_id TEXT NOT NULL,
+      source_thread_id TEXT NOT NULL,
+      event_kind TEXT NOT NULL CHECK (event_kind IN ('completion', 'question', 'blocked', 'pr-terminal')),
+      payload_fingerprint TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'dispatched', 'acknowledged', 'blocked', 'cancelled')),
+      claimed_generation INTEGER CHECK (claimed_generation IS NULL OR claimed_generation >= 1),
+      claimed_target_environment_id TEXT,
+      claimed_target_thread_id TEXT,
+      delivery_receipt_id TEXT,
+      attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+      next_retry_at TEXT,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
 CREATE UNIQUE INDEX idx_orch_events_stream_version
     ON orchestration_events(aggregate_kind, stream_id, stream_version)
   ;
@@ -1512,6 +1566,31 @@ CREATE INDEX ios_push_outbox_due_idx ON ios_push_outbox(state, next_attempt_at);
 CREATE INDEX ios_push_outbox_expiry_idx ON ios_push_outbox(expires_at);
 CREATE INDEX orchestration_v2_body_archive_state_idx
     ON orchestration_v2_body_archive(state, updated_at);
+CREATE UNIQUE INDEX shuv_lead_bindings_active_lead_idx
+    ON shuv_lead_bindings (home_environment_id, lead_id)
+    WHERE state = 'active';
+CREATE UNIQUE INDEX shuv_lead_bindings_active_target_idx
+    ON shuv_lead_bindings (target_environment_id, target_thread_id)
+    WHERE state = 'active';
+CREATE UNIQUE INDEX shuv_supervision_edges_active_worker_thread_idx
+    ON shuv_supervision_edges (child_environment_id, child_thread_id)
+    WHERE child_kind = 'worker' AND parent_lead_id IS NOT NULL;
+CREATE INDEX shuv_supervision_edges_parent_idx
+    ON shuv_supervision_edges (parent_home_environment_id, parent_lead_id)
+    WHERE parent_lead_id IS NOT NULL;
+CREATE INDEX shuv_supervision_edges_kind_idx
+    ON shuv_supervision_edges (child_kind, child_key);
+CREATE INDEX shuv_supervisor_deliveries_pending_retry_idx
+    ON shuv_supervisor_deliveries (next_retry_at, created_at)
+    WHERE state = 'pending';
+CREATE INDEX shuv_supervisor_deliveries_dispatched_lead_idx
+    ON shuv_supervisor_deliveries (recipient_home_environment_id, recipient_lead_id, claimed_generation)
+    WHERE state = 'dispatched';
+CREATE INDEX shuv_supervisor_deliveries_dispatched_target_idx
+    ON shuv_supervisor_deliveries (claimed_target_environment_id, claimed_target_thread_id, delivery_receipt_id)
+    WHERE state = 'dispatched';
+CREATE INDEX shuv_supervisor_deliveries_source_idx
+    ON shuv_supervisor_deliveries (source_environment_id, source_thread_id, event_kind, state);
 CREATE TRIGGER orchestration_v2_turn_item_counts_insert
     AFTER INSERT ON orchestration_v2_projection_turn_items
     BEGIN
@@ -1628,7 +1707,8 @@ CREATE TRIGGER orchestration_v2_message_search_insert
       json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+        AND excluded_threads.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1688,7 +1768,8 @@ CREATE TRIGGER orchestration_v2_message_search_update
       json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+        AND excluded_threads.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1724,7 +1805,8 @@ CREATE TRIGGER orchestration_v2_message_search_thread_exclude
       json_extract(old.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(old.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(old.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+        AND old.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(old.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1738,7 +1820,8 @@ CREATE TRIGGER orchestration_v2_message_search_thread_exclude
       json_extract(new.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(new.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(new.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+        AND new.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(new.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1763,7 +1846,8 @@ CREATE TRIGGER orchestration_v2_message_search_thread_include
       json_extract(old.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(old.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(old.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+        AND old.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(old.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1777,7 +1861,8 @@ CREATE TRIGGER orchestration_v2_message_search_thread_include
       json_extract(new.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(new.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(new.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+        AND new.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(new.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1817,7 +1902,8 @@ CREATE TRIGGER orchestration_v2_message_search_thread_include
       json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+        AND excluded_threads.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1908,7 +1994,8 @@ CREATE TRIGGER orchestration_v2_message_cjk_search_insert
       json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+        AND excluded_threads.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -1968,7 +2055,8 @@ CREATE TRIGGER orchestration_v2_message_cjk_search_update
       json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+        AND excluded_threads.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -2003,7 +2091,8 @@ CREATE TRIGGER orchestration_v2_message_cjk_search_thread_exclude
       json_extract(old.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(old.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(old.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+        AND old.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(old.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -2017,7 +2106,8 @@ CREATE TRIGGER orchestration_v2_message_cjk_search_thread_exclude
       json_extract(new.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(new.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(new.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+        AND new.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(new.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -2042,7 +2132,8 @@ CREATE TRIGGER orchestration_v2_message_cjk_search_thread_include
       json_extract(old.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(old.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(old.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(old.payload_json, '$.delegatedFrom') IS 'object'
+        AND old.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(old.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -2056,7 +2147,8 @@ CREATE TRIGGER orchestration_v2_message_cjk_search_thread_include
       json_extract(new.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(new.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(new.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(new.payload_json, '$.delegatedFrom') IS 'object'
+        AND new.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(new.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -2097,7 +2189,8 @@ CREATE TRIGGER orchestration_v2_message_cjk_search_thread_include
       json_extract(excluded_threads.payload_json, '$.lineage.relationshipToParent') IS 'subagent'
       OR json_extract(excluded_threads.payload_json, '$.lineage.sideChat') IS 1
       OR json_extract(excluded_threads.payload_json, '$.lineage.workflowStep') IS 1
-      OR json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+      OR (json_type(excluded_threads.payload_json, '$.delegatedFrom') IS 'object'
+        AND excluded_threads.thread_id NOT GLOB 'thread:delegated-task:command%3Amcp%3Aproject-dispatch%253A*')
       OR json_extract(excluded_threads.payload_json, '$.handoff.state') IS 'departed'
     )
   )
@@ -2410,5 +2503,8 @@ INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (6,'ProviderAcco
 INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (7,'ProviderAccountUsageLimitResetAt');
 INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (8,'IosPush');
 INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (9,'ThreadBodyArchive');
+INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (10,'ProjectAssignmentSearch');
+INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (11,'LeadSupervision');
+INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (12,'SupervisorDelivery');
 INSERT INTO orchestration_v2_projection_metadata (projection_name,schema_version,last_sequence,updated_at) VALUES ('thread-projections',1,0,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 "###

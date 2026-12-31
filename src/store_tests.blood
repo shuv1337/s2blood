@@ -248,17 +248,22 @@ test "S2Code checks both migration histories and finishes a pending fork after u
         defer db.close()
         db.script(t3.schema.SQL)?
         assert t3.cli_helper.check_history(db)? == ""
-        assert t3.schema_fork.head(db)? == 9
+        assert t3.schema_fork.head(db)? == 12
         assert int(db, "select count(*) from orchestration_v2_projection_metadata where projection_name like 'event-log-run:%'", [])? == 0
-        db.script("delete from shuv_fork_sql_migrations where migration_id = 9; drop table orchestration_v2_body_archive")?
-        assert t3.schema_fork.head(db)? == 8
-        t3.store_upgrade.run(db, Atomic.new(0u64))?
-        t3.store_upgrade.run(db, Atomic.new(0u64))?
+        db.script("delete from shuv_fork_sql_migrations where migration_id >= 10; drop table shuv_lead_bindings; drop table shuv_supervision_edges; drop table shuv_lead_supervision_receipts; drop table shuv_supervisor_deliveries")?
         assert t3.schema_fork.head(db)? == 9
-        assert int(db, "select count(*) from orchestration_v2_body_archive", [])? == 0
-        db.script("insert into shuv_fork_sql_migrations (migration_id, name) values (10,'Future')")?
+        t3.store_upgrade.run(db, Atomic.new(0u64))?
+        t3.store_upgrade.run(db, Atomic.new(0u64))?
+        assert t3.schema_fork.head(db)? == 12
+        for table in ["shuv_lead_bindings", "shuv_supervision_edges", "shuv_lead_supervision_receipts", "shuv_supervisor_deliveries"] {
+            assert int(db, "select count(*) from sqlite_schema where type = 'table' and name = '$table'", [])? == 1
+        }
+        for idx in ["shuv_lead_bindings_active_lead_idx", "shuv_lead_bindings_active_target_idx", "shuv_supervision_edges_active_worker_thread_idx", "shuv_supervision_edges_parent_idx", "shuv_supervision_edges_kind_idx", "shuv_supervisor_deliveries_pending_retry_idx", "shuv_supervisor_deliveries_dispatched_lead_idx", "shuv_supervisor_deliveries_dispatched_target_idx", "shuv_supervisor_deliveries_source_idx"] {
+            assert int(db, "select count(*) from sqlite_schema where type = 'index' and name = '$idx'", [])? == 1
+        }
+        db.script("insert into shuv_fork_sql_migrations (migration_id, name) values (13,'Future')")?
         assert (try t3.cli_helper.check_history(db)) is .Err(_)
-        db.script("delete from shuv_fork_sql_migrations where migration_id = 10; update shuv_fork_sql_migrations set name = 'Other' where migration_id = 9")?
+        db.script("delete from shuv_fork_sql_migrations where migration_id = 13; update shuv_fork_sql_migrations set name = 'Other' where migration_id = 9")?
         assert (try t3.cli_helper.check_history(db)) is .Err(_)
         db.script("update shuv_fork_sql_migrations set name = 'ThreadBodyArchive' where migration_id = 9; delete from shuv_fork_sql_migrations where migration_id = 4")?
         assert (try t3.cli_helper.check_history(db)) is .Err(_)
@@ -273,7 +278,7 @@ test "a failed fork migration rolls back DDL and receipts together" {
         defer db.close()
         db.script(t3.schema.SQL)?
         // Leave the existing index name occupied so step 9 fails after creating the table.
-        db.script("delete from shuv_fork_sql_migrations where migration_id = 9; drop table orchestration_v2_body_archive; create index orchestration_v2_body_archive_state_idx on effect_sql_migrations(name)")?
+        db.script("delete from shuv_fork_sql_migrations where migration_id >= 9; drop table orchestration_v2_body_archive; create index orchestration_v2_body_archive_state_idx on effect_sql_migrations(name)")?
         assert (try t3.store_upgrade.run(db, Atomic.new(0u64))) is .Err(_)
         assert t3.schema_fork.head(db)? == 8
         assert int(db, "select count(*) from sqlite_schema where name = 'orchestration_v2_body_archive'", [])? == 0

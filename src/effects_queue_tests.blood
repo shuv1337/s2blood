@@ -1,5 +1,28 @@
 namespace t3.effects
 
+test "an idle effects claim does not need a write transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-effects-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/userdata/a.sqlite"
+        t3.store.Connections.open(path)?.close()
+        {
+            let db = t3.sqlite.Db.open(path, false)?
+            defer db.close()
+            t3.events.enqueue(db, t3.events.Commit { thread: "t", command: "a", events: [], effects: [
+                t3.events.Effect { id: "a", kind: "terminal.cleanup", payload: t3.json.bytes("{}") },
+            ] }, "9999-01-01T00:00:00.000Z")?
+        }
+        let conns = t3.store.Connections.open(path, true)?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("k")) } {
+            // A write transaction would fail on this store, even if it changed no rows.
+            assert !claim()?
+        }
+    }
+}
+
 test "S2Code gives live housekeeping priority and preserves deleted thread ordering" {
     provide { std.sys.Host, t3.sqlite.Lib } {
         let db = t3.sqlite.Db.open(":memory:", false)?

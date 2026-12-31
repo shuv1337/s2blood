@@ -6,7 +6,7 @@
 namespace t3.config
 
 /// The defaults this build knows; a client that names the same ones may leave them out.
-pub const SETTINGS_DIGEST: str = "74c4e0da3c75dd8e"
+pub const SETTINGS_DIGEST: str = "469bf11096d0956d"
 pub const KEYBINDINGS_DIGEST: str = "2a68d8bffe295eac"
 
 priv fn held_text(key: str, other: str) -> str needs { t3.memory.Memory } {
@@ -272,9 +272,66 @@ priv fn asked(ty: str, v: std.json.Value) -> std.json.Value fails { std.json.Bad
     t3.shape.decode(ty, v) catch { t3.shape.Mismatch { at } => fail t3.shape.bad(at) }
 }
 
+const ORCHESTRATOR_DISABLED: str = "Enable project orchestration in Settings → Labs for this environment."
+
+priv fn orchestrator_error(reason: str, detail: str) -> t3.rpc.Reply {
+    .Fail(t3.json.bytes("{\"_tag\":\"OrchestratorWeightsError\",\"reason\":\"$reason\",\"detail\":${std.json.encode(detail)}}"))
+}
+
+/// An Orchestrator weights snapshot before any trial exists; the rubric is always the defaults today.
+priv fn orchestrator_weights() -> str {
+    "{\"rubric\":{\"correctness\":40,\"quality\":20,\"instructionAdherence\":15,\"independence\":10,\"time\":10,\"quotaEfficiency\":5},\"models\":[],\"recentTrials\":[],\"trialCount\":0,\"updatedAt\":null}"
+}
+
+/// No stored history yet.
+priv fn wrapped_history() -> str { "{\"threads\":[],\"models\":[],\"prompts\":[],\"settled\":[],\"turns\":[],\"tasks\":[]}" }
+
+/// Lead bindings and supervision edges as the database keeps them.
+priv fn lead_supervision() -> str needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let bindings = t3.store.read_text(r###"select coalesce(json_group_array(json(binding)), '[]') from (
+        select case
+          when retired_at is null then json_remove(json_object(
+            'lead', json_object('homeEnvironmentId', home_environment_id, 'leadId', lead_id),
+            'role', role,
+            'target', json_object('environmentId', target_environment_id, 'projectId', target_project_id, 'threadId', target_thread_id),
+            'generation', generation,
+            'state', state,
+            'boundAt', bound_at,
+            'retiredAt', retired_at
+          ), '$.retiredAt')
+          else json_object(
+            'lead', json_object('homeEnvironmentId', home_environment_id, 'leadId', lead_id),
+            'role', role,
+            'target', json_object('environmentId', target_environment_id, 'projectId', target_project_id, 'threadId', target_thread_id),
+            'generation', generation,
+            'state', state,
+            'boundAt', bound_at,
+            'retiredAt', retired_at
+          )
+        end as binding
+        from shuv_lead_bindings
+        order by home_environment_id, lead_id, generation desc
+      )"###, [])? ?? "[]"
+    let edges = t3.store.read_text(r###"select coalesce(json_group_array(json(edge)), '[]') from (
+        select json_object(
+          'child', json(child_json),
+          'parent', case when parent_home_environment_id is not null and parent_lead_id is not null
+            then json_object('homeEnvironmentId', parent_home_environment_id, 'leadId', parent_lead_id) else null end,
+          'previousParent', case when previous_parent_home_environment_id is not null and previous_parent_lead_id is not null
+            then json_object('homeEnvironmentId', previous_parent_home_environment_id, 'leadId', previous_parent_lead_id) else null end,
+          'revision', revision,
+          'ownership', ownership,
+          'changedAt', changed_at
+        ) as edge
+        from shuv_supervision_edges
+        order by child_key
+      )"###, [])? ?? "[]"
+    "{\"bindings\":$bindings,\"edges\":$edges}"
+}
+
 /// Answers this module's RPC methods; `.Unknown` for any other.
 pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
-    if !(" server.getConfig subscribeServerConfig subscribeServerLifecycle server.getSettings server.setTelemetryTier server.reportClientError server.updateSettings server.upsertKeybinding server.removeKeybinding server.probe server.getNpmRelease server.reportClientActivity server.checkSecretSource server.checkOtlpEndpoint server.updateServer server.updateServerWithProgress server.commitDesktopUpdate shell.openInEditor subscribeHtmlPreviewTheme server.getTraceDiagnostics ".contains(" ${c.tag} ")) { return .Unknown }
+    if !(" server.getConfig subscribeServerConfig subscribeServerLifecycle server.getSettings server.setTelemetryTier server.reportClientError server.updateSettings server.upsertKeybinding server.removeKeybinding server.probe server.getNpmRelease server.reportClientActivity server.checkSecretSource server.checkOtlpEndpoint server.updateServer server.updateServerWithProgress server.commitDesktopUpdate shell.openInEditor subscribeHtmlPreviewTheme server.getTraceDiagnostics server.getWrappedHistory server.subscribeOrchestratorWeights server.clearOrchestratorTrials server.getLeadSupervision server.subscribeLeadSupervision server.dispatchLeadSupervision ".contains(" ${c.tag} ")) { return .Unknown }
     let v = std.json.Value.parse_bytes(p.raw()?)?
     match c.tag {
         "server.getConfig" => {
@@ -321,6 +378,12 @@ pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World 
             t3.themes.watch_preview(c, t3.shape.str_at(i, "threadId"), theme)
         }
         "server.getTraceDiagnostics" => .Ok(t3.json.bytes(t3.traces.read().encode()))
+        "server.getWrappedHistory" => .Ok(t3.json.bytes(wrapped_history()))
+        "server.subscribeOrchestratorWeights" => if !t3.settings.flag("projectOrchestrationEnabled") { orchestrator_error("disabled", ORCHESTRATOR_DISABLED) } else { t3.rpc.stream(c, "server.orchestratorWeights", t3.json.bytes(orchestrator_weights())) }
+        "server.clearOrchestratorTrials" => if !t3.settings.flag("projectOrchestrationEnabled") { orchestrator_error("disabled", ORCHESTRATOR_DISABLED) } else { orchestrator_error("writeFailed", "Orchestrator model trials cannot be changed by this server.") }
+        "server.getLeadSupervision" => .Ok(t3.json.bytes(lead_supervision()?))
+        "server.subscribeLeadSupervision" => t3.rpc.stream(c, "server.leadSupervision", t3.json.bytes(lead_supervision()?))
+        "server.dispatchLeadSupervision" => .Fail(t3.json.bytes("{\"_tag\":\"LeadSupervisionError\",\"reason\":\"capability_denied\",\"detail\":\"Lead supervision changes are not supported by this server.\"}"))
         _ => .Unknown
     }
 }

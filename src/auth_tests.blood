@@ -15,6 +15,27 @@ test "a DPoP proof counts only for its own request, key and time" {
 
 priv fn why(r: Result<t3.dpop.Proof, Denied>) -> str { match r { .Ok(_) => "accepted", .Err(e) => (e.dpop ?? "").clone() } }
 
+test "POST /oauth/token challenges an invalid DPoP proof without caching the response" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("auth-challenge")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), Keys.Live([]) } {
+            let form = "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap&subject_token=sample&requested_token_type=urn:ietf:params:oauth:token-type:access_token"
+            let raw = std.bytes.Bytes.new()
+            raw.push_str("POST /oauth/token HTTP/1.1\r\nHost: server.example.invalid\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${form.len}\r\nDPoP: malformed\r\n\r\n$form")
+            let scan: u64 = 0
+            let .Whole { head, end } = http.next_head(raw.view_of(), mut scan, http.ConnLimits { max_head: 4096, max_headers: 100 }) else { assert false; return }
+            let req = t3.server.Request { method: head.method, path: "/oauth/token", query: "", head, raw, body_at: end, peer: "localhost" }
+            let .Some(response) = t3.auth.http(req) else { assert false; return }
+            assert response.status == 401
+            assert response.headers.contains("www-authenticate: DPoP\r\n")
+            assert response.headers.contains("cache-control: no-store\r\n") && response.headers.contains("pragma: no-cache\r\n")
+        }
+        conns.close()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "a code signs in once; a session ends when revoked; a proof is spent once" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = t3.core.scratch("auth-test")?
