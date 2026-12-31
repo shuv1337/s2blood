@@ -174,25 +174,30 @@ fn update(db: t3.sqlite.Db, job: Job, state: str, attempts: i64, delay: i64, con
 }
 
 fn finish(job: Job, d: Device, out: Outcome) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if out.kind == "cancelled" {
+        let _ = t3.store.tx { db => update(db, job, "cancelled", job.attempts, 0, job.confirming, t3.core.now_ms())? }?
+        return
+    }
     let retry = out.kind == "retry" || out.kind == "throttled"
     let state = if retry { "pending" } else if out.kind == "delivered" { "delivered" } else { "failed" }
     let delay = if !retry { 0 } else if job.attempts >= 6 { 60_000 } else { 1000i64 << job.attempts }
     let now = t3.core.now_ms()
-    let invalid = out.kind == "invalid" && out.timestamp > 0 && out.timestamp <= 8_640_000_000_000_000
     let _ = t3.store.tx { db =>
         update(db, job, state, job.attempts + 1, delay, job.confirming, now)?
-        if invalid {
+        if out.kind == "invalid" {
+            // BadDeviceToken often has no timestamp. Still retire the exact rejected route.
+            let cutoff: t3.sqlite.Val = if out.timestamp > 0 { txt(t3.core.iso(out.timestamp)) } else { .Null }
             let removed = db.exec("""
                 delete from ios_push_devices where installation_id = ? and session_id = ? and token = ?
-                  and topic = ? and aps_environment = ? and registered_at <= ?
-                """, [txt(d.installation), txt(d.session), txt(d.token), txt(d.topic), txt(d.environment), txt(t3.core.iso(out.timestamp))])?
+                  and topic = ? and aps_environment = ? and (?6 is null or registered_at <= ?6)
+                """, [txt(d.installation), txt(d.session), txt(d.token), txt(d.topic), txt(d.environment), cutoff])?
             if removed > 0 { cancel(db, d.installation, t3.core.iso(now))? }
         }
     }?
     let key = "ios-push:rejected:${d.installation}"
     if out.kind == "delivered" { let _ = t3.memory.Memory.remove(key) }
-    if !invalid && (out.kind == "invalid" || out.kind == "device" || out.kind == "permanent") {
-        t3.memory.Memory.put(key, std.bytes.of_str(fingerprint(d)))
+    if out.kind == "device" || out.kind == "permanent" {
+        t3.memory.Memory.put(key, std.bytes.of_str("${out.kind}:${fingerprint(d)}"))
     }
 }
 
@@ -209,7 +214,7 @@ fn pending(job: Job) -> Option<Device> needs { t3.World } fails { t3.sqlite.SqlE
         return .None
     }
     let prefs = t3.dom.parse(d.triggers)
-    if !allowed(d.topic) || !token_ok(d.token) || gateway(d.environment) is .None || triggers(prefs) is .None || !t3.dom.flag(prefs, job.kind) { return .None }
+    if rejected(d, false) || !allowed(d.topic) || !token_ok(d.token) || gateway(d.environment) is .None || triggers(prefs) is .None || !t3.dom.flag(prefs, job.kind) { return .None }
     .Some(d)
 }
 
@@ -260,7 +265,7 @@ fn deliver(job: Job, test_port: u16) needs { t3.World } fails { t3.sqlite.SqlErr
     let heading = if d.preview == "title" { t3.tool_shared.first(title, 160) } else { "S2Code" }
     let data = alert_data(id, target, run)
     let payload = "{\"aps\":{\"alert\":{\"title\":${std.json.encode(heading)},\"body\":${std.json.encode(copy)}},\"badge\":1},\"body\":${data.encode()}}"
-    let result = send(Delivery { token: d.token.clone(), topic: d.topic.clone(), environment: d.environment.clone(), notification: id, expires: job.expires, payload }, test_port)
+    let result = send(job, d, payload, test_port)?
     finish(job, d, result)?
 }
 

@@ -16,6 +16,7 @@ fn installation(raw: str) -> Option<str> {
     .Some(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
+@derive(Eq)
 struct Device {
     token: str, topic: str, environment: str, triggers: str, preview: str,
     session: str = "", installation: str = "", updated: str = "",
@@ -133,6 +134,14 @@ fn device(row: Vec<str>) -> Device {
 
 fn fingerprint(d: Device) -> str { digest(t3.shell_rows.list_of([d.session.clone(), d.token.clone(), d.topic.clone(), d.environment.clone(), d.updated.clone()])) }
 
+fn rejected(d: Device, claiming: bool) -> bool needs { t3.memory.Memory } {
+    let b = t3.memory.Memory.get("ios-push:rejected:${d.installation}") ?? return false
+    let reason = std.text.from_utf8_lossy(b.view_of())
+    let key = fingerprint(d)
+    // A malformed notification suppresses claims, but a different payload can still succeed.
+    reason == "device:$key" || (claiming && reason == "permanent:$key")
+}
+
 fn expiry(kind: str, at: i64) -> i64 needs { t3.memory.Memory } {
     if at < remembered_int(START) { return 0 }
     match kind { "input" | "approval" => at + 900_000, "completion" | "failure" => at + 3_600_000, _ => 0 }
@@ -153,9 +162,7 @@ fn candidates(at: str) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError
         for i in 0..8 { row.push(st.text(i.to_i32())) }
         let d = device(row)
         if !token_ok(d.token) || !allowed(d.topic) || gateway(d.environment) is .None || remembered_int(health(d.topic, d.environment)) >= 3 { continue }
-        if t3.memory.Memory.get("ios-push:rejected:${d.installation}") is .Some(b) {
-            if std.text.from_utf8_lossy(b.view_of()) == fingerprint(d) { continue }
-        }
+        if rejected(d, true) { continue }
         if !active(db, d.session, t3.core.now_ms())? { continue }
         let hash = digest("ios-push-claim:v1:${std.text.ascii_lower_str(d.token)}")
         if !hashes.contains(hash) { hashes.push(hash) }

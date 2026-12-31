@@ -98,7 +98,6 @@ fn configure(now: i64) -> bool needs { t3.World } {
     t3.memory.Memory.claim(START, std.bytes.of_str("$now"))
 }
 
-struct Delivery { token: str, topic: str, environment: str, notification: str, expires: i64, payload: str }
 struct Response { status: i64, body: str }
 struct Outcome { kind: str, timestamp: i64 = 0 }
 
@@ -108,7 +107,7 @@ fn header(msg: http.H2Message, key: str) -> str {
 }
 
 /// Only loopback tests pass a port. Production requires TLS, public addresses and ALPN h2.
-fn post(d: Delivery, jwt: str, test_port: u16) -> Option<Response> needs { t3.World } {
+fn post(job: Job, d: Device, payload: str, jwt: str, test_port: u16) -> Option<Outcome> needs { t3.World } fails { t3.sqlite.SqlError } {
     let base = gateway(d.environment) ?? return .None
     if !token_ok(d.token) || !topic_ok(d.topic) || !allowed(d.topic) || t3.fixture.on() { return .None }
     let mock = test_port != 0
@@ -121,9 +120,9 @@ fn post(d: Delivery, jwt: str, test_port: u16) -> Option<Response> needs { t3.Wo
     msg.headers.push(auth)
     for (name, value) in [
         ("content-type", "application/json"), ("apns-topic", d.topic.clone()), ("apns-priority", "10"),
-        ("apns-push-type", "alert"), ("apns-expiration", "${d.expires / 1000}"), ("apns-collapse-id", d.notification.clone()),
+        ("apns-push-type", "alert"), ("apns-expiration", "${job.expires / 1000}"), ("apns-collapse-id", t3.dom.text(job.data, "notificationId")),
     ] { msg.headers.push(http.H2Field.new(name, value)) }
-    msg.body.push_bytes(std.bytes.of_str(d.payload))
+    msg.body.push_bytes(std.bytes.of_str(payload))
     let roots = if mock { tls.TrustStore.new() } else { tls.TrustStore.system() catch { _ => return .None } }
     let deadline = http.read_deadline(std.sys.Clock.now(), 10_000)
     let policy = http.H2Policy { allow_http: mock, allow_private_ips: mock }
@@ -131,12 +130,17 @@ fn post(d: Delivery, jwt: str, test_port: u16) -> Option<Response> needs { t3.Wo
         http.H2Socket.connect(url, policy, roots, http.H2Config { max_body: 4096 }, deadline) catch { _ => return .None }
     }
     defer http.H2Socket.close(move socket)
+    // DNS and TLS can take seconds. Recheck the live session and the entire registration,
+    // including updated_at and preview, before any request bytes enter the HTTP/2 stream.
+    if pending(job)? != .Some(d.clone()) || job.expires / 1000 <= t3.core.now_ms() / 1000 {
+        return .Some(Outcome { kind: "cancelled" })
+    }
     let id = socket.request(move msg) catch { _ => return .None }
     while (socket.next(deadline) catch { _ => return .None }) is .Some(event) {
         if event is .Informational { .. } { continue }
         let .Message { stream, message } = event else { return .None }
         if stream != id { return .None }
-        return .Some(Response { status: std.text.parse_i64(header(message, ":status")) ?? 0, body: std.text.from_utf8_lossy(message.body.view_of()) })
+        return .Some(classify(Response { status: std.text.parse_i64(header(message, ":status")) ?? 0, body: std.text.from_utf8_lossy(message.body.view_of()) }))
     }
     .None
 }
@@ -147,7 +151,8 @@ fn classify(r: Response) -> Outcome {
     let data = t3.dom.parse(r.body)
     let reason = t3.dom.text(data, "reason")
     let stamp = t3.dom.get(data, "timestamp").as_i64() ?? 0
-    let malformed = t3.dom.has(data, "timestamp") && stamp <= 0
+    let malformed = t3.dom.has(data, "timestamp") && (stamp <= 0 || stamp > 8_640_000_000_000_000)
+    if r.status == 403 && reason == "InvalidProviderToken" { return Outcome { kind: "invalid-provider" } }
     if r.status == 403 && (malformed || reason != "ExpiredProviderToken") { return Outcome { kind: "credentials" } }
     if malformed { return Outcome { kind: "retry" } }
     let kind = match reason {
@@ -169,15 +174,20 @@ fn remembered_int(key: str) -> i64 needs { t3.memory.Memory } {
     std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0
 }
 
-fn send(d: Delivery, test_port: u16) -> Outcome needs { t3.World } {
+fn send(job: Job, d: Device, payload: str, test_port: u16) -> Outcome needs { t3.World } fails { t3.sqlite.SqlError } {
     let now = t3.core.now_ms() / 1000
-    if !enabled() || d.expires / 1000 <= now || d.payload.len > 4096 || gateway(d.environment) is .None || !allowed(d.topic) { return Outcome { kind: "discarded" } }
+    if !enabled() || job.expires / 1000 <= now || payload.len > 4096 || gateway(d.environment) is .None || !allowed(d.topic) { return Outcome { kind: "discarded" } }
     let out = Outcome { kind: "retry" }
     if bearer(now) is .Some(jwt) {
-        if post(d, jwt, test_port) is .Some(r) { out = classify(r) }
+        if post(job, d, payload, jwt, test_port)? is .Some(result) { out = result }
     }
-    if out.kind == "refresh" { let _ = t3.memory.Memory.remove(JWT); out.kind = "retry" }
     let route = health(d.topic, d.environment)
+    if out.kind == "refresh" || out.kind == "invalid-provider" {
+        let _ = t3.memory.Memory.remove(JWT)
+        // Keep claims withdrawn for a rejected key until Apple accepts its replacement.
+        if out.kind == "invalid-provider" { t3.memory.Memory.put(route, b"3") }
+        out.kind = "retry"
+    }
     match out.kind {
         "delivered" => { let _ = t3.memory.Memory.remove(route) }
         "credentials" | "topic" => t3.memory.Memory.put(route, b"3")

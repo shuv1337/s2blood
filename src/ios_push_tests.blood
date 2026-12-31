@@ -248,6 +248,52 @@ test "the worker wakes on commit, sends an opted-in title, persists success and 
     }
 }
 
+test "APNs connects but sends no request for a stale preview, token, trigger or session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("push-recheck")?
+        put_key(dir)?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(test_config(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.sys.Random.bytes(32)?) } {
+            assert configure(t3.core.now_ms())
+            let a = session("mobile")?
+            create_thread()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let cursor: i64 = 0
+            let title = SAMPLE.replace("generic", "title")
+            for change in ["preview", "rotate", "trigger", "unregister", "revoke"] {
+                assert call("PUT", a.token, title).status == 204
+                cursor = ask(change, cursor)?
+                let .Some(job) = next_job()? else { assert false; return }
+                let .Some(snapshot) = pending(job)? else { assert false; return }
+                match change {
+                    "preview" => assert call("PUT", a.token).status == 204
+                    "rotate" => assert call("PUT", a.token, title.replace("AaBb", "cdef")).status == 204
+                    "trigger" => assert call("PUT", a.token, title.replace("true", "false")).status == 204
+                    "unregister" => assert call("DELETE", a.token).status == 204
+                    _ => {
+                        // Leave the device and job in place to exercise the persisted session check.
+                        let _ = t3.store.tx { db => db.exec("update auth_sessions set revoked_at = ? where session_id = ?", [txt(t3.core.now_iso()), txt(a.id)])? }?
+                    }
+                }
+                let result = send(job, snapshot, "Private title", std.sys.Net.local_port(listener)?)?
+                assert result.kind == "cancelled"
+                let p = std.os.poll_batch(listener.borrow().raw_fd(), std.os.POLLIN)
+                assert t3.child.ready(mut p, 1, 1000) > 0
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let bytes = std.bytes.Bytes.new()
+                assert std.sys.Net.recv(peer, mut bytes)? == 0
+                finish(job, snapshot, result)?
+                assert next_job()? is .None
+            }
+            assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'cancelled' and attempts = 0", [])? == 5
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "APNs HTTP/2 loopback: stored events, retries, delivery and timestamp-guarded invalidation" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = t3.core.scratch("push-delivery")?
@@ -297,6 +343,18 @@ test "APNs HTTP/2 loopback: stored events, retries, delivery and timestamp-guard
             let .Some(recover) = next_job()? else { assert false; return }
             assert attempt(recover, 200, "")?
             assert claims("input", t3.core.now_iso()) is .Some(_)
+            cursor = ask("rotation", cursor)?
+            let .Some(rotation) = next_job()? else { assert false; return }
+            let cached = bearer(now)
+            std.sys.Fs.rename("$dir/test.p8", "$dir/old.p8")?
+            put_key(dir)?
+            assert attempt(rotation, 403, r#"{"reason":"InvalidProviderToken"}"#)?
+            assert t3.memory.Memory.get(JWT) is .None
+            assert claims("input", t3.core.now_iso()) is .None
+            let .Some(reload) = next_job()? else { assert false; return }
+            assert attempt(reload, 200, "")?
+            assert bearer(now) is .Some(_) && bearer(now) != cached
+            assert claims("input", t3.core.now_iso()) is .Some(_)
             cursor = ask("two", cursor)?
             let .Some(stale) = next_job()? else { assert false; return }
             assert attempt(stale, 410, r#"{"reason":"Unregistered","timestamp":1}"#)?
@@ -305,7 +363,9 @@ test "APNs HTTP/2 loopback: stored events, retries, delivery and timestamp-guard
             let .Some(bad) = next_job()? else { assert false; return }
             assert attempt(bad, 400, r#"{"reason":"BadDeviceToken"}"#)?
             assert claims("input", t3.core.now_iso()) is .None
-            assert t3.store.read_int("select count(*) from ios_push_devices", [])? == 1
+            assert t3.store.read_int("select count(*) from ios_push_devices", [])? == 0
+            cursor = ask("unsubscribed", cursor)?
+            assert next_job()? is .None
             assert call("PUT", a.token).status == 204
             assert claims("input", t3.core.now_iso()) is .Some(_)
             cursor = ask("wrong-env", cursor)?
@@ -315,11 +375,27 @@ test "APNs HTTP/2 loopback: stored events, retries, delivery and timestamp-guard
             let .Some(wrong) = next_job()? else { assert false; return }
             deliver(wrong, 1)?
             assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'cancelled' and attempts = 0", [])? == 1
-            let _ = ask("z-last", cursor)?
+            cursor = ask("z-last", cursor)?
             let .Some(last) = next_job()? else { assert false; return }
             assert attempt(last, 410, "{\"reason\":\"Unregistered\",\"timestamp\":${t3.core.now_ms()}}")?
             assert t3.store.read_int("select count(*) from ios_push_devices", [])? == 0
             assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'failed'", [])? == 3
+            assert call("PUT", a.token).status == 204
+            cursor = ask("zz-rotate", cursor)?
+            let .Some(inflight) = next_job()? else { assert false; return }
+            let .Some(old) = pending(inflight)? else { assert false; return }
+            assert call("PUT", a.token, SAMPLE.replace("AaBb", "cdef")).status == 204
+            finish(inflight, old, classify(Response { status: 410, body: r#"{"reason":"Unregistered"}"# }))?
+            assert t3.store.read_text("select token from ios_push_devices", [])? == .Some("cdef")
+            assert claims("input", t3.core.now_iso()) is .Some(_)
+            cursor = ask("zz-topic", cursor)?
+            let .Some(topic) = next_job()? else { assert false; return }
+            let .Some(rotated) = pending(topic)? else { assert false; return }
+            finish(topic, rotated, classify(Response { status: 400, body: r#"{"reason":"DeviceTokenNotForTopic"}"# }))?
+            let _ = ask("zz-wait", cursor)?
+            let .Some(blocked) = next_job()? else { assert false; return }
+            assert pending(blocked)? is .None && claims("input", t3.core.now_iso()) is .None
+            assert call("PUT", a.token).status == 204 && pending(blocked)? is .Some(_)
         }
         std.sys.Fs.remove_tree(dir)?
     }
