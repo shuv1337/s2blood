@@ -1,0 +1,457 @@
+namespace t3.ios_push
+
+const SAMPLE: str = r#"{"token":"AaBb","topic":"com.example.test","apsEnvironment":"sandbox","triggers":{"approval":true,"input":true,"completion":true,"failure":false},"preview":"generic"}"#
+
+fn ephemeral() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let key = [0u8; 32]
+    loop {
+        let bytes = std.sys.Random.bytes(32)?
+        for i in 0..32 { key[i] = bytes[i] }
+        if tls.p256_scalar_valid(key) { return key }
+    }
+}
+
+test "APNs signs the exact ES256 claims with a raw 64-byte signature" {
+    provide { std.sys.Host } {
+        let key = ephemeral()?
+        let pem = tls.p256_pkcs8_pem(key)?
+        let .Some(jwt) = sign(pem.view_of(), "TESTKEY123", "TESTTEAM12", 1234) else { assert false; return }
+        let parts = std.text.split(jwt, ".")
+        assert parts.len() == 3
+        assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(parts[0], .UrlNoPad)?) == r#"{"alg":"ES256","kid":"TESTKEY123"}"#
+        assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(parts[1], .UrlNoPad)?) == r#"{"iss":"TESTTEAM12","iat":1234}"#
+        let point = std.bytes.Bytes.new()
+        tls.p256_public(key, mut point)
+        let x = std.enc.base64_str(point.view_of()[1..33], .UrlNoPad)
+        let y = std.enc.base64_str(point.view_of()[33..65], .UrlNoPad)
+        assert t3.dpop.signed(parts[2], "${parts[0]}.${parts[1]}", x, y)
+        assert !t3.dpop.signed(parts[2], "${parts[0]}.${parts[1]}x", x, y)
+        assert sign(b"invalid", "TESTKEY123", "TESTTEAM12", 1234) is .None
+        assert sign(pem.view_of(), "", "TESTTEAM12", 1234) is .None
+    }
+}
+
+test "APNs routes cannot name another host or inject a header or path" {
+    assert gateway("production") == .Some("https://api.push.apple.com")
+    assert gateway("sandbox") == .Some("https://api.sandbox.push.apple.com")
+    for value in ["https://api.push.apple.com.invalid", "http://localhost", "https://example.invalid", "sandbox/other", ""] {
+        assert gateway(value) is .None
+        assert registration(std.bytes.of_str(SAMPLE.replace("sandbox", value))) is .None
+    }
+    for value in ["x", "abc", "01/ab", "aa?x"] { assert !token_ok(value) }
+    for value in ["com..test", "com.T3Tools.test", "com.t3tools", "com.example.", "example", "com.example\r\nx: y"] { assert !topic_ok(value) }
+    assert installation("a%2Fb") is .None && installation("a%20b") is .None && installation("a_%32") == .Some("a_2")
+    assert classify(Response { status: 403, body: "{}" }).kind == "credentials"
+    assert classify(Response { status: 403, body: r#"{"reason":"ExpiredProviderToken"}"# }).kind == "refresh"
+    assert classify(Response { status: 429, body: r#"{"reason":"TooManyRequests"}"# }).kind == "throttled"
+    assert classify(Response { status: 400, body: r#"{"reason":"BadDeviceToken","timestamp":-1}"# }).kind == "retry"
+}
+
+fn test_config(dir: str) -> t3.core.Config {
+    let cfg = t3.acp_registry.lab(dir)
+    cfg.env = ["S2CODE_IOS_APNS_KEY_PATH=$dir/test.p8", "S2CODE_IOS_APNS_TEAM_ID=TESTTEAM12", "S2CODE_IOS_APNS_KEY_ID=TESTKEY123", "S2CODE_IOS_APNS_TOPICS= com.example.test ,com.example.other "]
+    cfg
+}
+
+fn put_key(dir: str) needs { std.sys.Host } fails { std.os.Errno, std.sys.IoError, tls.CertWriteError } {
+    let key = tls.p256_pkcs8_pem(ephemeral()?)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/test.p8"), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, key.view_of())?
+}
+
+fn call(method: str, credential: str, body: str = SAMPLE, id: str = "phone_1") -> t3.server.Response needs { t3.World } {
+    let auth = if credential == "" { "" } else { "Authorization: Bearer $credential\r\n" }
+    let path = "$PREFIX$id"
+    let raw = t3.json.bytes("$method $path HTTP/1.1\r\nHost: example.invalid\r\n${auth}Content-Type: application/json\r\nContent-Length: ${body.len}\r\n\r\n$body")
+    let scan: u64 = 0
+    let .Whole { head, end } = http.next_head(raw.view_of(), mut scan, http.ConnLimits { max_head: 4096, max_headers: 100 }) else { return t3.auth.empty(0) }
+    provide { t3.app.App.Live } {
+        t3.server.App.http(t3.server.Request { method: head.method, path, query: "", head, raw, body_at: end, peer: "localhost" })
+    }
+}
+
+fn session(subject: str, scopes: str = "[\"orchestration:read\"]") -> t3.auth.Issued needs { t3.World } fails { t3.sqlite.SqlError, t3.auth.Denied } {
+    t3.auth.issue(t3.auth.NewSession { subject: subject.clone(), scopes: scopes.clone(), client: t3.auth.Client {} })?
+}
+
+fn caps() -> std.json.Value needs { t3.World } {
+    t3.dom.get(std.json.Value.parse_bytes(t3.environment.descriptor(false).view_of()) ?? .Null, "capabilities")
+}
+
+test "disabled, unreadable, incomplete and read-only APNs configurations expose no capabilities" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("push-disabled")?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        let cfg = test_config(dir)
+        let incomplete = cfg.clone()
+        incomplete.env = ["S2CODE_IOS_APNS_KEY_PATH=$dir/test.p8", "S2CODE_IOS_APNS_TEAM_ID=TESTTEAM12", "S2CODE_IOS_APNS_TOPICS=com.example.test", "T3CODE_IOS_APNS_KEY_ID=TESTKEY123"]
+        let ro = cfg.clone()
+        ro.readonly = true
+        provide { t3.hub.Hub.Live, t3.memory.Memory.Live, t3.store.Store.Live(conns), t3.auth.Keys.Live(std.sys.Random.bytes(32)?) } {
+            provide { t3.core.Cfg.Live(cfg), t3.jobs.Jobs.Live } {
+                assert !configure(t3.core.now_ms())
+                std.sys.Fs.write_atomic("$dir/test.p8", b"not a key")?
+                assert !configure(t3.core.now_ms())
+                std.sys.Fs.remove("$dir/test.p8")?
+            }
+            put_key(dir)?
+            for config in [t3.acp_registry.lab(dir), incomplete, ro] {
+                provide { t3.core.Cfg.Live(config), t3.jobs.Jobs.Live } {
+                    start()
+                    let v = caps()
+                    assert !t3.dom.has(v, "iosPushV1") && !t3.dom.has(v, "iosPushClaimsV1")
+                    assert claims("input", t3.core.now_iso()) is .None
+                    if config.readonly {
+                        assert call("PUT", "").status == 403 && call("DELETE", "").status == 403
+                        assert bearer(t3.core.now_ms() / 1000) is .None
+                    } else {
+                        let user = session("mobile")?
+                        assert call("PUT", user.token).status == 503 && call("DELETE", user.token).status == 503
+                    }
+                }
+            }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+/// Exercise the real HTTP/2 encoder and decoder with an ephemeral prior-knowledge listener.
+fn mock(listener: std.os.Fd, status: u16, body: str, title: str) -> bool needs { t3.World } {
+    let p = std.os.poll_batch(listener.borrow().raw_fd(), std.os.POLLIN)
+    if t3.child.ready(mut p, 1, 4000) <= 0 { return false }
+    let fd = std.sys.Net.accept(listener) catch { _ => return false }
+    let socket = http.H2Socket.accept(move fd, http.H2Config {}) catch { _ => return false }
+    defer http.H2Socket.close(move socket)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 4000)
+    let event = socket.next(deadline) catch { _ => return false }
+    let .Some(.Message { stream, message }) = event else { return false }
+    let job = (next_job() catch { _ => return false }) ?? return false
+    let payload = t3.dom.parse(std.text.from_utf8_lossy(message.body.view_of()))
+    let valid = header(message, ":method") == "POST" && header(message, ":path") == "/3/device/aabb"
+        && header(message, "authorization").starts_with("bearer ") && header(message, "apns-topic") == "com.example.test"
+        && header(message, "content-type") == "application/json" && header(message, "apns-push-type") == "alert"
+        && header(message, "apns-priority") == "10" && header(message, "apns-expiration") == "${job.expires / 1000}"
+        && header(message, "apns-collapse-id") == t3.dom.text(job.data, "notificationId")
+        && t3.dom.path(payload, "aps.alert.title").as_str() == .Some(title.clone())
+        && t3.dom.path(payload, "aps.alert.body").as_str() == .Some("An agent is waiting for your input.")
+        && t3.dom.path(payload, "aps.badge").as_i64() == .Some(1) && t3.dom.get(payload, "body").encode() == job.data.encode()
+    socket.respond(stream, http.H2Message.response(status, std.bytes.of_str(body))) catch { _ => return false }
+    socket.flush(deadline) catch { _ => return false }
+    valid
+}
+
+fn attempt(job: Job, status: u16, body: str) -> bool needs { t3.World } fails { std.sys.IoError, t3.sqlite.SqlError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { mock(listener, status, body, "S2Code") }
+        let result = try deliver(job, port)
+        let ok = std.tasks.Task.join_ok(move server)
+        result?
+        ok
+    }
+}
+
+fn emit(kind: str, payload: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let event = t3.events.Event { kind: kind.clone(), thread: "t", payload: t3.json.bytes(payload) }
+    t3.events.commit(t3.events.Commit { thread: "t", events: [event] }, { _ => })?
+}
+
+fn ask(id: str, after: i64) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = emit("runtime-request.updated", "{\"id\":\"$id\",\"nodeId\":\"node\",\"threadId\":\"t\",\"kind\":\"user_input\",\"status\":\"pending\",\"createdAt\":\"${t3.core.now_iso()}\"}")?
+    catch_up(after)?
+}
+
+fn create_thread() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let at = t3.core.now_iso()
+    let _ = emit("thread.created", "{\"id\":\"t\",\"projectId\":\"p\",\"title\":\"Private title\",\"providerInstanceId\":\"test\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"lineage\":{},\"createdAt\":\"$at\",\"updatedAt\":\"$at\",\"archivedAt\":null,\"deletedAt\":null}")?
+}
+
+test "run confirmation survives ordinary commands, resets on a hold and cancels on continuation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("push-runs")?
+        put_key(dir)?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(test_config(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.sys.Random.bytes(32)?) } {
+            start()
+            assert enabled() && t3.jobs.Jobs.names(BOX).len() == 1
+            let a = session("mobile")?
+            assert call("PUT", a.token).status == 204
+            create_thread()?
+            let at = t3.core.now_iso()
+            let run = "{\"id\":\"r\",\"threadId\":\"t\",\"ordinal\":1,\"providerInstanceId\":\"test\",\"requestedAt\":\"$at\",\"startedAt\":\"$at\",\"completedAt\":\"$at\",\"status\":\"completed\"}"
+            let _ = emit("run.updated", run)?
+            assert t3.jobs.Jobs.waiting(BOX) == 1
+            let cursor = catch_up(0)?
+            let .Some(first) = next_job()? else { assert false; return }
+            assert first.confirming && first.due >= t3.core.parse_iso(at) + CONFIRM
+            assert first.kind == "completion" && t3.dom.text(first.data, "runId") == "r"
+            assert current(first, "t")? == ("ready", "Private title")
+            observe("t", "turn-item.updated", at, r#"{"type":"command_execution","id":"c","status":"running"}"#)?
+            assert t3.store.read_int("select confirming from ios_push_outbox", [])? == 1
+            observe("t", "provider-thread.updated", at, r#"{"appThreadId":"t","pendingBackgroundTasks":[{"taskId":"task","kind":"command","awaited":true}]}"#)?
+            let .Some(reset) = next_job()? else { assert false; return }
+            assert !reset.confirming && current(reset, "t")? == ("confirm", "")
+            deliver(reset, 1)?
+            let .Some(confirmed) = next_job()? else { assert false; return }
+            assert confirmed.confirming && confirmed.attempts == 0
+            let _ = emit("run.updated", run.replace("\"r\"", "\"next\"").replace("\"ordinal\":1", "\"ordinal\":2").replace("\"completed\"", "\"failed\""))?
+            let _ = catch_up(cursor)?
+            deliver(confirmed, 1)?
+            assert next_job()? is .None
+            assert t3.store.read_text("select state from ios_push_outbox", [])? == .Some("cancelled")
+            sweep(first.expires)?
+            assert t3.store.read_int("select count(*) from ios_push_outbox", [])? == 0
+            let .Some(worker) = t3.jobs.Jobs.next() else { assert false; return }
+            assert worker.kind == BOX
+            t3.jobs.Jobs.stop()
+            t3.app.background(worker.kind, worker.arg)
+            assert t3.jobs.Jobs.names(BOX).len() == 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the worker wakes on commit, sends an opted-in title, persists success and stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("push-worker")?
+        put_key(dir)?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(test_config(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.sys.Random.bytes(32)?) } {
+            start()
+            assert enabled()
+            let .Some(worker) = t3.jobs.Jobs.next() else { assert false; return }
+            assert worker.kind == BOX
+            assert call("PUT", session("mobile")?.token, SAMPLE.replace("generic", "title")).status == 204
+            create_thread()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            scope {
+                let task = fork { drain(worker.arg, port) }
+                let event = try emit("runtime-request.updated", "{\"id\":\"question\",\"nodeId\":\"node\",\"threadId\":\"t\",\"kind\":\"user_input\",\"status\":\"pending\",\"createdAt\":\"${t3.core.now_iso()}\"}")
+                let ok = mock(listener, 200, "", "Private title")
+                t3.jobs.Jobs.stop()
+                std.tasks.Task.join_ok(move task)
+                let _ = event?
+                assert ok
+            }
+            assert t3.jobs.Jobs.names(BOX).len() == 0
+            assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'delivered' and attempts = 1", [])? == 1
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "APNs connects but sends no request for a stale preview, token, trigger or session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("push-recheck")?
+        put_key(dir)?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(test_config(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.sys.Random.bytes(32)?) } {
+            assert configure(t3.core.now_ms())
+            let a = session("mobile")?
+            create_thread()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let cursor: i64 = 0
+            let title = SAMPLE.replace("generic", "title")
+            for change in ["preview", "rotate", "trigger", "unregister", "revoke"] {
+                assert call("PUT", a.token, title).status == 204
+                cursor = ask(change, cursor)?
+                let .Some(job) = next_job()? else { assert false; return }
+                let .Some(snapshot) = pending(job)? else { assert false; return }
+                match change {
+                    "preview" => assert call("PUT", a.token).status == 204
+                    "rotate" => assert call("PUT", a.token, title.replace("AaBb", "cdef")).status == 204
+                    "trigger" => assert call("PUT", a.token, title.replace("true", "false")).status == 204
+                    "unregister" => assert call("DELETE", a.token).status == 204
+                    _ => {
+                        // Leave the device and job in place to exercise the persisted session check.
+                        let _ = t3.store.tx { db => db.exec("update auth_sessions set revoked_at = ? where session_id = ?", [txt(t3.core.now_iso()), txt(a.id)])? }?
+                    }
+                }
+                let result = send(job, snapshot, "Private title", std.sys.Net.local_port(listener)?)?
+                assert result.kind == "cancelled"
+                let p = std.os.poll_batch(listener.borrow().raw_fd(), std.os.POLLIN)
+                assert t3.child.ready(mut p, 1, 1000) > 0
+                let peer = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let bytes = std.bytes.Bytes.new()
+                assert std.sys.Net.recv(peer, mut bytes)? == 0
+                finish(job, snapshot, result)?
+                assert next_job()? is .None
+            }
+            assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'cancelled' and attempts = 0", [])? == 5
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "APNs HTTP/2 loopback: stored events, retries, delivery and timestamp-guarded invalidation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("push-delivery")?
+        std.sys.Fs.make_dir_all("$dir/userdata/secrets")?
+        put_key(dir)?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(test_config(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.sys.Random.bytes(32)?) } {
+            assert configure(t3.core.now_ms())
+            let a = session("mobile")?
+            assert call("PUT", a.token).status == 204
+            create_thread()?
+            let cursor = ask("one", 0)?
+            assert catch_up(0)? == cursor
+            assert t3.store.read_int("select count(*) from ios_push_outbox", [])? == 1
+            let .Some(first) = next_job()? else { assert false; return }
+            assert first.subject == "one" && first.kind == "input" && first.attempts == 0
+            let issuer = "https://example.invalid"
+            let typ = "t3-env-activity+jwt"
+            let found = shell("t")?
+            let proof = t3.relay.activity_proof(issuer, "t", t3.dom.parse(r#"{"phase":"waiting_for_input"}"#), found, "")?
+            let public = t3.cloud.own_pair()?.public
+            let now = t3.core.now_ms() / 1000
+            let verified = t3.cloud.verify(proof, public, typ, "t3-env:e", issuer, now)?
+            assert t3.dom.get(verified, "directIosPush").encode() == r#"["3281f2ac63555ada3a29717a60d88702b7d369ef10beb30df3473e94cad972fe"]"#
+            assert (try t3.cloud.verify(proof, public, typ, "t3-env:e", "https://other.invalid", now)) is .Err(_)
+            let working = t3.relay.activity_proof(issuer, "t", t3.dom.parse(r#"{"phase":"running"}"#), found, "")?
+            assert !t3.dom.has(t3.cloud.peek(working), "directIosPush")
+            assert attempt(first, 503, "")?
+            let .Some(retry) = next_job()? else { assert false; return }
+            assert retry.attempts == 1 && retry.due >= first.due + 1000
+            assert attempt(retry, 429, r#"{"reason":"TooManyRequests"}"#)?
+            let .Some(again) = next_job()? else { assert false; return }
+            assert again.attempts == 2 && again.due >= t3.core.now_ms() + 1000
+            assert attempt(again, 200, "")?
+            assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'delivered' and attempts = 3", [])? == 1
+            cursor = ask("provider", cursor)?
+            let .Some(expired) = next_job()? else { assert false; return }
+            assert attempt(expired, 403, r#"{"reason":"ExpiredProviderToken"}"#)?
+            assert t3.memory.Memory.get(JWT) is .None
+            for _ in 0..2 {
+                let .Some(next) = next_job()? else { assert false; return }
+                assert claims("input", t3.core.now_iso()) is .Some(_)
+                assert attempt(next, 503, "")?
+            }
+            assert claims("input", t3.core.now_iso()) is .None
+            let .Some(recover) = next_job()? else { assert false; return }
+            assert attempt(recover, 200, "")?
+            assert claims("input", t3.core.now_iso()) is .Some(_)
+            cursor = ask("rotation", cursor)?
+            let .Some(rotation) = next_job()? else { assert false; return }
+            let cached = bearer(now)
+            std.sys.Fs.rename("$dir/test.p8", "$dir/old.p8")?
+            put_key(dir)?
+            assert attempt(rotation, 403, r#"{"reason":"InvalidProviderToken"}"#)?
+            assert t3.memory.Memory.get(JWT) is .None
+            assert claims("input", t3.core.now_iso()) is .None
+            let .Some(reload) = next_job()? else { assert false; return }
+            assert attempt(reload, 200, "")?
+            assert bearer(now) is .Some(_) && bearer(now) != cached
+            assert claims("input", t3.core.now_iso()) is .Some(_)
+            cursor = ask("two", cursor)?
+            let .Some(stale) = next_job()? else { assert false; return }
+            assert attempt(stale, 410, r#"{"reason":"Unregistered","timestamp":1}"#)?
+            assert claims("input", t3.core.now_iso()) is .Some(_)
+            cursor = ask("three", cursor)?
+            let .Some(bad) = next_job()? else { assert false; return }
+            assert attempt(bad, 400, r#"{"reason":"BadDeviceToken"}"#)?
+            assert claims("input", t3.core.now_iso()) is .None
+            assert t3.store.read_int("select count(*) from ios_push_devices", [])? == 0
+            cursor = ask("unsubscribed", cursor)?
+            assert next_job()? is .None
+            assert call("PUT", a.token).status == 204
+            assert claims("input", t3.core.now_iso()) is .Some(_)
+            cursor = ask("wrong-env", cursor)?
+            let _ = t3.store.tx { db =>
+                db.exec("update ios_push_outbox set payload_json = json_set(payload_json, '$.body.environmentId', 'other') where state = 'pending'", [])?
+            }?
+            let .Some(wrong) = next_job()? else { assert false; return }
+            deliver(wrong, 1)?
+            assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'cancelled' and attempts = 0", [])? == 1
+            cursor = ask("z-last", cursor)?
+            let .Some(last) = next_job()? else { assert false; return }
+            assert attempt(last, 410, "{\"reason\":\"Unregistered\",\"timestamp\":${t3.core.now_ms()}}")?
+            assert t3.store.read_int("select count(*) from ios_push_devices", [])? == 0
+            assert t3.store.read_int("select count(*) from ios_push_outbox where state = 'failed'", [])? == 3
+            assert call("PUT", a.token).status == 204
+            cursor = ask("zz-rotate", cursor)?
+            let .Some(inflight) = next_job()? else { assert false; return }
+            let .Some(old) = pending(inflight)? else { assert false; return }
+            assert call("PUT", a.token, SAMPLE.replace("AaBb", "cdef")).status == 204
+            finish(inflight, old, classify(Response { status: 410, body: r#"{"reason":"Unregistered"}"# }))?
+            assert t3.store.read_text("select token from ios_push_devices", [])? == .Some("cdef")
+            assert claims("input", t3.core.now_iso()) is .Some(_)
+            cursor = ask("zz-topic", cursor)?
+            let .Some(topic) = next_job()? else { assert false; return }
+            let .Some(rotated) = pending(topic)? else { assert false; return }
+            finish(topic, rotated, classify(Response { status: 400, body: r#"{"reason":"DeviceTokenNotForTopic"}"# }))?
+            let _ = ask("zz-wait", cursor)?
+            let .Some(blocked) = next_job()? else { assert false; return }
+            assert pending(blocked)? is .None && claims("input", t3.core.now_iso()) is .None
+            assert call("PUT", a.token).status == 204 && pending(blocked)? is .Some(_)
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "iOS device ownership, rotation, claims, session revocation and removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("push-registration")?
+        put_key(dir)?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(test_config(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.sys.Random.bytes(32)?) } {
+            let now = t3.core.now_ms()
+            assert configure(now)
+            let v = caps()
+            assert t3.dom.flag(v, "iosPushV1") && t3.dom.flag(v, "iosPushClaimsV1")
+            let issued = now / 1000
+            let cached = bearer(issued)
+            assert bearer(issued + 2699) == cached && bearer(issued + 2700) != cached
+            let a = session("mobile")?
+            let b = session("other")?
+            assert call("PUT", "").status == 401 && call("DELETE", "invalid").status == 401
+            assert call("PUT", "${a.token}x").status == 401
+            assert call("PUT", session("mcp-client")?.token).status == 401
+            assert call("PUT", session("limited", "[]")?.token).status == 403
+            for subject in ["reusable-dev-token", "reusable-dev-token-child", "watch-client"] {
+                assert call("PUT", session(subject)?.token).status == 403
+            }
+            assert call("PUT", a.token, SAMPLE, "bad%20id").status == 400
+            assert call("PUT", a.token, SAMPLE.replace("com.example.test", "com.example.denied")).status == 403
+            for bad in [SAMPLE.replace("AaBb", "bad"), SAMPLE.replace("true", "1"), SAMPLE.replace("input", "other"), SAMPLE.replace("generic", "full"), "{}", "{"] {
+                let no = call("PUT", a.token, bad)
+                assert no.status == 400
+                assert std.text.from_utf8_lossy(no.body.view_of()) == r#"{"_tag":"EnvironmentHttpBadRequestError","message":"Invalid iOS push registration."}"#
+            }
+            assert call("PUT", a.token).status == 204
+            assert call("GET", a.token).status == 404 && call("POST", a.token).status == 404
+            assert call("PUT", b.token).status == 403 && call("DELETE", b.token).status == 403
+            assert t3.store.read_text("select token from ios_push_devices", [])? == .Some("aabb")
+            let first = t3.store.read_text("select subscribed_at from ios_push_devices", [])? ?? ""
+            assert claims("input", t3.core.iso(now - 1)) is .None && claims("unknown", first) is .None
+            let .Some(hashes) = claims("failure", first) else { assert false; return }
+            assert hashes.encode() == r#"["3281f2ac63555ada3a29717a60d88702b7d369ef10beb30df3473e94cad972fe"]"#
+            assert call("PUT", a.token, SAMPLE.replace("AaBb", "cd").replace("sandbox", "production")).status == 204
+            assert t3.store.read_text("select subscribed_at from ios_push_devices where token = 'cd' and aps_environment = 'production'", [])? == .Some(first.clone())
+            enqueue("t", "t", "input", "req", "", t3.core.now_ms(), true)?
+            assert next_job()? is .Some(_)
+            assert t3.auth.revoke_session(a.id)?
+            assert claims("input", t3.core.now_iso()) is .None
+            assert next_job()? is .None && t3.store.read_int("select count(*) from ios_push_devices", [])? == 0
+            assert call("DELETE", a.token).status == 401
+            assert call("PUT", b.token).status == 204
+            assert t3.store.read_text("select state from ios_push_outbox", [])? == .Some("cancelled")
+            assert call("DELETE", b.token).status == 204 && call("DELETE", b.token).status == 204
+            assert t3.store.read_int("select count(*) from ios_push_devices", [])? == 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

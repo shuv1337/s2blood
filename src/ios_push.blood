@@ -1,0 +1,181 @@
+/// Authenticated device subscriptions and the claims inside the signed relay activity proof.
+namespace t3.ios_push
+
+const PREFIX: str = "/api/mobile/ios-push/v1/devices/"
+const READ: str = "orchestration:read"
+
+fn txt(s: str) -> t3.sqlite.Val { .Text(s.clone()) }
+fn digest(s: str) -> str { std.enc.hex_str(std.crypto.sha256(s)) }
+
+fn installation(raw: str) -> Option<str> {
+    let bytes = std.enc.percent_decode_bytes(raw) catch { _ => return .None }
+    if bytes.len() == 0 || bytes.len() > 128 { return .None }
+    for c in bytes {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return .None }
+    }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+@derive(Eq)
+struct Device {
+    token: str, topic: str, environment: str, triggers: str, preview: str,
+    session: str = "", installation: str = "", updated: str = "",
+}
+
+fn triggers(value: std.json.Value) -> Option<str> {
+    let obj = std.json.object()
+    for name in ["approval", "input", "completion", "failure"] {
+        let flag = t3.dom.get(value, name).as_bool() ?? return .None
+        obj.push(name, t3.dom.of_bool(flag))
+    }
+    .Some(obj.finish().encode())
+}
+
+fn registration(raw: [u8]) -> Option<Device> {
+    let v = std.json.Value.parse_bytes(raw) ?? return .None
+    let token = t3.dom.text(v, "token")
+    let topic = t3.dom.text(v, "topic")
+    let environment = t3.dom.text(v, "apsEnvironment")
+    let preview = t3.dom.text(v, "preview")
+    if !token_ok(token) || !topic_ok(topic) || gateway(environment) is .None || (preview != "generic" && preview != "title") { return .None }
+    .Some(Device { token: std.text.ascii_lower_str(token), topic, environment, preview, triggers: triggers(t3.dom.get(v, "triggers")) ?? return .None })
+}
+
+fn principal(id: str, subject: str) -> bool {
+    !id.starts_with("dev-auth-") && subject != "reusable-dev-token" && subject != "reusable-dev-token-child" && subject != "mcp-client" && subject != "watch-client"
+}
+
+/// Recheck the persisted owner, including during delivery. A connected socket can outlive its session.
+fn active(db: t3.sqlite.Db, id: str, now: i64) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("select subject, scopes, expires_at from auth_sessions where session_id = ? and revoked_at is null")?
+    defer st.finish()
+    st.bind(1, txt(id))?
+    if !st.step()? || !principal(id, st.text(0)) || t3.core.parse_iso(st.text(2)) <= now { return false }
+    for scope in t3.dom.list(t3.dom.parse(st.text(1))) { if (scope.as_str() ?? "") == READ { return true } }
+    false
+}
+
+fn cancel(db: t3.sqlite.Db, id: str, at: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let _ = db.exec("update ios_push_outbox set state = 'cancelled', updated_at = ? where installation_id = ? and state = 'pending'", [txt(at), txt(id)])?
+}
+
+fn prune(db: t3.sqlite.Db, session: str, at: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    for id in t3.shell_rows.column(db, "delete from ios_push_devices where session_id = ? returning installation_id", [txt(session)])? {
+        cancel(db, id, at)?
+    }
+}
+
+/// Called after revocation commits. The periodic sweep also covers timeouts and missed cleanup.
+pub fn sessions_ended(gone: Vec<str>) needs { t3.World } {
+    if gone.len() == 0 || !enabled() { return }
+    let at = t3.core.now_iso()
+    let _ = try t3.store.tx { db =>
+        for id in gone { prune(db, id, at)? }
+    }
+}
+
+fn change(db: t3.sqlite.Db, session: str, id: str, input: Option<Device>, now: i64) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    if !active(db, session, now)? { return false }
+    let at = t3.core.iso(now)
+    if t3.store.text(db, "select session_id from ios_push_devices where installation_id = ?", [txt(id)])? is .Some(owner) {
+        if owner != session {
+            if active(db, owner, now)? { return false }
+            prune(db, owner, at)?
+        }
+    }
+    let .Some(d) = input else {
+        let _ = db.exec("delete from ios_push_devices where installation_id = ? and session_id = ?", [txt(id), txt(session)])?
+        cancel(db, id, at)?
+        return true
+    }
+    db.exec("""
+        insert into ios_push_devices (installation_id, session_id, token, topic, aps_environment, triggers_json,
+          preview, subscribed_at, registered_at, updated_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
+        on conflict (installation_id) do update set token = excluded.token, topic = excluded.topic,
+          aps_environment = excluded.aps_environment, triggers_json = excluded.triggers_json,
+          preview = excluded.preview, updated_at = excluded.updated_at,
+          registered_at = case when token = excluded.token and topic = excluded.topic
+            and aps_environment = excluded.aps_environment then registered_at else excluded.registered_at end
+        where session_id = excluded.session_id
+        """, [txt(id), txt(session), txt(d.token), txt(d.topic), txt(d.environment), txt(d.triggers), txt(d.preview), txt(at)])? > 0
+}
+
+fn problem(status: u16, tag: str, message: str) -> t3.server.Response {
+    t3.server.Response { status, body: t3.json.bytes("{\"_tag\":\"EnvironmentHttp${tag}Error\",\"message\":${std.json.encode(message)}}") }
+}
+fn forbidden() -> t3.server.Response { problem(403, "Forbidden", "This iOS push registration is not allowed.") }
+
+pub fn handle(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if t3.fixture.on() || t3.fixture.readonly() { return t3.fixture.denied("iOS push registration") }
+    if !req.path.starts_with(PREFIX) || !(req.method is .Put || req.method is .Delete) { return t3.auth.empty(404) }
+    let raw = req.path[t3.cut.at(req.path, PREFIX.len)..req.path.len]
+    if raw == "" || raw.contains("/") { return t3.auth.empty(404) }
+    let user = match t3.auth.require(req, READ) { .Ok(v) => v, .Err(no) => return no }
+    let id = installation(raw) ?? return t3.auth.empty(400)
+    let input: Option<Device> = if req.method is .Put {
+        let d = registration(req.body()) ?? return problem(400, "BadRequest", "Invalid iOS push registration.")
+        .Some(d)
+    } else { .None }
+    if !enabled() { return t3.auth.empty(503) }
+    if !principal(user.id, user.subject) { return forbidden() }
+    if input is .Some(d) { if !allowed(d.topic) { return forbidden() } }
+    let ok = t3.store.tx { db => change(db, user.id, id, input, t3.core.now_ms())? } catch {
+        t3.sqlite.SqlError { .. } => return problem(500, "InternalServer", "Could not update the iOS push registration.")
+    }
+    if !ok { return forbidden() }
+    let _ = t3.memory.Memory.remove("ios-push:rejected:$id")
+    t3.auth.empty(204)
+}
+
+fn device(row: Vec<str>) -> Device {
+    Device { installation: row[0].clone(), session: row[1].clone(), token: row[2].clone(), topic: row[3].clone(),
+        environment: row[4].clone(), triggers: row[5].clone(), preview: row[6].clone(), updated: row[7].clone() }
+}
+
+fn fingerprint(d: Device) -> str { digest(t3.shell_rows.list_of([d.session.clone(), d.token.clone(), d.topic.clone(), d.environment.clone(), d.updated.clone()])) }
+
+fn rejected(d: Device, claiming: bool) -> bool needs { t3.memory.Memory } {
+    let b = t3.memory.Memory.get("ios-push:rejected:${d.installation}") ?? return false
+    let reason = std.text.from_utf8_lossy(b.view_of())
+    let key = fingerprint(d)
+    // A malformed notification suppresses claims, but a different payload can still succeed.
+    reason == "device:$key" || (claiming && reason == "permanent:$key")
+}
+
+fn expiry(kind: str, at: i64) -> i64 needs { t3.memory.Memory } {
+    if at < remembered_int(START) { return 0 }
+    match kind { "input" | "approval" => at + 900_000, "completion" | "failure" => at + 3_600_000, _ => 0 }
+}
+
+const COLUMNS: str = "d.installation_id, d.session_id, d.token, d.topic, d.aps_environment, d.triggers_json, d.preview, d.updated_at"
+
+/// Claims intentionally ignore trigger preferences: a muted kind should stay muted on the relay.
+fn candidates(at: str) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    let st = db.prepare("select $COLUMNS from ios_push_devices d where subscribed_at <= ? order by subscribed_at, installation_id")?
+    defer st.finish()
+    st.bind(1, txt(at))?
+    let hashes: Vec<str> = []
+    while hashes.len() < 16 && st.step()? {
+        let row: Vec<str> = []
+        for i in 0..8 { row.push(st.text(i.to_i32())) }
+        let d = device(row)
+        if !token_ok(d.token) || !allowed(d.topic) || gateway(d.environment) is .None || remembered_int(health(d.topic, d.environment)) >= 3 { continue }
+        if rejected(d, true) { continue }
+        if !active(db, d.session, t3.core.now_ms())? { continue }
+        let hash = digest("ios-push-claim:v1:${std.text.ascii_lower_str(d.token)}")
+        if !hashes.contains(hash) { hashes.push(hash) }
+    }
+    hashes
+}
+
+pub fn claims(kind: str, occurred: str) -> Option<std.json.Value> needs { t3.World } {
+    if !enabled() { return .None }
+    let at = t3.core.parse_iso(occurred)
+    let end = expiry(kind, at) / 1000
+    if end <= t3.core.now_ms() / 1000 { return .None }
+    let hashes = candidates(t3.core.iso(at)) catch { _ => return .None }
+    if hashes.len() == 0 || end <= t3.core.now_ms() / 1000 { return .None }
+    .Some(t3.dom.parse(t3.shell_rows.list_of(hashes)))
+}

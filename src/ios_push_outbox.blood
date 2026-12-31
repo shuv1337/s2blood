@@ -1,0 +1,306 @@
+/// Catch up from the persisted event log, and recheck the projection before every send.
+namespace t3.ios_push
+
+const BOX: str = "ios-push"
+const CONFIRM: i64 = 5000
+
+pub fn start() needs { t3.World } {
+    if t3.fixture.on() || setting("KEY_PATH") == "" { return }
+    let now = t3.core.now_ms()
+    let cursor = t3.store.read_int("select max(sequence) from orchestration_events", []) catch { _ => return }
+    if !configure(now) { return }
+    if !t3.jobs.Jobs.open(BOX) { let _ = t3.memory.Memory.remove(START); return }
+    if !t3.jobs.Jobs.offer(BOX, "$cursor") {
+        t3.jobs.Jobs.close(BOX)
+        let _ = t3.memory.Memory.remove(START)
+    }
+}
+
+/// Under the writer lock: a single wakeup suffices, even if delivery is busy.
+pub fn changed(events: Vec<t3.events.Stored>) needs { t3.events.Writing } {
+    if t3.memory.Memory.get(START) is .None || t3.jobs.Jobs.waiting(BOX) > 0 { return }
+    for s in events {
+        if s.event.kind == "turn-item.updated" {
+            match t3.doc.text(s.payload, "type") {
+                "secret_request" | "link_request" | "user_message" | "command_execution" | "dynamic_tool" | "subagent" => {}
+                _ => continue
+            }
+        }
+        match s.event.kind {
+            "run.updated" | "runtime-request.updated" | "turn-item.updated" | "provider-thread.updated" | "thread.pull-request-synced" | "subagent.updated" => {
+                let _ = t3.jobs.Jobs.post(BOX, b"wake")
+                return
+            }
+            _ => {}
+        }
+    }
+}
+
+fn shell(id: str) -> Option<t3.shell_rows.Row> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let rows = t3.shell_rows.read_rows(" and t.thread_id = ?", [txt(id)])?
+    if rows.len() == 0 || rows[0].archived { .None } else { .Some(rows[0].clone()) }
+}
+fn word(r: t3.shell_rows.Row, key: str) -> str {
+    let s = t3.doc.get(r.fields, key)
+    if s == "null" { "" } else { t3.doc.unquote(s) }
+}
+fn parent(source: t3.shell_rows.Row) -> Option<t3.shell_rows.Row> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = source.clone()
+    let seen: Vec<str> = []
+    while !r.listed {
+        if r.parent == "" || seen.contains(r.parent) { return .None }
+        seen.push(r.parent.clone())
+        r = shell(r.parent)? ?? return .None
+    }
+    .Some(r)
+}
+fn child_wait(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ids: Vec<str> = [id.clone()]
+    let at: u64 = 0
+    while at < ids.len() {
+        for child in t3.shell_rows.read_column("select distinct child_thread_id from orchestration_v2_projection_subagents where thread_id = ? and origin = 'app_owned' and child_thread_id is not null", [txt(ids[at])])? {
+            if ids.contains(child) { continue }
+            let r = shell(child)? ?? continue
+            if t3.relay.direct_wait(r) { return true }
+            ids.push(child.clone())
+        }
+        at += 1
+    }
+    false
+}
+
+fn alert_data(notification: str, thread: str, run: str) -> std.json.Value needs { t3.core.Cfg } {
+    t3.dom.of([
+        ("v", .Some(t3.dom.of_int(1))), ("notificationId", .Some(t3.dom.of_str(notification))),
+        ("environmentId", .Some(t3.dom.of_str(t3.core.Cfg.get().environment_id))), ("threadId", .Some(t3.dom.of_str(thread))),
+        ("runId", if run == "" { .None } else { .Some(t3.dom.of_str(run)) }),
+    ])
+}
+
+fn enqueue(source: str, target: str, kind: str, subject: str, run: str, occurred: i64, confirming: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let expires = expiry(kind, occurred)
+    let now = t3.core.now_ms()
+    if expires / 1000 <= now / 1000 || subject == "" { return }
+    let wait = kind == "input" || kind == "approval"
+    let id = digest(t3.shell_rows.list_of([t3.core.Cfg.get().environment_id.clone(), source.clone(), if wait { "request" } else { "run" }, subject.clone()]))
+    let data = alert_data(id, target, run)
+    let _ = t3.store.tx { db =>
+        db.exec("""
+            insert into ios_push_outbox (id, installation_id, notification_id, thread_id, kind, subject_id, run_id,
+              payload_json, state, confirming, attempts, next_attempt_at, expires_at, created_at, updated_at)
+            select lower(hex(randomblob(16))), installation_id, ?1, ?2, ?3, ?4, nullif(?5, ''), ?6,
+              'pending', ?7, 0, ?8, ?9, ?10, ?10 from ios_push_devices
+            where json_valid(triggers_json) and json_extract(triggers_json, ?11) = 1 and subscribed_at <= ?12
+            on conflict (installation_id, notification_id) do nothing
+            """, [txt(id), txt(source), txt(kind), txt(subject), txt(run), txt("{\"body\":${data.encode()}}"),
+                .Int(if confirming { 1 } else { 0 }), txt(t3.core.iso(if wait { now } else { now + CONFIRM })), txt(t3.core.iso(expires)),
+                txt(t3.core.iso(now)), txt("$.$kind"), txt(t3.core.iso(occurred))])?
+    }?
+}
+
+fn observe(thread: str, event: str, at: str, payload: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.core.parse_iso(at) < remembered_int(START) { return }
+    let item = t3.doc.text(payload, "type")
+    let wait = event == "runtime-request.updated" || (event == "turn-item.updated" && t3.doc.text(payload, "nodeId") != "" && (item == "secret_request" || item == "link_request" || item == "user_message"))
+    let run = event == "run.updated"
+    let id = if event == "provider-thread.updated" { t3.doc.text(payload, "appThreadId") } else { "" }
+    let r = shell(if id == "" { thread } else { id })? ?? return
+    let top = parent(r)? ?? return
+    let reset = wait || (run && !r.listed && t3.relay.direct_wait(r))
+    let hold = false
+    if !run && !wait && r.listed {
+        let phase = t3.relay.direct_phase(r, true)
+        hold = (phase != "" && phase != "completed" && phase != "failed")
+            || (event == "subagent.updated" && t3.doc.active(t3.doc.text(payload, "status")))
+            || (word(r, "latestRunId") != "" && t3.shell_rows.event_holds(event, payload, t3.doc.get(r.fields, "latestRunBackgroundWake") == "true"))
+    }
+    if reset || hold {
+        let _ = t3.store.tx { db =>
+            db.exec("update ios_push_outbox set confirming = 0, updated_at = ? where thread_id = ? and state = 'pending' and confirming = 1 and (kind = 'completion' or (kind = 'failure' and ?))", [txt(t3.core.now_iso()), txt(top.id), .Int(if reset { 1 } else { 0 })])?
+        }?
+    }
+    if run {
+        let status = t3.doc.text(payload, "status")
+        let subject = t3.doc.text(payload, "id")
+        if !r.listed || (status != "completed" && status != "failed") || word(r, "latestRunId") != subject { return }
+        let ended = t3.doc.text(payload, "completedAt")
+        let phase = t3.relay.direct_phase(r, false)
+        if phase == "" { return }
+        let confirming = phase == status && !child_wait(r.id)?
+        enqueue(r.id, r.id, if status == "completed" { "completion" } else { "failure" }, subject, subject, t3.core.parse_iso(if ended == "" { at } else { ended }), confirming)?
+    } else if wait && t3.relay.direct_wait(r) {
+        let q = t3.doc.get(r.fields, "pendingRuntimeRequest")
+        let kind = if t3.doc.text(q, "kind") == "user_input" { "input" } else { "approval" }
+        enqueue(r.id, top.id, kind, t3.doc.text(q, "id"), if r.listed { word(r, "activeRunId") } else { "" }, t3.core.parse_iso(t3.doc.text(q, "createdAt")), true)?
+    }
+}
+
+/// A cursor advances only after processing a batch. Repeated events deduplicate by installation and notification.
+fn catch_up(cursor: i64) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let end = t3.store.read_int("select max(sequence) from orchestration_events", [])?
+    if end <= cursor { return cursor }
+    let rows = t3.shell_rows.read_table("""
+        select sequence, stream_id, event_type, occurred_at, payload_json from orchestration_events
+        where sequence > ? and sequence <= ? and application_event_version = 2 and aggregate_kind = 'thread'
+          and (event_type in ('run.updated','runtime-request.updated','provider-thread.updated','thread.pull-request-synced','subagent.updated')
+            or (event_type = 'turn-item.updated' and json_extract(payload_json, '$.type') in
+              ('secret_request','link_request','user_message','command_execution','dynamic_tool','subagent')))
+        order by sequence limit 64
+        """, [.Int(cursor), .Int(end)], 5)?
+    for row in rows { observe(row[1], row[2], row[3], row[4])? }
+    if rows.len() < 64 { end } else { std.text.parse_i64(rows[63][0]) ?? cursor }
+}
+
+struct Job {
+    id: str, thread: str, kind: str, subject: str, data: std.json.Value, confirming: bool, attempts: i64, due: i64, expires: i64,
+}
+
+fn next_job() -> Option<Job> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let rows = t3.shell_rows.read_table("""
+        select id, thread_id, kind, subject_id, payload_json, confirming, attempts, next_attempt_at, expires_at
+        from ios_push_outbox where state = 'pending' order by next_attempt_at limit 1
+        """, [], 9)?
+    if rows.len() == 0 { return .None }
+    let r = rows[0].clone()
+    .Some(Job { id: r[0].clone(), thread: r[1].clone(), kind: r[2].clone(), subject: r[3].clone(),
+        data: t3.dom.get(t3.dom.parse(r[4]), "body"), confirming: r[5] == "1", attempts: std.text.parse_i64(r[6]) ?? 0,
+        due: t3.core.parse_iso(r[7]), expires: t3.core.parse_iso(r[8]) })
+}
+
+fn update(db: t3.sqlite.Db, job: Job, state: str, attempts: i64, delay: i64, confirming: bool, now: i64) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let next = if now + delay < job.expires { now + delay } else { job.expires }
+    let _ = db.exec("update ios_push_outbox set state = ?, attempts = ?, next_attempt_at = ?, updated_at = ?, confirming = ? where id = ? and state = 'pending'",
+        [txt(state), .Int(attempts), txt(t3.core.iso(next)), txt(t3.core.iso(now)), .Int(if confirming { 1 } else { 0 }), txt(job.id)])?
+}
+
+fn finish(job: Job, d: Device, out: Outcome) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if out.kind == "cancelled" {
+        let _ = t3.store.tx { db => update(db, job, "cancelled", job.attempts, 0, job.confirming, t3.core.now_ms())? }?
+        return
+    }
+    let retry = out.kind == "retry" || out.kind == "throttled"
+    let state = if retry { "pending" } else if out.kind == "delivered" { "delivered" } else { "failed" }
+    let delay = if !retry { 0 } else if job.attempts >= 6 { 60_000 } else { 1000i64 << job.attempts }
+    let now = t3.core.now_ms()
+    let _ = t3.store.tx { db =>
+        update(db, job, state, job.attempts + 1, delay, job.confirming, now)?
+        if out.kind == "invalid" {
+            // BadDeviceToken often has no timestamp. Still retire the exact rejected route.
+            let cutoff: t3.sqlite.Val = if out.timestamp > 0 { txt(t3.core.iso(out.timestamp)) } else { .Null }
+            let removed = db.exec("""
+                delete from ios_push_devices where installation_id = ? and session_id = ? and token = ?
+                  and topic = ? and aps_environment = ? and (?6 is null or registered_at <= ?6)
+                """, [txt(d.installation), txt(d.session), txt(d.token), txt(d.topic), txt(d.environment), cutoff])?
+            if removed > 0 { cancel(db, d.installation, t3.core.iso(now))? }
+        }
+    }?
+    let key = "ios-push:rejected:${d.installation}"
+    if out.kind == "delivered" { let _ = t3.memory.Memory.remove(key) }
+    if out.kind == "device" || out.kind == "permanent" {
+        t3.memory.Memory.put(key, std.bytes.of_str("${out.kind}:${fingerprint(d)}"))
+    }
+}
+
+/// No SQLite lock spans a network operation.
+fn pending(job: Job) -> Option<Device> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let rows = t3.shell_rows.read_table("select $COLUMNS from ios_push_devices d join ios_push_outbox o on d.installation_id = o.installation_id where o.id = ? and o.state = 'pending'", [txt(job.id)], 8)?
+    if rows.len() == 0 { return .None }
+    let d = device(rows[0])
+    let db = t3.store.Store.reader()
+    let ok = try active(db, d.session, t3.core.now_ms())
+    t3.store.Store.release(db)
+    if !ok? {
+        let _ = t3.store.tx { writer => prune(writer, d.session, t3.core.now_iso())? }?
+        return .None
+    }
+    let prefs = t3.dom.parse(d.triggers)
+    if rejected(d, false) || !allowed(d.topic) || !token_ok(d.token) || gateway(d.environment) is .None || triggers(prefs) is .None || !t3.dom.flag(prefs, job.kind) { return .None }
+    .Some(d)
+}
+
+fn current(job: Job, target: str) -> (str, str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = shell(job.thread)? ?? return ("cancelled", "")
+    if job.kind == "approval" || job.kind == "input" {
+        let q = t3.doc.get(r.fields, "pendingRuntimeRequest")
+        if !t3.relay.direct_wait(r) || t3.doc.text(q, "id") != job.subject || (t3.doc.text(q, "kind") == "user_input") != (job.kind == "input") { return ("cancelled", "") }
+        let top = parent(r)? ?? return ("cancelled", "")
+        if top.id != target { return ("cancelled", "") }
+        return ("ready", word(top, "title"))
+    }
+    let status = if job.kind == "completion" { "completed" } else { "failed" }
+    if target != r.id || word(r, "latestRunId") != job.subject || word(r, "status") != status { return ("cancelled", "") }
+    let phase = t3.relay.direct_phase(r, job.kind == "completion" && job.confirming)
+    if phase == "" { return ("cancelled", "") }
+    if phase != status || child_wait(r.id)? { return ("held", "") }
+    if !job.confirming { return ("confirm", "") }
+    ("ready", word(r, "title"))
+}
+
+fn deliver(job: Job, test_port: u16) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !enabled() || t3.fixture.readonly() { return }
+    let now = t3.core.now_ms()
+    let id = t3.dom.text(job.data, "notificationId")
+    let target = t3.dom.text(job.data, "threadId")
+    let run = t3.dom.text(job.data, "runId")
+    let copy = match job.kind {
+        "approval" => "An agent needs your approval."
+        "input" => "An agent is waiting for your input."
+        "completion" => "An agent finished its run."
+        "failure" => "An agent run failed."
+        _ => ""
+    }
+    let valid = copy != "" && job.expires / 1000 > now / 1000 && t3.dom.get(job.data, "v").as_i64() == .Some(1)
+        && id.len == 64 && token_ok(id) && std.text.ascii_lower_str(id) == id && target.trim() != ""
+        && (!t3.dom.has(job.data, "runId") || run.trim() != "") && t3.dom.text(job.data, "environmentId") == t3.core.Cfg.get().environment_id
+    let (state, title) = if valid { current(job, target)? } else { ("cancelled", "") }
+    if state == "held" || state == "confirm" {
+        let _ = t3.store.tx { db => update(db, job, "pending", job.attempts, CONFIRM, state == "confirm", now)? }?
+        return
+    }
+    let dest: Option<Device> = if state == "ready" { pending(job)? } else { .None }
+    let .Some(d) = dest else {
+        let _ = t3.store.tx { db => update(db, job, "cancelled", job.attempts, 0, job.confirming, now)? }?
+        return
+    }
+    let heading = if d.preview == "title" { t3.tool_shared.first(title, 160) } else { "S2Code" }
+    let data = alert_data(id, target, run)
+    let payload = "{\"aps\":{\"alert\":{\"title\":${std.json.encode(heading)},\"body\":${std.json.encode(copy)}},\"badge\":1},\"body\":${data.encode()}}"
+    let result = send(job, d, payload, test_port)?
+    finish(job, d, result)?
+}
+
+fn sweep(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = t3.store.tx { db =>
+        let _ = db.exec("delete from ios_push_outbox where expires_at <= ?", [txt(t3.core.iso(now))])?
+        for id in t3.shell_rows.column(db, "select distinct session_id from ios_push_devices", [])? {
+            if !active(db, id, now)? { prune(db, id, t3.core.iso(now))? }
+        }
+    }?
+}
+
+pub fn work(arg: str) needs { t3.World } {
+    drain(arg, 0)
+}
+
+fn drain(arg: str, test_port: u16) needs { t3.World } {
+    if !enabled() || t3.fixture.readonly() { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let cursor = std.text.parse_i64(arg) ?? 0
+    let next_sweep: i64 = 0
+    while !t3.jobs.Jobs.stopped() {
+        let now = t3.core.now_ms()
+        let wait = try {
+            if now >= next_sweep { sweep(now)?; next_sweep = now + 60_000 }
+            let end = catch_up(cursor)?
+            let more = end != cursor
+            cursor = end
+            let delay: i64 = if more { 0 } else { next_sweep - now }
+            if next_job()? is .Some(job) {
+                if job.due <= now { deliver(job, test_port)?; delay = 0 }
+                else if job.due - now < delay { delay = job.due - now }
+            }
+            delay
+        } catch { t3.sqlite.SqlError { .. } => 5000 }
+        if wait > 0 { let _ = t3.jobs.Jobs.take_for(BOX, wait.to_u64()) }
+    }
+}

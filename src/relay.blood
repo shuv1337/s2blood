@@ -53,7 +53,8 @@ fn user_wait(r: t3.shell_rows.Row) -> Option<Wait> {
     let q = field(r, "pendingRuntimeRequest")
     let kind = t3.doc.text(q, "kind")
     let input = kind == "user_input"
-    if subagent && q != "null" && kind != "auth_refresh" && (!input || t3.doc.raw(q, "userOnly") == "true") && (word(r, "activityRunStatus").len > 0 || input) { return .Some(Wait { id: t3.doc.text(q, "id"), input, at: word(r, "updatedAt") }) }
+    let running = (std.text.parse_i64(field(r, "runningSubagentCount")) ?? 0) > 0
+    if subagent && q != "null" && kind != "auth_refresh" && (!input || t3.doc.raw(q, "userOnly") == "true") && (word(r, "activityRunStatus").len > 0 || input || running) { return .Some(Wait { id: t3.doc.text(q, "id"), input, at: word(r, "updatedAt") }) }
     let (task, at) = ("", "")
     for t in t3.doc.items(field(r, "pendingBackgroundTasks")) {
         if t3.doc.raw(t, "needsUserAction") != "true" { continue }
@@ -262,9 +263,48 @@ fn identity(state: std.json.Value, wait: str, run: str) -> str {
 fn working(state: std.json.Value) -> bool { let p = t3.shape.str_at(state, "phase"); p == "starting" || p == "running" }
 fn stamped(state: std.json.Value, at: str) -> std.json.Value { t3.shape.put(state, "updatedAt", t3.dom.of_str(at)) }
 
-fn tell(link: t3.cloud.Link, id: str, state: std.json.Value) needs { t3.World } fails { Failed } {
+/// Background tasks and side chats have no corresponding direct notification.
+pub fn direct_wait(r: t3.shell_rows.Row) -> bool {
+    let q = field(r, "pendingRuntimeRequest")
+    if q == "null" || t3.doc.text(q, "kind") == "auth_refresh" { return false }
+    if r.listed { return true }
+    let w = user_wait(r) ?? return false
+    w.id == t3.doc.text(q, "id")
+}
+
+pub fn direct_phase(r: t3.shell_rows.Row, confirming: bool) -> str {
+    if slept(r) && word(r, "status") == "completed" { return "" }
+    if !confirming { return phase_of(r, .None) }
+    let open = r.clone()
+    t3.doc.set(mut open.fields, "settledOverride", "null")
+    phase_of(open, .None)
+}
+
+fn direct_claims(state: std.json.Value, found: Option<t3.shell_rows.Row>, who: str) -> Option<std.json.Value> needs { t3.World } {
+    if !t3.ios_push.enabled() { return .None }
+    let r = found.clone() ?? return .None
+    let phase = t3.shape.str_at(state, "phase")
+    if phase == "completed" || phase == "failed" {
+        return t3.ios_push.claims(if phase == "completed" { "completion" } else { "failure" }, word(r, "latestRunCompletedAt"))
+    }
+    if phase != "waiting_for_input" && phase != "waiting_for_approval" { return .None }
+    if who != "" { r = (thread(who) catch { _ => return .None }) ?? return .None }
+    if !direct_wait(r) { return .None }
+    t3.ios_push.claims(if phase == "waiting_for_input" { "input" } else { "approval" }, t3.doc.text(field(r, "pendingRuntimeRequest"), "createdAt"))
+}
+
+pub fn activity_proof(issuer: str, id: str, state: std.json.Value, found: Option<t3.shell_rows.Row>, who: str) -> str needs { t3.World } fails { t3.cloud.Refused } {
+    let payload = t3.dom.of([
+        ("environmentId", .Some(t3.dom.of_str(t3.core.Cfg.get().environment_id))),
+        ("threadId", .Some(t3.dom.of_str(id))), ("state", .Some(state.clone())),
+        ("directIosPush", direct_claims(state, found, who)),
+    ])
+    t3.cloud.own_note("t3-env-activity+jwt", 300, payload, issuer)?
+}
+
+fn tell(link: t3.cloud.Link, id: str, state: std.json.Value, found: Option<t3.shell_rows.Row>, who: str) needs { t3.World } fails { Failed } {
     let env = t3.core.Cfg.get().environment_id.clone()
-    let proof = t3.cloud.own_note("t3-env-activity+jwt", 300, t3.dom.of([("environmentId", .Some(t3.dom.of_str(env))), ("threadId", .Some(t3.dom.of_str(id))), ("state", .Some(state.clone()))]), link.issuer) catch { t3.cloud.Refused { message, .. } => fail Failed { kind: "note", message } }
+    let proof = activity_proof(link.issuer, id, state, found, who) catch { t3.cloud.Refused { message, .. } => fail Failed { kind: "note", message } }
     let body = t3.dom.of([("state", .Some(ordered(state))), ("proof", .Some(t3.dom.of_str(proof)))]).encode()
     let headers: Vec<(str, str)> = [("content-type", "application/json"), ("accept", "application/json"), ("authorization", "Bearer ${link.credential}")]
     let a = t3.web.ask(.Post, "${link.url}/v1/environments/${t3.ids.enc(env)}/threads/${t3.ids.enc(id)}/agent-activity", headers, body, 10, 1 << 20) ?? fail Failed { kind: "relay", message: "The relay could not be reached." }
@@ -324,7 +364,7 @@ fn publish(mut d: Desk, id: str) needs { t3.World } fails { Failed } {
         // Settled while it waited: the completion is told first, and its card goes after another wait.
         if state is .Null && d.told[i].completion && t3.shape.str_at(settled, "phase") == "completed" {
             owe(mut d, id, true)
-            tell(to, id, settled)?
+            tell(to, id, settled, found, "")?
             d.told[i] = Told { thread: id.clone(), says: identity(settled, "", run), beat: d.told[i].beat, deadline: now + CONFIRM_MS, look_at: now + CONFIRM_MS }
             return
         }
@@ -339,7 +379,7 @@ fn publish(mut d: Desk, id: str) needs { t3.World } fails { Failed } {
         if again { first = t3.core.now_iso() }
         if first.len > 0 { state = stamped(state, first) }
     }
-    tell(to, id, state)?
+    tell(to, id, state, found, who)?
     let at = t3.shape.str_at(state, "updatedAt")
     for k in 0..d.children.len() { if d.children[k].thread == who && !(state is .Null) { d.children[k].asked = wait.clone(); d.children[k].at = at.clone() } }
     let waiting = phase.starts_with("waiting")
