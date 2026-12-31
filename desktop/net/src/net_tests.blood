@@ -1,6 +1,6 @@
 namespace s2blood.net
 
-priv bundle Live = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks }
+priv bundle Live = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks }
 
 priv fn endpoint(listener: std.os.Fd) -> Endpoint needs { std.sys.Net } fails { std.sys.IoError } {
     Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), timeout_ms: 3000 }
@@ -33,7 +33,7 @@ priv fn incoming(fd: std.os.Fd) -> str needs { Transport } fails { Error } {
     let end = deadline(4000)
     loop {
         ready(fd, false, end)?
-        if !receive(fd, mut b, end)? { fail .Disconnected }
+        if !receive_fd(fd, mut b, end)? { fail .Disconnected }
         n = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
         if n < b.len() { break }
     }
@@ -418,6 +418,348 @@ test "poll returns on partial input, client ping and peer close are masked" {
                 }
                 assert std.perf.now_ns() < end
             }
+        }
+    }
+}
+
+priv bundle TlsTestLive = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live,
+    std.sys.TlsRoots.Test, std.tasks.PoolTasks
+}
+
+priv fn tls_accept_stream(listener: std.os.Fd, server: tls.TlsServer) -> tls.io.Stream needs { Transport } fails { Error } {
+    let until = deadline(4000)
+    let fd = accept(listener)?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e.kind)
+    }
+    let seed_bytes = std.sys.Random.bytes(32) ?? {
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Random
+    }
+    let seed = [0u8; 32]
+    for i in 0..32 { seed[i] = seed_bytes[i] }
+    let hs = tls.io.Handshake.server_manual(server, move fd, seed)
+    loop (cur: tls.io.Handshake = move hs) {
+        if std.perf.now_ns() >= until {
+            cur.close()
+            fail .Io(.TimedOut)
+        }
+        let step = cur.advance() catch { err => fail tls_fail(err) }
+        match move step {
+            .Open { stream } => return move stream
+            .Waiting { hs: next } => {
+                let want_w = next.wants_write()
+                if (try ready_fd(next.borrow_fd(), !want_w, want_w, until)) is .Err(e) {
+                    next.close()
+                    fail e
+                }
+                continue(move next)
+            }
+        }
+    }
+}
+
+priv fn tls_incoming(mut conn: Conn) -> str needs { SocketIo } fails { Error } {
+    let b = std.bytes.Bytes.new()
+    let end = deadline(4000)
+    loop {
+        let n = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        if n < b.len() {
+            let head = b.to_str_range(0, n) ?? fail Error.Protocol
+            for row in std.text.split(head, "\r\n") {
+                if row.starts_with("Content-Length: ") {
+                    let size = std.num.parse_u64(row[16..row.len]) ?? fail Error.Protocol
+                    while b.len() < n + 4 + size {
+                        if !receive(mut conn, mut b, end)? { fail .Disconnected }
+                    }
+                }
+            }
+            return b.to_str() ?? fail Error.Protocol
+        }
+        if !receive(mut conn, mut b, end)? { fail .Disconnected }
+    }
+}
+
+priv fn tls_send_all(mut conn: Conn, bytes: [u8]) needs { SocketIo } fails { Error } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let _ = flush(mut conn, mut tx, .Some(deadline(4000)))?
+}
+
+priv fn tls_respond_http(
+    listener: std.os.Fd,
+    server: tls.TlsServer,
+    port: u16,
+    expect_line: str,
+    expect_body: str,
+    token: str,
+    reply: str,
+) needs { Transport } fails { Error } {
+    let stream = tls_accept_stream(listener, server)?
+    let conn = Conn.Tls(move stream)
+    defer conn.close()
+    let req = tls_incoming(mut conn)?
+    assert req.starts_with("$expect_line HTTP/1.1\r\n")
+    assert req.contains("\r\nHost: connect.example.test:$port\r\n")
+    assert req.contains("\r\nOrigin: https://connect.example.test:$port\r\n")
+    assert req.contains("\r\nx-t3-orchestration-protocol: 2\r\n")
+    if token == "" { assert !req.contains("Authorization:") }
+    else { assert req.contains("\r\nAuthorization: Bearer $token\r\n") }
+    if expect_body != "" {
+        assert req.ends_with("\r\n\r\n$expect_body")
+    }
+    tls_send_all(mut conn, "HTTP/1.1 200 OK\r\nContent-Length: ${reply.len}\r\n\r\n$reply")?
+}
+
+priv fn tls_read_ws_frame(mut conn: Conn, mut rx: std.bytes.Bytes, op: u8) -> str needs { SocketIo } fails { Error } {
+    let until = deadline(4000)
+    while rx.len() < 2 { if !receive(mut conn, mut rx, until)? { fail .Disconnected } }
+    let b0 = rx.view_of()[0]
+    let b1 = rx.view_of()[1]
+    assert b0 == (128 | op) && b1 >= 128
+    let n = (b1 & 127).to_u64()
+    let off: u64 = 2
+    if n == 126 {
+        while rx.len() < 4 { if !receive(mut conn, mut rx, until)? { fail .Disconnected } }
+        n = std.bytes.load_u16_be(rx.view_of(), 2).to_u64()
+        off = 4
+    }
+    while rx.len() < off + 4 + n { if !receive(mut conn, mut rx, until)? { fail .Disconnected } }
+    let view_b = rx.view_of()
+    let out = std.bytes.Bytes.new()
+    for i in 0..n { out.push_byte(view_b[off + 4 + i] ^ view_b[off + i % 4]) }
+    rx.consume(off + 4 + n)
+    if op == 8 { assert out.view_of() == b"\x03\xe8"; return "" }
+    out.to_str() ?? fail Error.Protocol
+}
+
+priv fn tls_server_flow(listener: std.os.Fd, leaf_der: Vec<u8>, leaf_key: [u8; 32], port: u16) needs { Transport } fails { Error } {
+    let srv_key = tls.ServerKey.p256(leaf_key) catch { _ => fail Error.Protocol }
+    let server = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [leaf_der.clone()], key: move srv_key, names: ["connect.example.test"] }],
+        fallback: .None,
+        alpn: ["http/1.1"],
+    }) catch { _ => fail Error.Protocol }
+    defer server.close()
+
+    // 1. Untrusted CA attempt fails handshake on client side
+    let bad_ca = accept(listener)?
+    let _ = try std.sys.Net.set_nonblocking(bad_ca, true)
+    let hs1 = tls.io.Handshake.server_manual(server, move bad_ca, [7u8; 32])
+    let _ = try {
+        loop (cur: tls.io.Handshake = move hs1) {
+            match cur.advance()? {
+                .Open { stream } => { stream.close(); break }
+                .Waiting { hs: next } => {
+                    let want_w = next.wants_write()
+                    if (try ready_fd(next.borrow_fd(), !want_w, want_w, deadline(2000))) is .Err(_) {
+                        next.close()
+                        break
+                    }
+                    continue(move next)
+                }
+            }
+        }
+    }
+
+    // 2. SNI / hostname mismatch attempt fails on server & client
+    let bad_sni = accept(listener)?
+    let _ = try std.sys.Net.set_nonblocking(bad_sni, true)
+    let hs2 = tls.io.Handshake.server_manual(server, move bad_sni, [8u8; 32])
+    let _ = try {
+        loop (cur: tls.io.Handshake = move hs2) {
+            match cur.advance()? {
+                .Open { stream } => { stream.close(); break }
+                .Waiting { hs: next } => {
+                    let want_w = next.wants_write()
+                    if (try ready_fd(next.borrow_fd(), !want_w, want_w, deadline(2000))) is .Err(_) {
+                        next.close()
+                        break
+                    }
+                    continue(move next)
+                }
+            }
+        }
+    }
+
+    // 3. Trusted TLS 1.3 + SNI discovery + S2 Connect + Auth/Access HTTP routes + WSS upgrade
+    tls_respond_http(listener, server, port, DISCOVERY, "", "", ABOUT)?
+    tls_respond_http(listener, server, port, "GET /api/connect/link-state", "", "tls-tok",
+        r#"{"linked":true,"managedTunnelActive":true,"tunnelHostname":"connect.example.test","publishAgentActivity":false,"holdWebhooksWhileOffline":false,"linkableHere":true}"#)?
+    tls_respond_http(listener, server, port, "POST /api/connect/reachability", "{}", "tls-tok",
+        r#"{"status":"reachable","readyConnections":4,"protocol":"quic"}"#)?
+    tls_respond_http(listener, server, port, "POST /api/connect/preferences",
+        r#"{"publishAgentActivity":true,"holdWebhooksWhileOffline":true}"#, "tls-tok",
+        r#"{"linked":true,"publishAgentActivity":true,"holdWebhooksWhileOffline":true}"#)?
+    tls_respond_http(listener, server, port, "POST /api/connect/unlink", "{}", "tls-tok", r#"{"ok":true}"#)?
+    tls_respond_http(listener, server, port, "POST /api/auth/pairing-token", r#"{"label":"Field laptop"}"#, "tls-tok",
+        r#"{"id":"lnk-1","credential":"PAIR-1234-ABCD","expiresAt":"2026-12-31T00:00:00Z"}"#)?
+    tls_respond_http(listener, server, port, "POST /api/auth/pairing-links/revoke", r#"{"id":"lnk-1"}"#, "tls-tok",
+        r#"{"revoked":true}"#)?
+    tls_respond_http(listener, server, port, "POST /api/auth/clients/revoke", r#"{"sessionId":"sess-2"}"#, "tls-tok",
+        r#"{"revoked":true}"#)?
+    tls_respond_http(listener, server, port, "POST /api/auth/clients/revoke-others", "{}", "tls-tok",
+        r#"{"revokedCount":2}"#)?
+    tls_respond_http(listener, server, port, "POST /api/auth/connect-devices/approve", r#"{"pairingLinkId":"pend-1"}"#, "tls-tok",
+        r#"{"approved":true}"#)?
+    tls_respond_http(listener, server, port, "POST /api/auth/connect-devices/revoke", r#"{"proofKeyThumbprint":"jkt-9"}"#, "tls-tok",
+        r#"{"revoked":true}"#)?
+    tls_respond_http(listener, server, port, TICKET, "{}", "tls-tok", r#"{"ticket":"wss-ticket"}"#)?
+
+    // WSS upgrade over TLS 1.3
+    let ws_stream = tls_accept_stream(listener, server)?
+    let ws_conn = Conn.Tls(move ws_stream)
+    defer ws_conn.close()
+    let upgrade_req = tls_incoming(mut ws_conn)?
+    assert upgrade_req.starts_with("GET /ws?orchestrationProtocol=2&wsTicket=wss-ticket HTTP/1.1\r\n")
+    assert upgrade_req.contains("\r\nHost: connect.example.test:$port\r\n")
+    assert upgrade_req.contains("\r\nOrigin: https://connect.example.test:$port\r\n")
+    let ws_key = ""
+    for row in std.text.split(upgrade_req, "\r\n") {
+        if row.starts_with("Sec-WebSocket-Key: ") { ws_key = row[19..row.len].clone() }
+    }
+    tls_send_all(mut ws_conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(ws_key)}\r\n\r\n")?
+    let rx = std.bytes.Bytes.new()
+    let rpc_msg = tls_read_ws_frame(mut ws_conn, mut rx, 1)?
+    assert field(rpc_msg, "tag")? == "cloud.getRelayClientStatus"
+    let reply = r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"status":"available","version":"2026.10.4"}}}"#
+    let frame_tx = std.bytes.Bytes.new()
+    frame_tx.push_byte(129)
+    frame_tx.push_byte(reply.len.to_u8())
+    frame_tx.push_str(reply)
+    tls_send_all(mut ws_conn, frame_tx.view_of())?
+    let _ = tls_read_ws_frame(mut ws_conn, mut rx, 8)?
+}
+
+test "Endpoint Host/Origin formatting, loopback TLS 1.3 HTTPS + WSS + SNI, and Connect/Auth HTTP client" {
+    let https_default = Endpoint {
+        address: std.sys.SocketAddr.localhost(443),
+        host: "connect.example.test",
+        port: 443,
+        tls: true,
+    }
+    assert https_default.authority() == "connect.example.test"
+    assert https_default.origin() == "https://connect.example.test"
+
+    let https_custom = Endpoint {
+        address: std.sys.SocketAddr.localhost(8443),
+        host: "connect.example.test",
+        port: 8443,
+        tls: true,
+    }
+    assert https_custom.authority() == "connect.example.test:8443"
+    assert https_custom.origin() == "https://connect.example.test:8443"
+
+    let http_default = Endpoint {
+        address: std.sys.SocketAddr.localhost(80),
+        host: "local.example.test",
+        port: 80,
+        tls: false,
+    }
+    assert http_default.authority() == "local.example.test"
+    assert http_default.origin() == "http://local.example.test"
+
+    let ipv6_ep = Endpoint {
+        address: std.sys.SocketAddr.localhost(8443),
+        host: "::1",
+        port: 8443,
+        tls: true,
+    }
+    assert ipv6_ep.authority() == "[::1]:8443"
+    assert ipv6_ep.origin() == "https://[::1]:8443"
+
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 0 },
+        not_after: std.time.Timestamp { ns: 4_102_444_800_000_000_000 },
+    }
+    let ca_key = [1u8; 32]
+    let leaf_key = [2u8; 32]
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Loopback Test Root CA",
+        key: ca_key,
+        serial: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "connect.example.test",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+    )?
+
+    provide { TlsTestLive } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let tls_at = Endpoint {
+            address: std.sys.SocketAddr.localhost(port),
+            host: "connect.example.test",
+            port,
+            tls: true,
+            timeout_ms: 4000,
+        }
+        let wrong_sni = Endpoint {
+            address: std.sys.SocketAddr.localhost(port),
+            host: "wrong.example.test",
+            port,
+            tls: true,
+            timeout_ms: 4000,
+        }
+        let m = Manager.new()
+        defer m.close()
+        scope {
+            let server_leaf = leaf_der.clone()
+            let t = fork { tls_server_flow(l, server_leaf, leaf_key, port)? }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+
+            // 1. Empty trust store rejects server certificate
+            assert (try discover(tls_at)) is .Err(.Protocol)
+
+            // 2. Trusting the CA still rejects mismatched SNI / SAN hostname
+            std.sys.TlsRoots.Test.set_der([ca_der])
+            assert (try discover(wrong_sni)) is .Err(.Protocol)
+
+            // 3. Matching SNI + trusted CA completes TLS 1.3 HTTP + WSS
+            let i = m.add(tls_at)?
+            m.clients[i].set_bearer("tls-tok")?
+
+            // Strict read-only guard blocks every mutating HTTP method before touching the socket
+            assert (try m.clients[i].connect_check_reachability(true)) is .Err(.Auth)
+            assert (try m.clients[i].connect_update_preferences(true, true, .Some(false))) is .Err(.Auth)
+            assert (try m.clients[i].connect_unlink(true)) is .Err(.Auth)
+            assert (try m.clients[i].create_pairing_link(true)) is .Err(.Auth)
+            assert (try m.clients[i].revoke_pairing_link("lnk-1", true)) is .Err(.Auth)
+            assert (try m.clients[i].revoke_client("sess-2", true)) is .Err(.Auth)
+            assert (try m.clients[i].revoke_other_clients(true)) is .Err(.Auth)
+            assert (try m.clients[i].approve_connect_device("pend-1", true)) is .Err(.Auth)
+            assert (try m.clients[i].revoke_connect_device("jkt-9", true)) is .Err(.Auth)
+
+            // Blank IDs fail closed with Protocol before touching the socket
+            assert (try m.clients[i].revoke_pairing_link("   ", false)) is .Err(.Protocol)
+            assert (try m.clients[i].revoke_client("", false)) is .Err(.Protocol)
+            assert (try m.clients[i].approve_connect_device("", false)) is .Err(.Protocol)
+            assert (try m.clients[i].revoke_connect_device("  ", false)) is .Err(.Protocol)
+
+            assert m.clients[i].connect_link_state()?.contains("connect.example.test")
+            assert m.clients[i].connect_check_reachability(false)?.contains("reachable")
+            assert m.clients[i].connect_update_preferences(true, false, .Some(true))?.contains("\"holdWebhooksWhileOffline\":true")
+            assert m.clients[i].connect_unlink(false)?.contains("\"ok\":true")
+            assert m.clients[i].create_pairing_link(false, "Field laptop")?.contains("PAIR-1234-ABCD")
+            assert m.clients[i].revoke_pairing_link("lnk-1", false)?.contains("\"revoked\":true")
+            assert m.clients[i].revoke_client("sess-2", false)?.contains("\"revoked\":true")
+            assert m.clients[i].revoke_other_clients(false)?.contains("\"revokedCount\":2")
+            assert m.clients[i].approve_connect_device("pend-1", false)?.contains("\"approved\":true")
+            assert m.clients[i].revoke_connect_device("jkt-9", false)?.contains("\"revoked\":true")
+
+            m.clients[i].reconnect()?
+            let key = m.clients[i].get_relay_client_status()?
+            let ev = next(mut m.clients[i])?
+            assert ev.len() == 1 && ev[0].key == key && ev[0].kind is .Success && ev[0].json.contains("2026.10.4")
+            m.clients[i].disconnect()
         }
     }
 }

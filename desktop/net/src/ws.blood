@@ -1,9 +1,9 @@
-/// RFC 6455 text transport. No extensions or application-level frameParts
-/// are negotiated. The socket stays non-blocking after the upgrade.
+/// RFC 6455 text transport over TCP or TLS 1.3. No extensions or application-level
+/// frameParts are negotiated. The socket stays non-blocking after the upgrade.
 namespace s2blood.net
 
 pub linear struct WebSocket {
-    priv fd: std.os.Fd,
+    priv conn: Conn,
     priv timeout_ms: u32,
     priv rx: std.bytes.Bytes,
     priv tx: std.bytes.Bytes,
@@ -32,18 +32,18 @@ pub fn websocket(at: Endpoint, path: str) -> WebSocket needs { Wire } fails { Er
     let key = std.enc.base64_str(nonce, .Standard)
     let headers: Vec<(str, str)> = [
         ("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13"),
-        ("Sec-WebSocket-Key", key.clone()), ("Origin", "http://${at.address.text()}"),
+        ("Sec-WebSocket-Key", key.clone()), ("Origin", at.origin()),
     ]
     let until = deadline(at.timeout_ms)
-    let fd = dial(at, until)?
-    errdefer std.sys.Net.close_quiet(move fd)
-    let r = exchange(fd, at, .Get, path, headers, "", true, until)?
+    let conn = dial(at, until)?
+    errdefer conn.abort()
+    let r = exchange(mut conn, at, .Get, path, headers, "", true, until)?
     if r.status != 101 { fail .Http(r.status) }
     if !has_token(r, "upgrade", "websocket") || !has_token(r, "connection", "upgrade")
         || (header(r.headers, "sec-websocket-accept") ?? "") != accept_key(key)
         || header(r.headers, "sec-websocket-extensions") is .Some(_)
         || header(r.headers, "sec-websocket-protocol") is .Some(_) { fail .Protocol }
-    WebSocket { fd: move fd, timeout_ms: at.timeout_ms, rx: r.body, tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new() }
+    WebSocket { conn: move conn, timeout_ms: at.timeout_ms, rx: r.body, tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new() }
 }
 
 priv fn frame(mut tx: std.bytes.Bytes, op: u8, payload: [u8]) needs { std.sys.Random } fails { Error } {
@@ -60,7 +60,7 @@ priv fn frame(mut tx: std.bytes.Bytes, op: u8, payload: [u8]) needs { std.sys.Ra
 priv fn send(mut s: WebSocket, op: u8, payload: [u8]) needs { Wire } fails { Error } {
     if s.closing { fail .Disconnected }
     frame(mut s.tx, op, payload)?
-    let _ = flush(s.fd, mut s.tx, .Some(deadline(s.timeout_ms)))?
+    let _ = flush(mut s.conn, mut s.tx, .Some(deadline(s.timeout_ms)))?
 }
 
 pub fn WebSocket.send_text(mut s: WebSocket, text: str) needs { Wire } fails { Error } { send(mut s, 1, text)? }
@@ -71,18 +71,19 @@ pub fn WebSocket.pong(mut s: WebSocket, data: [u8]) needs { Wire } fails { Error
 /// write remains ahead of the next outgoing frame on this socket only.
 fn WebSocket.acknowledge(mut s: WebSocket, id: u64) needs { Wire } fails { Error } {
     frame(mut s.tx, 1, ack(id))?
-    let _ = flush(s.fd, mut s.tx, .None)?
+    let _ = flush(mut s.conn, mut s.tx, .None)?
 }
 
 /// Release immediately on failure, without attempting another write.
 pub fn WebSocket.abort(move s: WebSocket) needs { std.sys.Net } {
-    let WebSocket { fd, .. } = move s
-    std.sys.Net.close_quiet(move fd)
+    let WebSocket { conn, .. } = move s
+    conn.abort()
 }
 
 pub fn WebSocket.close(move s: WebSocket) needs { Wire } {
     if !s.closing { let _ = try send(mut s, 8, b"\x03\xe8") }
-    s.abort()
+    let WebSocket { conn, .. } = move s
+    conn.close()
 }
 
 priv struct Frame { op: u8, fin: bool, start: u64, end: u64 }
@@ -124,21 +125,17 @@ priv fn check_close(data: [u8]) fails { Error } {
     std.bytes.validate_utf8(data[2..]) catch { _ => fail .Protocol }
 }
 
-/// Process buffered frames and at most one read. A partial header, fragment
+/// Process buffered frames and at most one read burst. A partial header, fragment
 /// or control frame never waits for the peer. A ping can split a UTF-8 scalar.
 pub fn WebSocket.poll(mut s: WebSocket) -> Option<str> needs { Wire } fails { Error } {
     let read = false
     loop {
-        if s.tx.len() > 0 && !flush(s.fd, mut s.tx, .None)? { return .None }
+        if (s.tx.len() > 0 || s.conn.wants_write()) && !flush(mut s.conn, mut s.tx, .None)? { return .None }
         if s.closing { fail .Disconnected }
         let .Some(f) = peek(s.rx.view_of(), s.fragmented, s.text.len())? else {
             if read { return .None }
             read = true
-            let n = std.sys.Net.recv_upto(s.fd, mut s.rx, 256 << 10) catch {
-                std.sys.IoError { kind: .WouldBlock, .. } => return .None
-                e => fail .Io(e.kind)
-            }
-            if n == 0 { fail .Disconnected }
+            let .Some(_) = try_recv_conn(mut s.conn, mut s.rx)? else { return .None }
             continue
         }
         let data = s.rx.view_of()[f.start..f.end]

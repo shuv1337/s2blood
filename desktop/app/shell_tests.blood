@@ -420,8 +420,76 @@ test "CLI parser rejects missing flag values without echoing secrets and support
 
     provide { std.sys.Host } {
         assert credentials("http://localhost:80", "", false, "", "", .Some("fixture"))?.bearer == "fixture"
+        assert credentials("https://live.example.test", "", false, "", "", .Some("fixture"))?.bearer == "fixture"
         assert credentials("http://localhost:80", "", false, "", "pair", .Some("fixture"))?.bearer == ""
         let invalid: Option<Vec<Connection>> = try parse_config(r#"[{"label":"one","url":"http://localhost:80","readOnly":true,"pairCode":"fixture"}]"#)
         assert invalid is .None
+    }
+}
+
+test "Audit 17 P2: --pair-code CLI argv flag is removed and never echoes pairing credentials" {
+    assert !usage_text().contains("--pair-code")
+
+    let secret = "PAIR-ARGV-CANARY-DO-NOT-ECHO-9988"
+    match parse_cli_args(["--env", "https://live.example.test", "--pair-code", secret.clone()]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "unknown argument at index 2" && !msg.contains(secret)
+    }
+    match parse_cli_args(["--pair-code=$secret"]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "unknown argument at index 0" && !msg.contains(secret)
+    }
+    match parse_cli_args(["--pair-code"]) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "unknown argument at index 0"
+    }
+}
+
+test "parse_env_origin and endpoint support HTTP (80) and HTTPS (443) while rejecting userinfo and paths" {
+    let .Some(https_def) = parse_env_origin("https://connect.example.test/") else { assert false; return }
+    assert https_def.tls && https_def.host == "connect.example.test" && https_def.port == 443 && !https_def.bracketed_ipv6
+
+    let .Some(https_port) = parse_env_origin("https://connect.example.test:8443") else { assert false; return }
+    assert https_port.tls && https_port.host == "connect.example.test" && https_port.port == 8443
+
+    let .Some(http_def) = parse_env_origin("http://localhost") else { assert false; return }
+    assert !http_def.tls && http_def.host == "localhost" && http_def.port == 80
+
+    let .Some(ipv6_https) = parse_env_origin("https://[::1]:9443/") else { assert false; return }
+    assert ipv6_https.tls && ipv6_https.host == "::1" && ipv6_https.port == 9443 && ipv6_https.bracketed_ipv6
+
+    for rejected in [
+        "",
+        "connect.example.test",
+        "ws://connect.example.test",
+        "wss://connect.example.test",
+        "ftp://connect.example.test",
+        "https://user:pass@connect.example.test",
+        "http://token@127.0.0.1:3773",
+        "https://connect.example.test/api",
+        "https://connect.example.test//",
+        "https://connect.example.test?token=abc",
+        "https://connect.example.test#token=abc",
+        "https://connect.example.test:0",
+        "https://connect.example.test:70000",
+        "https://connect.example.test:abc",
+        "https://[::1",
+        "https://::1:8443",
+        "https://bad..host.test",
+    ] {
+        assert parse_env_origin(rejected) is .None
+    }
+
+    provide { std.sys.Host } {
+        let ep_https = endpoint("https://127.0.0.1")?
+        assert ep_https.tls && ep_https.host == "127.0.0.1" && ep_https.port == 443
+        assert ep_https.origin() == "https://127.0.0.1"
+
+        let ep_local = endpoint("https://localhost:8443/")?
+        assert ep_local.tls && ep_local.host == "localhost" && ep_local.port == 8443
+        assert ep_local.origin() == "https://localhost:8443"
+
+        assert (try endpoint("https://user:secret@localhost:8443")) is .Err(.Environment)
+        assert (try endpoint("wss://localhost:8443")) is .Err(.Environment)
     }
 }

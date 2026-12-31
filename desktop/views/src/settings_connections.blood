@@ -1,17 +1,19 @@
 /// Settings Connections slice (3 panels): Environments (Map + List + zero-retention
-/// pairing/read-only form), Sharing & access, and Secrets.
+/// pairing/read-only form), Sharing & access (S2 Connect, Network access, Pairing links,
+/// Client sessions, and Connect device approvals), and Secrets.
 ///
 /// Security invariants:
 /// 1. Secret values in Environments and Secrets are never rendered as plaintext in UI nodes;
 ///    inputs display a dynamic bullet mask matching the secret's character count 1:1.
-/// 2. Transient secret buffers and display fields are wiped immediately on submit, access-mode
-///    switch, provider removal/shift, cancel, panel close, or transition to `read_only = true`.
+/// 2. Transient secret buffers, display fields, and newly minted one-time pairing credentials
+///    are wiped immediately on submit, access-mode switch, provider removal/shift, cancel,
+///    panel close, section switch, disconnect, or transition to `read_only = true`.
 /// 3. Validation and server failure messages map untrusted error text to safe static descriptions
 ///    and scrub secret/token substrings so submitted pairing codes or tokens are never echoed.
 /// 4. `Environments` manages the local desktop client's connection directory (`!Section.scoped()`),
-///    so a user connected only to a read-only server (e.g. `:13773`) can still add, pair, reconnect,
-///    or remove local client environments, whereas server-scoped `Sharing & access` and `Secrets`
-///    (including `Check secret source`) are strictly fenced and disabled when `read_only` is true.
+///    so a user connected only to a read-only server can still add, pair, reconnect, or remove
+///    local client environments, whereas server-scoped `Sharing & access` and `Secrets`
+///    (including S2 Connect actions and `Check secret source`) fail closed when `read_only` is true.
 namespace s2blood.views.settings
 
 /// Static indicator for server-stored credential slots whose values never leave the server.
@@ -46,6 +48,52 @@ pub fn EnvironmentsViewMode.index(mode: EnvironmentsViewMode) -> u64 {
 
 pub fn EnvironmentsViewMode.from_index(index: u64) -> EnvironmentsViewMode {
     if index == 0 { .Map } else { .List }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnectLinkStatus {
+    Unlinked
+    Linked
+    Revoked
+}
+
+pub struct ConnectViewState {
+    pub status: ConnectLinkStatus = .Unlinked
+    pub managed_tunnel_active: bool = false
+    pub tunnel_hostname: str = ""
+    pub relay_url: str = ""
+    pub publish_agent_activity: bool = false
+    pub hold_webhooks_while_offline: bool = false
+    pub linkable_here: bool = false
+    pub reachability_status: str = ""
+    pub reachability_detail: str = ""
+    pub relay_client_installed: bool = false
+    pub relay_client_version: str = ""
+    pub relay_client_source: str = ""
+    pub relay_installing: bool = false
+    pub relay_install_stage: str = ""
+}
+
+pub struct AuthorizedClientItem {
+    pub session_id: str
+    pub label: str
+    pub detail: str = ""
+    pub connected: bool = false
+    pub current: bool = false
+}
+
+pub struct PairingLinkItem {
+    pub id: str
+    pub label: str
+    pub detail: str = ""
+}
+
+pub struct ConnectDeviceItem {
+    pub id: str
+    pub label: str
+    pub verification_code: str = ""
+    pub detail: str = ""
+    pub pending: bool = false
 }
 
 pub struct SecretProviderEntry {
@@ -155,8 +203,22 @@ pub enum ConnectionsMsg {
     // Sharing & access (server-scoped)
     ToggleNetworkAccess
     TogglePreviewTunnel
+    CheckConnectReachability
+    TogglePublishAgentActivity
+    ToggleHoldWebhooks
+    UnlinkConnect
+    InstallRelayClient
+    CopyTunnelUrl
+    CopyTunnelMcpUrl
     RevokeOtherClients
     CreateShareLink
+    CopyCreatedPairingCode
+    CopyCreatedPairingUrl
+    DismissCreatedPairingLink
+    RevokeClient { session_id: str }
+    RevokePairingLink { id: str }
+    ApproveConnectDevice { pairing_link_id: str }
+    RevokeConnectDevice { proof_key_thumbprint: str }
     // Secrets (server-scoped)
     AddSecretProvider
     ToggleSecretProvider { index: u64 }
@@ -180,11 +242,20 @@ pub enum ConnectionsIntent {
     AddReadOnlyEnvironment { address: str, token: str }
     ReconnectEnvironment { environment: u64 }
     RemoveEnvironment { environment: u64 }
-    // Sharing & access server mutations
+    // Sharing & access server mutations + local clipboard copy
     SetNetworkAccess { enabled: bool }
     SetPreviewTunnel { enabled: bool }
+    CheckConnectReachability
+    SetConnectPreferences { publish_agent_activity: bool, hold_webhooks_while_offline: Option<bool> }
+    UnlinkConnect
+    InstallRelayClient
+    CopyText { value: str, label: str }
     RevokeOtherClients
     CreateShareLink
+    RevokeClient { session_id: str }
+    RevokePairingLink { id: str }
+    ApproveConnectDevice { pairing_link_id: str }
+    RevokeConnectDevice { proof_key_thumbprint: str }
     // Secrets server mutations
     AddSecretProvider { id: str }
     SetSecretProviderEnabled { id: str, enabled: bool }
@@ -201,8 +272,16 @@ pub fn ConnectionsIntent.is_server_mutating(intent: ConnectionsIntent) -> bool {
     match intent {
         .SetNetworkAccess { .. }
         | .SetPreviewTunnel { .. }
+        | .CheckConnectReachability
+        | .SetConnectPreferences { .. }
+        | .UnlinkConnect
+        | .InstallRelayClient
         | .RevokeOtherClients
         | .CreateShareLink
+        | .RevokeClient { .. }
+        | .RevokePairingLink { .. }
+        | .ApproveConnectDevice { .. }
+        | .RevokeConnectDevice { .. }
         | .AddSecretProvider { .. }
         | .SetSecretProviderEnabled { .. }
         | .RemoveSecretProvider { .. }
@@ -212,6 +291,8 @@ pub fn ConnectionsIntent.is_server_mutating(intent: ConnectionsIntent) -> bool {
         _ => false
     }
 }
+
+pub const READ_ONLY_ACCESS_MESSAGE: str = "Read-only connection: S2 Connect, pairing, and access mutations are disabled."
 
 pub struct ConnectionsSettings {
     pub read_only: bool = false
@@ -237,6 +318,18 @@ pub struct ConnectionsSettings {
     pub preview_tunnel: bool = true
     pub permissions_summary: str = "Owner session · Full orchestration & settings access"
     pub authorized_client_count: u64 = 2
+    pub connect: ConnectViewState = ConnectViewState {}
+    pub client_sessions: Vec<AuthorizedClientItem> = []
+    pub pairing_links: Vec<PairingLinkItem> = []
+    pub pending_connect_devices: Vec<ConnectDeviceItem> = []
+    pub trusted_connect_devices: Vec<ConnectDeviceItem> = []
+    priv created_pairing_id: str = ""
+    priv created_pairing_code: str = ""
+    priv created_pairing_url: str = ""
+    priv created_pairing_expires: str = ""
+    pub creating_pairing_link: bool = false
+    pub access_notice: str = ""
+    pub access_notice_ok: bool = true
     // Secrets (server-scoped: strictly disabled when `read_only == true`)
     pub secret_providers: Vec<SecretProviderEntry> = []
     pub credential_store_available: bool = true
@@ -308,12 +401,67 @@ priv fn ConnectionsSettings.wipe_transient_secret(mut s: ConnectionsSettings) {
     s.transient_secret_field.set("")
 }
 
-/// Immediately wipes every transient secret buffer and masked display field across Environments and Secrets.
+/// Wipes any generated one-time pairing credential and share URL held in memory.
+pub fn ConnectionsSettings.wipe_created_pairing_link(mut s: ConnectionsSettings) {
+    s.created_pairing_id = ""
+    s.created_pairing_code = ""
+    s.created_pairing_url = ""
+    s.created_pairing_expires = ""
+    s.creating_pairing_link = false
+}
+
+/// Immediately wipes every transient secret buffer, masked display field, and generated pairing code.
 pub fn ConnectionsSettings.forget_secrets(mut s: ConnectionsSettings) {
     s.wipe_env_secret()
     s.wipe_transient_secret()
+    s.wipe_created_pairing_link()
     s.secret_ref_field.set("")
     s.env_problem = .None
+}
+
+pub fn ConnectionsSettings.reset_server_state(mut s: ConnectionsSettings) {
+    s.forget_secrets()
+    s.set_secret_providers([])
+    s.secret_slots.clear()
+    s.server_url = ""
+    s.host_name = "No environment"
+    s.server_version = "Unknown"
+    s.version_status = ""
+    s.authorized_client_count = 0
+    s.preview_tunnel = false
+    s.network_access = false
+    s.hosted_connect = false
+    s.connect = ConnectViewState {}
+    s.client_sessions.clear()
+    s.pairing_links.clear()
+    s.pending_connect_devices.clear()
+    s.trusted_connect_devices.clear()
+    s.access_notice = ""
+    s.access_notice_ok = true
+}
+
+pub fn ConnectionsSettings.set_created_pairing_link(mut s: ConnectionsSettings, id: str, code: str, url: str, expires_label: str = "") {
+    if s.read_only || code.trim().is_empty() {
+        s.wipe_created_pairing_link()
+        return
+    }
+    s.created_pairing_id = id.clone()
+    s.created_pairing_code = code.clone()
+    s.created_pairing_url = url.clone()
+    s.created_pairing_expires = expires_label.clone()
+    s.creating_pairing_link = false
+}
+
+pub fn ConnectionsSettings.has_created_pairing_secret(s: ConnectionsSettings) -> bool {
+    !s.created_pairing_code.is_empty() || !s.created_pairing_url.is_empty()
+}
+
+pub fn ConnectionsSettings.created_pairing_code_text(s: ConnectionsSettings) -> view str {
+    s.created_pairing_code
+}
+
+pub fn ConnectionsSettings.created_pairing_url_text(s: ConnectionsSettings) -> view str {
+    s.created_pairing_url
 }
 
 pub fn ConnectionsSettings.has_pending_env_secret(s: ConnectionsSettings) -> bool {
@@ -356,17 +504,27 @@ pub fn ConnectionsSettings.secret_reference(s: ConnectionsSettings) -> view str 
     s.secret_ref_field.value
 }
 
-/// Transitioning to `read_only = true` wipes pending secret inputs across both Secrets and
-/// Environments. Local client connection management in `Environments` remains available so a
-/// client connected only to a read-only server (e.g. `:13773`) can still add or remove local
-/// connections, while `Sharing & access` and `Secrets` fail closed.
+pub fn ConnectionsSettings.revocable_client_count(s: ConnectionsSettings) -> u64 {
+    let n: u64 = 0
+    for c in s.client_sessions {
+        if !c.current { n += 1 }
+    }
+    n + s.trusted_connect_devices.len() + s.pairing_links.len()
+}
+
+/// Transitioning to `read_only = true` wipes pending secret inputs and generated pairing links.
+/// Local client connection management in `Environments` remains available so a client connected
+/// only to a read-only server can still add or remove local connections, while `Sharing & access`
+/// and `Secrets` fail closed.
 pub fn ConnectionsSettings.set_read_only(mut s: ConnectionsSettings, read_only: bool) {
     if s.read_only != read_only { s.forget_secrets() }
     s.read_only = read_only
     if read_only {
         s.wipe_transient_secret()
         s.wipe_env_secret()
+        s.wipe_created_pairing_link()
         s.env_problem = .None
+        s.connect.relay_installing = false
         s.permissions_summary = "Read-only token · orchestration:read (mutations disabled)"
     } else {
         s.permissions_summary = "Owner session · Full orchestration & settings access"
@@ -511,6 +669,12 @@ priv fn cn_avail(read_only: bool) -> Availability {
     if read_only { .ReadOnly } else { .Editable }
 }
 
+priv fn cn_block_ro(mut s: ConnectionsSettings) -> ConnectionsIntent {
+    s.access_notice_ok = false
+    s.access_notice = READ_ONLY_ACCESS_MESSAGE
+    .None
+}
+
 priv fn cn_chars_before_byte(text: str, byte_offset: u64) -> u64 {
     let end = text.floor_char_boundary(std.num.min(byte_offset, text.len))
     secret_char_count(text[0..end])
@@ -644,23 +808,172 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
             .RemoveEnvironment { environment }
         }
         .ToggleNetworkAccess => {
-            if s.read_only { return .None }
-            s.network_access = !s.network_access
-            .SetNetworkAccess { enabled: s.network_access }
+            // Network access is informational read-only (configured via server startup bind flags).
+            if s.read_only { return cn_block_ro(mut s) }
+            .None
         }
         .TogglePreviewTunnel => {
-            if s.read_only { return .None }
+            if s.read_only { return cn_block_ro(mut s) }
+            s.access_notice = ""
             s.preview_tunnel = !s.preview_tunnel
             .SetPreviewTunnel { enabled: s.preview_tunnel }
         }
+        .CheckConnectReachability => {
+            if s.read_only { return cn_block_ro(mut s) }
+            s.access_notice = ""
+            s.connect.reachability_status = "checking"
+            s.connect.reachability_detail = "Checking tunnel reachability…"
+            .CheckConnectReachability
+        }
+        .TogglePublishAgentActivity => {
+            if s.read_only { return cn_block_ro(mut s) }
+            s.access_notice = ""
+            let next = !s.connect.publish_agent_activity
+            s.connect.publish_agent_activity = next
+            .SetConnectPreferences { publish_agent_activity: next, hold_webhooks_while_offline: .None }
+        }
+        .ToggleHoldWebhooks => {
+            if s.read_only { return cn_block_ro(mut s) }
+            s.access_notice = ""
+            let next = !s.connect.hold_webhooks_while_offline
+            s.connect.hold_webhooks_while_offline = next
+            .SetConnectPreferences {
+                publish_agent_activity: s.connect.publish_agent_activity
+                hold_webhooks_while_offline: .Some(next)
+            }
+        }
+        .UnlinkConnect => {
+            if s.read_only { return cn_block_ro(mut s) }
+            s.access_notice = ""
+            .UnlinkConnect
+        }
+        .InstallRelayClient => {
+            if s.read_only { return cn_block_ro(mut s) }
+            if s.connect.relay_installing { return .None }
+            s.access_notice = ""
+            s.connect.relay_installing = true
+            s.connect.relay_install_stage = "starting"
+            .InstallRelayClient
+        }
+        .CopyTunnelUrl => {
+            if s.connect.tunnel_hostname.is_empty() { return .None }
+            let url = "https://${s.connect.tunnel_hostname}"
+            s.access_notice_ok = true
+            s.access_notice = "Copied tunnel URL to clipboard."
+            .CopyText { value: url, label: "tunnel URL" }
+        }
+        .CopyTunnelMcpUrl => {
+            if s.connect.tunnel_hostname.is_empty() { return .None }
+            let url = "https://${s.connect.tunnel_hostname}/mcp"
+            s.access_notice_ok = true
+            s.access_notice = "Copied remote MCP URL to clipboard."
+            .CopyText { value: url, label: "MCP URL" }
+        }
         .RevokeOtherClients => {
-            if s.read_only { return .None }
+            if s.read_only { return cn_block_ro(mut s) }
+            s.access_notice = ""
+            s.wipe_created_pairing_link()
             if s.authorized_client_count > 1 { s.authorized_client_count = 1 }
+            let kept: Vec<AuthorizedClientItem> = []
+            for item in s.client_sessions {
+                if item.current { kept.push(item.clone()) }
+            }
+            s.client_sessions = move kept
+            s.pairing_links.clear()
+            s.trusted_connect_devices.clear()
+            s.pending_connect_devices.clear()
             .RevokeOtherClients
         }
         .CreateShareLink => {
-            if s.read_only { return .None }
+            if s.read_only { return cn_block_ro(mut s) }
+            s.access_notice = ""
+            s.wipe_created_pairing_link()
+            s.creating_pairing_link = true
             .CreateShareLink
+        }
+        .CopyCreatedPairingCode => {
+            if s.created_pairing_code.is_empty() { return .None }
+            let code = s.created_pairing_code.clone()
+            s.access_notice_ok = true
+            s.access_notice = "Copied one-time pairing code to clipboard."
+            .CopyText { value: code, label: "pairing code" }
+        }
+        .CopyCreatedPairingUrl => {
+            if s.created_pairing_url.is_empty() { return .None }
+            let url = s.created_pairing_url.clone()
+            s.access_notice_ok = true
+            s.access_notice = "Copied pairing URL to clipboard."
+            .CopyText { value: url, label: "pairing URL" }
+        }
+        .DismissCreatedPairingLink => {
+            s.wipe_created_pairing_link()
+            s.access_notice = ""
+            .None
+        }
+        .RevokeClient { session_id } => {
+            if s.read_only { return cn_block_ro(mut s) }
+            let target = session_id.trim().clone()
+            if target.is_empty() { return .None }
+            for i in 0..s.client_sessions.len() {
+                if s.client_sessions[i].session_id == target {
+                    if s.client_sessions[i].current {
+                        s.access_notice_ok = false
+                        s.access_notice = "Cannot revoke the current session."
+                        return .None
+                    }
+                    let _ = try s.client_sessions.remove(i)
+                    if s.authorized_client_count > 0 { s.authorized_client_count -= 1 }
+                    break
+                }
+            }
+            s.access_notice = ""
+            .RevokeClient { session_id: target }
+        }
+        .RevokePairingLink { id } => {
+            if s.read_only { return cn_block_ro(mut s) }
+            let target = id.trim().clone()
+            if target.is_empty() { return .None }
+            if s.created_pairing_id == target { s.wipe_created_pairing_link() }
+            for i in 0..s.pairing_links.len() {
+                if s.pairing_links[i].id == target {
+                    let _ = try s.pairing_links.remove(i)
+                    break
+                }
+            }
+            for i in 0..s.pending_connect_devices.len() {
+                if s.pending_connect_devices[i].id == target {
+                    let _ = try s.pending_connect_devices.remove(i)
+                    break
+                }
+            }
+            s.access_notice = ""
+            .RevokePairingLink { id: target }
+        }
+        .ApproveConnectDevice { pairing_link_id } => {
+            if s.read_only { return cn_block_ro(mut s) }
+            let target = pairing_link_id.trim().clone()
+            if target.is_empty() { return .None }
+            for i in 0..s.pending_connect_devices.len() {
+                if s.pending_connect_devices[i].id == target {
+                    let _ = try s.pending_connect_devices.remove(i)
+                    break
+                }
+            }
+            s.access_notice = ""
+            .ApproveConnectDevice { pairing_link_id: target }
+        }
+        .RevokeConnectDevice { proof_key_thumbprint } => {
+            if s.read_only { return cn_block_ro(mut s) }
+            let target = proof_key_thumbprint.trim().clone()
+            if target.is_empty() { return .None }
+            for i in 0..s.trusted_connect_devices.len() {
+                if s.trusted_connect_devices[i].id == target {
+                    let _ = try s.trusted_connect_devices.remove(i)
+                    break
+                }
+            }
+            s.access_notice = ""
+            .RevokeConnectDevice { proof_key_thumbprint: target }
         }
         .AddSecretProvider => {
             if s.read_only { return .None }
@@ -904,7 +1217,6 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
 
         let card_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
         v.col("environments-card", ui.Box { style: card_st, pad: ui.Insets.all(16.0), gap: 14.0 }) { mut v =>
-            // Search / filter bar matching `17-connections-dark.png`
             v.row("filter-bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 s2blood.views.draw_icon(mut v, "search-icon", .Search, 15.0, p.muted)
                 text_input(mut v, "find-machine", "Find a machine", s.env_filter_field, false, .Editable, p) { move change =>
@@ -915,7 +1227,6 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
             s2blood.views.rule(mut v, "filter-rule", p.border)
 
             if s.view_mode is .Map {
-                // Visual connection diagram: `This app` -> link line -> connected environment node cards
                 let map_bg = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 10.0 })
                 v.col("map-stage", ui.Box { style: map_bg, pad: ui.Insets.all(18.0), gap: 12.0 }) { mut v =>
                     v.row("map-headers", ui.Box { gap: 16.0, align: .Center }) { mut v =>
@@ -933,7 +1244,6 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
                     }
 
                     v.row("diagram-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                        // Left node: This app
                         let app_node_st = v.style(ui.Style {
                             bg: .Some(p.surface)
                             border: .Some(p.border)
@@ -945,7 +1255,6 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
                             v.text("title", "This desktop", s2blood.views.ink(mut v, 13.0, ui.FACE_SEMIBOLD, p.text))
                         }
 
-                        // Link connector with status badge
                         v.row("connector", ui.Box { w: .Fixed(148.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
                             let link_pill_st = v.style(ui.Style {
                                 bg: .Some(p.surface)
@@ -960,7 +1269,6 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
                             cn_draw_link_canvas(mut v, "arrow", primary_color)
                         }
 
-                        // Right column: connected environment node cards
                         v.col("env-nodes", ui.Box { gap: 10.0 }) { mut v =>
                             if indices.is_empty() {
                                 let empty_st = v.style(ui.Style {
@@ -1012,7 +1320,6 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
                     }
                 }
 
-                // Legend & machine count footer
                 v.row("legend", ui.Box { gap: 14.0, align: .Center }) { mut v =>
                     v.row("in-use", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                         s2blood.views.dot(mut v, "dot", 7.0, p.ok)
@@ -1032,7 +1339,6 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
                     v.text("count", count_label, s2blood.views.ink(mut v, 12.5, ui.FACE_MEDIUM, p.text))
                 }
             } else {
-                // List view: searchable connected environment cards with Reconnect / Remove
                 if indices.is_empty() {
                     v.col("empty-list", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 4.0 }) { mut v =>
                         v.text("title", "No matching environments",
@@ -1080,12 +1386,137 @@ pub fn draw_environments(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>,
     }
 }
 
+priv fn cn_draw_s2_connect_card(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2blood.views.Colors) {
+    let state = cn_avail(s.read_only)
+    let cn = s.connect
+    let (status_word, status_color, status_desc) = match cn.status {
+        .Linked => {
+            let desc = if cn.managed_tunnel_active {
+                "Managed Cloudflare tunnel is linked for remote HTTPS & MCP access."
+            } else {
+                "Linked to S2 Connect relay for activity publishing."
+            }
+            ("Linked", p.ok, desc)
+        }
+        .Revoked => (
+            "Link revoked",
+            p.danger,
+            "This environment’s S2 Connect link was revoked. Re-link on the server host to restore tunnel access."
+        )
+        .Unlinked => {
+            let desc = if s.hosted_connect {
+                "Relay tunnel is active on this server."
+            } else {
+                "Not linked. Run `s2code connect link` on the server host to enable S2 Connect."
+            }
+            (if s.hosted_connect { "Active" } else { "Not linked" }, if s.hosted_connect { p.ok } else { p.muted }, desc)
+        }
+    }
+
+    section_card(mut v, "s2-connect", "S2 Connect", p) { mut v =>
+        v.row("connect-status", ui.Box { min_h: 56.0, pad: ui.Insets.xy(0.0, 8.0), gap: 10.0, align: .Center }) { mut v =>
+            v.col("copy", ui.Box { gap: 4.0 }) { mut v =>
+                v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    s2blood.views.dot(mut v, "dot", 8.0, status_color)
+                    v.text("title", status_word, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                }
+                v.text_box("detail", status_desc, .Fill, .Hug,
+                    s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+            }
+            let can_check = !s.read_only && (cn.status is .Linked || s.hosted_connect) && cn.reachability_status != "checking"
+            let check_label = if cn.reachability_status == "checking" { "Checking…" } else { "Check reachability" }
+            s2blood.views.button(mut v, "check-reachability", check_label, .Outline, can_check, p, .CheckConnectReachability)
+            if cn.status is .Linked | .Revoked {
+                s2blood.views.button(mut v, "unlink-connect", "Unlink", .Danger, !s.read_only, p, .UnlinkConnect)
+            }
+        }
+
+        if !cn.reachability_detail.is_empty() {
+            s2blood.views.rule(mut v, "rule-reach", p.border)
+            let reach_ink = match cn.reachability_status {
+                "reachable" => p.ok
+                "checking" => p.warn
+                _ => p.danger
+            }
+            v.row("reachability-row", ui.Box { pad: ui.Insets.xy(0.0, 6.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("detail", cn.reachability_detail, .Fill, .Hug,
+                    s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, reach_ink))
+            }
+        }
+
+        if !cn.tunnel_hostname.is_empty() {
+            let https_url = "https://${cn.tunnel_hostname}"
+            let mcp_url = "https://${cn.tunnel_hostname}/mcp"
+            s2blood.views.rule(mut v, "rule-tunnel-url", p.border)
+            v.row("tunnel-url-row", ui.Box { min_h: 50.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("title", "Tunnel URL", s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
+                    v.text_box("url", https_url, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
+                }
+                s2blood.views.button(mut v, "copy-tunnel-url", "Copy URL", .Outline, true, p, .CopyTunnelUrl)
+            }
+
+            s2blood.views.rule(mut v, "rule-mcp-url", p.border)
+            v.row("mcp-url-row", ui.Box { min_h: 50.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("title", "Remote MCP endpoint", s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
+                    v.text_box("url", mcp_url, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
+                }
+                s2blood.views.button(mut v, "copy-mcp-url", "Copy MCP", .Outline, true, p, .CopyTunnelMcpUrl)
+            }
+        }
+
+        s2blood.views.rule(mut v, "rule-publish", p.border)
+        setting_row(mut v, "publish-activity", "Publish agent activity",
+            "Send milestone updates for mobile notifications and Live Activities.",
+            state, p) { mut v =>
+            toggle_switch(mut v, "toggle", "Publish agent activity", cn.publish_agent_activity, state, p, .TogglePublishAgentActivity)
+        }
+
+        s2blood.views.rule(mut v, "rule-webhooks", p.border)
+        setting_row(mut v, "hold-webhooks", "Hold webhooks while offline",
+            "Buffer incoming webhooks for up to 24 hours while this machine is offline.",
+            state, p) { mut v =>
+            toggle_switch(mut v, "toggle", "Hold webhooks while offline", cn.hold_webhooks_while_offline, state, p, .ToggleHoldWebhooks)
+        }
+
+        s2blood.views.rule(mut v, "rule-relay", p.border)
+        v.row("relay-client", ui.Box { min_h: 54.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+            v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("title", "Relay connector (cloudflared)", s2blood.views.ink(mut v, 13.5, ui.FACE_MEDIUM, p.text))
+                let relay_desc = if cn.relay_installing {
+                    let stage = if cn.relay_install_stage.is_empty() { "working" } else { cn.relay_install_stage }
+                    "Installing pinned cloudflared · $stage…"
+                } else if cn.relay_client_installed {
+                    let ver = if cn.relay_client_version.is_empty() { "ready" } else { "v${cn.relay_client_version}" }
+                    let src = if cn.relay_client_source.is_empty() { "" } else { " · ${cn.relay_client_source}" }
+                    "Installed · $ver$src"
+                } else if !cn.relay_client_version.is_empty() {
+                    "Missing · pinned v${cn.relay_client_version}"
+                } else {
+                    "Managed cloudflared binary for S2 Connect tunnels."
+                }
+                v.text_box("detail", relay_desc, .Fill, .Hug,
+                    s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+            }
+            let install_label = if cn.relay_installing {
+                "Installing…"
+            } else if cn.relay_client_installed {
+                "Installed"
+            } else {
+                "Install"
+            }
+            let can_install = !s.read_only && !cn.relay_installing && !cn.relay_client_installed
+            s2blood.views.button(mut v, "install-relay", install_label, .Outline, can_install, p, .InstallRelayClient)
+        }
+    }
+}
+
 // ---- 11. Sharing & access (`draw_access`)
 
 pub fn draw_access(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2blood.views.Colors) {
     let state = cn_avail(s.read_only)
     v.col("access-panel", ui.Box { gap: 20.0 }) { mut v =>
-        // Host header matching `18-access-dark.png`
         v.row("host-header", ui.Box { pad: ui.Insets.xy(4.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
             s2blood.views.draw_icon(mut v, "icon", .Monitor, 18.0, p.text)
             v.text("host", s.host_name, s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
@@ -1093,9 +1524,15 @@ pub fn draw_access(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2
             status_badge(mut v, "ro", state, p)
         }
 
+        if !s.access_notice.is_empty() {
+            let notice_ink = if s.access_notice_ok { p.ok } else { p.warn }
+            v.text_box("access-notice", s.access_notice, .Fill, .Hug,
+                s2blood.views.ink(mut v, 12.5, ui.FACE_MEDIUM, notice_ink))
+            v.describe_live_polite()
+        }
+
         let card_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
         v.col("server-card", ui.Box { style: card_st, pad: ui.Insets.xy(16.0, 8.0), gap: 8.0 }) { mut v =>
-            // Version & URL row
             v.row("version-row", ui.Box { min_h: 54.0, pad: ui.Insets.xy(0.0, 6.0), gap: 12.0, align: .Center }) { mut v =>
                 v.col("copy", ui.Box { gap: 4.0 }) { mut v =>
                     v.text("title", "Version", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
@@ -1111,27 +1548,21 @@ pub fn draw_access(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2
             }
 
             s2blood.views.rule(mut v, "rule-net", p.border)
-            setting_row(mut v, "network-access", "Network access",
-                "Allow remote devices on your local network or protected tunnel to pair with this server.",
-                state, p) { mut v =>
-                toggle_switch(mut v, "toggle", "Network access", s.network_access, state, p, .ToggleNetworkAccess)
-            }
-
-            s2blood.views.rule(mut v, "rule-hosted", p.border)
-            v.row("hosted-connect", ui.Box { min_h: 56.0, pad: ui.Insets.xy(0.0, 8.0), gap: 12.0, align: .Center }) { mut v =>
+            // Network access is informational read-only (bound at server launch, matching s2code).
+            v.row("network-access", ui.Box { min_h: 54.0, pad: ui.Insets.xy(0.0, 6.0), gap: 12.0, align: .Center }) { mut v =>
                 v.col("copy", ui.Box { gap: 4.0 }) { mut v =>
-                    v.text("title", "Hosted Connect", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
-                    let hosted_desc = if s.hosted_connect {
-                        "Relay pairing is active for this environment."
+                    v.text("title", "Network access", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                    let net_desc = if s.network_access {
+                        "Listening on network interfaces. Devices on your network or tunnel can pair."
                     } else {
-                        "Hosted Connect is not configured in this build. Use direct or tunnel pairing instead."
+                        "Bound to loopback only. Remote devices require S2 Connect or a protected tunnel."
                     }
-                    v.text_box("detail", hosted_desc, .Fill, .Hug,
+                    v.text_box("detail", net_desc, .Fill, .Hug,
                         s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
                 }
-                let status_label = if s.hosted_connect { "Active" } else { "Not configured" }
-                v.text("badge", status_label,
-                    s2blood.views.ink(mut v, 12.0, ui.FACE_MEDIUM, if s.hosted_connect { p.ok } else { p.muted }))
+                let net_label = if s.network_access { "Enabled" } else { "Local only" }
+                v.text("badge", net_label,
+                    s2blood.views.ink(mut v, 12.0, ui.FACE_MEDIUM, if s.network_access { p.ok } else { p.muted }))
             }
 
             s2blood.views.rule(mut v, "rule-tunnel", p.border)
@@ -1151,7 +1582,84 @@ pub fn draw_access(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2
             }
         }
 
-        // Authorized clients card matching `18-access-dark.png`
+        // Live S2 Connect status & controls card
+        cn_draw_s2_connect_card(s, mut v, p)
+
+        // Pending Connect device approval requests
+        if !s.pending_connect_devices.is_empty() {
+            section_card(mut v, "pending-approvals", "Pending Connect device approvals", p) { mut v =>
+                for i in 0..s.pending_connect_devices.len() {
+                    let dev = s.pending_connect_devices[i]
+                    if i > 0 { s2blood.views.rule(mut v, "rule-pend-$i", p.border) }
+                    v.row_at("pending-device", i, ui.Box { min_h: 54.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                        s2blood.views.draw_icon(mut v, "icon", .Smartphone, 15.0, p.warn)
+                        v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                            let title_font = ui.Font.sized(13.5, ui.FACE_MEDIUM)
+                            v.text("label", s2blood.views.fit_title(mut v, dev.label, title_font, 240.0),
+                                v.style(ui.Style { font: title_font, color: .Some(p.text) }))
+                            let sub = if dev.verification_code.is_empty() {
+                                dev.detail.clone()
+                            } else if dev.detail.is_empty() {
+                                "Code ${dev.verification_code}"
+                            } else {
+                                "Code ${dev.verification_code} · ${dev.detail}"
+                            }
+                            if !sub.is_empty() {
+                                v.text_box("detail", sub, .Fill, .Hug,
+                                    s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
+                            }
+                        }
+                        s2blood.views.button(mut v, "deny", "Deny", .Quiet, !s.read_only, p,
+                            .RevokePairingLink { id: dev.id.clone() })
+                        s2blood.views.button(mut v, "approve", "Approve", .Accent, !s.read_only, p,
+                            .ApproveConnectDevice { pairing_link_id: dev.id.clone() })
+                    }
+                }
+            }
+        }
+
+        // Newly created one-time pairing link result card (zero-retention wipe on close/disconnect/section switch)
+        if !s.created_pairing_code.is_empty() {
+            section_card(mut v, "created-pairing-card", "New pairing link (shown once)", p) { mut v =>
+                v.text_box("note",
+                    "Share this one-time credential now. It is wiped when you close Settings, switch sections, or disconnect.",
+                    .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+
+                s2blood.views.rule(mut v, "rule-code", p.border)
+                v.row("pairing-code-row", ui.Box { min_h: 48.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                    v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("label", "One-time pairing code", s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text))
+                        v.text_box("code", s.created_pairing_code, .Fill, .Hug,
+                            s2blood.views.ink(mut v, 12.5, ui.FACE_MONO, p.text))
+                    }
+                    s2blood.views.button(mut v, "copy-code", "Copy code", .Outline, true, p, .CopyCreatedPairingCode)
+                }
+
+                if !s.created_pairing_url.is_empty() {
+                    s2blood.views.rule(mut v, "rule-url", p.border)
+                    v.row("pairing-url-row", ui.Box { min_h: 48.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                        v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+                            v.text("label", "Pairing URL", s2blood.views.ink(mut v, 13.0, ui.FACE_MEDIUM, p.text))
+                            v.text_box("url", s.created_pairing_url, .Fill, .Hug,
+                                s2blood.views.ink(mut v, 12.0, ui.FACE_MONO, p.muted))
+                        }
+                        s2blood.views.button(mut v, "copy-url", "Copy URL", .Accent, true, p, .CopyCreatedPairingUrl)
+                    }
+                }
+
+                s2blood.views.rule(mut v, "rule-dismiss", p.border)
+                v.row("pairing-dismiss-row", ui.Box { min_h: 40.0, pad: ui.Insets.xy(0.0, 4.0), gap: 10.0, align: .Center }) { mut v =>
+                    if !s.created_pairing_expires.is_empty() {
+                        v.text("expires", "Expires ${s.created_pairing_expires}",
+                            s2blood.views.ink(mut v, 11.5, ui.FACE_REGULAR, p.muted))
+                    }
+                    v.spacer("space", .Fill, .Fixed(1.0))
+                    s2blood.views.button(mut v, "dismiss-pairing", "Dismiss", .Quiet, true, p, .DismissCreatedPairingLink)
+                }
+            }
+        }
+
+        // Authorized clients header action card
         v.row("authorized-clients", ui.Box { style: card_st, min_h: 56.0, pad: ui.Insets.xy(16.0, 10.0), gap: 10.0, align: .Center }) { mut v =>
             s2blood.views.draw_icon(mut v, "icon", .ShieldCheck, 16.0, p.muted)
             v.text("title", "Authorized clients", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
@@ -1162,9 +1670,95 @@ pub fn draw_access(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2
             }
             v.text("count", clients_label, s2blood.views.ink(mut v, 12.5, ui.FACE_REGULAR, p.muted))
             v.spacer("space", .Fill, .Fixed(1.0))
+            let can_revoke_others = !s.read_only && (s.authorized_client_count > 1 || s.revocable_client_count() > 0)
             s2blood.views.button(mut v, "revoke-others", "Revoke others", .Danger,
-                !s.read_only && s.authorized_client_count > 1, p, .RevokeOtherClients)
-            s2blood.views.button(mut v, "create-link", "+ Create link", .Accent, !s.read_only, p, .CreateShareLink)
+                can_revoke_others, p, .RevokeOtherClients)
+            let create_label = if s.creating_pairing_link { "Creating…" } else { "+ Create link" }
+            s2blood.views.button(mut v, "create-link", create_label, .Accent,
+                !s.read_only && !s.creating_pairing_link, p, .CreateShareLink)
+        }
+
+        // Individual client sessions & trusted Connect devices list
+        if !s.client_sessions.is_empty() || !s.trusted_connect_devices.is_empty() {
+            v.col("clients-list-card", ui.Box { style: card_st, pad: ui.Insets.xy(16.0, 8.0), gap: 8.0 }) { mut v =>
+                for i in 0..s.client_sessions.len() {
+                    let cs = s.client_sessions[i]
+                    if i > 0 { s2blood.views.rule(mut v, "rule-sess-$i", p.border) }
+                    v.row_at("client-session", i, ui.Box { min_h: 52.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                        s2blood.views.dot(mut v, "dot", 8.0, if cs.connected { p.ok } else { p.muted })
+                        v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                let name_font = ui.Font.sized(13.5, ui.FACE_MEDIUM)
+                                v.text("label", s2blood.views.fit_title(mut v, cs.label, name_font, 240.0),
+                                    v.style(ui.Style { font: name_font, color: .Some(p.text) }))
+                                if cs.current {
+                                    v.text("current", "· This session", s2blood.views.ink(mut v, 11.5, ui.FACE_MEDIUM, p.ok))
+                                } else if cs.connected {
+                                    v.text("online", "· Connected", s2blood.views.ink(mut v, 11.5, ui.FACE_MEDIUM, p.ok))
+                                }
+                            }
+                            if !cs.detail.is_empty() {
+                                v.text_box("detail", cs.detail, .Fill, .Hug,
+                                    s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                            }
+                        }
+                        if !cs.current {
+                            s2blood.views.button(mut v, "revoke-client", "Revoke", .Quiet, !s.read_only, p,
+                                .RevokeClient { session_id: cs.session_id.clone() })
+                        }
+                    }
+                }
+
+                for i in 0..s.trusted_connect_devices.len() {
+                    let dev = s.trusted_connect_devices[i]
+                    if !s.client_sessions.is_empty() || i > 0 {
+                        s2blood.views.rule(mut v, "rule-dev-$i", p.border)
+                    }
+                    v.row_at("connect-device", i, ui.Box { min_h: 52.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                        s2blood.views.draw_icon(mut v, "icon", .Smartphone, 15.0, p.ok)
+                        v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                            let name_font = ui.Font.sized(13.5, ui.FACE_MEDIUM)
+                            v.text("label", s2blood.views.fit_title(mut v, dev.label, name_font, 240.0),
+                                v.style(ui.Style { font: name_font, color: .Some(p.text) }))
+                            let sub = if dev.verification_code.is_empty() {
+                                dev.detail.clone()
+                            } else if dev.detail.is_empty() {
+                                "Trusted Connect device · ${dev.verification_code}"
+                            } else {
+                                "Trusted Connect device · ${dev.verification_code} · ${dev.detail}"
+                            }
+                            v.text_box("detail", sub, .Fill, .Hug,
+                                s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                        }
+                        s2blood.views.button(mut v, "revoke-device", "Revoke", .Quiet, !s.read_only, p,
+                            .RevokeConnectDevice { proof_key_thumbprint: dev.id.clone() })
+                    }
+                }
+            }
+        }
+
+        // Active unspent pairing links
+        if !s.pairing_links.is_empty() {
+            section_card(mut v, "pairing-links-section", "Active pairing links", p) { mut v =>
+                for i in 0..s.pairing_links.len() {
+                    let link = s.pairing_links[i]
+                    if i > 0 { s2blood.views.rule(mut v, "rule-link-$i", p.border) }
+                    v.row_at("pairing-link", i, ui.Box { min_h: 50.0, pad: ui.Insets.xy(0.0, 6.0), gap: 10.0, align: .Center }) { mut v =>
+                        s2blood.views.draw_icon(mut v, "icon", .KeyRound, 15.0, p.muted)
+                        v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+                            let name_font = ui.Font.sized(13.5, ui.FACE_MEDIUM)
+                            v.text("label", s2blood.views.fit_title(mut v, link.label, name_font, 240.0),
+                                v.style(ui.Style { font: name_font, color: .Some(p.text) }))
+                            if !link.detail.is_empty() {
+                                v.text_box("detail", link.detail, .Fill, .Hug,
+                                    s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                            }
+                        }
+                        s2blood.views.button(mut v, "revoke-link", "Revoke", .Quiet, !s.read_only, p,
+                            .RevokePairingLink { id: link.id.clone() })
+                    }
+                }
+            }
         }
     }
 }
@@ -1175,7 +1769,6 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
     let state = cn_avail(s.read_only)
     let can_submit = !s.read_only && s.target_provider_id() != ""
     v.col("secrets-panel", ui.Box { gap: 24.0 }) { mut v =>
-        // Secret providers section
         v.col("providers-section", ui.Box { gap: 12.0 }) { mut v =>
             v.row("providers-head", ui.Box { pad: ui.Insets.xy(16.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
                 v.text("title", "Secret providers", s2blood.views.ink(mut v, 16.0, ui.FACE_SEMIBOLD, p.text))
@@ -1212,7 +1805,6 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
             }
         }
 
-        // Masked credential / reference input + Check secret source
         section_card(mut v, "secret-input-card", "Credential & reference verification", p) { mut v =>
             setting_row(mut v, "target-store", "Secret source provider",
                 "Backend used to resolve references or store encrypted credentials.",
@@ -1246,7 +1838,6 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
 
             v.row("secret-actions", ui.Box { pad: ui.Insets.xy(0.0, 8.0), gap: 10.0, align: .Center }) { mut v =>
                 s2blood.views.button(mut v, "save-secret", "Save credential", .Accent, can_submit && s.credential_store_available, p, .SaveSecretCredential)
-                // Disabled in `read_only == true` because `server.checkSecretSource` requires `settings:write` + `providers:manage`.
                 s2blood.views.button(mut v, "check-secret-source", "Check secret source", .Outline, can_submit, p,
                     .CheckSecretSource)
                 s2blood.views.button(mut v, "clear-input", "Clear", .Quiet, !s.read_only, p, .CancelSecretInput)
@@ -1257,7 +1848,6 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
             }
         }
 
-        // Stored credential slots (always masked)
         section_card(mut v, "stored-slots", "Stored credentials", p) { mut v =>
             for i in 0..s.secret_slots.len() {
                 let slot = s.secret_slots[i]

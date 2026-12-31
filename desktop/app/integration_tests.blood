@@ -876,6 +876,7 @@ priv fn settings_server(listener: std.os.Fd, ro: bool) needs { s2blood.net.Trans
     mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"sample","orchestrationProtocolVersion":2}"#)?
     let ws = mock_connect(listener, "sample")?
     defer std.sys.Net.close_quiet(move ws)
+    mock_http(listener, "GET /api/connect/link-state", "sample", r#"{"linked":true,"managedTunnelActive":true,"tunnelHostname":"sample-env.example.test","publishAgentActivity":true,"holdWebhooksWhileOffline":false,"linkableHere":true}"#)?
     // Exact request order and a mandatory close frame catch even an extra
     // write that a read-only fixture would have rejected with a failure.
     let reads: Vec<(str, str)> = [
@@ -885,8 +886,9 @@ priv fn settings_server(listener: std.os.Fd, ro: bool) needs { s2blood.net.Trans
         ("server.getStorageCleanupReport", r#"{"databaseBytes":2048}"#),
         ("server.getTraceDiagnostics", r#"{"traceCount":7}"#),
         ("server.getResourceTelemetryHistory", r#"{"cpuPct":2}"#),
-        ("subscribeAuthAccess", r#"{"type":"snapshot","payload":{"clientSessions":[{},{}]}}"#),
+        ("subscribeAuthAccess", r#"{"type":"snapshot","payload":{"clientSessions":[{"sessionId":"s1","current":true,"connected":true},{"sessionId":"s2","connected":false}]}}"#),
         ("orchestration.getArchivedShellSnapshot", r#"{"projects":[],"threads":[]}"#),
+        ("cloud.getRelayClientStatus", r#"{"status":"available","source":"managed","version":"2026.10.4"}"#),
     ]
     let streams: Vec<u64> = []
     for (tag, body) in reads {
@@ -975,6 +977,17 @@ test "settings: live loopback hydrates the dialog and sends zero mutating frames
                         .Agents(.SetMcpServerEnabled { name: "discovered", enabled: false }),
                         .Code(.SetAutoPull { enabled: true }),
                         .Connections(.SetPreviewTunnel { enabled: true }),
+                        .Connections(.CheckConnectReachability),
+                        .Connections(.SetConnectPreferences { publish_agent_activity: true, hold_webhooks_while_offline: .Some(true) }),
+                        .Connections(.UnlinkConnect),
+                        .Connections(.InstallRelayClient),
+                        .Connections(.CreateShareLink),
+                        .Connections(.RevokeOtherClients),
+                        .Connections(.RevokeClient { session_id: "s2" }),
+                        .Connections(.RevokePairingLink { id: "lnk" }),
+                        .Connections(.ApproveConnectDevice { pairing_link_id: "pend" }),
+                        .Connections(.RevokeConnectDevice { proof_key_thumbprint: "jkt" }),
+                        .Connections(.SetSecretProviderEnabled { id: "vault", enabled: false }),
                         .Connections(.CheckSecretSource { sequence: 1, provider_id: "vault", reference: "item" }),
                     ]
                     for intent in move attempts {
@@ -1311,6 +1324,236 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.timeline.entries[0].id == "reconnected" })
             assert s.desk.composer.is_read_only()
+        }
+    }
+}
+
+priv fn access_settings_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"access-env","orchestrationProtocolVersion":2}"#)?
+    let ws = mock_connect(listener, "access-tok")?
+    defer std.sys.Net.close_quiet(move ws)
+
+    // Initial Settings (.Load)
+    mock_http(listener, "GET /api/connect/link-state", "access-tok",
+        r#"{"linked":true,"managedTunnelActive":true,"tunnelHostname":"studio-box.example.test","relayUrl":"https://relay.example.test","publishAgentActivity":false,"holdWebhooksWhileOffline":false,"linkableHere":true}"#)?
+    let initial_reads: Vec<(str, str)> = [
+        ("server.getSettings", r#"{"enablePreviewTunnel":true,"secretProviders":{"vault":{"kind":"one_password","label":"1Password","config":{"account":"team-acct"}}}}"#),
+        ("server.getConfig", r#"{"host":"0.0.0.0","environment":{"version":"0.2.0"},"providers":[]}"#),
+        ("tools.agentMcpServers", r#"{"servers":[]}"#),
+        ("server.getStorageCleanupReport", "null"),
+        ("server.getTraceDiagnostics", r#"{"traceCount":1}"#),
+        ("server.getResourceTelemetryHistory", r#"{"cpuPct":1}"#),
+        ("subscribeAuthAccess", r#"{"type":"snapshot","payload":{"clientSessions":[{"sessionId":"sess-me","current":true,"connected":true,"permissions":["orchestration:read","access:write"],"client":{"label":"This Desktop","deviceType":"desktop"}},{"sessionId":"sess-other","current":false,"connected":false,"permissions":["orchestration:read"],"client":{"label":"Old Laptop","deviceType":"desktop"}}],"pairingLinks":[{"id":"lnk-open","label":"Guest link","permissions":["orchestration:read"],"expiresAt":"2026-12-31T01:00:00Z"},{"id":"lnk-pending","label":"S2 Connect","expiresAt":"2026-12-31T01:05:00Z","connectDeviceRequest":{"verificationCode":"ABCD-4321","client":{"label":"Pending Phone","deviceType":"mobile"}}}],"connectDevices":[{"proofKeyThumbprint":"jkt-ipad","verificationCode":"WXYZ-8765","client":{"label":"Studio Tablet","deviceType":"tablet"},"approvedAt":"2026-12-29T20:00:00Z"}]}}"#),
+        ("orchestration.getArchivedShellSnapshot", r#"{"projects":[],"threads":[]}"#),
+        ("cloud.getRelayClientStatus", r#"{"status":"missing","version":"2026.10.4"}"#),
+    ]
+    let streams: Vec<u64> = []
+    for (tag, body) in initial_reads {
+        let request = frame_in(ws)?
+        let doc = std.json.Cursor.new(request)
+        assert string_at(doc, "tag") == tag
+        let id = string_at(doc, "id")
+        if tag == "server.getStorageCleanupReport" || tag == "subscribeAuthAccess" {
+            streams.push(std.num.parse_u64(id) ?? 0)
+            frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"$id\",\"values\":[$body]}")?
+        } else {
+            frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$body}}")?
+        }
+    }
+    for id in streams {
+        assert frame_in(ws)? == s2blood.net.ack(id)
+        assert frame_in(ws)? == s2blood.net.interrupt(id)
+    }
+
+    // 1. Check reachability
+    mock_http(listener, "POST /api/connect/reachability", "access-tok",
+        r#"{"status":"reachable","readyConnections":4,"protocol":"quic"}"#)?
+
+    // 2. Toggle publishAgentActivity & holdWebhooksWhileOffline
+    mock_http(listener, "POST /api/connect/preferences", "access-tok",
+        r#"{"linked":true,"managedTunnelActive":true,"tunnelHostname":"studio-box.example.test","relayUrl":"https://pref1.example.test","publishAgentActivity":true,"holdWebhooksWhileOffline":false}"#)?
+    mock_http(listener, "POST /api/connect/preferences", "access-tok",
+        r#"{"linked":true,"managedTunnelActive":true,"tunnelHostname":"studio-box.example.test","relayUrl":"https://pref2.example.test","publishAgentActivity":true,"holdWebhooksWhileOffline":true}"#)?
+
+    // 3. Install relay client (streaming progress + completion + status refresh)
+    let install_req = std.json.Cursor.new(frame_in(ws)?)
+    assert string_at(install_req, "tag") == "cloud.installRelayClient"
+    let install_id = string_at(install_req, "id")
+    frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"$install_id\",\"values\":[{\"type\":\"progress\",\"stage\":\"downloading\"}]}")?
+    assert frame_in(ws)? == s2blood.net.ack(std.num.parse_u64(install_id) ?? 0)
+    frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"$install_id\",\"values\":[{\"type\":\"complete\",\"status\":{\"status\":\"available\",\"source\":\"managed\",\"version\":\"2026.10.3\"}}]}")?
+    assert frame_in(ws)? == s2blood.net.ack(std.num.parse_u64(install_id) ?? 0)
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$install_id\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}")?
+    let relay_refresh = std.json.Cursor.new(frame_in(ws)?)
+    assert string_at(relay_refresh, "tag") == "cloud.getRelayClientStatus"
+    let relay_refresh_id = string_at(relay_refresh, "id")
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$relay_refresh_id\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"status\":\"available\",\"source\":\"managed\",\"version\":\"2026.10.4\"}}}")?
+
+    // 4. Create pairing link + refreshed subscribeAuthAccess
+    mock_http(listener, "POST /api/auth/pairing-token", "access-tok",
+        r#"{"id":"lnk-minted","credential":"PAIR-LIVE-9001","expiresAt":"2026-12-31T02:00:00Z"}"#)?
+    let sub1 = std.json.Cursor.new(frame_in(ws)?)
+    assert string_at(sub1, "tag") == "subscribeAuthAccess"
+    let sub1_id = string_at(sub1, "id")
+    frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"$sub1_id\",\"values\":[{\"type\":\"snapshot\",\"payload\":{\"clientSessions\":[{\"sessionId\":\"sess-me\",\"current\":true,\"connected\":true},{\"sessionId\":\"sess-other\",\"current\":false}],\"pairingLinks\":[{\"id\":\"lnk-minted\",\"label\":\"One-time pairing link\"},{\"id\":\"lnk-open\",\"label\":\"Guest link\"},{\"id\":\"lnk-pending\",\"connectDeviceRequest\":{\"verificationCode\":\"ABCD-4321\",\"client\":{\"label\":\"Pending Phone\"}}}],\"connectDevices\":[{\"proofKeyThumbprint\":\"jkt-ipad\",\"verificationCode\":\"WXYZ-8765\",\"client\":{\"label\":\"Studio Tablet\"}}]}}]}")?
+    assert frame_in(ws)? == s2blood.net.ack(std.num.parse_u64(sub1_id) ?? 0)
+    assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(sub1_id) ?? 0)
+
+    // 5. Approve pending device, revoke pairing link, revoke client, revoke trusted device, revoke others
+    for (http_line, snap_json) in [
+        ("POST /api/auth/connect-devices/approve", r#"{"type":"snapshot","payload":{"clientSessions":[{"sessionId":"sess-me","current":true,"client":{"label":"Step1"}},{"sessionId":"sess-other","current":false}],"pairingLinks":[{"id":"lnk-open","label":"Guest link"}],"connectDevices":[{"proofKeyThumbprint":"jkt-ipad","verificationCode":"WXYZ-8765"},{"proofKeyThumbprint":"jkt-phone","verificationCode":"ABCD-4321"}]}}"#),
+        ("POST /api/auth/pairing-links/revoke", r#"{"type":"snapshot","payload":{"clientSessions":[{"sessionId":"sess-me","current":true,"client":{"label":"Step2"}},{"sessionId":"sess-other","current":false}],"pairingLinks":[],"connectDevices":[{"proofKeyThumbprint":"jkt-ipad","verificationCode":"WXYZ-8765"}]}}"#),
+        ("POST /api/auth/clients/revoke", r#"{"type":"snapshot","payload":{"clientSessions":[{"sessionId":"sess-me","current":true,"client":{"label":"Step3"}}],"pairingLinks":[],"connectDevices":[{"proofKeyThumbprint":"jkt-ipad","verificationCode":"WXYZ-8765"}]}}"#),
+        ("POST /api/auth/connect-devices/revoke", r#"{"type":"snapshot","payload":{"clientSessions":[{"sessionId":"sess-me","current":true,"client":{"label":"Step4"}}],"pairingLinks":[],"connectDevices":[]}}"#),
+        ("POST /api/auth/clients/revoke-others", r#"{"type":"snapshot","payload":{"clientSessions":[{"sessionId":"sess-me","current":true,"client":{"label":"Step5"}}],"pairingLinks":[],"connectDevices":[]}}"#),
+    ] {
+        mock_http(listener, http_line, "access-tok", r#"{"ok":true}"#)?
+        let sub = std.json.Cursor.new(frame_in(ws)?)
+        assert string_at(sub, "tag") == "subscribeAuthAccess"
+        let sub_id = string_at(sub, "id")
+        frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"$sub_id\",\"values\":[$snap_json]}")?
+        assert frame_in(ws)? == s2blood.net.ack(std.num.parse_u64(sub_id) ?? 0)
+        assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(sub_id) ?? 0)
+    }
+
+    // 6. Unlink S2 Connect
+    mock_http(listener, "POST /api/connect/unlink", "access-tok", r#"{"ok":true}"#)?
+    mock_http(listener, "GET /api/connect/link-state", "access-tok",
+        r#"{"linked":false,"managedTunnelActive":false,"tunnelHostname":null}"#)?
+
+    // 7. ToggleSecretProvider preserves `kind`, `label`, and `config.account`
+    let get_sec = std.json.Cursor.new(frame_in(ws)?)
+    assert string_at(get_sec, "tag") == "server.getSettings"
+    let get_sec_id = string_at(get_sec, "id")
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$get_sec_id\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"secretProviders\":{\"vault\":{\"kind\":\"one_password\",\"label\":\"1Password\",\"config\":{\"account\":\"team-acct\"}}}}}}")?
+    let upd_sec = frame_in(ws)?
+    assert upd_sec.contains("server.updateSettings") && upd_sec.contains("\"team-acct\"") && upd_sec.contains("\"enabled\":false")
+    let upd_sec_id = string_at(std.json.Cursor.new(upd_sec), "id")
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$upd_sec_id\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
+
+    let _ = frame_in(ws, true)?
+}
+
+test "settings: live Sharing & Access (--settings access) hydrates S2 Connect and executes pairing, device approval, relay install and unlink" {
+    let .Ok(cli) = parse_cli_args(["--settings", "access", "--headless-shot", "access.png"]) else { assert false; return }
+    assert cli.settings_section == .Some(.Access)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        let cmds = ui.Cmds.new<LiveMsg>()
+        scope {
+            let server = fork { access_settings_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Studio", read_only: false, bearer: "access-tok" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].view.link is .Online })
+
+            // Open directly on `--settings access`
+            s.desk.open_settings(.Access)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.settings_waiting == 0 })
+
+            assert s.desk.settings.connections.network_access
+            assert s.desk.settings.connections.connect.status is .Linked
+            assert s.desk.settings.connections.connect.tunnel_hostname == "studio-box.example.test"
+            assert !s.desk.settings.connections.connect.relay_client_installed
+            assert s.desk.settings.connections.client_sessions.len() == 2
+            assert s.desk.settings.connections.pairing_links.len() == 1
+            assert s.desk.settings.connections.pending_connect_devices.len() == 1
+            assert s.desk.settings.connections.trusted_connect_devices.len() == 1
+
+            // Layout + AA contrast check on live hydrated Sharing & Access panel
+            assert lint_live(mut s, 1440.0, 900.0, "live-access-1440") == 0
+            s.desk.open_settings(.Access)
+            assert lint_live(mut s, 960.0, 640.0, "live-access-960") == 0
+
+            // Copy tunnel & MCP URLs locally
+            update_live(mut s, settings_msg(.Connections(.CopyTunnelUrl)), mut cmds)
+            assert s.copy == "https://studio-box.example.test"
+            update_live(mut s, settings_msg(.Connections(.CopyTunnelMcpUrl)), mut cmds)
+            assert s.copy == "https://studio-box.example.test/mcp"
+
+            // Check reachability + toggle Connect preferences
+            update_live(mut s, settings_msg(.Connections(.CheckConnectReachability)), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.connect.reachability_status == "reachable" })
+            assert s.desk.settings.connections.connect.reachability_detail.contains("QUIC")
+
+            update_live(mut s, settings_msg(.Connections(.TogglePublishAgentActivity)), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.connect.relay_url == "https://pref1.example.test" })
+            assert s.desk.settings.connections.connect.publish_agent_activity
+
+            update_live(mut s, settings_msg(.Connections(.ToggleHoldWebhooks)), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.connect.relay_url == "https://pref2.example.test" })
+            assert s.desk.settings.connections.connect.hold_webhooks_while_offline
+
+            // Install relay client (streaming progress -> installed + refreshed status)
+            update_live(mut s, settings_msg(.Connections(.InstallRelayClient)), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.connect.relay_client_installed && x.desk.settings.connections.connect.relay_client_version == "2026.10.4" })
+
+            // Create pairing link -> copy URL -> verify zero-retention wipe on section switch
+            update_live(mut s, settings_msg(.Connections(.CreateShareLink)), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.has_created_pairing_secret() && x.desk.settings.connections.pairing_links.len() == 2 })
+            assert s.desk.settings.connections.created_pairing_code_text() == "PAIR-LIVE-9001"
+            assert s.desk.settings.connections.created_pairing_url_text() == "https://studio-box.example.test/pair#token=PAIR-LIVE-9001"
+            s.desk.open_settings(.Access)
+            assert lint_live(mut s, 1440.0, 900.0, "live-access-pairing-open") == 0
+            update_live(mut s, settings_msg(.Connections(.CopyCreatedPairingUrl)), mut cmds)
+            assert s.copy == "https://studio-box.example.test/pair#token=PAIR-LIVE-9001"
+            update_live(mut s, settings_msg(.Navigate { section: .Secrets }), mut cmds)
+            assert !s.desk.settings.connections.has_created_pairing_secret() && s.copy == ""
+            update_live(mut s, settings_msg(.Navigate { section: .Access }), mut cmds)
+
+            // Approve Connect device, revoke pairing link, revoke client, revoke trusted device, revoke others
+            update_live(mut s, settings_msg(.Connections(.ApproveConnectDevice { pairing_link_id: "lnk-pending" })), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.client_sessions[0].label == "Step1" })
+            assert s.desk.settings.connections.trusted_connect_devices.len() == 2
+
+            update_live(mut s, settings_msg(.Connections(.RevokePairingLink { id: "lnk-open" })), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.client_sessions[0].label == "Step2" })
+            assert s.desk.settings.connections.pairing_links.is_empty()
+
+            update_live(mut s, settings_msg(.Connections(.RevokeClient { session_id: "sess-other" })), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.client_sessions[0].label == "Step3" })
+            assert s.desk.settings.connections.client_sessions.len() == 1
+
+            update_live(mut s, settings_msg(.Connections(.RevokeConnectDevice { proof_key_thumbprint: "jkt-ipad" })), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.client_sessions[0].label == "Step4" })
+            assert s.desk.settings.connections.trusted_connect_devices.is_empty()
+
+            update_live(mut s, settings_msg(.Connections(.RevokeOtherClients)), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.client_sessions[0].label == "Step5" })
+            assert s.desk.settings.connections.authorized_client_count == 1
+
+            // Unlink S2 Connect + Toggle secret provider
+            update_live(mut s, settings_msg(.Connections(.UnlinkConnect)), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.settings.connections.connect.status is .Unlinked })
+            assert s.desk.settings.connections.connect.tunnel_hostname == ""
+
+            update_live(mut s, settings_msg(.Connections(.ToggleSecretProvider { index: 0 })), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => !x.pending.is_empty() })
         }
     }
 }
