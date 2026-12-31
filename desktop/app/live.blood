@@ -55,6 +55,8 @@ struct Live {
     settings_slot: u64 = 0
     settings_epoch: u64 = 0
     settings_waiting: u64 = 0
+    pairing_generation: u64 = 0
+    pairing_pending_gen: u64 = 0
     configured_mcp: Vec<McpServerRow> = []
     discovered_mcp: Vec<McpServerRow> = []
     disabled_mcp: Vec<str> = []
@@ -311,8 +313,8 @@ fn Live.reindex(mut s: Live) {
 }
 
 fn Live.add(mut s: Live, move spec: Connection) {
-    if !spec.url.starts_with("http://") || spec.url.contains("@") || spec.url.contains("?") || spec.url.contains("#") {
-        s.desk.settings.failed("Use a local HTTP address without credentials.")
+    if parse_env_origin(spec.url) is .None {
+        s.desk.settings.failed("Use an HTTP or HTTPS origin without credentials or a path.")
         return
     }
     let slot = s.next
@@ -324,9 +326,20 @@ fn Live.add(mut s: Live, move spec: Connection) {
     s.status = "Connecting…"
 }
 
+fn Live.invalidate_pairing_requests(mut s: Live) {
+    s.pairing_generation += 1
+    s.pairing_pending_gen = 0
+    s.desk.settings.connections.wipe_created_pairing_link()
+    s.copy = ""
+}
+
 fn Live.forget(mut s: Live, i: u64) {
     if i >= s.servers.len() { return }
     let slot = s.servers[i].slot
+    if slot == s.settings_slot {
+        s.invalidate_pairing_requests()
+        s.desk.settings.connections.forget_secrets()
+    }
     if s.desk.sidebar.environment() is .Some(filter) && filter >= i {
         let _ = s2blood.views.sidebar.update(mut s.desk.sidebar, .PickEnvironment { environment: filter })
     }
@@ -335,6 +348,7 @@ fn Live.forget(mut s: Live, i: u64) {
     let _ = try s.servers.remove(i)
     s.reindex()
     if closing { s.catalog() }
+    s.sync_settings()
 }
 
 fn Live.set_run(mut s: Live, state: s2blood.views.sidebar.Run, active: str) {
@@ -427,14 +441,19 @@ fn Live.receive(mut s: Live, move n: Notice) {
         .Offline => {
             s.servers[i].view.link = .Offline
             s.desk.set_link(i, .Offline)
+            if n.slot == s.settings_slot {
+                s.invalidate_pairing_requests()
+                s.desk.settings.connections.forget_secrets()
+            }
             let _ = s.binding.on_slot_offline(n.slot)
             s.sync_access()
+            s.sync_settings()
             s.status = "Disconnected. Reconnect in Settings."
             if s.creating == n.slot { s.creating = 0 }
         }
         .Failed => {
             s.forget(i)
-            s.status = "Connection failed. Check the HTTP address and credentials."
+            s.status = "Connection failed. Check the server address and credentials."
             s.desk.settings.failed(s.status)
             if s.servers.len() == 0 { s.desk.open_settings(.Environments) }
         }
@@ -596,8 +615,12 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
             s.forget(environment)
         }
         .Reconnect { environment } => {
+            if s.servers[environment].slot == s.settings_slot {
+                s.invalidate_pairing_requests()
+            }
             s.servers[environment].view.link = .Reconnecting
             s.sync_access()
+            s.sync_settings()
             s.pending.push(.Reconnect(s.servers[environment].slot))
         }
         .Send { thread, submission } => s.submit(thread, move submission, false, false)
@@ -689,12 +712,22 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
     match move msg {
         .View(m) => {
             s.sync_settings()
-            if m is .Settings { msg } && unsupported_setting(msg) {
-                s.desk.settings.notice = "This action is unavailable on this server."
-                return
+            let was_access = s.desk.page is .Settings && s.desk.settings.section is .Access
+            if m is .Settings { msg } {
+                if msg is .Close | .Dismiss | .Navigate { .. } | .SwitchEnvironment { .. }
+                    | .Connections(.CloseConnections | .DismissCreatedPairingLink | .RevokeOtherClients) {
+                    s.invalidate_pairing_requests()
+                }
+                if unsupported_setting(msg) {
+                    s.desk.settings.notice = "This action is unavailable on this server."
+                    return
+                }
             }
             let before = s.desk.sidebar.environment()
             s2blood.views.workbench.update(mut s.desk, move m, mut cmds)
+            if was_access && !(s.desk.page is .Settings && s.desk.settings.section is .Access) {
+                s.invalidate_pairing_requests()
+            }
             if s.desk.sidebar.environment() != before { s.choose_project(0) }
             let requests = s.desk.take_requests()
             for req in move requests { s.request(move req) }

@@ -5,6 +5,7 @@ namespace s2blood.desktop
 enum SettingsRequest {
     Load
     Action(s2blood.views.settings.Intent)
+    CreatePairing { generation: u64 }
     Model { project: Option<str>, instance: str, model: str }
 }
 
@@ -17,9 +18,12 @@ enum SettingsRead {
     Resources
     Access
     Archive
+    RelayClient
+    InstallRelay
     Saved
     Provider(s2blood.views.settings.AgentsIntent)
     ConfiguredMcp { name: str, enabled: bool }
+    SecretProvider { id: str, enabled: bool }
     Project { id: str, field: str, value: std.json.Value }
     Checked { sequence: u64, provider: str }
 }
@@ -38,6 +42,11 @@ enum SettingsResult {
     Traces(DiagnosticsSummary)
     Resources(DiagnosticsSummary)
     Clients(u64)
+    AccessSnapshot(AuthAccessSnapshot)
+    ConnectLink(ConnectLinkState)
+    ConnectReachabilityResult(ConnectReachability)
+    RelayStatus(RelayClientStatus)
+    PairingCreated { generation: u64, created: CreatedPairingLink }
     Archive(Vec<s2blood.views.settings.ArchivedThread>)
     Checked { sequence: u64, provider: str, ok: bool }
     Saved
@@ -72,12 +81,16 @@ fn Live.settings_models(mut s: Live, i: u64, selected: str) {
 }
 
 fn Live.sync_settings(mut s: Live) {
+    if s.pairing_pending_gen != 0 && !(s.desk.page is .Settings && s.desk.settings.section is .Access) {
+        s.invalidate_pairing_requests()
+    }
     s.desk.settings_fallback = s.index(s.destination())
     let i = s.desk.settings_environment()
     let online = i < s.servers.len() && s.servers[i].view.link is .Online
     s.desk.sidebar.settings_attention = online && s.servers[i].settings_attention
     let slot = if online && s.desk.page is .Settings { s.servers[i].slot } else { 0u64 }
     if slot == s.settings_slot { return }
+    s.invalidate_pairing_requests()
     s.settings_epoch += 1
     s.settings_slot = slot
     s.settings_waiting = 0
@@ -102,7 +115,7 @@ fn Live.sync_settings(mut s: Live) {
     s.desk.settings.code.set_projects(move projects)
     s.settings_models(i, "")
     s.settings_tasks(i)
-    s.settings_waiting = if s.servers[i].view.read_only { 6 } else { 8 }
+    s.settings_waiting = if s.servers[i].view.read_only { 8 } else { 10 }
     s.pending.push(.Settings { slot, epoch: s.settings_epoch, request: .Load })
 }
 
@@ -110,8 +123,7 @@ fn Live.sync_settings(mut s: Live) {
 /// protocol has no corresponding operation or needs fields the form lacks.
 fn unsupported_setting(msg: s2blood.views.settings.Msg) -> bool {
     match msg {
-        .Connections(.ToggleNetworkAccess | .RevokeOtherClients | .CreateShareLink
-            | .AddSecretProvider | .ToggleSecretProvider { .. } | .ClearStoredSecret { .. }) => true
+        .Connections(.ToggleNetworkAccess | .AddSecretProvider | .ToggleSecretProvider { .. } | .ClearStoredSecret { .. }) => true
         .Agents(.ToggleBackgroundActivity | .ToggleEmbeddedBrowser | .ToggleAutoShowPreview
             | .AddDeviceSource | .RemoveDeviceSource { .. }) => true
         .Code(.EditProjectDefaultBranch { .. } | .SaveProjectDefaultBranch | .AddProjectAction | .RemoveProjectAction { .. }
@@ -123,11 +135,12 @@ fn unsupported_setting(msg: s2blood.views.settings.Msg) -> bool {
     }
 }
 
-// Only these explicit refreshes bypass the write gate. Unknown/new actions
-// default to a server mutation and still need an explicit wire handler.
+// Only explicit refreshes and local clipboard copies bypass the write gate.
+// Unknown/new actions default to a server mutation and still need an explicit wire handler.
 fn settings_op(intent: s2blood.views.settings.Intent) -> Option<SettingsWriteOp> {
     match intent {
         .Agents(.RefreshTools | .RefreshProviders) | .More(.RefreshDiagnostics) => .None
+        .Connections(.CopyText { .. } | .Close | .None) => .None
         .Prefs(.UpsertKeybinding { .. }) => .Some(.UpsertKeybinding)
         .Prefs(.RemoveKeybinding { .. }) => .Some(.RemoveKeybinding)
         .More(.RunStorageCleanup) => .Some(.RunStorageCleanup)
@@ -135,18 +148,44 @@ fn settings_op(intent: s2blood.views.settings.Intent) -> Option<SettingsWriteOp>
         .Agents(.UpsertScheduledTask { .. } | .DeleteScheduledTask { .. } | .RunScheduledTaskNow { .. } | .SetScheduledTaskEnabled { .. }) => .Some(.MutateScheduledTask)
         .Agents(.AddProvider { .. } | .SaveProviderConfig { .. } | .SetProviderEnabled { .. } | .SetProviderUsageLimit { .. }) => .Some(.UpdateProvider)
         .Connections(.CheckSecretSource { .. }) => .Some(.CheckSecretSource)
+        .Connections(.SetSecretProviderEnabled { .. } | .RemoveSecretProvider { .. } | .AddSecretProvider { .. }
+            | .SetPreviewTunnel { .. } | .SetNetworkAccess { .. }) => .Some(.UpdateServerSettings)
         .Connections(_) => .Some(.MutateAccess)
         _ => .Some(.UpdateServerSettings)
     }
 }
 
 fn Live.settings_action(mut s: Live, move intent: s2blood.views.settings.Intent) {
+    if intent is .Connections(.CopyText { value, .. }) {
+        s.copy = value.clone()
+        return
+    }
     let slot = s.settings_slot
     let i = s.index(slot) ?? return
     if !(s.desk.page is .Settings) || i != s.desk.settings_environment() || !(s.servers[i].view.link is .Online) { return }
-    if settings_op(intent) is .Some(op) && !can_dispatch_write(!s.writable(slot), op) { return }
+    if settings_op(intent) is .Some(op) && !can_dispatch_write(!s.writable(slot), op) {
+        s.desk.settings.notice = s2blood.views.settings.READ_ONLY_ACCESS_MESSAGE
+        return
+    }
     s.desk.settings.notice = ""
     if intent is .Connections(.SaveSecretCredential { .. }) { return }
+    if intent is .Connections(.RevokeOtherClients) {
+        s.invalidate_pairing_requests()
+    }
+    if intent is .Connections(.CreateShareLink) {
+        if !(s.desk.settings.section is .Access) {
+            s.invalidate_pairing_requests()
+            return
+        }
+        s.pairing_generation += 1
+        s.pairing_pending_gen = s.pairing_generation
+        s.pending.push(.Settings {
+            slot,
+            epoch: s.settings_epoch,
+            request: .CreatePairing { generation: s.pairing_generation },
+        })
+        return
+    }
     // Resolve the selection against this environment's catalog. Labels are
     // never decoded as wire IDs or trusted as raw JSON.
     if intent is .Agents(.SetTextGeneratorModel { .. }) | .Code(.SetProjectDefaultModel { .. }) {
@@ -179,7 +218,13 @@ fn settings_diagnostics(mut c: s2blood.net.Client, mut r: Route, epoch: u64) nee
     if !r.read_only { r.track_settings(epoch, c.get_resource_telemetry_history()?, .Resources) }
 }
 
-fn dispatch_settings(mut c: s2blood.net.Client, mut r: Route, epoch: u64, move request: SettingsRequest) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+fn dispatch_settings(
+    mut c: s2blood.net.Client,
+    mut r: Route,
+    epoch: u64,
+    move request: SettingsRequest,
+    out: std.sync.Channel<Notice>,
+) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     if request is .Model { project, instance, model } {
         if !can_dispatch_write(r.read_only, .UpdateServerSettings) { fail .Auth }
         let choice = std.json.object()
@@ -193,7 +238,19 @@ fn dispatch_settings(mut c: s2blood.net.Client, mut r: Route, epoch: u64, move r
         }
         return
     }
+    if request is .CreatePairing { generation } {
+        if !can_dispatch_write(r.read_only, .MutateAccess) || generation == 0 { fail .Auth }
+        let body = c.create_pairing_link(r.read_only)?
+        let created = parse_created_pairing_link(body) ?? fail s2blood.net.Error.Protocol
+        notify(out, r, .Settings { epoch, result: .PairingCreated { generation, created: move created } })
+        r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
+        return
+    }
     let .Action(intent) = move request else {
+        match try c.connect_link_state() {
+            .Ok(body) => notify(out, r, .Settings { epoch, result: .ConnectLink(parse_connect_link_state(body)) })
+            .Err(_) => notify(out, r, .Settings { epoch, result: .Unavailable })
+        }
         r.track_settings(epoch, c.get_settings()?, .Preferences)
         r.track_settings(epoch, c.get_config()?, .Config)
         // The fixture allows config (including MCP startup failures) and
@@ -201,16 +258,15 @@ fn dispatch_settings(mut c: s2blood.net.Client, mut r: Route, epoch: u64, move r
         if !r.read_only { r.track_settings(epoch, c.agent_mcp_servers()?, .Tools) }
         r.track_settings(epoch, c.get_storage_cleanup_report()?, .Storage)
         settings_diagnostics(mut c, mut r, epoch)?
-        r.track_settings(epoch, c.call("subscribeAuthAccess", "{}", true)?, .Access)
+        r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
         r.track_settings(epoch, c.call("orchestration.getArchivedShellSnapshot", "{}")?, .Archive)
+        r.track_settings(epoch, c.get_relay_client_status()?, .RelayClient)
         return
     }
     let ro = r.read_only
     if settings_op(intent) is .Some(op) && !can_dispatch_write(ro, op) { fail .Auth }
     match move intent {
         .Agents(.RefreshProviders) => {
-            // Active probing requires providers:manage. Config already contains
-            // the latest provider status and runtime settings on read-only slots.
             if can_dispatch_write(ro, .UpdateProvider) {
                 r.track_settings(epoch, c.refresh_providers()?, .Saved)
             } else { r.track_settings(epoch, c.get_config()?, .Config) }
@@ -231,6 +287,52 @@ fn dispatch_settings(mut c: s2blood.net.Client, mut r: Route, epoch: u64, move r
         .Connections(.CheckSecretSource { provider_id, sequence, reference }) => {
             let body = "{\"source\":{\"provider\":${std.json.encode(provider_id)},\"reference\":${std.json.encode(reference)}}}"
             r.track_settings(epoch, c.check_secret_source(body, ro)?, .Checked { sequence, provider: provider_id })
+        }
+        .Connections(.SetSecretProviderEnabled { .. }) => fail s2blood.net.Error.Protocol
+        .Connections(.CheckConnectReachability) => {
+            let body = c.connect_check_reachability(ro)?
+            notify(out, r, .Settings { epoch, result: .ConnectReachabilityResult(parse_connect_reachability(body)) })
+        }
+        .Connections(.SetConnectPreferences { publish_agent_activity, hold_webhooks_while_offline }) => {
+            let body = c.connect_update_preferences(publish_agent_activity, ro, hold_webhooks_while_offline)?
+            notify(out, r, .Settings { epoch, result: .ConnectLink(parse_connect_link_state(body)) })
+        }
+        .Connections(.UnlinkConnect) => {
+            let _ = c.connect_unlink(ro)?
+            let next_link = match try c.connect_link_state() {
+                .Ok(body) => parse_connect_link_state(body)
+                .Err(_) => ConnectLinkState {}
+            }
+            notify(out, r, .Settings { epoch, result: .ConnectLink(move next_link) })
+        }
+        .Connections(.InstallRelayClient) => {
+            r.track_settings(epoch, c.install_relay_client(ro)?, .InstallRelay)
+        }
+        .Connections(.CreateShareLink) => {
+            let body = c.create_pairing_link(ro)?
+            let created = parse_created_pairing_link(body) ?? fail s2blood.net.Error.Protocol
+            notify(out, r, .Settings { epoch, result: .PairingCreated { generation: 0, created: move created } })
+            r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
+        }
+        .Connections(.RevokeOtherClients) => {
+            let _ = c.revoke_other_clients(ro)?
+            r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
+        }
+        .Connections(.RevokeClient { session_id }) => {
+            let _ = c.revoke_client(session_id, ro)?
+            r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
+        }
+        .Connections(.RevokePairingLink { id }) => {
+            let _ = c.revoke_pairing_link(id, ro)?
+            r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
+        }
+        .Connections(.ApproveConnectDevice { pairing_link_id }) => {
+            let _ = c.approve_connect_device(pairing_link_id, ro)?
+            r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
+        }
+        .Connections(.RevokeConnectDevice { proof_key_thumbprint }) => {
+            let _ = c.revoke_connect_device(proof_key_thumbprint, ro)?
+            r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
         }
         .Agents(.SetScheduledTaskEnabled { id, enabled }) => r.track_settings(epoch, c.set_scheduled_task_enabled(id, enabled)?, .Saved)
         .Agents(.RunScheduledTaskNow { id }) => r.track_settings(epoch, c.run_scheduled_task_now(id)?, .Saved)
@@ -296,7 +398,6 @@ fn settings_patch(intent: s2blood.views.settings.Intent) -> Option<str> {
                     let days = if rule is .After14InactiveDays { "14" } else { "null" }
                     let delete = rule is .OnThreadDelete
                     let merge = rule is .OnPullRequestMerge
-                    // Omitted triggers inherit the previous or storage cleanup rules.
                     "{\"mode\":\"custom\",\"rules\":{\"worktreeOnDelete\":$delete,\"worktreeOnMerge\":$merge,\"worktreeAfterDays\":$days,\"worktreeSettledAfterDays\":null,\"worktreeUnchanged\":false}}"
                 }
             }
@@ -325,6 +426,32 @@ fn configured_mcp_update(text: str, name: str, enabled: bool) -> Option<str> {
     if !(transport is .Object { .. }) { return .None }
     let entry = setting_field(current, "enabled", .Bool(enabled))
     .Some("{\"mcpServers\":{${std.json.encode(name)}:${entry.encode()}}}")
+}
+
+// secretProviders entries match `secretProviderWrite (kind:pslug,label:n<64,config?:any)`.
+// Preserve existing `kind`, `label` and `config` keys while updating `config.enabled`.
+fn secret_provider_update(text: str, id: str, enabled: bool) -> Option<str> {
+    if id.trim() == "" { return .None }
+    let root = std.json.Value.parse(text) ?? return .None
+    let stores = root.get("secretProviders") ?? return .None
+    let current = stores.get(id) ?? return .None
+    if !(current is .Object { .. }) { return .None }
+    let kind_val = current.get("kind") ?? return .None
+    let kind_str = kind_val.as_str() ?? return .None
+    if kind_str.trim() == "" { return .None }
+    let label_str = if (try current.get("label")) is .Ok(v) {
+        v.as_str() ?? id.clone()
+    } else {
+        id.clone()
+    }
+    let old_cfg = current.get("config") ?? std.json.object().finish()
+    let base_cfg = if old_cfg is .Object { .. } { old_cfg } else { std.json.object().finish() }
+    let next_cfg = setting_field(base_cfg, "enabled", .Bool(enabled))
+    let entry = std.json.object()
+    entry.push("kind", .Str(kind_str.clone()))
+    entry.push("label", .Str(label_str))
+    entry.push("config", next_cfg)
+    .Some("{\"secretProviders\":{${std.json.encode(id)}:${entry.finish().encode()}}}")
 }
 
 // The server replaces a project's known overrides as a unit.
@@ -396,7 +523,7 @@ priv fn secret_sources(text: str) -> Vec<s2blood.views.settings.SecretProviderEn
         let name = string_at(field.value, "label", id)
         rows.push(s2blood.views.settings.SecretProviderEntry {
             id, name: s2blood.views.settings.scrub_provider_text(name), kind_label: string_at(field.value, "kind"),
-            enabled: field.value.bool_or("enabled", true)?, removable: true
+            enabled: true, removable: true
         })
     }
     rows
@@ -434,32 +561,47 @@ fn settings_result(read: SettingsRead, text: str) -> SettingsResult fails { std.
         }
         .Traces => .Traces(parse_diagnostics_summary(text))
         .Resources => .Resources(parse_diagnostics_summary(text))
-        .Access => .Clients(parse_access_summary(text).authorized_client_count)
+        .Access => .AccessSnapshot(parse_auth_access_snapshot(text))
+        .RelayClient | .InstallRelay => .RelayStatus(parse_relay_client_status(text))
         .Archive => .Archive(archive_rows(text)?)
         .Saved => .Saved
         .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: string_at(std.json.Cursor.new(text), "_tag") == "Resolved" }
-        .Project { .. } | .Provider(_) | .ConfiguredMcp { .. } => .Failed
+        .Project { .. } | .Provider(_) | .ConfiguredMcp { .. } | .SecretProvider { .. } => .Failed
     }
 }
 
 fn settings_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, out: std.sync.Channel<Notice>) -> bool needs { s2blood.net.Wire } fails { std.json.Bad, s2blood.net.Error } {
     for i in 0..r.settings.len() {
         if r.settings[i].key != e.key { continue }
+        if r.settings[i].read is .InstallRelay && e.kind is .Chunk {
+            let epoch = r.settings[i].epoch
+            let values = std.json.Cursor.new(e.json)
+            while values.next_elem()? is .Some(value) {
+                let item = std.text.from_utf8_lossy(value.raw()?)
+                notify(out, r, .Settings { epoch, result: .RelayStatus(parse_relay_client_status(item)) })
+            }
+            return true
+        }
         let call = r.settings.swap_remove(i) ?? return false
         let epoch = call.epoch
         if e.kind is .Failure {
             let result: SettingsResult = match call.read {
                 .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: false }
-                .Saved | .Provider(_) | .Project { .. } | .ConfiguredMcp { .. } => .Failed
+                .Saved | .InstallRelay | .Provider(_) | .Project { .. } | .ConfiguredMcp { .. } | .SecretProvider { .. } => .Failed
                 _ => .Unavailable
             }
             notify(out, r, .Settings { epoch, result })
             return true
         }
-        if call.read is .Project { .. } | .ConfiguredMcp { .. } {
+        if call.read is .InstallRelay {
+            r.track_settings(epoch, c.get_relay_client_status()?, .RelayClient)
+            return true
+        }
+        if call.read is .Project { .. } | .ConfiguredMcp { .. } | .SecretProvider { .. } {
             let update: Option<str> = match call.read {
                 .Project { id, field, value } => project_update(e.json, id, field, value)
                 .ConfiguredMcp { name, enabled } => configured_mcp_update(e.json, name, enabled)
+                .SecretProvider { id, enabled } => secret_provider_update(e.json, id, enabled)
                 _ => .None
             }
             if can_dispatch_write(r.read_only, .UpdateServerSettings) && update is .Some(patch) {
@@ -492,8 +634,6 @@ fn settings_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event,
 }
 
 fn Live.settings_mcp(mut s: Live) {
-    // Discovery and config can arrive in either order. A discovery entry
-    // must never hide a provider startup failure for the same server.
     let failed = has_mcp_failures(s.configured_mcp) || has_mcp_failures(s.discovered_mcp)
     s.desk.sidebar.settings_attention = failed
     if s.index(s.settings_slot) is .Some(i) { s.servers[i].settings_attention = failed }
@@ -526,6 +666,94 @@ fn Live.settings_mcp(mut s: Live) {
     s.desk.settings.agents.mcp_servers = move tools
 }
 
+priv fn apply_connect_link(mut cn: s2blood.views.settings.ConnectionsSettings, state: ConnectLinkState) {
+    cn.connect.status = match state.status {
+        "revoked" => .Revoked
+        "linked" => .Linked
+        _ => .Unlinked
+    }
+    cn.connect.managed_tunnel_active = state.managed_tunnel_active
+    cn.connect.tunnel_hostname = state.tunnel_hostname.clone()
+    cn.connect.relay_url = state.relay_url.clone()
+    cn.connect.publish_agent_activity = state.publish_agent_activity
+    cn.connect.hold_webhooks_while_offline = state.hold_webhooks_while_offline
+    cn.connect.linkable_here = state.linkable_here
+    if state.reachability.present {
+        cn.connect.reachability_status = state.reachability.status.clone()
+        cn.connect.reachability_detail = format_connect_reachability(state.reachability)
+    } else if !(cn.connect.status is .Linked) {
+        cn.connect.reachability_status = ""
+        cn.connect.reachability_detail = ""
+    }
+    cn.hosted_connect = state.linked && !state.link_revoked
+}
+
+priv fn apply_auth_access_snapshot(mut cn: s2blood.views.settings.ConnectionsSettings, move snap: AuthAccessSnapshot) {
+    let session_len = snap.client_sessions.len()
+    if snap.has_client_count {
+        cn.authorized_client_count = std.num.max<u64>(snap.authorized_client_count, session_len)
+    } else if session_len > 0 {
+        cn.authorized_client_count = session_len
+    }
+    let sessions: Vec<s2blood.views.settings.AuthorizedClientItem> = []
+    for row in move snap.client_sessions {
+        let scopes = if row.scope_count == 1 { "1 scope" } else if row.scope_count > 1 { "${row.scope_count} scopes" } else { "" }
+        let seen = if row.last_connected_at != "" {
+            "Last seen ${s2blood.tokens.format_pacific_timestamp(row.last_connected_at)}"
+        } else if row.issued_at != "" {
+            "Issued ${s2blood.tokens.format_pacific_timestamp(row.issued_at)}"
+        } else { "" }
+        let detail = if scopes != "" && seen != "" { "$scopes · $seen" } else if scopes != "" { scopes } else { seen }
+        sessions.push(s2blood.views.settings.AuthorizedClientItem {
+            session_id: row.session_id.clone(),
+            label: row.label.clone(),
+            detail,
+            connected: row.connected,
+            current: row.current,
+        })
+    }
+    cn.client_sessions = move sessions
+
+    let links: Vec<s2blood.views.settings.PairingLinkItem> = []
+    for link in move snap.pairing_links {
+        let scopes = if link.scope_count == 1 { "1 scope" } else if link.scope_count > 1 { "${link.scope_count} scopes" } else { "" }
+        let exp = if link.expires_at != "" { "Expires ${s2blood.tokens.format_pacific_timestamp(link.expires_at)}" } else { "" }
+        let detail = if scopes != "" && exp != "" { "$scopes · $exp" } else if exp != "" { exp } else { scopes }
+        links.push(s2blood.views.settings.PairingLinkItem {
+            id: link.id.clone(),
+            label: link.label.clone(),
+            detail,
+        })
+    }
+    cn.pairing_links = move links
+
+    let pending: Vec<s2blood.views.settings.ConnectDeviceItem> = []
+    let trusted: Vec<s2blood.views.settings.ConnectDeviceItem> = []
+    for dev in move snap.connect_devices {
+        if dev.pending {
+            let exp = if dev.expires_at != "" { "Expires ${s2blood.tokens.format_pacific_timestamp(dev.expires_at)}" } else { "Waiting for approval" }
+            pending.push(s2blood.views.settings.ConnectDeviceItem {
+                id: if dev.pairing_link_id != "" { dev.pairing_link_id.clone() } else { dev.proof_key_thumbprint.clone() },
+                label: dev.label.clone(),
+                verification_code: dev.verification_code.clone(),
+                detail: exp,
+                pending: true,
+            })
+        } else {
+            let app = if dev.approved_at != "" { "Approved ${s2blood.tokens.format_pacific_timestamp(dev.approved_at)}" } else { "" }
+            trusted.push(s2blood.views.settings.ConnectDeviceItem {
+                id: dev.proof_key_thumbprint.clone(),
+                label: dev.label.clone(),
+                verification_code: dev.verification_code.clone(),
+                detail: app,
+                pending: false,
+            })
+        }
+    }
+    cn.pending_connect_devices = move pending
+    cn.trusted_connect_devices = move trusted
+}
+
 fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
     if s.settings_waiting > 0 { s.settings_waiting -= 1 }
     let resources = result is .Resources(_)
@@ -554,9 +782,15 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
             s.desk.settings.prefs.bindings = move keys
             s.desk.settings.connections.server_version = access.version
             s.desk.settings.connections.network_access = access.network_access
-            s.desk.settings.connections.hosted_connect = access.hosted_connect
+            if !(s.desk.settings.connections.connect.status is .Linked | .Revoked) {
+                s.desk.settings.connections.hosted_connect = access.hosted_connect
+            }
             s.desk.settings.connections.preview_tunnel = access.preview_tunnel
-            if access.authorized_client_count > 0 { s.desk.settings.connections.authorized_client_count = access.authorized_client_count }
+            if access.authorized_client_count > 0
+                && s.desk.settings.connections.authorized_client_count == 0
+                && s.desk.settings.connections.client_sessions.is_empty() {
+                s.desk.settings.connections.authorized_client_count = access.authorized_client_count
+            }
             s.configured_mcp = move failures
             s.settings_mcp()
         }
@@ -605,6 +839,47 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
         }
         .Storage(report) => s.desk.settings.more.storage = report
         .Clients(count) => s.desk.settings.connections.authorized_client_count = count
+        .AccessSnapshot(snap) => apply_auth_access_snapshot(mut s.desk.settings.connections, move snap)
+        .ConnectLink(state) => apply_connect_link(mut s.desk.settings.connections, state)
+        .ConnectReachabilityResult(reach) => {
+            s.desk.settings.connections.connect.reachability_status = reach.status.clone()
+            s.desk.settings.connections.connect.reachability_detail = format_connect_reachability(reach)
+        }
+        .RelayStatus(relay) => {
+            if relay.installing {
+                s.desk.settings.connections.connect.relay_installing = true
+                s.desk.settings.connections.connect.relay_install_stage = relay.stage
+            } else {
+                s.desk.settings.connections.connect.relay_installing = false
+                s.desk.settings.connections.connect.relay_install_stage = ""
+                s.desk.settings.connections.connect.relay_client_installed = relay.installed
+                s.desk.settings.connections.connect.relay_client_version = relay.version
+                s.desk.settings.connections.connect.relay_client_source = relay.source
+            }
+        }
+        .PairingCreated { generation, created } => {
+            if generation == 0
+                || generation != s.pairing_pending_gen
+                || !(s.desk.page is .Settings)
+                || !(s.desk.settings.section is .Access)
+                || !s.writable(s.settings_slot) {
+                s.desk.settings.connections.wipe_created_pairing_link()
+                return
+            }
+            s.pairing_pending_gen = 0
+            let tunnel_active = (s.desk.settings.connections.connect.status is .Linked)
+                && s.desk.settings.connections.connect.managed_tunnel_active
+            let url = format_pairing_url(
+                s.desk.settings.connections.server_url,
+                s.desk.settings.connections.connect.tunnel_hostname,
+                tunnel_active,
+                created.credential,
+            )
+            let expires = if created.expires_at != "" {
+                s2blood.tokens.format_pacific_timestamp(created.expires_at)
+            } else { "" }
+            s.desk.settings.connections.set_created_pairing_link(created.id, created.credential, url, expires)
+        }
         .Archive(rows) => {
             s.desk.settings.more.cancel_delete()
             s.desk.settings.more.archived = move rows
@@ -627,8 +902,16 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
         .Saved => s.pending.push(.Settings { slot: s.settings_slot, epoch: s.settings_epoch, request: .Load })
         .Unavailable => {}
         .Failed => {
-            s.desk.settings.notice = "Change not saved. Check the server’s capabilities and your permissions."
-            if s.writable(s.settings_slot) {
+            s.desk.settings.connections.creating_pairing_link = false
+            s.desk.settings.connections.connect.relay_installing = false
+            if s.desk.settings.connections.connect.reachability_status == "checking" {
+                s.desk.settings.connections.connect.reachability_status = "unreachable"
+                s.desk.settings.connections.connect.reachability_detail = "Reachability check failed."
+            }
+            if !s.writable(s.settings_slot) {
+                s.desk.settings.notice = s2blood.views.settings.READ_ONLY_ACCESS_MESSAGE
+            } else {
+                s.desk.settings.notice = "Change not saved. Check the server’s capabilities and your permissions."
                 s.pending.push(.Settings { slot: s.settings_slot, epoch: s.settings_epoch, request: .Load })
             }
         }

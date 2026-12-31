@@ -175,6 +175,94 @@ pub struct AccessSummary {
     pub authorized_client_count: u64 = 0
 }
 
+pub struct ConnectReachability {
+    pub present: bool = false
+    pub status: str = ""
+    pub checked_at: str = ""
+    pub ready_connections: u64 = 0
+    pub protocol: str = ""
+    pub cause: str = ""
+    pub reason: str = ""
+    pub hint: str = ""
+    pub fix: str = ""
+}
+
+pub struct ConnectLinkState {
+    pub status: str = "unlinked"
+    pub linked: bool = false
+    pub link_revoked: bool = false
+    pub managed_tunnel_active: bool = false
+    pub tunnel_hostname: str = ""
+    pub relay_url: str = ""
+    pub publish_agent_activity: bool = false
+    pub hold_webhooks_while_offline: bool = false
+    pub linkable_here: bool = false
+    pub reachability: ConnectReachability = ConnectReachability {}
+}
+
+pub struct RelayClientStatus {
+    pub status: str = "unknown"
+    pub version: str = ""
+    pub source: str = ""
+    pub installed: bool = false
+    pub installing: bool = false
+    pub stage: str = ""
+}
+
+pub struct ClientSessionRow {
+    pub session_id: str = ""
+    pub label: str = ""
+    pub subject: str = ""
+    pub method: str = ""
+    pub device_type: str = "unknown"
+    pub os: str = ""
+    pub browser: str = ""
+    pub issued_at: str = ""
+    pub expires_at: str = ""
+    pub last_connected_at: str = ""
+    pub connected: bool = false
+    pub current: bool = false
+    pub scope_count: u64 = 0
+}
+
+pub struct PairingLinkRow {
+    pub id: str = ""
+    pub label: str = ""
+    pub subject: str = ""
+    pub created_at: str = ""
+    pub expires_at: str = ""
+    pub scope_count: u64 = 0
+}
+
+pub struct ConnectDeviceRow {
+    pub pairing_link_id: str = ""
+    pub proof_key_thumbprint: str = ""
+    pub verification_code: str = ""
+    pub label: str = ""
+    pub device_type: str = "unknown"
+    pub os: str = ""
+    pub browser: str = ""
+    pub approved_at: str = ""
+    pub expires_at: str = ""
+    pub pending: bool = false
+    pub trusted: bool = false
+}
+
+pub struct AuthAccessSnapshot {
+    pub authorized_client_count: u64 = 0
+    pub has_client_count: bool = false
+    pub client_sessions: Vec<ClientSessionRow> = []
+    pub pairing_links: Vec<PairingLinkRow> = []
+    pub connect_devices: Vec<ConnectDeviceRow> = []
+}
+
+pub struct CreatedPairingLink {
+    pub id: str = ""
+    pub credential: str = ""
+    pub label: str = ""
+    pub expires_at: str = ""
+}
+
 /// Every write the Settings UI can attempt. Local-only preferences stay on this
 /// device and are safe over a read-only connection; all other operations mutate
 /// the server and must be blocked when `read_only` is true.
@@ -1355,6 +1443,367 @@ pub fn parse_access_summary(text: str) -> AccessSummary {
     summary
 }
 
+/// Strictly validates a DNS hostname for `https://<tunnelHostname>` display & copy URLs.
+pub fn sanitize_tunnel_hostname(raw: str) -> str {
+    let trimmed = std.text.ascii_lower_str(raw.trim())
+    let b: [u8] = trimmed
+    if b.len < 3 || b.len > 253 { return "" }
+    if b[0] == 46u8 || b[0] == 45u8 || b[b.len - 1] == 46u8 || b[b.len - 1] == 45u8 { return "" }
+    if trimmed.contains("..") { return "" }
+    let has_dot = false
+    for i in 0..b.len {
+        let c = b[i]
+        if c == 46u8 {
+            has_dot = true
+            if i > 0 && b[i - 1] == 45u8 { return "" }
+            if i + 1 < b.len && b[i + 1] == 45u8 { return "" }
+            continue
+        }
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8
+        if !ok { return "" }
+    }
+    if has_dot { move trimmed } else { "" }
+}
+
+priv fn sp_reachability_obj(c: std.json.Cursor) -> ConnectReachability {
+    let r = ConnectReachability { present: true }
+    r.status = std.text.ascii_lower_str(sp_str(c, "status", "").trim())
+    r.checked_at = sp_str(c, "checkedAt", "")
+    r.ready_connections = sp_first_u64(c, ["readyConnections", "connections"], 0)
+    r.protocol = s2blood.views.settings.scrub_provider_text(sp_str(c, "protocol", ""))
+    r.cause = s2blood.views.settings.scrub_provider_text(sp_str(c, "cause", ""))
+    r.reason = s2blood.views.settings.scrub_provider_text(sp_str(c, "reason", ""))
+    r.hint = s2blood.views.settings.scrub_provider_text(sp_str(c, "hint", ""))
+    r.fix = s2blood.views.settings.scrub_provider_text(sp_str(c, "fix", ""))
+    if r.status == "" { r.present = false }
+    r
+}
+
+pub fn parse_connect_reachability(text: str) -> ConnectReachability {
+    let root = sp_root(text) ?? return ConnectReachability {}
+    if !sp_is_object(root) { return ConnectReachability {} }
+    if sp_field_obj(root, "reachability") is .Some(nested) {
+        return sp_reachability_obj(nested)
+    }
+    if sp_field_obj(root, "result") is .Some(nested) {
+        return sp_reachability_obj(nested)
+    }
+    sp_reachability_obj(root)
+}
+
+pub fn format_connect_reachability(r: ConnectReachability) -> str {
+    if !r.present || r.status == "" { return "" }
+    if r.status == "reachable" {
+        let conns = if r.ready_connections == 0 {
+            ""
+        } else if r.ready_connections == 1 {
+            " · 1 connection"
+        } else {
+            " · ${r.ready_connections} connections"
+        }
+        let proto = if r.protocol == "" { "" } else { " · ${std.text.ascii_upper_str(r.protocol)}" }
+        return "Tunnel reachable$conns$proto"
+    }
+    let why = if r.reason != "" { r.reason.clone() } else { "Tunnel unreachable.".clone() }
+    if r.fix != "" { "$why Fix: ${r.fix}" } else { why }
+}
+
+/// Pure defensive projection for `GET /api/connect/link-state` (and `POST /api/connect/preferences`).
+pub fn parse_connect_link_state(text: str) -> ConnectLinkState {
+    let out = ConnectLinkState {}
+    let root = sp_root(text) ?? return out
+    if !sp_is_object(root) { return out }
+    let doc = sp_first_obj(root, ["linkState", "payload"]) ?? root
+
+    out.linked = sp_first_bool(doc, ["linked", "connected"], false)
+    out.link_revoked = sp_first_bool(doc, ["linkRevoked", "revoked"], false)
+    let raw_status = std.text.ascii_lower_str(sp_str(doc, "status", "").trim())
+    if raw_status == "revoked" { out.link_revoked = true }
+    if raw_status == "linked" { out.linked = true }
+
+    out.status = if out.link_revoked {
+        "revoked".clone()
+    } else if out.linked {
+        "linked".clone()
+    } else {
+        "unlinked".clone()
+    }
+
+    out.managed_tunnel_active = sp_first_bool(doc, ["managedTunnelActive"], false)
+    let raw_host = sp_first_str(doc, ["tunnelHostname"], "")
+    let fallback_host = if raw_host == "" && sp_field_obj(doc, "connectTunnel") is .Some(ct) {
+        sp_str(ct, "hostname", "")
+    } else { raw_host }
+    out.tunnel_hostname = sanitize_tunnel_hostname(fallback_host)
+    out.relay_url = s2blood.views.settings.sanitize_remote_url(sp_first_str(doc, ["relayUrl"], ""))
+    out.publish_agent_activity = sp_first_bool(doc, ["publishAgentActivity"], false)
+    out.hold_webhooks_while_offline = sp_first_bool(doc, ["holdWebhooksWhileOffline"], false)
+    out.linkable_here = sp_first_bool(doc, ["linkableHere"], false)
+    if sp_field_obj(doc, "reachability") is .Some(reach) {
+        out.reachability = sp_reachability_obj(reach)
+    }
+    out
+}
+
+/// Pure defensive projection for `cloud.getRelayClientStatus` and `cloud.installRelayClient` chunks.
+pub fn parse_relay_client_status(text: str) -> RelayClientStatus {
+    let out = RelayClientStatus {}
+    let root = sp_root(text) ?? return out
+    if !sp_is_object(root) { return out }
+    let kind = std.text.ascii_lower_str(sp_str(root, "type", "").trim())
+    if kind == "progress" {
+        out.status = "installing".clone()
+        out.installing = true
+        out.stage = s2blood.views.settings.scrub_provider_text(sp_str(root, "stage", ""))
+        return out
+    }
+    let doc = if kind == "complete" && sp_field_obj(root, "status") is .Some(inner) { inner } else { root }
+    out.status = std.text.ascii_lower_str(sp_str(doc, "status", "unknown").trim())
+    out.version = s2blood.views.settings.scrub_provider_text(sp_str(doc, "version", ""))
+    out.source = s2blood.views.settings.scrub_provider_text(sp_str(doc, "source", ""))
+    out.installed = out.status == "available" || out.status == "installed" || out.status == "ready"
+    out
+}
+
+priv fn sp_client_meta_label(client: Option<std.json.Cursor>, fallback: str) -> (str, str, str, str) {
+    let device_type = "unknown".clone()
+    let os = ""
+    let browser = ""
+    let label = ""
+    if client is .Some(c) {
+        label = s2blood.views.settings.scrub_provider_text(sp_str(c, "label", "").trim())
+        let dt = std.text.ascii_lower_str(sp_str(c, "deviceType", "").trim())
+        if dt != "" { device_type = s2blood.views.settings.scrub_provider_text(dt) }
+        os = s2blood.views.settings.scrub_provider_text(sp_str(c, "os", "").trim())
+        browser = s2blood.views.settings.scrub_provider_text(sp_str(c, "browser", "").trim())
+    }
+    if label == "" || label == "[redacted]" {
+        if browser != "" && os != "" {
+            label = "$browser on $os"
+        } else if os != "" {
+            label = os.clone()
+        } else if browser != "" {
+            label = browser.clone()
+        } else if device_type != "" && device_type != "unknown" {
+            label = match device_type {
+                "desktop" => "Desktop client".clone()
+                "mobile" => "Mobile device".clone()
+                "tablet" => "Tablet device".clone()
+                "bot" => "MCP agent".clone()
+                _ => device_type.clone()
+            }
+        } else {
+            label = fallback.clone()
+        }
+    }
+    (label, device_type, os, browser)
+}
+
+priv fn sp_scope_len(c: std.json.Cursor) -> u64 {
+    let perms = sp_array_len(c, "permissions")
+    if perms > 0 { perms } else { sp_array_len(c, "scopes") }
+}
+
+/// Pure defensive projection for `subscribeAuthAccess` snapshots (`clientSessions`, `pairingLinks`, `connectDevices`).
+pub fn parse_auth_access_snapshot(text: str) -> AuthAccessSnapshot {
+    let out = AuthAccessSnapshot {}
+    let root = sp_root(text) ?? return out
+    if !sp_is_object(root) { return out }
+    let doc = sp_first_obj(root, ["payload", "access", "auth"]) ?? root
+
+    // 1. Client sessions + numeric count fallback
+    let has_sessions_array = false
+    let raw_session_elem_count: u64 = 0
+    for key in ["clientSessions", "authorizedClients", "clients"] {
+        let .Some(list) = sp_opt_field(doc, key) else { continue }
+        if !sp_is_array(list) { continue }
+        has_sessions_array = true
+        let it = list
+        loop {
+            let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+            let elem = (got ?? .None) ?? break
+            raw_session_elem_count += 1
+            if !sp_is_object(elem) { continue }
+            let sid = sp_first_str(elem, ["sessionId", "id"], "").trim().clone()
+            if sid == "" { continue }
+            let subject = s2blood.views.settings.scrub_provider_text(sp_str(elem, "subject", ""))
+            let top_label = s2blood.views.settings.scrub_provider_text(sp_str(elem, "label", "").trim())
+            let fallback = if top_label != "" && top_label != "[redacted]" { top_label } else { "Client session".clone() }
+            let (label, device_type, os, browser) = sp_client_meta_label(sp_field_obj(elem, "client"), fallback)
+            out.client_sessions.push(ClientSessionRow {
+                session_id: sid,
+                label,
+                subject,
+                method: s2blood.views.settings.scrub_provider_text(sp_str(elem, "method", "")),
+                device_type,
+                os,
+                browser,
+                issued_at: sp_str(elem, "issuedAt", ""),
+                expires_at: sp_str(elem, "expiresAt", ""),
+                last_connected_at: sp_str(elem, "lastConnectedAt", ""),
+                connected: sp_bool(elem, "connected", false),
+                current: sp_bool(elem, "current", false),
+                scope_count: sp_scope_len(elem),
+            })
+        }
+        break
+    }
+
+    let count_keys = ["authorizedClientCount", "authorizedClientsCount", "clientCount", "authorizedClientTotal"]
+    let explicit_count: Option<u64> = {
+        let found: Option<u64> = .None
+        for key in count_keys {
+            if sp_opt_u64(doc, key) is .Some(n) { found = .Some(n); break }
+        }
+        if found is .None {
+            for key in count_keys {
+                if sp_opt_u64(root, key) is .Some(n) { found = .Some(n); break }
+            }
+        }
+        found
+    }
+    if explicit_count is .Some(n) {
+        out.has_client_count = true
+        out.authorized_client_count = std.num.max<u64>(n, out.client_sessions.len())
+    } else if has_sessions_array {
+        out.has_client_count = true
+        out.authorized_client_count = std.num.max<u64>(raw_session_elem_count, out.client_sessions.len())
+    }
+
+    // 2. Pairing links (separating pending Connect device approval requests from standard pairing links)
+    if sp_opt_field(doc, "pairingLinks") is .Some(links) && sp_is_array(links) {
+        let it = links
+        loop {
+            let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+            let elem = (got ?? .None) ?? break
+            if !sp_is_object(elem) { continue }
+            let id = sp_str(elem, "id", "").trim().clone()
+            if id == "" { continue }
+            let raw_label = s2blood.views.settings.scrub_provider_text(sp_str(elem, "label", "").trim())
+            let expires_at = sp_str(elem, "expiresAt", "")
+            let req = sp_field_obj(elem, "connectDeviceRequest")
+            let needs_approval = req is .Some(_) || sp_bool(elem, "requiresConnectApproval", false)
+            if needs_approval {
+                let fallback = if raw_label != "" && raw_label != "[redacted]" { raw_label } else { "Connect device".clone() }
+                let req_client: Option<std.json.Cursor> = match req { .Some(r) => sp_field_obj(r, "client"), .None => .None }
+                let (label, device_type, os, browser) = sp_client_meta_label(req_client, fallback)
+                let vcode = match req {
+                    .Some(r) => s2blood.views.settings.scrub_provider_text(sp_str(r, "verificationCode", "").trim())
+                    .None => s2blood.views.settings.scrub_provider_text(sp_str(elem, "verificationCode", "").trim())
+                }
+                out.connect_devices.push(ConnectDeviceRow {
+                    pairing_link_id: id,
+                    proof_key_thumbprint: sp_str(elem, "proofKeyThumbprint", "").trim().clone(),
+                    verification_code: vcode,
+                    label,
+                    device_type,
+                    os,
+                    browser,
+                    expires_at,
+                    pending: true,
+                    trusted: false,
+                })
+            } else {
+                let label = if raw_label != "" && raw_label != "[redacted]" { raw_label } else { "One-time pairing link".clone() }
+                out.pairing_links.push(PairingLinkRow {
+                    id,
+                    label,
+                    subject: s2blood.views.settings.scrub_provider_text(sp_str(elem, "subject", "")),
+                    created_at: sp_str(elem, "createdAt", ""),
+                    expires_at,
+                    scope_count: sp_scope_len(elem),
+                })
+            }
+        }
+    }
+
+    // 3. Connect devices (trusted devices from `connectDevices`, plus synthetic pending entries if present)
+    if sp_opt_field(doc, "connectDevices") is .Some(devs) && sp_is_array(devs) {
+        let it = devs
+        loop {
+            let got: Option<Option<std.json.Cursor>> = try it.next_elem()
+            let elem = (got ?? .None) ?? break
+            if !sp_is_object(elem) { continue }
+            let raw_status = std.text.ascii_lower_str(sp_str(elem, "status", "").trim())
+            let is_pending = sp_bool(elem, "pending", false) || raw_status == "pending"
+            let thumb = sp_first_str(elem, ["proofKeyThumbprint", "thumbprint"], "").trim().clone()
+            let link_id = sp_first_str(elem, ["pairingLinkId", "id"], "").trim().clone()
+            if is_pending && link_id == "" && thumb == "" { continue }
+            if !is_pending && thumb == "" && link_id == "" { continue }
+            let top_label = s2blood.views.settings.scrub_provider_text(sp_str(elem, "label", "").trim())
+            let fallback = if top_label != "" && top_label != "[redacted]" { top_label } else { "Connect device".clone() }
+            let (label, device_type, os, browser) = sp_client_meta_label(sp_field_obj(elem, "client"), fallback)
+            out.connect_devices.push(ConnectDeviceRow {
+                pairing_link_id: if is_pending { link_id.clone() } else { "" },
+                proof_key_thumbprint: if thumb != "" { thumb } else { link_id },
+                verification_code: s2blood.views.settings.scrub_provider_text(sp_str(elem, "verificationCode", "").trim()),
+                label,
+                device_type,
+                os,
+                browser,
+                approved_at: sp_str(elem, "approvedAt", ""),
+                expires_at: sp_str(elem, "expiresAt", ""),
+                pending: is_pending,
+                trusted: !is_pending,
+            })
+        }
+    }
+
+    out
+}
+
+pub fn parse_created_pairing_link(text: str) -> Option<CreatedPairingLink> {
+    let root = sp_root(text) ?? return .None
+    if !sp_is_object(root) { return .None }
+    let id = sp_str(root, "id", "").trim().clone()
+    let credential = sp_str(root, "credential", "").trim().clone()
+    if id == "" || credential == "" { return .None }
+    for b in std.bytes.of_str(credential) {
+        if b <= 32u8 || b >= 127u8 { return .None }
+    }
+    .Some(CreatedPairingLink {
+        id,
+        credential,
+        label: s2blood.views.settings.scrub_provider_text(sp_str(root, "label", "").trim()),
+        expires_at: sp_str(root, "expiresAt", "").trim().clone(),
+    })
+}
+
+priv fn is_loopback_origin(origin: ParsedOrigin) -> bool {
+    if origin.bracketed_ipv6 {
+        if std.text.ascii_lower_str(origin.host) == "::1" { return true }
+        if (try std.sys.SocketAddr.parse("[${origin.host}]:80")) is .Ok(addr) {
+            return addr.text() == "[::1]:80"
+        }
+        return false
+    }
+    let low = std.text.ascii_lower_str(origin.host)
+    low == "127.0.0.1" || low == "localhost"
+}
+
+/// Builds `<origin>/pair#token=<percent-encoded>` so pairing tokens stay in the URL fragment
+/// and are never sent in HTTP `Referer` headers or query logs.
+/// Without an active HTTPS tunnel, `http://` pairing URLs are restricted strictly to loopback
+/// (`127.0.0.1`, `localhost`, `[::1]`) so remote cleartext HTTP origins never emit shareable URLs.
+pub fn format_pairing_url(server_url: str, tunnel_hostname: str, tunnel_active: bool, credential: str) -> str {
+    let code = credential.trim()
+    if code == "" { return "" }
+    let clean_tunnel = sanitize_tunnel_hostname(tunnel_hostname)
+    let base = if tunnel_active && clean_tunnel != "" {
+        "https://$clean_tunnel"
+    } else if parse_env_origin(server_url) is .Some(origin) {
+        if !origin.tls && !is_loopback_origin(origin) {
+            return ""
+        }
+        s2blood.views.settings.normal_address(server_url)
+    } else {
+        return ""
+    }
+    let encoded = ""
+    std.enc.push_percent(mut encoded, code, .Component)
+    "$base/pair#token=$encoded"
+}
+
 // ---- Tests
 
 test "settings projection parses populated getSettings payload and keybindings" {
@@ -1649,4 +2098,178 @@ test "read-only fence blocks every server write and allows local preferences" {
         assert op.is_local_only() && !op.is_server_mutation()
         assert can_dispatch_write(true, op) && can_dispatch_write(false, op)
     }
+}
+
+test "parse_connect_link_state and parse_relay_client_status handle linked, revoked, unlinked and malformed JSON" {
+    let linked = parse_connect_link_state(r#"{
+        "linked": true,
+        "linkRevoked": false,
+        "managedTunnelActive": true,
+        "tunnelHostname": "Workstation-01.Example.Test",
+        "relayUrl": "https://user:secret_pw@relay.example.test/v1?token=abc",
+        "publishAgentActivity": true,
+        "holdWebhooksWhileOffline": true,
+        "linkableHere": true,
+        "reachability": {
+            "status": "reachable",
+            "checkedAt": "2026-12-30T18:00:00Z",
+            "readyConnections": 4,
+            "protocol": "quic"
+        }
+    }"#)
+    assert linked.status == "linked" && linked.linked && !linked.link_revoked && linked.managed_tunnel_active
+    assert linked.tunnel_hostname == "workstation-01.example.test"
+    assert linked.relay_url == "https://relay.example.test/v1" && !linked.relay_url.contains("secret_pw")
+    assert linked.publish_agent_activity && linked.hold_webhooks_while_offline && linked.linkable_here
+    assert linked.reachability.present && linked.reachability.status == "reachable" && linked.reachability.ready_connections == 4
+    assert format_connect_reachability(linked.reachability) == "Tunnel reachable · 4 connections · QUIC"
+
+    let revoked = parse_connect_link_state(r#"{
+        "linked": true,
+        "linkRevoked": true,
+        "managedTunnelActive": false,
+        "tunnelHostname": "https://bad:userinfo@evil.example.test/path",
+        "reachability": {
+            "status": "unreachable",
+            "cause": "connector_not_running",
+            "reason": "cloudflared is not running.",
+            "fix": "Restart the server."
+        }
+    }"#)
+    assert revoked.status == "revoked" && revoked.linked && revoked.link_revoked
+    assert revoked.tunnel_hostname == ""
+    assert revoked.reachability.status == "unreachable"
+    assert format_connect_reachability(revoked.reachability).contains("Restart the server.")
+
+    for hostile_host in ["localhost", "", ".bad.test", "bad..test", "-bad.test", "bad-.test", "a/b.test", "u@b.test", "127.0.0.1:443"] {
+        assert sanitize_tunnel_hostname(hostile_host) == ""
+    }
+    assert sanitize_tunnel_hostname("env-42.cfargotunnel.com") == "env-42.cfargotunnel.com"
+
+    for bad in ["", "null", "[]", "{bad", "42", r#"{"linked":"nope","reachability":[]}"#] {
+        let def = parse_connect_link_state(bad)
+        assert def.status == "unlinked" && !def.linked && !def.link_revoked && def.tunnel_hostname == ""
+        assert !def.reachability.present
+    }
+
+    let missing_relay = parse_relay_client_status(r#"{"status":"missing","version":"2026.10.4"}"#)
+    assert !missing_relay.installed && !missing_relay.installing && missing_relay.version == "2026.10.4"
+    let progress_relay = parse_relay_client_status(r#"{"type":"progress","stage":"downloading"}"#)
+    assert progress_relay.installing && progress_relay.stage == "downloading"
+    let complete_relay = parse_relay_client_status(r#"{"type":"complete","status":{"status":"available","source":"managed","version":"2026.10.4"}}"#)
+    assert complete_relay.installed && !complete_relay.installing && complete_relay.source == "managed"
+}
+
+test "parse_auth_access_snapshot, parse_created_pairing_link and format_pairing_url handle full access state" {
+    let snap = parse_auth_access_snapshot(r#"{
+        "version": 1,
+        "revision": 3,
+        "type": "snapshot",
+        "payload": {
+            "clientSessions": [
+                {
+                    "sessionId": "sess-cur",
+                    "subject": "one-time-token",
+                    "method": "bearer-access-token",
+                    "permissions": ["orchestration:read", "orchestration:operate", "access:write"],
+                    "client": {"label": "Studio Desktop", "ipAddress": "198.51.100.7", "deviceType": "desktop", "os": "Linux"},
+                    "issuedAt": "2026-12-30T10:00:00Z",
+                    "expiresAt": "2027-01-29T10:00:00Z",
+                    "lastConnectedAt": "2026-12-30T18:00:00Z",
+                    "connected": true,
+                    "current": true
+                },
+                {
+                    "sessionId": "sess-mob",
+                    "subject": "t3-connect-session",
+                    "method": "dpop-access-token",
+                    "scopes": ["orchestration:read"],
+                    "client": {"label": null, "deviceType": "mobile", "os": "iOS", "browser": "Safari"},
+                    "connected": false,
+                    "current": false
+                }
+            ],
+            "pairingLinks": [
+                {
+                    "id": "link-open",
+                    "subject": "one-time-token",
+                    "label": "Field laptop",
+                    "permissions": ["orchestration:read", "orchestration:operate"],
+                    "createdAt": "2026-12-30T18:00:00Z",
+                    "expiresAt": "2026-12-30T18:15:00Z"
+                },
+                {
+                    "id": "link-pending-dev",
+                    "subject": "t3-connect-session",
+                    "label": "S2 Connect",
+                    "createdAt": "2026-12-30T18:01:00Z",
+                    "expiresAt": "2026-12-30T18:11:00Z",
+                    "connectDeviceRequest": {
+                        "verificationCode": "ABCD-9876",
+                        "client": {"label": "Travel Phone", "deviceType": "mobile", "os": "iOS"}
+                    }
+                }
+            ],
+            "connectDevices": [
+                {
+                    "proofKeyThumbprint": "jkt-trusted-abc",
+                    "verificationCode": "WXYZ-1234",
+                    "client": {"label": "Work Tablet", "deviceType": "tablet", "os": "iPadOS"},
+                    "approvedAt": "2026-12-29T12:00:00Z"
+                }
+            ]
+        }
+    }"#)
+    assert snap.client_sessions.len() == 2
+    assert snap.client_sessions[0].session_id == "sess-cur" && snap.client_sessions[0].label == "Studio Desktop"
+    assert snap.client_sessions[0].current && snap.client_sessions[0].connected && snap.client_sessions[0].scope_count == 3
+    assert snap.client_sessions[1].session_id == "sess-mob" && snap.client_sessions[1].label == "Safari on iOS"
+    assert !snap.client_sessions[1].current && snap.client_sessions[1].scope_count == 1
+
+    assert snap.pairing_links.len() == 1
+    assert snap.pairing_links[0].id == "link-open" && snap.pairing_links[0].label == "Field laptop" && snap.pairing_links[0].scope_count == 2
+
+    assert snap.connect_devices.len() == 2
+    assert snap.connect_devices[0].pending && !snap.connect_devices[0].trusted
+    assert snap.connect_devices[0].pairing_link_id == "link-pending-dev"
+    assert snap.connect_devices[0].verification_code == "ABCD-9876" && snap.connect_devices[0].label == "Travel Phone"
+    assert snap.connect_devices[1].trusted && !snap.connect_devices[1].pending
+    assert snap.connect_devices[1].proof_key_thumbprint == "jkt-trusted-abc"
+    assert snap.connect_devices[1].verification_code == "WXYZ-1234" && snap.connect_devices[1].label == "Work Tablet"
+
+    for bad in ["", "null", "[]", "{bad", r#"{"payload":"wrong"}"#] {
+        let empty = parse_auth_access_snapshot(bad)
+        assert empty.client_sessions.is_empty() && empty.pairing_links.is_empty() && empty.connect_devices.is_empty()
+        assert !empty.has_client_count && empty.authorized_client_count == 0
+    }
+
+    // Numeric count and anonymous row fallbacks are preserved when session rows lack IDs or are omitted
+    let count_only = parse_auth_access_snapshot(r#"{"type":"snapshot","payload":{"authorizedClientCount":4,"pairingLinks":[]}}"#)
+    assert count_only.has_client_count && count_only.authorized_client_count == 4 && count_only.client_sessions.is_empty()
+    let anon_rows = parse_auth_access_snapshot(r#"{"type":"snapshot","payload":{"clientSessions":[{},{},{}]}}"#)
+    assert anon_rows.has_client_count && anon_rows.authorized_client_count == 3 && anon_rows.client_sessions.is_empty()
+
+    let .Some(created) = parse_created_pairing_link(r#"{"id":"lnk-9","credential":"PAIR-7788-EFGH","expiresAt":"2026-12-30T19:00:00Z"}"#) else { assert false; return }
+    assert created.id == "lnk-9" && created.credential == "PAIR-7788-EFGH"
+    assert parse_created_pairing_link(r#"{"id":"lnk-9","credential":""}"#) is .None
+    assert parse_created_pairing_link(r#"{"id":"lnk-9","credential":"bad space"}"#) is .None
+
+    assert format_pairing_url("http://127.0.0.1:3773/", "env-1.example.test", true, "PAIR-7788")
+        == "https://env-1.example.test/pair#token=PAIR-7788"
+    assert format_pairing_url("https://dev.example.test:8443/", "env-1.example.test", false, "A+B")
+        == "https://dev.example.test:8443/pair#token=A%2BB"
+    // Loopback HTTP origins are allowed when no managed tunnel is active
+    assert format_pairing_url("http://127.0.0.1:3773/", "", false, "PAIR-1")
+        == "http://127.0.0.1:3773/pair#token=PAIR-1"
+    assert format_pairing_url("http://localhost:3773/", "", false, "PAIR-2")
+        == "http://localhost:3773/pair#token=PAIR-2"
+    assert format_pairing_url("http://[::1]:3773/", "", false, "PAIR-3")
+        == "http://[::1]:3773/pair#token=PAIR-3"
+    // Non-loopback cleartext HTTP origins without a managed HTTPS tunnel emit empty URL
+    assert format_pairing_url("http://remote.example.test:3773/", "", false, "PAIR-4") == ""
+    assert format_pairing_url("http://198.51.100.7:3773/", "", false, "PAIR-5") == ""
+    assert format_pairing_url("http://127.0.0.2:3773/", "", false, "PAIR-6") == ""
+    // Remote HTTP origin WITH active managed tunnel safely emits the HTTPS tunnel pairing URL
+    assert format_pairing_url("http://remote.example.test:3773/", "env-1.example.test", true, "PAIR-7")
+        == "https://env-1.example.test/pair#token=PAIR-7"
 }

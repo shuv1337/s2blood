@@ -1,10 +1,9 @@
-/// One stable slot per discovered environment. Use only over trusted local
-/// TCP or a protected tunnel: HTTP and WS here are plaintext.
+/// One stable slot per discovered environment over HTTP/WS or HTTPS/WSS (TLS 1.3).
 ///
 /// In a function needing s2blood.net.Wire and failing with s2blood.net.Error:
 ///   let m = s2blood.net.Manager.new()
 ///   defer m.close()
-///   let i = m.add(s2blood.net.Endpoint { address: address })?
+///   let i = m.add(s2blood.net.Endpoint { address: address, host: "example.test", port: 443, tls: true })?
 ///   m.clients[i].set_bearer(token)?
 ///   m.clients[i].reconnect()?
 ///   let shell = m.clients[i].subscribe_shell()?
@@ -60,7 +59,7 @@ priv fn component(text: str) -> str {
 
 priv fn api(at: Endpoint, token: str, method: Method, path: str, body: str = "", form: bool = false) -> str needs { Transport } fails { Error } {
     let headers: Vec<(str, str)> = [
-        ("Origin", "http://${at.address.text()}"),
+        ("Origin", at.origin()),
         ("x-t3-orchestration-protocol", "2"),
     ]
     if token.len > 0 { headers.push(("Authorization", "Bearer $token")) }
@@ -156,6 +155,86 @@ pub fn Client.fetch_shell(c: Client) -> str needs { Transport } fails { Error } 
 pub fn Client.fetch_thread(c: Client, thread: str, limit: u64 = 50) -> str needs { Transport } fails { Error } {
     if c.bearer.len == 0 { fail .Auth }
     api(c.at, c.bearer, .Get, "/api/orchestration/threads/${component(thread)}?limit=$limit")?
+}
+
+// ---- S2 Connect & Auth/Access HTTP routes
+
+pub fn Client.connect_link_state(c: Client) -> str needs { Transport } fails { Error } {
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Get, "/api/connect/link-state")?
+}
+
+pub fn Client.connect_check_reachability(c: Client, read_only: bool) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Post, "/api/connect/reachability", "{}")?
+}
+
+pub fn Client.connect_update_preferences(
+    c: Client,
+    publish_agent_activity: bool,
+    read_only: bool,
+    hold_webhooks_while_offline: Option<bool> = .None,
+) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    if c.bearer.len == 0 { fail .Auth }
+    let hold_field = match hold_webhooks_while_offline {
+        .Some(hold) => ",\"holdWebhooksWhileOffline\":$hold"
+        .None => ""
+    }
+    api(c.at, c.bearer, .Post, "/api/connect/preferences", "{\"publishAgentActivity\":$publish_agent_activity$hold_field}")?
+}
+
+pub fn Client.connect_unlink(c: Client, read_only: bool) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Post, "/api/connect/unlink", "{}")?
+}
+
+pub fn Client.create_pairing_link(c: Client, read_only: bool, label: str = "") -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    if c.bearer.len == 0 { fail .Auth }
+    let trimmed = label.trim()
+    let body = if trimmed.len > 0 { "{\"label\":${q(trimmed)}}" } else { "{}" }
+    api(c.at, c.bearer, .Post, "/api/auth/pairing-token", body)?
+}
+
+pub fn Client.revoke_pairing_link(c: Client, id: str, read_only: bool) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    let trimmed = id.trim()
+    if trimmed.len == 0 { fail .Protocol }
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Post, "/api/auth/pairing-links/revoke", "{\"id\":${q(trimmed)}}")?
+}
+
+pub fn Client.revoke_client(c: Client, session_id: str, read_only: bool) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    let trimmed = session_id.trim()
+    if trimmed.len == 0 { fail .Protocol }
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Post, "/api/auth/clients/revoke", "{\"sessionId\":${q(trimmed)}}")?
+}
+
+pub fn Client.revoke_other_clients(c: Client, read_only: bool) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Post, "/api/auth/clients/revoke-others", "{}")?
+}
+
+pub fn Client.approve_connect_device(c: Client, pairing_link_id: str, read_only: bool) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    let trimmed = pairing_link_id.trim()
+    if trimmed.len == 0 { fail .Protocol }
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Post, "/api/auth/connect-devices/approve", "{\"pairingLinkId\":${q(trimmed)}}")?
+}
+
+pub fn Client.revoke_connect_device(c: Client, proof_key_thumbprint: str, read_only: bool) -> str needs { Transport } fails { Error } {
+    guard_write(read_only)?
+    let trimmed = proof_key_thumbprint.trim()
+    if trimmed.len == 0 { fail .Protocol }
+    if c.bearer.len == 0 { fail .Auth }
+    api(c.at, c.bearer, .Post, "/api/auth/connect-devices/revoke", "{\"proofKeyThumbprint\":${q(trimmed)}}")?
 }
 
 /// Explicit initial connection or reconnect. Always mint a fresh ticket.

@@ -337,7 +337,69 @@ priv fn sample_conn_state(read_only: bool) -> ConnectionsSettings {
         },
     ]
     let s = ConnectionsSettings.new(move cards)
+    s.connect = ConnectViewState {
+        status: .Linked
+        managed_tunnel_active: true
+        tunnel_hostname: "workstation.example.test"
+        relay_url: "https://relay.example.test"
+        publish_agent_activity: true
+        hold_webhooks_while_offline: false
+        linkable_here: true
+        reachability_status: "reachable"
+        reachability_detail: "Tunnel reachable · 4 connections · QUIC"
+        relay_client_installed: false
+        relay_client_version: "2026.10.4"
+    }
+    s.client_sessions = [
+        AuthorizedClientItem {
+            session_id: "sess-owner"
+            label: "Desktop workstation"
+            detail: "8 scopes · Last seen Dec 30, 2026, 7:00 PM PST"
+            connected: true
+            current: true
+        },
+        AuthorizedClientItem {
+            session_id: "sess-remote"
+            label: "Mobile browser"
+            detail: "6 scopes · Last seen Dec 30, 2026, 6:45 PM PST"
+            connected: false
+            current: false
+        },
+    ]
+    s.trusted_connect_devices = [
+        ConnectDeviceItem {
+            id: "jkt-trusted-1"
+            label: "Field phone"
+            verification_code: "ABCD-1234"
+            detail: "Approved Dec 30, 2026, 6:00 PM PST"
+            pending: false
+        },
+    ]
+    s.pending_connect_devices = [
+        ConnectDeviceItem {
+            id: "pend-link-1"
+            label: "Studio tablet"
+            verification_code: "WXYZ-5678"
+            detail: "Expires Dec 30, 2026, 8:00 PM PST"
+            pending: true
+        },
+    ]
+    s.pairing_links = [
+        PairingLinkItem {
+            id: "link-active-1"
+            label: "One-time pairing link"
+            detail: "8 scopes · Expires Dec 30, 2026, 8:15 PM PST"
+        },
+    ]
     s.set_read_only(read_only)
+    if !read_only {
+        s.set_created_pairing_link(
+            "link-active-1",
+            "PAIR-SAMPLE-4242",
+            "https://workstation.example.test/pair#token=PAIR-SAMPLE-4242",
+            "Dec 30, 2026, 8:15 PM PST",
+        )
+    }
     s
 }
 
@@ -541,13 +603,22 @@ test "settings S3: read-only mode blocks every server-mutating action across Age
     assert !cd.auto_pull && cd.pr_writing_enabled && cd.pr_auto_link && cd.issue_tracker_enabled
     assert cd.worktree_layout is .ManagedHome && cd.fast_checkout && cd.cleanup_rule is .InheritStorage
 
-    // 3. Connections (Sharing & access + Secrets, including `Check secret source`)
+    // 3. Connections (Sharing & access + S2 Connect + Secrets, including `Check secret source`)
     let cn = sample_conn_state(true)
     let cn_mutations: Vec<ConnectionsMsg> = [
         .ToggleNetworkAccess,
         .TogglePreviewTunnel,
+        .CheckConnectReachability,
+        .TogglePublishAgentActivity,
+        .ToggleHoldWebhooks,
+        .UnlinkConnect,
+        .InstallRelayClient,
         .RevokeOtherClients,
         .CreateShareLink,
+        .RevokeClient { session_id: "sess-remote" },
+        .RevokePairingLink { id: "link-active-1" },
+        .ApproveConnectDevice { pairing_link_id: "pend-link-1" },
+        .RevokeConnectDevice { proof_key_thumbprint: "jkt-trusted-1" },
         .AddSecretProvider,
         .ToggleSecretProvider { index: 0 },
         .RemoveSecretProvider { id: "one_password" },
@@ -562,9 +633,13 @@ test "settings S3: read-only mode blocks every server-mutating action across Age
         let intent = update_connections(mut cn, msg.clone())
         assert !intent.is_server_mutating() && intent is .None
     }
+    assert cn.access_notice == READ_ONLY_ACCESS_MESSAGE && !cn.access_notice_ok
     assert !cn.network_access && cn.preview_tunnel && cn.authorized_client_count == 2
+    assert cn.connect.status is .Linked && cn.connect.publish_agent_activity && !cn.connect.hold_webhooks_while_offline
+    assert !cn.connect.relay_installing && cn.client_sessions.len() == 2 && cn.pairing_links.len() == 1
+    assert cn.pending_connect_devices.len() == 1 && cn.trusted_connect_devices.len() == 1
     assert cn.secret_providers.len() == 2 && cn.secret_slots[0].configured
-    assert !cn.has_pending_secret_input()
+    assert !cn.has_pending_secret_input() && !cn.has_created_pairing_secret()
 
     // Verify rendered a11y DISABLED flags and zero intent emission when activating UI controls in RO scene
     let text = ui.OutlineText {}
@@ -588,17 +663,51 @@ test "settings S3: read-only mode blocks every server-mutating action across Age
     assert secrets_app.last is .None
 
     let access_app = ConnSceneApp { state: sample_conn_state(true), panel: 1, theme: .Dark }
-    let access_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 760.0)
+    let access_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 1400.0)
     defer access_scene.close()
     let _ = access_scene.step_with(access_app, mut sh, text, draw_conn_scene)
-    let clients_row = ui.key("outer").child("dialog").child("viewport").child("access-panel").child("authorized-clients")
-    for btn_key in ["revoke-others", "create-link"] {
-        let btn_id = clients_row.child(btn_key)
+    let access_root = ui.key("outer").child("dialog").child("viewport").child("access-panel")
+    let s2_card = access_root.child("s2-connect").child("card")
+    let ro_access_controls: Vec<ui.Id> = [
+        access_root.child("authorized-clients").child("revoke-others"),
+        access_root.child("authorized-clients").child("create-link"),
+        s2_card.child("connect-status").child("check-reachability"),
+        s2_card.child("connect-status").child("unlink-connect"),
+        s2_card.child("publish-activity").child("toggle"),
+        s2_card.child("hold-webhooks").child("toggle"),
+        s2_card.child("relay-client").child("install-relay"),
+        access_root.child("pending-approvals").child("card").child("pending-device").index(0).child("approve"),
+        access_root.child("pending-approvals").child("card").child("pending-device").index(0).child("deny"),
+        access_root.child("clients-list-card").child("client-session").index(1).child("revoke-client"),
+        access_root.child("clients-list-card").child("connect-device").index(0).child("revoke-device"),
+        access_root.child("pairing-links-section").child("card").child("pairing-link").index(0).child("revoke-link"),
+    ]
+    for btn_id in ro_access_controls {
         let .Some(node) = access_scene.a11y.node(btn_id) else { assert false; return }
         assert (node.flags & ui.DISABLED) != 0u8
         access_scene.input_with(mut access_app, .Activate { id: btn_id }, draw_conn_scene, on_conn_scene)
         assert access_app.last is .None
     }
+    // Verify Network access renders host-managed copy (never promising loopback) and no interactive toggle switch
+    let access_decl = std.text.from_utf8_lossy(access_scene.slab.v.decl.bytes.view_of())
+    assert access_decl.contains("Managed by the host server") && !access_decl.contains("Bound to loopback")
+    assert access_scene.a11y.node(access_root.child("server-card").child("network-access").child("toggle")) is .None
+
+    // Verify writable unlinked hold-webhooks toggle and writable secret-provider toggle stay disabled
+    let rw_unlinked = sample_conn_state(false)
+    rw_unlinked.connect.status = .Unlinked
+    assert update_connections(mut rw_unlinked, .ToggleHoldWebhooks) is .None
+    let unlinked_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 1100.0)
+    defer unlinked_scene.close()
+    let _ = unlinked_scene.step_with(ConnSceneApp { state: rw_unlinked, panel: 1, theme: .Dark }, mut sh, text, draw_conn_scene)
+    let .Some(hold_node) = unlinked_scene.a11y.node(s2_card.child("hold-webhooks").child("toggle")) else { assert false; return }
+    assert (hold_node.flags & ui.DISABLED) != 0u8
+    let rw_sec_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 760.0)
+    defer rw_sec_scene.close()
+    let _ = rw_sec_scene.step_with(ConnSceneApp { state: sample_conn_state(false), panel: 2, theme: .Dark }, mut sh, text, draw_conn_scene)
+    let rw_sp_toggle = ui.key("outer").child("dialog").child("viewport").child("secrets-panel").child("providers-section").child("providers-card").child("secret-provider").index(0).child("enabled")
+    let .Some(sp_node) = rw_sec_scene.a11y.node(rw_sp_toggle) else { assert false; return }
+    assert (sp_node.flags & ui.DISABLED) != 0u8
 
     // Scene-level activation checks across Agents (Providers, Tools, Threads, Browser, Devices, Scheduled tasks) in RO
     let ag_checks: Vec<(u64, ui.Id)> = [
@@ -1156,4 +1265,76 @@ test "settings S3 R2: untouched redacted launch_args are preserved on save, URL 
     assert ag.scheduled_tasks[0].title == "Existing one"
     assert ag.scheduled_tasks[1].title == "Existing nine"
     assert ag.scheduled_tasks[2].id == "task-10"
+}
+
+test "Sharing & Access enforces zero-retention wipe of generated one-time pairing codes and URLs" {
+    let settings = Settings.new([
+        Card { environment: s2blood.views.Environment { name: "One", url: "https://one.example.test", link: .Online, read_only: false } },
+        Card { environment: s2blood.views.Environment { name: "Two", url: "https://two.example.test", link: .Online, read_only: false } },
+    ])
+    settings.set_read_only(false)
+    settings.navigate(.Access)
+
+    let canary_code = "PAIR-ONETIME-CANARY-8844"
+    let canary_url = "https://one.example.test/pair#token=PAIR-ONETIME-CANARY-8844"
+
+    // 1. Copy intents return exact values while card is open, then Dismiss wipes immediately
+    settings.connections.set_created_pairing_link("lnk-a", canary_code, canary_url, "Soon")
+    assert settings.connections.has_created_pairing_secret()
+    assert settings.connections.created_pairing_code_text() == canary_code
+    assert settings.connections.created_pairing_url_text() == canary_url
+    assert update_connections(mut settings.connections, .CopyCreatedPairingCode) == ConnectionsIntent.CopyText {
+        value: canary_code.clone(),
+        label: "pairing code",
+    }
+    assert update_connections(mut settings.connections, .CopyCreatedPairingUrl) == ConnectionsIntent.CopyText {
+        value: canary_url.clone(),
+        label: "pairing URL",
+    }
+    assert update_connections(mut settings.connections, .DismissCreatedPairingLink) is .None
+    assert !settings.connections.has_created_pairing_secret()
+    assert settings.connections.created_pairing_code_text() == "" && settings.connections.created_pairing_url_text() == ""
+
+    // 2. Section switch (`Settings.navigate`) wipes generated pairing code & URL
+    settings.connections.set_created_pairing_link("lnk-b", canary_code, canary_url, "")
+    assert settings.connections.has_created_pairing_secret()
+    settings.navigate(.General)
+    assert !settings.connections.has_created_pairing_secret()
+    settings.navigate(.Access)
+
+    // 3. Dialog Close and Dismiss wipe generated pairing code & URL
+    settings.connections.set_created_pairing_link("lnk-c", canary_code, canary_url, "")
+    assert update(mut settings, .Close) is .Close
+    assert !settings.connections.has_created_pairing_secret()
+
+    settings.connections.set_created_pairing_link("lnk-d", canary_code, canary_url, "")
+    assert update(mut settings, .Dismiss) is .Close
+    assert !settings.connections.has_created_pairing_secret()
+
+    // 4. Environment switch, reset_environment (disconnect), and set_read_only(true) all wipe
+    settings.connections.set_created_pairing_link("lnk-e", canary_code, canary_url, "")
+    assert update(mut settings, .SwitchEnvironment { environment: 1 }) is .SwitchEnvironment { environment: 1 }
+    assert !settings.connections.has_created_pairing_secret()
+
+    settings.connections.set_created_pairing_link("lnk-f", canary_code, canary_url, "")
+    settings.set_read_only(true)
+    assert !settings.connections.has_created_pairing_secret()
+    // Storing while read_only == true is rejected immediately
+    settings.connections.set_created_pairing_link("lnk-ro", canary_code, canary_url, "")
+    assert !settings.connections.has_created_pairing_secret()
+
+    settings.set_read_only(false)
+    settings.connections.set_created_pairing_link("lnk-g", canary_code, canary_url, "")
+    settings.reset_environment()
+    assert !settings.connections.has_created_pairing_secret()
+
+    // 5. Revoking that pairing link or revoking other clients wipes generated pairing secret
+    settings.set_read_only(false)
+    settings.connections.set_created_pairing_link("lnk-h", canary_code, canary_url, "")
+    assert update_connections(mut settings.connections, .RevokePairingLink { id: "lnk-h" }) == ConnectionsIntent.RevokePairingLink { id: "lnk-h" }
+    assert !settings.connections.has_created_pairing_secret()
+
+    settings.connections.set_created_pairing_link("lnk-i", canary_code, canary_url, "")
+    assert update_connections(mut settings.connections, .RevokeOtherClients) == ConnectionsIntent.RevokeOtherClients
+    assert !settings.connections.has_created_pairing_secret()
 }

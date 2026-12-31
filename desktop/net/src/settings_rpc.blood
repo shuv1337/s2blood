@@ -88,7 +88,20 @@ pub fn Client.get_resource_telemetry_history(mut c: Client) -> Key needs { Wire 
     c.call("server.getResourceTelemetryHistory", "{\"windowMs\":$TELEMETRY_WINDOW_MS,\"bucketMs\":$TELEMETRY_BUCKET_MS}")?
 }
 
+pub fn Client.get_relay_client_status(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("cloud.getRelayClientStatus", "{}")?
+}
+
+pub fn Client.subscribe_auth_access(mut c: Client) -> Key needs { Wire } fails { Error } {
+    c.call("subscribeAuthAccess", "{}", true)?
+}
+
 // ---- Server-mutating methods
+
+pub fn Client.install_relay_client(mut c: Client, read_only: bool) -> Key needs { Wire } fails { Error } {
+    guard_write(read_only)?
+    c.call("cloud.installRelayClient", "{}", true)?
+}
 
 pub fn Client.update_settings(mut c: Client, patch_json: str, read_only: bool) -> Key needs { Wire } fails { Error } {
     guard_write(read_only)?
@@ -177,26 +190,26 @@ pub fn Client.check_secret_source(mut c: Client, payload_json: str, read_only: b
 
 // ---- Loopback tests
 
-priv bundle SettingsLive = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live }
+priv bundle SettingsLive = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live }
 
-priv fn settings_next_frame(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> str needs { Transport } fails { Error } {
+priv fn settings_next_frame(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> str needs { SocketIo } fails { Error } {
     let until = deadline(4000)
-    while bytes.len() < 2 { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+    while bytes.len() < 2 { if !receive_fd(fd, mut bytes, until)? { fail .Disconnected } }
     let head = bytes.view_of()
     assert head[0] == 129 && head[1] >= 128
     let n0 = (head[1] & 127).to_u64()
     let n = n0
     let off: u64 = 2
     if n == 126 {
-        while bytes.len() < 4 { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+        while bytes.len() < 4 { if !receive_fd(fd, mut bytes, until)? { fail .Disconnected } }
         n = std.bytes.load_u16_be(bytes.view_of(), 2).to_u64()
         off = 4
     } else if n == 127 {
-        while bytes.len() < 10 { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+        while bytes.len() < 10 { if !receive_fd(fd, mut bytes, until)? { fail .Disconnected } }
         n = std.bytes.load_u64_be(bytes.view_of(), 2)
         off = 10
     }
-    while bytes.len() < off + 4 + n { if !receive(fd, mut bytes, until)? { fail .Disconnected } }
+    while bytes.len() < off + 4 + n { if !receive_fd(fd, mut bytes, until)? { fail .Disconnected } }
     let data = bytes.view_of()
     let out = std.bytes.Bytes.new()
     for i in 0..n { out.push_byte(data[off + 4 + i] ^ data[off + i % 4]) }
@@ -222,12 +235,12 @@ test "settings RPC wrappers emit exact method tags, payloads and stream flags" {
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move l)
         let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?) }
-        let client_fd = dial(at, deadline(3000))?
+        let client_conn = dial(at, deadline(3000))?
         let m = Manager.new()
         defer m.close()
         let sockets = Vec.new_linear<WebSocket>()
         sockets.push_linear(WebSocket {
-            fd: move client_fd, timeout_ms: 3000
+            conn: move client_conn, timeout_ms: 3000
             rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new()
         })
         let i = m.clients.len_linear()
@@ -259,6 +272,9 @@ test "settings RPC wrappers emit exact method tags, payloads and stream flags" {
         let _ = m.clients[i].get_trace_diagnostics()?
         let _ = m.clients[i].get_resource_telemetry_history()?
         let _ = m.clients[i].check_secret_source(source, false)?
+        let _ = m.clients[i].get_relay_client_status()?
+        let _ = m.clients[i].subscribe_auth_access()?
+        let _ = m.clients[i].install_relay_client(false)?
 
         let update = "{\"patch\":$patch}"
         let upsert = "{\"command\":\"chat.new\",\"key\":\"mod+shift+enter\",\"when\":${std.json.encode(when)}}"
@@ -281,6 +297,9 @@ test "settings RPC wrappers emit exact method tags, payloads and stream flags" {
             ("server.getTraceDiagnostics", "{}", false),
             ("server.getResourceTelemetryHistory", "{\"windowMs\":3600000,\"bucketMs\":60000}", false),
             ("server.checkSecretSource", source, false),
+            ("cloud.getRelayClientStatus", "{}", false),
+            ("subscribeAuthAccess", "{}", true),
+            ("cloud.installRelayClient", "{}", true),
         ]
 
         let id: u64 = 1
@@ -309,13 +328,13 @@ test "settings RPC writes fail closed on read-only and reject malformed payloads
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move l)
         let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?) }
-        let client_fd = dial(at, deadline(3000))?
+        let client_conn = dial(at, deadline(3000))?
         let m = Manager.new()
         defer m.close()
         let offline_at = at.clone()
         let sockets = Vec.new_linear<WebSocket>()
         sockets.push_linear(WebSocket {
-            fd: move client_fd, timeout_ms: 3000
+            conn: move client_conn, timeout_ms: 3000
             rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new()
         })
         let i = m.clients.len_linear()
@@ -344,6 +363,7 @@ test "settings RPC writes fail closed on read-only and reject malformed payloads
         assert (try m.clients[i].reclaim_database_space(true)) is .Err(.Auth)
         assert (try m.clients[i].check_secret_source("{}", true)) is .Err(.Auth)
         assert (try m.clients[i].check_secret_source("null", false)) is .Err(.Protocol)
+        assert (try m.clients[i].install_relay_client(true)) is .Err(.Auth)
         assert m.clients[i].router.pending.len() == 0
 
         // An offline slot still reports a transport error after the guard passes.

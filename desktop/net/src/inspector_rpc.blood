@@ -48,16 +48,16 @@ pub fn Client.inspect_thread(mut c: Client, thread_id: str, cwd: str, read_only:
 }
 
 test "inspector: Effect request envelopes and stream registration over loopback" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.sys.TlsRoots.Live } {
         // Start at the established socket boundary. The transport suite tests
         // discovery, authentication and upgrade separately.
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move l)
         let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?) }
-        let client_fd = dial(at, deadline(3000))?
+        let client_conn = dial(at, deadline(3000))?
         let sockets = Vec.new_linear<WebSocket>()
         sockets.push_linear(WebSocket {
-            fd: move client_fd, timeout_ms: 3000
+            conn: move client_conn, timeout_ms: 3000
             rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), text: std.bytes.Bytes.new()
         })
         let m = Manager.new()
@@ -110,7 +110,7 @@ test "inspector: Effect request envelopes and stream registration over loopback"
         for msg in messages {
             let mask: u64 = if msg.len < 126 { 2 } else { 4 }
             let size = mask + 4 + msg.len
-            while bytes.len() < size { assert receive(fd, mut bytes, until)? }
+            while bytes.len() < size { assert receive_fd(fd, mut bytes, until)? }
             let data = bytes.view_of()
             assert data[0] == 129 && data[1] >= 128
             if mask == 2 { assert data[1].to_u64() == 128 + msg.len }

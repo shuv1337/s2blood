@@ -85,7 +85,7 @@ pub fn Section.scoped(section: Section) -> bool {
 }
 
 /// Additional row names used for search, even when the section title has no matching words.
-priv const ROWS: [(Section, str); 20] = [
+priv const ROWS: [(Section, str); 24] = [
     (.General, "Thread notifications"), (.General, "In-app notifications"), (.General, "Project grouping"),
     (.General, "Project order"), (.General, "Sidebar density"), (.General, "Working section"),
     (.General, "Unpin confirmation"), (.General, "Archive confirmation"),
@@ -93,6 +93,7 @@ priv const ROWS: [(Section, str); 20] = [
     (.Keybindings, "Keyboard shortcuts"), (.Providers, "Binary path"), (.Providers, "Launch arguments"),
     (.Providers, "Turn off at usage limit"), (.Environments, "Add environment"), (.Environments, "Server address"),
     (.Environments, "Pairing code"), (.Environments, "Read-only token"),
+    (.Access, "S2 Connect"), (.Access, "Network access"), (.Access, "Authorized clients"), (.Access, "Pairing links"),
 ]
 
 priv fn row_match(section: Section, needle: str) -> str {
@@ -225,16 +226,7 @@ pub fn Settings.reset_environment(mut s: Settings) {
     s.prefs.suggestions = true
     s.prefs.streaming = true
     let _ = s.prefs.update(.Cancel)
-    s.connections.set_secret_providers([])
-    s.connections.secret_slots.clear()
-    s.connections.server_url = ""
-    s.connections.host_name = "No environment"
-    s.connections.server_version = "Unknown"
-    s.connections.version_status = ""
-    s.connections.authorized_client_count = 0
-    s.connections.preview_tunnel = false
-    s.connections.network_access = false
-    s.connections.hosted_connect = false
+    s.connections.reset_server_state()
     s.set_read_only(true)
 }
 
@@ -291,15 +283,16 @@ pub fn normal_address(address: str) -> str {
     a
 }
 
-/// A server address: http or https, then a host with no spaces.
+/// A server address: http or https origin, with no userinfo, path, query, fragment or spaces.
 pub fn is_address(address: str) -> bool {
     let a = normal_address(address)
     let rest = if a.starts_with("https://") { a[8..a.len()].clone() }
         else if a.starts_with("http://") { a[7..a.len()].clone() }
         else { return false }
+    if rest.contains("@") || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("\\") { return false }
     let b: [u8] = rest
     if b.len == 0 || b[0] == 47u8 || b[0] == 58u8 { return false }
-    for i in 0..b.len { if b[i] <= 32u8 { return false } }
+    for i in 0..b.len { if b[i] <= 32u8 || b[i] >= 127u8 { return false } }
     true
 }
 
