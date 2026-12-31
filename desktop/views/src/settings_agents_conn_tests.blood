@@ -688,8 +688,26 @@ test "settings S3: read-only mode blocks every server-mutating action across Age
         access_scene.input_with(mut access_app, .Activate { id: btn_id }, draw_conn_scene, on_conn_scene)
         assert access_app.last is .None
     }
-    // Verify Network access renders no interactive toggle switch
+    // Verify Network access renders host-managed copy (never promising loopback) and no interactive toggle switch
+    let access_decl = std.text.from_utf8_lossy(access_scene.slab.v.decl.bytes.view_of())
+    assert access_decl.contains("Managed by the host server") && !access_decl.contains("Bound to loopback")
     assert access_scene.a11y.node(access_root.child("server-card").child("network-access").child("toggle")) is .None
+
+    // Verify writable unlinked hold-webhooks toggle and writable secret-provider toggle stay disabled
+    let rw_unlinked = sample_conn_state(false)
+    rw_unlinked.connect.status = .Unlinked
+    assert update_connections(mut rw_unlinked, .ToggleHoldWebhooks) is .None
+    let unlinked_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 1100.0)
+    defer unlinked_scene.close()
+    let _ = unlinked_scene.step_with(ConnSceneApp { state: rw_unlinked, panel: 1, theme: .Dark }, mut sh, text, draw_conn_scene)
+    let .Some(hold_node) = unlinked_scene.a11y.node(s2_card.child("hold-webhooks").child("toggle")) else { assert false; return }
+    assert (hold_node.flags & ui.DISABLED) != 0u8
+    let rw_sec_scene = ui.Scene.open<ConnectionsMsg>(1024, 1000.0, 760.0)
+    defer rw_sec_scene.close()
+    let _ = rw_sec_scene.step_with(ConnSceneApp { state: sample_conn_state(false), panel: 2, theme: .Dark }, mut sh, text, draw_conn_scene)
+    let rw_sp_toggle = ui.key("outer").child("dialog").child("viewport").child("secrets-panel").child("providers-section").child("providers-card").child("secret-provider").index(0).child("enabled")
+    let .Some(sp_node) = rw_sec_scene.a11y.node(rw_sp_toggle) else { assert false; return }
+    assert (sp_node.flags & ui.DISABLED) != 0u8
 
     // Scene-level activation checks across Agents (Providers, Tools, Threads, Browser, Devices, Scheduled tasks) in RO
     let ag_checks: Vec<(u64, ui.Id)> = [

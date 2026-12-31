@@ -653,7 +653,7 @@ priv fn request_head(fd: std.os.Fd) -> str needs { s2blood.net.Transport } fails
     }
 }
 
-priv fn mock_http(listener: std.os.Fd, path: str, token: str, body: str) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+priv fn mock_http(listener: std.os.Fd, path: str, token: str, body: str, status: u16 = 200) needs { s2blood.net.Transport } fails { std.sys.IoError } {
     readable(listener)?
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
@@ -662,7 +662,8 @@ priv fn mock_http(listener: std.os.Fd, path: str, token: str, body: str) needs {
     if token != "" { assert req.contains("Authorization: Bearer $token\r\n") }
     else { assert !req.contains("Authorization:") }
     if path == "POST /oauth/token" { assert req.contains("subject_token=sample-code") }
-    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len}\r\n\r\n$body")?
+    let reason = if status == 403 { "Forbidden" } else { "OK" }
+    std.sys.Net.send(fd, "HTTP/1.1 $status $reason\r\nContent-Length: ${body.len}\r\n\r\n$body")?
 }
 
 priv fn frame_in(fd: std.os.Fd, close: bool = false) -> str needs { s2blood.net.Transport } fails { std.sys.IoError } {
@@ -876,7 +877,11 @@ priv fn settings_server(listener: std.os.Fd, ro: bool) needs { s2blood.net.Trans
     mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"sample","orchestrationProtocolVersion":2}"#)?
     let ws = mock_connect(listener, "sample")?
     defer std.sys.Net.close_quiet(move ws)
-    mock_http(listener, "GET /api/connect/link-state", "sample", r#"{"linked":true,"managedTunnelActive":true,"tunnelHostname":"sample-env.example.test","publishAgentActivity":true,"holdWebhooksWhileOffline":false,"linkableHere":true}"#)?
+    if ro {
+        mock_http(listener, "GET /api/connect/link-state", "sample", r#"{"_tag":"EnvironmentScopeRequiredError","requiredPermission":"relay:read"}"#, 403)?
+    } else {
+        mock_http(listener, "GET /api/connect/link-state", "sample", r#"{"linked":true,"managedTunnelActive":true,"tunnelHostname":"sample-env.example.test","publishAgentActivity":true,"holdWebhooksWhileOffline":false,"linkableHere":true}"#)?
+    }
     // Exact request order and a mandatory close frame catch even an extra
     // write that a read-only fixture would have rejected with a failure.
     let reads: Vec<(str, str)> = [
@@ -966,6 +971,8 @@ test "settings: live loopback hydrates the dialog and sends zero mutating frames
                 assert s.desk.settings.agents.mcp_servers.len() == 1 && s.desk.settings.agents.mcp_servers[0].configured
                 update_live(mut s, settings_msg(.Agents(.ToggleMcpServer { index: 0 })), mut cmds)
                 if ro {
+                    assert s.desk.settings.notice == "" && s.desk.settings.connections.access_notice == ""
+                    assert s.desk.settings.connections.connect.status is .Unlinked
                     assert s.pending.is_empty()
                     let attempts: Vec<s2blood.views.settings.Intent> = [
                         .Prefs(.SetFlag { flag: .Suggestions, enabled: true }),
@@ -1424,16 +1431,6 @@ priv fn access_settings_server(listener: std.os.Fd) needs { s2blood.net.Transpor
     mock_http(listener, "GET /api/connect/link-state", "access-tok",
         r#"{"linked":false,"managedTunnelActive":false,"tunnelHostname":null}"#)?
 
-    // 7. ToggleSecretProvider preserves `kind`, `label`, and `config.account`
-    let get_sec = std.json.Cursor.new(frame_in(ws)?)
-    assert string_at(get_sec, "tag") == "server.getSettings"
-    let get_sec_id = string_at(get_sec, "id")
-    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$get_sec_id\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"secretProviders\":{\"vault\":{\"kind\":\"one_password\",\"label\":\"1Password\",\"config\":{\"account\":\"team-acct\"}}}}}}")?
-    let upd_sec = frame_in(ws)?
-    assert upd_sec.contains("server.updateSettings") && upd_sec.contains("\"team-acct\"") && upd_sec.contains("\"enabled\":false")
-    let upd_sec_id = string_at(std.json.Cursor.new(upd_sec), "id")
-    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$upd_sec_id\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
-
     let _ = frame_in(ws, true)?
 }
 
@@ -1548,15 +1545,17 @@ test "settings: live Sharing & Access (--settings access) hydrates S2 Connect an
             wait_for(mut s, out, { x => x.desk.settings.connections.client_sessions[0].label == "Step5" })
             assert s.desk.settings.connections.authorized_client_count == 1
 
-            // Unlink S2 Connect + Toggle secret provider
+            // Unlink S2 Connect, then verify hold-webhooks (unlinked) and ToggleSecretProvider are refused
             update_live(mut s, settings_msg(.Connections(.UnlinkConnect)), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.desk.settings.connections.connect.status is .Unlinked })
             assert s.desk.settings.connections.connect.tunnel_hostname == ""
 
+            update_live(mut s, settings_msg(.Connections(.ToggleHoldWebhooks)), mut cmds)
+            assert s.pending.is_empty() && !s.desk.settings.connections.connect.hold_webhooks_while_offline
             update_live(mut s, settings_msg(.Connections(.ToggleSecretProvider { index: 0 })), mut cmds)
-            flush_jobs(mut s, jobs)
-            wait_for(mut s, out, { x => !x.pending.is_empty() })
+            assert s.pending.is_empty() && s.desk.settings.connections.secret_providers[0].enabled
+            assert s.desk.settings.notice == "This action is unavailable on this server."
         }
     }
 }

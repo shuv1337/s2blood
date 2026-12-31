@@ -123,7 +123,7 @@ fn Live.sync_settings(mut s: Live) {
 /// protocol has no corresponding operation or needs fields the form lacks.
 fn unsupported_setting(msg: s2blood.views.settings.Msg) -> bool {
     match msg {
-        .Connections(.ToggleNetworkAccess | .AddSecretProvider | .ClearStoredSecret { .. }) => true
+        .Connections(.ToggleNetworkAccess | .AddSecretProvider | .ToggleSecretProvider { .. } | .ClearStoredSecret { .. }) => true
         .Agents(.ToggleBackgroundActivity | .ToggleEmbeddedBrowser | .ToggleAutoShowPreview
             | .AddDeviceSource | .RemoveDeviceSource { .. }) => true
         .Code(.EditProjectDefaultBranch { .. } | .SaveProjectDefaultBranch | .AddProjectAction | .RemoveProjectAction { .. }
@@ -249,7 +249,9 @@ fn dispatch_settings(
     let .Action(intent) = move request else {
         match try c.connect_link_state() {
             .Ok(body) => notify(out, r, .Settings { epoch, result: .ConnectLink(parse_connect_link_state(body)) })
-            .Err(_) => notify(out, r, .Settings { epoch, result: .Unavailable })
+            // Read-only / `orchestration:read`-only tokens receive HTTP 403 (`relay:read`); degrade silently.
+            .Err(.Http(403)) => notify(out, r, .Settings { epoch, result: .Unavailable })
+            .Err(_) => notify(out, r, .Settings { epoch, result: if r.read_only { .Unavailable } else { .Failed } })
         }
         r.track_settings(epoch, c.get_settings()?, .Preferences)
         r.track_settings(epoch, c.get_config()?, .Config)
@@ -288,9 +290,7 @@ fn dispatch_settings(
             let body = "{\"source\":{\"provider\":${std.json.encode(provider_id)},\"reference\":${std.json.encode(reference)}}}"
             r.track_settings(epoch, c.check_secret_source(body, ro)?, .Checked { sequence, provider: provider_id })
         }
-        .Connections(.SetSecretProviderEnabled { id, enabled }) => {
-            r.track_settings(epoch, c.get_settings()?, .SecretProvider { id, enabled })
-        }
+        .Connections(.SetSecretProviderEnabled { .. }) => fail s2blood.net.Error.Protocol
         .Connections(.CheckConnectReachability) => {
             let body = c.connect_check_reachability(ro)?
             notify(out, r, .Settings { epoch, result: .ConnectReachabilityResult(parse_connect_reachability(body)) })
@@ -523,17 +523,9 @@ priv fn secret_sources(text: str) -> Vec<s2blood.views.settings.SecretProviderEn
     while map.next_field()? is .Some(field) {
         let id = field.key_str()?
         let name = string_at(field.value, "label", id)
-        let top_enabled = field.value.opt_bool("enabled")?
-        let cfg_enabled: Option<bool> = if (try field.value.field("config")) is .Ok(cfg) {
-            if (try cfg.opt_bool("enabled")) is .Ok(v) { v } else { .None }
-        } else {
-            .None
-        }
-        let enabled = top_enabled ?? (cfg_enabled ?? true)
         rows.push(s2blood.views.settings.SecretProviderEntry {
             id, name: s2blood.views.settings.scrub_provider_text(name), kind_label: string_at(field.value, "kind"),
-            status_label: if enabled { "Ready" } else { "Disabled" },
-            enabled, removable: true
+            enabled: true, removable: true
         })
     }
     rows

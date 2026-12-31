@@ -834,6 +834,7 @@ pub fn update_connections(mut s: ConnectionsSettings, move msg: ConnectionsMsg) 
         }
         .ToggleHoldWebhooks => {
             if s.read_only { return cn_block_ro(mut s) }
+            if !(s.connect.status is .Linked) { return .None }
             s.access_notice = ""
             let next = !s.connect.hold_webhooks_while_offline
             s.connect.hold_webhooks_while_offline = next
@@ -1404,12 +1405,13 @@ priv fn cn_draw_s2_connect_card(s: ConnectionsSettings, mut v: ui.View<Connectio
             "This environment’s S2 Connect link was revoked. Re-link on the server host to restore tunnel access."
         )
         .Unlinked => {
-            let desc = if s.hosted_connect {
-                "Relay tunnel is active on this server."
+            if s.hosted_connect {
+                ("Active", p.ok, "Relay tunnel is active on this server.")
+            } else if s.read_only {
+                ("Unavailable", p.muted, "Link status requires relay:read permission on this environment.")
             } else {
-                "Not linked. Run `s2code connect link` on the server host to enable S2 Connect."
+                ("Not linked", p.muted, "Not linked. Run `s2code connect link` on the server host to enable S2 Connect.")
             }
-            (if s.hosted_connect { "Active" } else { "Not linked" }, if s.hosted_connect { p.ok } else { p.muted }, desc)
         }
     }
 
@@ -1474,10 +1476,11 @@ priv fn cn_draw_s2_connect_card(s: ConnectionsSettings, mut v: ui.View<Connectio
         }
 
         s2blood.views.rule(mut v, "rule-webhooks", p.border)
+        let hold_state: Availability = if s.read_only { .ReadOnly } else if cn.status is .Linked { .Editable } else { .Unavailable }
         setting_row(mut v, "hold-webhooks", "Hold webhooks while offline",
             "Buffer incoming webhooks for up to 24 hours while this machine is offline.",
-            state, p) { mut v =>
-            toggle_switch(mut v, "toggle", "Hold webhooks while offline", cn.hold_webhooks_while_offline, state, p, .ToggleHoldWebhooks)
+            hold_state, p) { mut v =>
+            toggle_switch(mut v, "toggle", "Hold webhooks while offline", cn.hold_webhooks_while_offline, hold_state, p, .ToggleHoldWebhooks)
         }
 
         s2blood.views.rule(mut v, "rule-relay", p.border)
@@ -1555,12 +1558,12 @@ pub fn draw_access(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s2
                     let net_desc = if s.network_access {
                         "Listening on network interfaces. Devices on your network or tunnel can pair."
                     } else {
-                        "Bound to loopback only. Remote devices require S2 Connect or a protected tunnel."
+                        "Managed by the host server (--lan / --host). Use S2 Connect or a protected tunnel for remote access."
                     }
                     v.text_box("detail", net_desc, .Fill, .Hug,
                         s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
                 }
-                let net_label = if s.network_access { "Enabled" } else { "Local only" }
+                let net_label = if s.network_access { "Enabled" } else { "Host-managed" }
                 v.text("badge", net_label,
                     s2blood.views.ink(mut v, 12.0, ui.FACE_MEDIUM, if s.network_access { p.ok } else { p.muted }))
             }
@@ -1798,7 +1801,8 @@ pub fn draw_secrets(s: ConnectionsSettings, mut v: ui.View<ConnectionsMsg>, p: s
                             s2blood.views.button(mut v, "remove", "Remove", .Quiet, !s.read_only, p,
                                 .RemoveSecretProvider { id: sp.id.clone() })
                         }
-                        toggle_switch(mut v, "enabled", "Enable ${sp.name}", sp.enabled, state, p,
+                        let toggle_state: Availability = if s.read_only { .ReadOnly } else { .Unavailable }
+                        toggle_switch(mut v, "enabled", "Enable ${sp.name}", sp.enabled, toggle_state, p,
                             .ToggleSecretProvider { index: i })
                     }
                 }
