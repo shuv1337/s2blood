@@ -411,3 +411,37 @@ test "older databases with settled Markdown migrations pending require stock fir
         assert t3.cli_helper.check_history(db)? == ""
     }
 }
+
+test "projection link and provider-thread updates preserve JSON array subtypes" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        db.script(r###"insert into orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            values ('t-pr', 'p1', 'PR thread', 'codex', 'codex', 'full-access', 'default', 't', 't',
+            '{"id":"t-pr","pullRequests":[{"host":"github.com","repository":"shuv1337/s2blood","number":44,"url":"https://github.com/shuv1337/s2blood/pull/44","source":"created","linkedAt":"t","snapshot":null,"stack":null}]}')"###)?
+        let link_payload = r###"{"host":"github.com","repository":"shuv1337/s2blood","number":44,"url":"https://github.com/shuv1337/s2blood/pull/44","source":"created","linkedAt":"t","snapshot":{"state":"open"},"stack":null}"###
+        let link_ev = t3.events.Event {
+            kind: "thread.pull-request-link-updated",
+            thread: "t-pr",
+            at: "2026-12-31T00:00:00.000Z",
+            payload: std.bytes.Bytes.new(),
+        }
+        t3.projection.apply(db, link_ev, link_payload)?
+        assert t3.store.text(db, "select json_type(payload_json, '$.pullRequests') from orchestration_v2_projection_threads where thread_id = 't-pr'", [])? == .Some("array")
+        assert t3.store.text(db, "select json_extract(payload_json, '$.pullRequests[0].snapshot.state') from orchestration_v2_projection_threads where thread_id = 't-pr'", [])? == .Some("open")
+
+        let pt_payload = r###"{"id":"pt-1","appThreadId":"t-pr","driver":"codex","providerInstanceId":"codex","status":"loaded","updatedAt":"2026-12-31T00:00:01.000Z","pendingBackgroundTasks":[{"taskId":"bg-1","needsUserAction":true}]}"###
+        let pt_ev = t3.events.Event {
+            kind: "provider-thread.updated",
+            thread: "t-pr",
+            at: "2026-12-31T00:00:01.000Z",
+            run: .Some("r1"),
+            payload: std.bytes.Bytes.new(),
+        }
+        t3.projection.apply(db, pt_ev, pt_payload)?
+        assert t3.store.text(db, "select json_type(payload_json, '$.pendingBackgroundTasks') from orchestration_v2_projection_provider_threads where provider_thread_id = 'pt-1'", [])? == .Some("array")
+        assert t3.store.text(db, "select json_extract(payload_json, '$.pendingBackgroundTasks[0].runId') from orchestration_v2_projection_provider_threads where provider_thread_id = 'pt-1'", [])? == .Some("r1")
+    }
+}
