@@ -2,6 +2,14 @@ namespace t3.store
 
 priv struct Stop {}
 
+priv fn schema_objects(db: t3.sqlite.Db) -> Vec<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<str> = []
+    let st = db.prepare("select type || '|' || name || '|' || tbl_name || '|' || coalesce(sql, '') from sqlite_schema order by type, name")?
+    defer st.finish()
+    while st.step()? { out.push(st.text(0)) }
+    out
+}
+
 priv fn put(db: t3.sqlite.Db, id: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let _ = db.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at) values (?1, ?1, 'm', '[]', 'x', 't', 't')", [t3.sqlite.Val.Text(id.clone())])?
 }
@@ -248,27 +256,116 @@ test "S2Code checks both migration histories and finishes a pending fork after u
         defer db.close()
         db.script(t3.schema.SQL)?
         assert t3.cli_helper.check_history(db)? == ""
-        assert t3.schema_fork.head(db)? == 12
+        assert t3.schema_fork.head(db)? == 14
         assert int(db, "select count(*) from orchestration_v2_projection_metadata where projection_name like 'event-log-run:%'", [])? == 0
-        db.script("delete from shuv_fork_sql_migrations where migration_id >= 10; drop table shuv_lead_bindings; drop table shuv_supervision_edges; drop table shuv_lead_supervision_receipts; drop table shuv_supervisor_deliveries")?
+        db.script("delete from shuv_fork_sql_migrations where migration_id >= 10; drop table shuv_lead_bindings; drop table shuv_supervision_edges; drop table shuv_lead_supervision_receipts; drop table shuv_supervisor_deliveries; drop table shuv_supervisor_inbound_fences")?
         assert t3.schema_fork.head(db)? == 9
         t3.store_upgrade.run(db, Atomic.new(0u64))?
         t3.store_upgrade.run(db, Atomic.new(0u64))?
-        assert t3.schema_fork.head(db)? == 12
-        for table in ["shuv_lead_bindings", "shuv_supervision_edges", "shuv_lead_supervision_receipts", "shuv_supervisor_deliveries"] {
+        assert t3.schema_fork.head(db)? == 14
+        for table in ["shuv_lead_bindings", "shuv_supervision_edges", "shuv_lead_supervision_receipts", "shuv_supervisor_deliveries", "shuv_supervisor_inbound_fences"] {
             assert int(db, "select count(*) from sqlite_schema where type = 'table' and name = '$table'", [])? == 1
         }
-        for idx in ["shuv_lead_bindings_active_lead_idx", "shuv_lead_bindings_active_target_idx", "shuv_supervision_edges_active_worker_thread_idx", "shuv_supervision_edges_parent_idx", "shuv_supervision_edges_kind_idx", "shuv_supervisor_deliveries_pending_retry_idx", "shuv_supervisor_deliveries_dispatched_lead_idx", "shuv_supervisor_deliveries_dispatched_target_idx", "shuv_supervisor_deliveries_source_idx"] {
+        for idx in ["shuv_lead_bindings_active_lead_idx", "shuv_lead_bindings_active_target_idx", "shuv_supervision_edges_active_worker_thread_idx", "shuv_supervision_edges_parent_idx", "shuv_supervision_edges_kind_idx", "shuv_supervisor_deliveries_pending_retry_idx", "shuv_supervisor_deliveries_dispatched_lead_idx", "shuv_supervisor_deliveries_target_receipt_idx", "shuv_supervisor_deliveries_source_idx", "shuv_supervisor_deliveries_retarget_idx"] {
             assert int(db, "select count(*) from sqlite_schema where type = 'index' and name = '$idx'", [])? == 1
         }
-        db.script("insert into shuv_fork_sql_migrations (migration_id, name) values (13,'Future')")?
+        assert int(db, "select count(*) from pragma_table_info('shuv_supervision_edges') where name = 'revalidation_pending_at'", [])? == 1
+        db.script("insert into shuv_fork_sql_migrations (migration_id, name) values (15,'Future')")?
         assert (try t3.cli_helper.check_history(db)) is .Err(_)
-        db.script("delete from shuv_fork_sql_migrations where migration_id = 13; update shuv_fork_sql_migrations set name = 'Other' where migration_id = 9")?
+        assert (try t3.schema_fork.head(db)) is .Err(_)
+        db.script("delete from shuv_fork_sql_migrations where migration_id = 15; update shuv_fork_sql_migrations set name = 'Other' where migration_id = 9")?
         assert (try t3.cli_helper.check_history(db)) is .Err(_)
         db.script("update shuv_fork_sql_migrations set name = 'ThreadBodyArchive' where migration_id = 9; delete from shuv_fork_sql_migrations where migration_id = 4")?
         assert (try t3.cli_helper.check_history(db)) is .Err(_)
         db.script("insert into shuv_fork_sql_migrations (migration_id, name) values (4,'PeerLinkFence'); delete from effect_sql_migrations where migration_id = 181")?
         assert t3.cli_helper.check_history(db)?.contains("181_RefreshEscapeSearchText")
+    }
+}
+
+test "fork 12 upgrades through 13 and 14 with widened delivery states and edge fences" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        db.script("delete from shuv_fork_sql_migrations where migration_id >= 13; drop table shuv_supervisor_inbound_fences; alter table shuv_supervision_edges drop column revalidation_pending_at; drop table shuv_supervisor_deliveries")?
+        db.script(t3.schema_steps.FORK[11].1)?
+        assert t3.schema_fork.head(db)? == 12
+        db.script(r###"insert into orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+            interaction_mode, created_at, updated_at, payload_json
+          ) values ('child', 'project', 'Child', 'codex', 'codex', 'auto', 'default', 't', 't', '{}')"###)?
+        db.script(r###"insert into shuv_supervisor_deliveries (
+            event_key, recipient_home_environment_id, recipient_lead_id, source_environment_id,
+            source_thread_id, event_kind, payload_fingerprint, payload_json, state,
+            claimed_target_environment_id, claimed_target_thread_id, delivery_receipt_id, created_at, updated_at
+          ) values ('wake', 'home', 'lead', 'home', 'child', 'completion', 'hash', '{}',
+            'dispatched', 'home', 'target', 'receipt', 't', 't'),
+            ('early', 'home', 'lead', 'home', 'child', 'completion', 'hash', '{}',
+            'acknowledged', 'home', 'target', 'early', 't', 't'),
+            ('failed', 'home', 'lead', 'home', 'child', 'completion', 'hash', '{}',
+            'acknowledged', 'home', 'target', 'failed', 't', 't'),
+            ('interrupted', 'home', 'lead', 'home', 'child', 'completion', 'hash', '{}',
+            'acknowledged', 'home', 'target', 'interrupted', 't', 't'),
+            ('waiting', 'home', 'lead', 'home', 'child', 'completion', 'hash', '{}',
+            'pending', null, null, null, 't', 't'),
+            ('observed', 'home', 'lead', 'home', 'child', 'completion', 'hash', '{}',
+            'acknowledged', 'home', 'target', 'observed', 't', 't')"###)?
+        db.script(r###"insert into orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, provider_instance_id, status, requested_at, payload_json
+          ) values ('starting', 'target', 1, 'codex', 'codex', 'starting', 't',
+            '{"userMessageId":"early","startedAt":null}'),
+            ('failed', 'target', 2, 'codex', 'codex', 'failed', 't',
+            '{"userMessageId":"failed","startedAt":null}'),
+            ('interrupted', 'target', 3, 'codex', 'codex', 'interrupted', 't',
+            '{"userMessageId":"interrupted","startedAt":null}'),
+            ('observed', 'target', 4, 'codex', 'codex', 'failed', 't',
+            '{"userMessageId":"observed","startedAt":"t"}')"###)?
+        t3.schema_fork.run(db)?
+        assert t3.schema_fork.head(db)? == 14
+        assert t3.store.text(db, "select group_concat(x, ',') from (select delivery_receipt_id || ':' || state || ':' || required_runtime_mode || ':' || required_interaction_mode as x from shuv_supervisor_deliveries where state = 'dispatched' order by delivery_receipt_id)", [])? == .Some("early:dispatched:full-access:default,failed:dispatched:full-access:default,interrupted:dispatched:full-access:default,receipt:dispatched:full-access:default")
+        assert t3.store.text(db, "select group_concat(x, ',') from (select event_key || ':' || state || ':' || required_runtime_mode || ':' || required_interaction_mode as x from shuv_supervisor_deliveries where state in ('acknowledged', 'pending') order by event_key)", [])? == .Some("observed:acknowledged:full-access:default,waiting:pending:full-access:default")
+        db.script("update shuv_supervisor_deliveries set state = 'superseding', cancellation_kind = 'transfer' where event_key = 'wake'; update shuv_supervisor_deliveries set state = 'cancelling', cancellation_kind = 'final' where event_key = 'failed'; update shuv_supervisor_deliveries set state = 'unresolved', admission_origin = 'inbound', inbound_peer_session_id = 'peer' where event_key = 'waiting'")?
+        assert int(db, "select count(*) from shuv_supervisor_deliveries where state in ('superseding', 'cancelling', 'unresolved')", [])? == 3
+        let bad_state = try { let _ = db.exec("update shuv_supervisor_deliveries set state = 'invalid' where event_key = 'early'", [])?; false } catch { t3.sqlite.SqlError { .. } => true }
+        assert bad_state
+        let bad_origin = try { let _ = db.exec("update shuv_supervisor_deliveries set admission_origin = 'local' where event_key = 'waiting'", [])?; false } catch { t3.sqlite.SqlError { .. } => true }
+        assert bad_origin
+        let bad_peer = try { let _ = db.exec("update shuv_supervisor_deliveries set inbound_peer_session_id = 'peer' where event_key = 'early'", [])?; false } catch { t3.sqlite.SqlError { .. } => true }
+        assert bad_peer
+        for column in ["required_runtime_mode", "required_interaction_mode", "max_runtime_mode", "max_interaction_mode", "cancellation_kind"] {
+            let denied = try { let _ = db.exec("update shuv_supervisor_deliveries set $column = 'invalid' where event_key = 'early'", [])?; false } catch { t3.sqlite.SqlError { .. } => true }
+            assert denied
+        }
+        db.script("insert into shuv_supervisor_inbound_fences (inbound_peer_session_id, event_key, fenced_generation, reason, updated_at) values ('peer', 'evt', 3, 'transfer', 't')")?
+        assert int(db, "select count(*) from shuv_supervisor_inbound_fences", [])? == 1
+        let bad_reason = try { let _ = db.exec("insert into shuv_supervisor_inbound_fences (inbound_peer_session_id, event_key, fenced_generation, reason, updated_at) values ('peer', 'evt2', 1, 'invalid', 't')", [])?; false } catch { t3.sqlite.SqlError { .. } => true }
+        assert bad_reason
+        let bad_generation = try { let _ = db.exec("insert into shuv_supervisor_inbound_fences (inbound_peer_session_id, event_key, fenced_generation, reason, updated_at) values ('peer', 'evt3', 0, 'final', 't')", [])?; false } catch { t3.sqlite.SqlError { .. } => true }
+        assert bad_generation
+        db.script("insert into shuv_supervision_edges (child_key, child_kind, child_json, revision, ownership, changed_at, revalidation_pending_at) values ('worker-1', 'worker', '{}', 1, 'spawned', 't', '2026-01-04T00:00:00.000Z')")?
+        assert t3.store.text(db, "select revalidation_pending_at from shuv_supervision_edges where child_key = 'worker-1'", [])? == .Some("2026-01-04T00:00:00.000Z")
+    }
+}
+
+test "schema replay matches the fresh schema after all upstream and fork migrations" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let fresh = t3.sqlite.Db.open(":memory:", false)?
+        defer fresh.close()
+        fresh.script(t3.schema.SQL)?
+        let replay = t3.sqlite.Db.open(":memory:", false)?
+        defer replay.close()
+        let cut = t3.schema.SQL.find(";") ?? 0
+        replay.script(t3.schema.SQL[0..cut + 1])?
+        t3.store_upgrade.run(replay, Atomic.new(0u64))?
+        assert t3.store.int(replay, "select max(migration_id) from effect_sql_migrations", [])? == t3.schema.LEVEL
+        assert t3.schema_fork.head(replay)? == 14
+        assert t3.cli_helper.check_history(replay)? == ""
+        assert t3.cli_helper.check_history(fresh)? == ""
+        let a = schema_objects(fresh)?
+        let b = schema_objects(replay)?
+        assert a.len() == b.len()
+        for i in 0..a.len() { assert a[i] == b[i] }
+        assert t3.store.text(fresh, "select group_concat(migration_id || ':' || name, ',') from (select * from shuv_fork_sql_migrations order by migration_id)", [])? == t3.store.text(replay, "select group_concat(migration_id || ':' || name, ',') from (select * from shuv_fork_sql_migrations order by migration_id)", [])?
     }
 }
 
