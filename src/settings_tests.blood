@@ -74,6 +74,24 @@ test "S2 settings: spent accounts stay off for every project until re-enabled" {
     assert !t3.shape.fits("instance", t3.shape.parse(r#"{"driver":"codex","usageLimitDisabled":{"at":"broken","message":"note"}}"#))
 }
 
+test "S2 settings: attribution toggle and Codex ChatGPT switch round-trip" {
+    let s = defaults()
+    assert at(s, "s2codeAttributionEnabled") is .Bool(false)
+    let a = patched(s, "{\"s2codeAttributionEnabled\":true}")?
+    assert at(a, "s2codeAttributionEnabled") is .Bool(true)
+    assert sparse(a).encode().contains("\"s2codeAttributionEnabled\":true")
+    let b = patched(a, "{\"s2codeAttributionEnabled\":false}")?
+    assert at(b, "s2codeAttributionEnabled") is .Bool(false)
+    assert !sparse(b).encode().contains("s2codeAttributionEnabled")
+    let codex = patched(s, "{\"providerInstances\":{\"codex\":{\"driver\":\"codex\",\"config\":{\"setupMode\":\"existing\",\"switchedFromChatGpt\":true}}}}")?
+    assert at(at(at(at(codex, "providerInstances"), "codex"), "config"), "switchedFromChatGpt") is .Bool(true)
+    let again = normal(codex)?
+    assert at(at(at(at(again, "providerInstances"), "codex"), "config"), "switchedFromChatGpt") is .Bool(true)
+    let patch = decode_patch(t3.shape.parse("{\"s2codeAttributionEnabled\":true,\"providerInstances\":{\"codex\":{\"driver\":\"codex\",\"config\":{\"switchedFromChatGpt\":true}}}}"))?
+    assert at(patch, "s2codeAttributionEnabled") is .Bool(true)
+    assert at(at(at(at(patch, "providerInstances"), "codex"), "config"), "switchedFromChatGpt") is .Bool(true)
+}
+
 test "S2 settings: stock defaults, telemetry opt-out, alias constraints and MCP eager list" {
     let s = defaults()
     assert t3.shape.str_at(at(s, "agentFeedback"), "mode") == "off"

@@ -46,7 +46,7 @@ assert.deepEqual(rows(replay, "SELECT deleted_thread_cleanup FROM orchestration_
   .map((row) => row.deleted_thread_cleanup), [1, 1, 0, 0]);
 replay.exec(raw("schema_steps", "FORK_TABLE"));
 const fork = [...source("schema_steps").matchAll(/\("(\w+)", r###"([\s\S]*?)"###\),/g)];
-assert.equal(fork.length, 9);
+assert.equal(fork.length, 12);
 for (const [i, [, name, sql]] of fork.entries()) {
   if (sql) replay.exec(sql);
   replay.prepare("INSERT INTO shuv_fork_sql_migrations (migration_id,name) VALUES (?,?)").run(i + 1, name);
