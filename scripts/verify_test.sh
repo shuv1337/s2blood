@@ -64,6 +64,10 @@ pub fn run_tests(failed_tests: i32) -> i32 {
 pub fn label() -> str {
     t3.acp_registry.label()
 }
+
+pub fn path_ref() -> str {
+    t3.fs.read("./src/shell_tests.blood")
+}
 EOF
 
 cat > "$WORK/repo/src/allowed_tests.blood" <<'EOF'
@@ -194,5 +198,15 @@ git -C "$WORK/repo" reset -q HEAD -- src/staged.blood
 if ! run_verify >/dev/null; then
   fail "clean temporary repo did not pass verify fast"
 fi
+
+REAL_GIT=$(command -v git)
+mkdir -p "$WORK/bin"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = HEAD ]; then exit 128; fi\nexec %s "$@"\n' "$REAL_GIT" > "$WORK/bin/git"
+chmod +x "$WORK/bin/git"
+if (cd "$WORK/repo" && PATH="$WORK/bin:$PATH" S2BLOOD_VERIFY_BASE=HEAD BLOOD_028=/bin/true BLOOD_026=/bin/true ./scripts/verify fast >"$WORK/gitfail.out" 2>&1); then
+  fail "failing git diff did not abort verify fast"
+fi
+grep -q "gitleaks reported leaks" "$WORK/gitfail.out" || { cat "$WORK/gitfail.out" >&2; fail "failing git diff did not reach run_gitleaks failure"; }
 
 echo "verify_test: OK"
