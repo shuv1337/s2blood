@@ -5,6 +5,18 @@ priv fn label_of(session: str) -> str needs { t3.World } fails { t3.sqlite.SqlEr
     t3.store.read_text("select client_label from auth_sessions where session_id = ?1", [.Text(session.clone())])? ?? ""
 }
 
+test "a name a device gives for itself is kept as one plain line" {
+    for (given, name) in [
+        ("Sam's phone", "Sam's phone"), ("  Büro  Mac  ", "Büro  Mac"), ("a\u{0}b\u{9}c\u{85}d\u{ad}e", "abcde"), ("x\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}y", "xy"),
+        ("x\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\u{2028}\u{2029}y", "xy"), ("\u{1b}[31mred\u{1b}[0m\u{7}", "[31mred[0m"), ("日本語の名前", "日本語の名前"),
+    ] { assert (plain_name(.Some(given.clone())) ?? "") == name }
+    for none in ["", "   ", "\r\n", "\u{202e}\u{200b}"] { assert plain_name(.Some(none.clone())) is .None }
+    assert plain_name(.None) is .None
+    // A cut never splits a character, and what it leaves is no longer than the limit.
+    assert (plain_name(.Some("${"a".repeat(119)}é")) ?? "") == "a".repeat(119) && (plain_name(.Some("${"a".repeat(118)}é")) ?? "") == "${"a".repeat(118)}é"
+    assert (plain_name(.Some("é".repeat(300))) ?? "") == "é".repeat(60) && (plain_name(.Some("${"a".repeat(119)} b")) ?? "") == "a".repeat(119)
+}
+
 test "an S2 Connect device is listed under its own name, and its login ends at its own minute" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = t3.core.scratch("auth-connect")?
@@ -24,6 +36,25 @@ test "an S2 Connect device is listed under its own name, and its login ends at i
             assert label_of(chosen.id)? == "Work laptop"
             let unnamed = exchange(pair(NewLink {})?.code, .None, Client { label: .Some("Chrome") }, .None)?
             assert label_of(unnamed.id)? == "Chrome"
+
+            // The name is the device's own word, so it is kept as one plain line: nothing in it ends a line, hides, or
+            // turns the text around it, and it is no longer than a name.
+            let odd = exchange(connect_code("key-d", false)?.0, .None, Client { label: .Some(" \u{1b}[2J\u{202e}Sam\u{200b}'s\r\n phone\u{7f}\u{2066} "), os: .Some("i\u{200f}OS\n") }, .Some(t3.dpop.Proof { thumbprint: "key-d", jti: "5", iat: 0 }))?
+            assert label_of(odd.id)? == "[2JSam's phone"
+            let kept = t3.store.read_text("select client_json from auth_connect_devices where proof_key_thumbprint = 'key-d'", [])? ?? ""
+            assert t3.js(kept).str("label") == "[2JSam's phone" && t3.js(kept).str("os") == "iOS"
+            assert t3.store.read_text("select client_os from auth_sessions where session_id = ?1", [.Text(odd.id.clone())])? == .Some("iOS")
+            // One with nothing left in it is no name, and the device is listed as any other.
+            let blank = exchange(connect_code("key-e", false)?.0, .None, Client { label: .Some("\u{200b}\u{202e} \t\u{feff}") }, .Some(t3.dpop.Proof { thumbprint: "key-e", jti: "6", iat: 0 }))?
+            assert label_of(blank.id)? == "S2 Connect"
+            let long = exchange(connect_code("key-f", false)?.0, .None, Client { label: .Some("é".repeat(300)) }, .Some(t3.dpop.Proof { thumbprint: "key-f", jti: "7", iat: 0 }))?
+            assert label_of(long.id)? == "é".repeat(60)
+            // A device that waits to be approved is shown to whoever approves it by the same name.
+            let waiting = connect_code("key-g", true)?.0
+            let held: Option<Issued> = try exchange(waiting, .None, Client { label: .Some("Lee\u{202e}\n's tablet") }, .Some(t3.dpop.Proof { thumbprint: "key-g", jti: "8", iat: 0 }))
+            assert held is .None
+            let asked = t3.store.read_text("select requested_client_json from auth_pairing_links where proof_key_thumbprint = 'key-g'", [])? ?? ""
+            assert t3.js(asked).str("label") == "Lee's tablet"
 
             // A login lasts 50 to 60 minutes, the same for a device each time, so that devices do not all renew together.
             for (got, key) in [(named.clone(), "key-a"), (plain.clone(), "key-b")] {

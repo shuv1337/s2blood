@@ -335,7 +335,11 @@ pub fn sign_in(code: str, client: Client, previous: Option<str>) -> Issued needs
 
 /// Spends a pairing code for an access token, bound to the proof's key when there is one.
 /// Spending, trusting and starting are one transaction, so nothing revoked in between comes back.
-pub fn exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3.dpop.Proof>) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+pub fn exchange(code: str, wanted: Option<str>, given: Client, proof: Option<t3.dpop.Proof>) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+    // What a device says of itself is kept, and shown to whoever decides about it, as one plain line.
+    let client = given.clone()
+    client.label = plain_name(given.label)
+    client.os = plain_name(given.os)
     let now = t3.core.now_ms()
     let jkt: Option<str> = if proof is .Some(p) { Option.Some(p.thumbprint.clone()) } else { Option.None }
     let state = t3.core.Cfg.get().state
@@ -352,6 +356,26 @@ pub fn exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3
     if grant.subject == CONNECT && jkt is .Some(_) { devices_changed() }
     started(got, jkt)?
     got
+}
+
+priv const NAME_BYTES: u64 = 120
+
+/// A name as a device gave it, fit to be kept and listed: at most 120 bytes of one line, without the characters that
+/// end a line, cannot be seen, or turn the text around them, so that it cannot pass for another name in a list or
+/// write to a terminal. `None` when nothing is left, and then the code's own label stands.
+pub fn plain_name(given: Option<str>) -> Option<str> {
+    let text = given ?? return .None
+    let out = ""
+    for ch in text.chars() {
+        let c: u32 = ch
+        let control = c < 0x20 || (c >= 0x7f && c < 0xa0)
+        let unseen = c == 0xad || (c >= 0x200b && c <= 0x200f) || c == 0x2028 || c == 0x2029 || (c >= 0x2060 && c <= 0x2064) || c == 0xfeff
+        let turning = c == 0x61c || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if !(control || unseen || turning) { std.text.push_scalar(mut out, c) }
+    }
+    let kept = t3.shape.trim(out)
+    if kept.len > NAME_BYTES { kept = t3.shape.trim(kept[0..t3.cut.at(kept, NAME_BYTES)].clone()) }
+    if kept.len > 0 { .Some(kept) } else { .None }
 }
 
 priv fn try_exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3.dpop.Proof>, jkt: Option<str>, state: str, now: i64) -> (Grant, Option<Issued>) needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {

@@ -40,8 +40,12 @@ test "a proxy on this machine names the host the client used" {
 }
 
 test "nobody but a proxy on this machine is believed about the host" {
-    // Another machine can send any header it likes.
-    for peer in ["192.0.2.10", "::ffff:192.0.2.10", "unknown", "127.0.0.1.example", "localhost", ""] { assert through(peer, "proxy.example") == "https://$HERE" }
+    // Another machine can send any header it likes: neither the host nor HTTPS is taken from it.
+    for peer in ["192.0.2.10", "::ffff:192.0.2.10", "2001:db8::7", "unknown", "127.0.0.1.example", "localhost", ""] {
+        assert through(peer, "proxy.example") == "http://$HERE" && through(peer, "proxy.example", "direct.example") == "http://direct.example"
+        let plain = asked(peer, "direct.example:443", "X-Forwarded-Proto: https\r\n")
+        assert plain is .Some(r) && origin_from(r, public_host("https://public.example")) == "http://direct.example:443"
+    }
     // A proxy that passes the client's own `Host` on has said which host it was.
     for host in ["env.connect.example", "box.tailnet.example", "192.0.2.10:3773", "[2001:db8::1]:3773", "localhost.", "127.1"] { assert through("127.0.0.1", "spoofed.example", host) == "https://$host" }
     // One header with two hosts names none, however it was put together.
@@ -49,6 +53,26 @@ test "nobody but a proxy on this machine is believed about the host" {
     assert twice is .Some(r) && origin_from(r, .None) == "https://$HERE"
     let none = asked("::1", HERE, "X-Forwarded-Host: proxy.example\r\n")
     assert none is .Some(r) && origin_from(r, .None) == "http://proxy.example"
+}
+
+test "a proxy that reaches the server at the address it is bound to is on this machine too" {
+    // A server bound to one address of its machine is called there by that machine's own proxy, from that same address.
+    let r = asked("192.0.2.10", "box.tailnet.example", "X-Forwarded-Proto: https\r\nX-Forwarded-Host: spoofed.example\r\n") ?? { assert false; return }
+    assert origin_from(r, .None, "192.0.2.10") == "https://box.tailnet.example"
+    for bound in ["", "127.0.0.1", "0.0.0.0", "::", "192.0.2.11", "::ffff:192.0.2.10", "box.lan", "192.0.2.10.example"] { assert origin_from(r, .None, bound) == "http://box.tailnet.example" }
+    let six = asked("2001:db8::1", "box.tailnet.example", "X-Forwarded-Proto: https\r\n") ?? { assert false; return }
+    assert origin_from(six, .None, "2001:DB8:0:0:0:0:0:1") == "https://box.tailnet.example" && origin_from(six, .None, "2001:db8::2") == "http://box.tailnet.example"
+    // Through the server's own settings, and for the cookie a sign-in sets.
+    let cfg = t3.core.Config { base: "", state: "", client: "", cwd: "", home: "", environment_id: "e", label: "", machine: "", started: "", host: "192.0.2.10", env: [] }
+    provide { t3.core.Cfg.Live(cfg.clone()) } {
+        assert origin_of(r) == "https://box.tailnet.example" && set_cookie(r, "t", 0).contains("; Secure")
+    }
+    cfg.host = "0.0.0.0"
+    provide { t3.core.Cfg.Live(cfg.clone()) } {
+        assert origin_of(r) == "http://box.tailnet.example" && !set_cookie(r, "t", 0).contains("Secure")
+        let near = asked("127.0.0.1", "box.tailnet.example", "X-Forwarded-Proto: https\r\n") ?? { assert false; return }
+        assert origin_of(near) == "https://box.tailnet.example" && set_cookie(near, "t", 0).contains("; Secure")
+    }
 }
 
 test "a forwarded host a URL would read another way is left out" {
@@ -79,7 +103,7 @@ test "a forwarded host a URL would read another way is left out" {
 test "a configured public origin stands in for a proxy that names no host" {
     let set = "https://public.example:8443/"
     assert configured("::1", set) == "https://public.example:8443"
-    assert configured("192.0.2.10", set) == "https://$HERE"
+    assert configured("192.0.2.10", set) == "http://$HERE"
     assert configured("::1", set, "direct.example") == "https://direct.example"
     // The proxy's own word goes first, and one that cannot be read is not replaced by a guess.
     assert configured("::1", set, HERE, "X-Forwarded-Proto: https\r\nX-Forwarded-Host: proxy.example\r\n") == "https://proxy.example"
@@ -129,7 +153,7 @@ test "MCP sign-in is told the address the client used" {
                 ("127.0.0.1", "X-Forwarded-Proto: https\r\nX-Forwarded-Host: box.tailnet.example\r\n", "https://box.tailnet.example"),
                 ("::1", "X-Forwarded-Proto: https\r\n", "https://public.example"),
                 ("127.0.0.1", "", "http://$HERE"),
-                ("192.0.2.10", "X-Forwarded-Proto: https\r\nX-Forwarded-Host: spoofed.example\r\n", "https://$HERE"),
+                ("192.0.2.10", "X-Forwarded-Proto: https\r\nX-Forwarded-Host: spoofed.example\r\n", "http://$HERE"),
             ] {
                 let r = asked(peer, HERE, lines) ?? { assert false; return }
                 r.path = "/.well-known/oauth-protected-resource/mcp"
@@ -192,6 +216,13 @@ test "the desktop app's pages may use the server's cookies under each of the app
         let same = asked("127.0.0.1", HERE, "Origin: http://$HERE\r\n") ?? { assert false; return }
         let proxied = asked("127.0.0.1", HERE, "Origin: https://box.tailnet.example\r\nX-Forwarded-Host: box.tailnet.example\r\n") ?? { assert false; return }
         assert own_origin(same) && own_origin(proxied)
+    }
+    // Without a development server its origin is "", and a list may have empty entries: no origin at all matches neither.
+    let plain = t3.core.Config { base: "", state: "", client: "", cwd: "", home: "", environment_id: "e", label: "", machine: "", started: "", dev_url: "", env: ["T3CODE_DEV_ALLOWED_ORIGINS= ,https://one.example,, "] }
+    provide { t3.core.Cfg.Live(plain) } {
+        assert !trusted_origin("") && !trusted_origin(" ") && trusted_origin("https://one.example") && trusted_origin("s2code://app")
+        let empty = asked("127.0.0.1", HERE, "Origin: \r\nCookie: a=b\r\n") ?? { assert false; return }
+        assert empty.header("origin") == .Some("") && !own_origin(empty)
     }
 }
 

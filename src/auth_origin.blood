@@ -1,6 +1,7 @@
 /// The scheme and host a client used to reach this server (`requestUrl.ts`). A proxy on this machine, such as
 /// Tailscale Serve or a tunnel's connector, may call the server by its loopback address; the host the client asked
-/// for then comes in `X-Forwarded-Host`, or from `T3CODE_FORWARDED_PUBLIC_ORIGIN` when the proxy names none.
+/// for then comes in `X-Forwarded-Host`, or from `T3CODE_FORWARDED_PUBLIC_ORIGIN` when the proxy names none. What a
+/// machine other than this one says in those headers, or in `X-Forwarded-Proto`, counts for nothing.
 namespace t3.auth
 
 priv const PUBLIC_ORIGIN: str = "T3CODE_FORWARDED_PUBLIC_ORIGIN"
@@ -106,13 +107,20 @@ pub fn public_host(origin: str) -> Option<str> {
     .Some(shown(n, "https"))
 }
 
-/// `origin_of` with the configured public origin's host given: `public_host`'s answer.
+/// `origin_of` with what the server was started with given: `public`, the configured public origin's host as
+/// `public_host` answers it, and `bound`, the address the server listens on.
 ///
-/// `Host` is replaced only when both it and the peer are this machine, so a proxy that passes the client's own
-/// `Host` on keeps it, and nobody on the network can name another host. The configured one stands in for a
-/// proxy that sends `X-Forwarded-Proto: https` and no `X-Forwarded-Host`.
-pub fn origin_from(req: t3.server.Request, public: Option<str>) -> str {
-    let scheme = if (req.header("x-forwarded-proto") ?? "") == "https" { "https" } else { "http" }
+/// Only a proxy on this machine is believed about how the client came. Its connection comes from a loopback address,
+/// or from the very address the server is bound to, which no other machine can connect from. Anyone else could say
+/// `X-Forwarded-Proto: https` over a plain connection, and have a session cookie marked `Secure` or a proof checked
+/// against an address nobody used.
+///
+/// `Host` is replaced only when it and the peer are both loopback, so a proxy that passes the client's own `Host`
+/// on keeps it, as Tailscale Serve and a tunnel's connector do. The configured host stands in for a proxy that says
+/// HTTPS and names no host.
+pub fn origin_from(req: t3.server.Request, public: Option<str>, bound: str = "") -> str {
+    let proxied = t3.hosts.loopback_ip(req.peer) || t3.hosts.same_ip(req.peer, bound)
+    let scheme = if proxied && (req.header("x-forwarded-proto") ?? "") == "https" { "https" } else { "http" }
     let told = req.header("x-forwarded-host")
     let set: Option<str> = if scheme == "https" { public.clone() } else { Option.None }
     if (told is .Some(_) || set is .Some(_)) && t3.hosts.loopback_ip(req.peer) {
@@ -143,4 +151,4 @@ pub fn public_origin_warning() -> str needs { t3.core.Cfg } {
 }
 
 /// The scheme and host the client used.
-pub fn origin_of(req: t3.server.Request) -> str needs { t3.core.Cfg } { origin_from(req, public_origin()) }
+pub fn origin_of(req: t3.server.Request) -> str needs { t3.core.Cfg } { origin_from(req, public_origin(), t3.core.Cfg.get().host) }

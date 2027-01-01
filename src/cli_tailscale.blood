@@ -62,20 +62,41 @@ pub fn holder(r: Route) -> str needs { std.sys.Process, std.sys.Net } {
     found
 }
 
-/// Whether Serve itself answers HTTPS on a port, outside any Service, and a path can be added there. Publishing ends
-/// Funnel for every path on its port, so a port another app has opened to the internet is not one.
-priv fn shares(v: t3.V, https: u16) -> bool {
+/// The paths this server answers itself, apart from its pages. Serve sends a request to the handler mounted closest to
+/// its path, so another app's handler at one of these, below it or above it would get requests meant for this server,
+/// with the codes and cookies they carry.
+priv const OWN_PATHS: [str; 7] = ["/pair", "/api", "/oauth", "/ws", "/mcp", "/.well-known", "/connect-agent"]
+
+/// Whether a handler mounted at `mount` takes requests for `path`, or one at `path` takes the mount's.
+priv fn crosses(mount: str, path: str) -> bool {
+    let end = mount.len
+    while end > 0 && mount.byte(end - 1) == 47 { end -= 1 }
+    let m = mount[0..t3.cut.at(mount, end)].clone()
+    m == path || path.starts_with("$m/") || m.starts_with("$path/")
+}
+
+/// Whether Serve itself answers HTTPS on a port under this machine's own name `name`, outside any Service, and this
+/// server can be added at its root. Another name's port is not this machine's to publish on. Publishing ends Funnel for
+/// every path on its port, so a port another app has opened to the internet is not one either, under any name. And a
+/// handler that crosses one of the server's own paths would split the server between two programs.
+priv fn shares(v: t3.V, name: str, https: u16) -> bool {
     let port = ":$https"
-    let open = false
-    for site in v.get("Web").keys() { if site.ends_with(port) { open = true } }
     for site in v.get("AllowFunnel").keys() { if site.ends_with(port) && v.get("AllowFunnel").get_key(site).json() == "true" { return false } }
+    if name.len == 0 { return false }
+    let own = std.text.ascii_lower_str("$name$port")
+    let open = false
+    for site in v.get("Web").keys() {
+        if std.text.ascii_lower_str(site) != own { continue }
+        open = true
+        for mount in v.get("Web").get_key(site).get("Handlers").keys() { for path in OWN_PATHS { if crosses(mount, path) { return false } } }
+    }
     open
 }
 
 /// `shares` for what Serve has now; `None` when that cannot be read.
-pub fn shareable(https: u16) -> Option<bool> needs { std.sys.Process } {
+pub fn shareable(name: str, https: u16) -> Option<bool> needs { std.sys.Process } {
     let v = served() ?? return .None
-    .Some(shares(v, https))
+    .Some(shares(v, name, https))
 }
 
 priv fn served() -> Option<t3.V> needs { std.sys.Process } {
@@ -228,14 +249,33 @@ test "Tailscale that was turned off is told from one that is starting" {
     assert read_status("not json") is .None
 }
 
+/// What Serve says it has when another app has one handler on HTTPS port 443 of `site`.
+priv fn mounted(site: str, mount: str) -> t3.V {
+    t3.js("{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"$site:443\":{\"Handlers\":{\"$mount\":{\"Proxy\":\"http://127.0.0.1:8080\"}}}}}")
+}
+
 test "a port where another app has only a path of its own is still free for this server" {
     let site = "box.example.ts.net"
-    let other = t3.js("{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"$site:443\":{\"Handlers\":{\"/app\":{\"Proxy\":\"http://127.0.0.1:8080\"}}}}}")
-    assert shares(other, 443) && !shares(other, 8443)
+    let other = mounted(site, "/app")
+    assert shares(other, site, 443) && !shares(other, site, 8443)
+    // Serve writes the name in lower case; the machine's own may not be.
+    assert shares(other, "Box.Example.TS.net", 443)
+    // A port that Serve has under another name, such as a Service's, is not this machine's to publish on.
+    for name in ["other.example.ts.net", "box.example.ts.net.evil.example", "example.ts.net", "box", ""] { assert !shares(other, name, 443) }
     // Publishing would end the other app's Funnel on the port, and hide a listener Serve does not show.
     let funnel = t3.js("{\"Web\":{\"$site:443\":{\"Handlers\":{\"/app\":{\"Proxy\":\"http://127.0.0.1:8080\"}}},\"$site:8443\":{\"Handlers\":{}}},\"AllowFunnel\":{\"$site:443\":true,\"$site:8443\":false}}")
-    assert !shares(funnel, 443) && shares(funnel, 8443)
-    assert !shares(t3.js("{}"), 443) && !shares(t3.js("{\"TCP\":{\"443\":{\"TCPForward\":\"127.0.0.1:22\"}}}"), 443)
+    assert !shares(funnel, site, 443) && shares(funnel, site, 8443)
+    // Funnel counts for the whole port, whichever name has it.
+    let theirs = t3.js("{\"Web\":{\"$site:443\":{\"Handlers\":{\"/app\":{\"Proxy\":\"http://127.0.0.1:8080\"}}}},\"AllowFunnel\":{\"other.example.ts.net:443\":true}}")
+    assert !shares(theirs, site, 443)
+    assert !shares(t3.js("{}"), site, 443) && !shares(t3.js("{\"TCP\":{\"443\":{\"TCPForward\":\"127.0.0.1:22\"}}}"), site, 443)
+    // A handler at one of the server's own paths, below it, or above it would get the server's requests.
+    for mount in [
+        "/", "/pair", "/pair/", "/api", "/api/", "/api/v1", "/oauth", "/oauth/mcp/token", "/ws", "/mcp", "/mcp/up/x", "/.well-known",
+        "/.well-known/acme-challenge", "/connect-agent", "/connect-agent/install.sh",
+    ] { assert !shares(mounted(site, mount), site, 443) }
+    for mount in ["/app", "/app/", "/app/api", "/apiary", "/pairing", "/wsx", "/mcp-tools", "/oauth2", "/.well-knownx", "/connect", "/API"] { assert shares(mounted(site, mount), site, 443) }
+    assert crosses("/api", "/api") && crosses("/api/x", "/api") && crosses("/", "/api") && crosses("", "/api") && !crosses("/ap", "/api") && !crosses("/apix", "/api")
     // Only Serve's own answer says that a path is free; another server's 404 is that server's.
     assert told(404, std.bytes.of_str("404 page not found\n")).text() == "unmounted"
     for (status, body) in [(404u16, "404 page not found"), (404u16, "Not Found"), (404u16, ""), (200u16, "<html>"), (200u16, "{\"environmentId\":\"e\"}"), (401u16, "404 page not found\n")] {
