@@ -1,0 +1,325 @@
+/// Admission follows the source event; the final generation and mode check runs in
+/// the recipient's message transaction. The outbox contains references, never answers.
+namespace t3.lead
+
+fn local_context(db: t3.sqlite.Db) -> Context needs { t3.sqlite.Lib, t3.core.Cfg, t3.memory.Memory, std.sys.Clock } fails { t3.sqlite.SqlError, Denied } {
+    Context { here: t3.core.Cfg.get().environment_id, limit: managed(Modes { runtime: "full-access", interaction: "default" })?,
+        remote: t3.js("{}"), graph: t3.js(t3.config.lead_snapshot(db, true)?), now: t3.core.now_iso() }
+}
+
+fn supervised(ctx: Context, id: str) -> t3.V {
+    let owner = local_owner(ctx.graph, ctx.here, id)
+    let child = if !owner.is_null() { subject(owner.get("lead")) } else { t3.js("{\"kind\":\"worker\",\"environmentId\":${t3.q(ctx.here)},\"threadId\":${t3.q(id)}}") }
+    edge(ctx.graph, child)
+}
+
+fn validate_change(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.core.Cfg, t3.memory.Memory, std.sys.Clock } fails { t3.sqlite.SqlError, Denied } {
+    let ctx = local_context(db)?
+    let b = local_owner(ctx.graph, ctx.here, p.thread)
+    let e = supervised(ctx, p.thread)
+    if b.is_null() && !e.has("parent") { return }
+    for ev in p.events {
+        if ev.kind != "thread.runtime-mode-updated" && ev.kind != "thread.interaction-mode-updated" { continue }
+        let m = modes(t3.js_bytes(ev.payload.view_of()))
+        covers(ctx.limit, m)?
+        // After a policy cut the whole chain may be over the limit. Let each
+        // node return to compliance independently. Plan.within still fences
+        // every new run, and the new mode must itself meet the policy.
+        if ev.kind == "thread.runtime-mode-updated" {
+            let old = modes(t3.js(t3.events.thread(db, p.thread)? ?? "null"))
+            if valid(old) && old.interaction == m.interaction && t3.mcp_http.rank(old.runtime) > t3.mcp_http.rank(ctx.limit.runtime) { continue }
+        }
+        if e.bool("revalidationPending") { fail denied("The supervision edge requires revalidation.") }
+        let _ = path(db, ctx, e.get("child"), m, e.get("parent"))?
+        if b.is_null() { continue }
+        let children = ctx.graph.get("edges")
+        for i in 0..children.len() {
+            let x = children.item(i)
+            if !same(x.get("parent"), b.get("lead")) { continue }
+            let target = target_of(ctx.graph, x.get("child"))
+            if !target.is_null() { covers(m, access(db, ctx, target)?)? }
+        }
+    }
+}
+
+pub fn check_change(p: t3.orch.Plan) needs { t3.World } fails { t3.sqlite.SqlError, t3.orch.Refused } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    validate_change(db, p) catch {
+        Denied { detail, .. } => fail t3.orch.Refused { name: "OrchestratorThreadAboveModeLimitError", message: detail }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+
+pub fn eligible(subject_kind: str, kind: str, status: str) -> bool {
+    if subject_kind != "lead" && subject_kind != "worker" { return false }
+    match kind {
+        "completion" => status == "failed" || status == "interrupted" || (subject_kind == "worker" && status == "completed")
+        "question" | "blocked" => status == "pending"
+        "pr-terminal" => subject_kind == "worker" && status is "merged" | "closed"
+        _ => false
+    }
+}
+
+/// A terminal result can precede scheduling the follow-up that consumes it.
+pub fn held(db: t3.sqlite.Db, id: str) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.int(db, """
+        select exists(select 1 from orchestration_v2_projection_runs where thread_id=?1 and status in ('preparing','starting','running','waiting'))
+        or exists(select 1 from orchestration_v2_projection_subagents where thread_id=?1 and origin='app_owned'
+          and (status in ('pending','running','waiting') or (status!='idle' and completion_delivery_state in ('pending','claimed'))))
+        or exists(select 1 from orchestration_v2_projection_provider_threads p join orchestration_v2_projection_threads t on t.thread_id=p.thread_id,
+          json_each(p.payload_json,'$.pendingBackgroundTasks') task where p.thread_id=?1
+          and (t.active_provider_thread_id is null or t.active_provider_thread_id=p.provider_thread_id)
+          and (json_extract(task.value,'$.awaited')=1 or json_extract(task.value,'$.kind') in ('subagent','background_task')))
+        or exists(select 1 from orchestration_v2_projection_turn_items i left join orchestration_v2_projection_runs r on r.run_id=i.run_id
+          where i.thread_id=?1 and i.status in ('pending','running','waiting') and coalesce(r.status,'')!='rolled_back'
+          and coalesce(json_extract(i.payload_json,'$.input.persistent'),0)=0
+          and json_extract(i.payload_json,'$.type') in ('subagent','dynamic_tool'))
+        """, [.Text(id.clone())])? != 0
+}
+
+fn queue(db: t3.sqlite.Db, ctx: Context, id: str, kind: str, status: str, item: str, occurrence: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError, Denied } {
+    let e = supervised(ctx, id)
+    let child = e.get("child")
+    if !e.has("parent") || e.bool("revalidationPending") || item.len == 0 || !eligible(child.str("kind"), kind, status) { return }
+    let recipient = e.get("parent")
+    let b = binding(ctx.graph, recipient)
+    if b.str("state") != "active" || recipient.str("homeEnvironmentId") != ctx.here { return }
+    let source = target_of(ctx.graph, child)
+    let m = access(db, ctx, source)?
+    let local = b.str("target.environmentId") == ctx.here
+    if local { covers(access(db, ctx, b.get("target"))?, m)? }
+    let event = "[\"supervisor-wake\",${t3.q(ctx.here)},${t3.q(id)},${t3.q(kind)},${t3.q(item)},${t3.q(occurrence)}]"
+    let w = t3.js("{}")
+    w.sets("eventKey", event)
+    w.set("recipient", recipient)
+    w.set("source", scoped(source))
+    w.sets("kind", kind)
+    if kind == "completion" { w.sets("runId", item) }
+    if kind is "question" | "blocked" { w.sets("requestId", item) }
+    w.sets("terminalOccurrence", occurrence)
+    w.sets("summary", "Supervised thread $id: $kind ($status)")
+    w.sets("text", if w.has("requestId") { "Supervised thread $id has a $kind request. Read requestId $item with t3_pending_request on environmentId ${ctx.here}." } else { "Supervised thread $id: $kind $item $status. Read it with t3_thread_read on environmentId ${ctx.here}." })
+    let fingerprint = t3.shape.digest(w.raw)
+    w.sets("createdAt", ctx.now)
+    let _ = db.exec("""
+        insert into shuv_supervisor_deliveries(event_key,recipient_home_environment_id,recipient_lead_id,source_environment_id,
+          source_thread_id,event_kind,payload_fingerprint,payload_json,state,created_at,updated_at,admitted_child_key,
+          admitted_edge_revision,required_runtime_mode,required_interaction_mode)
+        values(?1,?2,?3,?2,?4,?5,?6,?7,?13,?8,?8,?9,?10,?11,?12) on conflict(event_key) do nothing
+        """, [.Text(event), .Text(ctx.here.clone()), .Text(recipient.str("leadId")), .Text(id.clone()), .Text(kind.clone()),
+        .Text(fingerprint), .Text(w.json()), .Text(ctx.now.clone()), .Text(key(child)),
+        .Int(e.int("revision")), .Text(m.runtime.clone()), .Text(m.interaction.clone()), .Text(if local { "pending" } else { "blocked" })])?
+}
+
+fn root_run(db: t3.sqlite.Db, id: str, run: t3.V) -> t3.V needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError, Denied } {
+    let r = run.clone()
+    let seen = t3.js("[]")
+    while true {
+        let prior = ""
+        for field in ["restartContinuationOfRunId","usageLimitContinuationOfRunId","manualContinuationOfRunId"] {
+            if r.has(field) { prior = r.str(field); break }
+        }
+        if prior.len == 0 { break }
+        if seen.holds(prior) { fail unavailable() }
+        seen.push(t3.js_str(prior))
+        let text = t3.store.text(db, "select payload_json from orchestration_v2_projection_runs where thread_id=? and run_id=?", [.Text(id.clone()), .Text(prior.clone())])? ?? fail unavailable()
+        r = t3.js(text)
+    }
+    r
+}
+
+fn observe(db: t3.sqlite.Db, ctx: Context, id: str, kind: str, v: t3.V) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError, Denied } {
+    let status = v.str("status")
+    if kind == "run.updated" {
+        let e = supervised(ctx, id)
+        if !e.has("parent") || !eligible(e.str("child.kind"), "completion", status) { return }
+        let root = root_run(db, id, v)?
+        if v.has("delegatedTaskId") || root.has("delegatedTaskId") { return }
+        let follow_up = v.str("userMessageId").starts_with("message:supervisor-wake:") || root.str("userMessageId").starts_with("message:supervisor-wake:")
+        if follow_up && e.str("child.kind") != "lead" { return }
+        let run = v.str("id")
+        let occurrence = if root.str("id") != run { "$status:$run" } else { "terminal" }
+        // A workspace retry reuses both the run and the attempt. The last
+        // preparing transition is stable across repeated updates and recovery.
+        if v.has("workspacePreparation") {
+            let retry = t3.store.int(db, """
+                select coalesce(max(sequence),0) from orchestration_events
+                where application_event_version=2 and aggregate_kind='thread' and stream_id=? and event_type='run.updated'
+                  and json_extract(payload_json,'$.id')=? and json_extract(payload_json,'$.status')='preparing'
+                """, [.Text(id.clone()), .Text(run.clone())])?
+            if retry > 0 { occurrence = "$status:$run:retry:$retry" }
+        }
+        queue(db, ctx, id, "completion", status, root.str("id"), occurrence)?
+    } else if kind == "runtime-request.updated" && v.str("kind") == "user_input" {
+        if status == "pending" {
+            queue(db, ctx, id, if v.str("responseCapability.type") == "not_resumable" { "blocked" } else { "question" }, status, v.str("id"), "pending")?
+        } else {
+            let _ = db.exec("update shuv_supervisor_deliveries set state='cancelled',updated_at=? where source_thread_id=? and admission_origin='local' and state in ('pending','blocked') and json_extract(payload_json,'$.requestId')=?", [.Text(ctx.now.clone()), .Text(id.clone()), .Text(v.str("id"))])?
+        }
+    } else if kind == "thread.pull-request-link-updated" || v.has("pullRequests") {
+        let links = v.get("pullRequests")
+        if kind == "thread.pull-request-link-updated" { links = t3.js("[]"); links.push(v) }
+        for i in 0..links.len() {
+            let pr = links.item(i)
+            let state = pr.str("snapshot.state")
+            queue(db, ctx, id, "pr-terminal", state, t3.links.key(pr), state)?
+        }
+    }
+}
+
+fn pending(db: t3.sqlite.Db, event: str) -> t3.V needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.js(t3.store.text(db, """
+        select json_object('wake',json(payload_json),'childKey',admitted_child_key,'revision',admitted_edge_revision,
+          'runtimeMode',required_runtime_mode,'interactionMode',required_interaction_mode)
+        from shuv_supervisor_deliveries where event_key=? and admission_origin='local' and state='pending'
+        """, [.Text(event.clone())])? ?? "null")
+}
+
+/// Re-read the edge, both threads and the minimum modes captured at admission.
+fn recipient(db: t3.sqlite.Db, ctx: Context, row: t3.V) -> t3.V needs { t3.sqlite.Lib } fails { Denied, t3.sqlite.SqlError } {
+    let w = row.get("wake")
+    let source = w.str("source.threadId")
+    let e = supervised(ctx, source)
+    if w.str("source.environmentId") != ctx.here || !e.has("parent") || e.bool("revalidationPending") ||
+        key(e.get("child")) != row.str("childKey") || row.int("revision") != e.int("revision") || !same(e.get("parent"), w.get("recipient")) { fail unavailable() }
+    let b = binding(ctx.graph, e.get("parent"))
+    if b.str("state") != "active" || b.str("lead.homeEnvironmentId") != ctx.here { fail unavailable() }
+    let m = access(db, ctx, target_of(ctx.graph, e.get("child")))?
+    if w.has("requestId") && t3.store.int(db, "select count(*) from orchestration_v2_projection_runtime_requests where thread_id=? and runtime_request_id=? and status='pending'", [.Text(source.clone()), .Text(w.str("requestId"))])? == 0 { fail unavailable() }
+    if w.str("kind") == "completion" && held(db, source)? {
+        let occurrence = w.str("terminalOccurrence")
+        let failed = occurrence.starts_with("failed:") || occurrence.starts_with("interrupted:") ||
+            (occurrence == "terminal" && t3.store.int(db, "select count(*) from orchestration_v2_projection_runs where thread_id=? and run_id=? and status in ('failed','interrupted')", [.Text(source.clone()),.Text(w.str("runId"))])? > 0)
+        if !failed { fail denied("Child is still active.") }
+    }
+    if b.str("target.environmentId") == ctx.here {
+        let upper = access(db, ctx, b.get("target"))?
+        covers(upper, modes(row))?
+        covers(upper, m)?
+        if held(db, b.str("target.threadId"))? { fail denied("Recipient is still active.") }
+    }
+    b
+}
+
+fn deliver(db: t3.sqlite.Db, ctx: Context, p: t3.orch.Plan) needs { t3.sqlite.Lib } fails { Denied, t3.sqlite.SqlError } {
+    let event = p.cmd.str("supervisorEvent")
+    let row = pending(db, event)?
+    let b = recipient(db, ctx, row)?
+    if b.int("generation") != p.cmd.int("supervisorGeneration") || b.str("target.environmentId") != ctx.here ||
+        b.str("target.threadId") != p.thread || p.cmd.str("text") != row.str("wake.text") { fail unavailable() }
+    let _ = db.exec("""
+        update shuv_supervisor_deliveries set state='acknowledged',claimed_generation=?,claimed_target_environment_id=?,
+          claimed_target_project_id=?,claimed_target_thread_id=?,delivery_receipt_id=?,attempt_count=attempt_count+1,updated_at=?
+          where event_key=? and state='pending'
+        """, [.Int(b.int("generation")), .Text(ctx.here.clone()), .Text(b.str("target.projectId")), .Text(p.thread.clone()),
+        .Text(p.cmd.str("messageId")), .Text(ctx.now.clone()), .Text(event)])?
+}
+
+/// The existing event writer rolls back the message and its receipt together on refusal.
+pub fn guard(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.core.Cfg, t3.memory.Memory, std.sys.Clock } fails { t3.sqlite.SqlError } {
+    if p.kind == "thread.create" && p.cmd.has("supervisorSpawn") {
+        register(db, p) catch {
+            Denied { .. } => fail t3.sqlite.SqlError { code: 19, message: SPAWN_REFUSED }
+            t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        }
+    }
+    if p.cmd.has("supervisorEvent") || p.kind is "thread.runtime-mode.set" | "thread.interaction-mode.set" {
+        try {
+            if p.cmd.has("supervisorEvent") { deliver(db, local_context(db)?, p)? } else { validate_change(db, p)? }
+        } catch {
+            Denied { detail, .. } => fail t3.sqlite.SqlError { code: 19, message: detail }
+            t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        }
+    }
+    if t3.memory.Memory.get("lead:enabled").is_none() { return }
+    for e in p.events {
+        if e.kind is "thread.deleted" | "thread.archived" {
+            let _ = db.exec("update shuv_supervisor_deliveries set state='cancelled',updated_at=? where source_thread_id=? and admission_origin='local' and state in ('pending','blocked')", [.Text(p.now.clone()),.Text(e.thread.clone())])?
+        }
+        if e.kind != "run.updated" && e.kind != "runtime-request.updated" && !e.kind.starts_with("thread.pull-request") { continue }
+        let v = t3.js_bytes(e.payload.view_of())
+        if e.kind == "run.updated" && (v.str("status") == "rolled_back" || (p.kind == "prepared-run.retry" && v.str("status") == "preparing")) {
+            let _ = db.exec("update shuv_supervisor_deliveries set state='cancelled',updated_at=? where source_thread_id=? and admission_origin='local' and state in ('pending','blocked') and json_extract(payload_json,'$.runId')=?", [.Text(p.now.clone()),.Text(e.thread.clone()),.Text(v.str("id"))])?
+        }
+        if e.kind == "run.updated" && !eligible("worker", "completion", v.str("status")) { continue }
+        try { observe(db, local_context(db)?, e.thread, e.kind, v)? } catch {
+            Denied { .. } => {}
+            t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        }
+    }
+}
+
+fn send_one(event: str) needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let (row, b) = {
+        let db = t3.store.Store.reader()
+        defer t3.store.Store.release(db)
+        let row = pending(db, event)?
+        let b = recipient(db, local_context(db)?, row)?
+        (row, b)
+    }
+    if b.str("target.environmentId") != t3.core.Cfg.get().environment_id { return }
+    let digest = "${t3.shape.digest(t3.js_str(event).raw)}:g${b.int("generation")}:a1"
+    let c = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"start_immediately"},"createdBy":"agent","creationSource":"server"}"#)
+    c.sets("commandId", "server:supervisor-wake:$digest")
+    c.sets("messageId", "message:supervisor-wake:$digest")
+    c.sets("threadId", b.str("target.threadId"))
+    c.sets("text", row.str("wake.text"))
+    c.sets("supervisorEvent", event)
+    c.seti("supervisorGeneration", b.int("generation"))
+    if t3.commands.dispatch(c)? is .Err(_) { fail denied("Recipient refused the wake.") }
+}
+
+pub fn drain() needs { t3.World } {
+    defer { let _ = t3.memory.Memory.remove("lead:draining") }
+    // A batch of held completions must not starve later questions.
+    let cursor = t3.memory.Memory.get("lead:cursor") ?? std.bytes.Bytes.new()
+    let rows = t3.orch.rows("""
+        select json_object('event',event_key,'cursor',rowid) from shuv_supervisor_deliveries
+        where admission_origin='local' and state='pending' and rowid>? order by rowid limit 32
+        """, [.Int(t3.js_bytes(cursor.view_of()).int("cursor"))]) catch {
+        t3.sqlite.SqlError { .. } => { std.sys.Stdio.eprintln("Lead supervision: could not read pending deliveries."); return }
+    }
+    if rows.len() == 32 { t3.memory.Memory.put("lead:cursor", rows[31].bytes().view_of()) } else { let _ = t3.memory.Memory.remove("lead:cursor") }
+    for r in rows {
+        send_one(r.str("event")) catch {
+            Denied { .. } => {}
+            t3.sqlite.SqlError { .. } => std.sys.Stdio.eprintln("Lead supervision: wake transaction failed.")
+        }
+    }
+}
+
+/// Recover the last projection after restart.
+fn recover(id: str) needs { t3.World } {
+    t3.store.tx({ db =>
+        let ctx = local_context(db)?
+        let e = supervised(ctx, id)
+        if e.has("parent") {
+            let run = t3.store.text(db, "select payload_json from orchestration_v2_projection_runs where thread_id=? order by ordinal desc limit 1", [.Text(id.clone())])?
+            if run is .Some(text) {
+                let r = t3.js(text)
+                if e.str("ownership") == "spawned" || t3.core.parse_iso(r.str("completedAt")) >= t3.core.parse_iso(e.str("changedAt")) { observe(db, ctx, id, "run.updated", r)? }
+            }
+            let asks = t3.js(t3.store.text(db, "select json_group_array(json(payload_json)) from orchestration_v2_projection_runtime_requests where thread_id=? and status='pending'", [.Text(id.clone())])? ?? "[]")
+            for i in 0..asks.len() { observe(db, ctx, id, "runtime-request.updated", asks.item(i))? }
+        }
+    }) catch { _ => std.sys.Stdio.eprintln("Lead supervision: could not recover the last projection.") }
+}
+
+pub fn start() needs { t3.World } {
+    ensure_system()
+    if (try snapshot()) is .Ok(s) {
+        let edges = s.get("edges")
+        if edges.len() > 0 { t3.memory.Memory.put("lead:enabled", "1") }
+        for i in 0..edges.len() {
+            let e = edges.item(i)
+            let t = target_of(s, e.get("child"))
+            if e.has("parent") && t.str("environmentId") == t3.core.Cfg.get().environment_id { recover(t.str("threadId")) }
+        }
+    }
+}
+
+pub fn tick(now: i64) needs { t3.World } {
+    let _ = now
+    if t3.memory.Memory.get("lead:enabled").is_some() && t3.memory.Memory.claim("lead:draining", []) { t3.jobs.Jobs.start("commands.supervision", "") }
+}

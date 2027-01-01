@@ -1,0 +1,113 @@
+/// The operator CLI uses the running server's controller session. Fill omitted CAS
+/// fields from one status response, never retry a conflict with fresher values.
+namespace t3.cli_lead
+
+fn value(a: t3.cli_parse.Args, name: str) -> str { (a.get(name) ?? "").trim().clone() }
+fn expected(a: t3.cli_parse.Args, name: str, fallback: t3.V, min: i64) -> t3.V fails { t3.cli.Mistake } {
+    let s = a.get(name) ?? return fallback.clone()
+    if t3.cli_parse.integer(s) is .Ok(n) && n >= min { return t3.js_int(n) }
+    fail t3.cli_thread.plain("--$name must be an integer of at least $min.")
+}
+
+pub fn command(a: t3.cli_parse.Args, s: t3.V, id: str) -> t3.V fails { t3.cli.Mistake } {
+    let home = a.get("home") ?? s.str("environmentId")
+    let env = a.get("environment") ?? s.str("environmentId")
+    let thread = value(a, "thread")
+    let project = value(a, "project")
+    let t = t3.js("{\"environmentId\":${t3.q(env)},\"projectId\":${t3.q(project)},\"threadId\":${t3.q(thread)}}")
+    let c = t3.js("{}")
+    c.sets("commandId", id)
+    if a.command is "lead adopt" | "lead detach" {
+        if a.get("child-lead").is_some() {
+            if a.get("environment").is_some() || a.get("thread").is_some() || a.get("project").is_some() { fail t3.cli_thread.plain("Use --child-lead alone or --thread with --project.") }
+            c.set("child", t3.lead.subject(t3.lead.ref_of(home, value(a, "child-lead"))))
+        } else {
+            if thread.len == 0 || project.len == 0 { fail t3.cli_thread.plain("Pass --child-lead or both --thread and --project.") }
+            t.sets("kind", "worker")
+            c.set("child", t)
+        }
+        let e = t3.lead.edge(s, c.get("child"))
+        c.sets("type", "supervision.reparent")
+        c.set("expectedParent", e.get("parent"))
+        c.set("expectedRevision", expected(a, "expected-revision", t3.js_int(e.int("revision")), 0)?)
+        if a.command == "lead detach" {
+            if !e.has("parent") { fail t3.cli_thread.plain("No active edge to detach.") }
+            if e.str("child.kind") == "worker" && e.str("child.projectId") != project { fail t3.cli_thread.plain("Worker project does not match.") }
+            c.setn("parent")
+        } else {
+            c.set("parent", t3.lead.ref_of(home, value(a, "parent")))
+            if a.get("ownership") is .Some(o) {
+                if o != "adopted" && o != "spawned" { fail t3.cli_thread.plain("--ownership must be adopted or spawned.") }
+                c.sets("ownership", o)
+            }
+        }
+        return c
+    }
+    let lead = t3.lead.ref_of(home, value(a, "lead"))
+    let b = t3.lead.binding(s, lead)
+    let active = b.str("state") == "active"
+    if a.command == "lead bind" && active { fail t3.cli_thread.plain("Already bound; use lead rotate.") }
+    if a.command != "lead bind" && !active { fail t3.cli_thread.plain("No active binding; use lead bind.") }
+    c.set("lead", lead)
+    c.set("expectedGeneration", expected(a, "expected-generation", b.get("generation"), if active { 1 } else { 0 })?)
+    if a.command == "lead retire" { c.sets("type", "lead.retire"); return c }
+    let role = a.get("role") ?? b.str("role")
+    if role != "pm" && role != "lead" { fail t3.cli_thread.plain("--role must be pm or lead.") }
+    c.sets("type", "lead.bind")
+    c.sets("role", role)
+    c.set("target", t)
+    c.set("expectedThread", if active { t3.lead.scoped(b.get("target")) } else { t3.js_null() })
+    c
+}
+
+fn label(r: t3.V) -> str { if r.is_null() { "(detached)" } else { "${r.str("leadId")} (${r.str("homeEnvironmentId")})" } }
+fn show_binding(b: t3.V) -> str {
+    let end = if b.has("retiredAt") { " retired ${b.str("retiredAt")}" } else { "" }
+    "${label(b.get("lead"))} ${b.str("role")} generation ${b.int("generation")} ${b.str("state")} -> thread ${b.str("target.threadId")} (${b.str("target.projectId")}, ${b.str("target.environmentId")})$end"
+}
+fn show_edge(e: t3.V) -> str {
+    let child = if e.str("child.kind") == "lead" { "lead ${label(e.get("child.lead"))}" } else { "worker thread ${e.str("child.threadId")} (${e.str("child.projectId")}, ${e.str("child.environmentId")})" }
+    "$child <- ${label(e.get("parent"))} revision ${e.int("revision")} ${e.str("ownership")}${if e.bool("revalidationPending") { " (revalidation pending)" } else { "" }}"
+}
+
+pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) needs { t3.cli.Hands } fails { t3.cli.Mistake, t3.sqlite.SqlError, t3.auth.Denied } {
+    let tools = t3.bridge.open_tools(p, "t3 lead cli")?
+    defer t3.bridge.close_tools(tools)
+    let name = "t3_lead_supervision"
+    let list = a.command == "lead list"
+    let s = tools.call(name, t3.js(if list { "{}" } else { "{\"status\":true}" }))?.get(if list { "snapshot" } else { "status" })
+    if !s.has("bindings") || !s.has("edges") || (!list && !s.has("environmentId")) { fail t3.cli_thread.plain("Missing lead supervision snapshot.") }
+    if !list && a.command != "lead status" {
+        let q = t3.js("{}")
+        q.set("command", command(a, s, "command:lead-cli:${t3.core.uuid()}")?)
+        let r = tools.call(name, q)?.get("result")
+        if r.is_null() { fail t3.cli_thread.plain("Missing lead supervision receipt.") }
+        if a.on("json") { t3.cli.say(r.json()); return }
+        let verb = if r.bool("replayed") { "Replayed" } else { match a.command {
+            "lead bind" => if r.int("binding.generation") > 1 { "Rebound" } else { "Bound" }
+            "lead rotate" => "Rotated"
+            "lead retire" => "Retired"
+            "lead adopt" => if r.has("previousEdge.parent") { "Reparented" } else { "Adopted" }
+            _ => "Detached"
+        } }
+        let end = if r.has("detachedChildren") { "; detached ${r.get("detachedChildren").len()} child edge(s)" } else { "" }
+        t3.cli.say("$verb ${if r.has("binding") { show_binding(r.get("binding")) } else { show_edge(r.get("edge")) }}$end")
+        return
+    }
+    if a.on("json") { t3.cli.say(s.json()); return }
+    if !list { t3.cli.say("Environment: ${s.str("environmentId")}") }
+    let bindings = s.get("bindings")
+    let edges = s.get("edges")
+    t3.cli.say("Bindings (${bindings.len()}):")
+    if bindings.len() == 0 { t3.cli.say("  (none)") }
+    for i in 0..bindings.len() { t3.cli.say("  ${show_binding(bindings.item(i))}") }
+    t3.cli.say("Edges (${edges.len()}):")
+    if edges.len() == 0 { t3.cli.say("  (none)") }
+    for i in 0..edges.len() { t3.cli.say("  ${show_edge(edges.item(i))}") }
+    if !list {
+        let counts = s.get("deliveryCounts.byState")
+        let entries: Vec<str> = []
+        for i in 0..counts.len() { entries.push("${counts.item(i).str("state")}=${counts.item(i).int("count")}") }
+        t3.cli.say("Deliveries: ${s.int("deliveryCounts.total")}${if entries.len() > 0 { " (${std.text.join(entries, ", ")})" } else { "" }}")
+    }
+}

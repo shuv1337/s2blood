@@ -108,6 +108,7 @@ pub fn Db.immutable(path: str) -> Db needs { Lib } fails { SqlError } {
     let db = Db.with(immutable_uri(path), OPEN_READONLY | OPEN_URI)?
     let _ = try db.script("PRAGMA query_only = 1")
     let _ = try db.script("PRAGMA temp_store = MEMORY")
+    let _ = try db.script("PRAGMA mmap_size = 0")
     db
 }
 
@@ -131,11 +132,20 @@ pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib, std.sys.Fs } fails 
     }
     let only = readonly || (t3.fixture.readonly() && path != ":memory:")
     let db = Db.with(path, if only { OPEN_READONLY } else { OPEN_READWRITE | OPEN_CREATE })?
-    if !only { return Db { raw: db.raw, views: Lib.views_new() } }
+    errdefer db.close()
     // The system's library cannot start reading a database in WAL mode whose writer has gone and took the `-shm` file along.
-    let asleep = try db.script("pragma schema_version")
-    if asleep is .Err(e) { if e.code == CANTOPEN { db.close(); db = Db.with(path, OPEN_READWRITE)?; db.script("pragma query_only = 1")? } }
-    db
+    if only {
+        let asleep = try db.script("pragma schema_version")
+        if asleep is .Err(e) && e.code == CANTOPEN {
+            let reopened = Db.with(path, OPEN_READWRITE)?
+            db.close()
+            db = reopened
+            db.script("pragma query_only = 1")?
+        }
+    }
+    // Keep SQLite's page-cache default and avoid mapping the database on each reader.
+    db.script("PRAGMA mmap_size = 0")?
+    if only { db } else { Db { raw: db.raw, views: Lib.views_new() } }
 }
 /// A fresh read-only connection, with a private in-memory fallback for a database that cannot be reopened while stopping.
 pub fn Db.fresh_readonly(path: str) -> Db needs { Lib, std.sys.Fs } {
