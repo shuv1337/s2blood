@@ -47,7 +47,7 @@ priv fn missing(exe: str) -> Vec<str> needs { t3.World } {
 pub fn command() -> str needs { t3.World } { "sudo ${t3.storage_db.typed("browser setup", true)}" }
 
 /// Why `exe` ended by itself, when this machine is to blame. `said` is what it printed, "" when nobody listened.
-pub fn trouble(exe: str, said: str) -> Option<str> needs { t3.World } {
+pub fn trouble(exe: str, said: str, guess: bool = false) -> Option<str> needs { t3.World } {
     let refused = said.contains("Running as root without --no-sandbox") || said.contains("No usable sandbox")
     let root = rooted() && !free()
     if refused && (root || !said.contains("No usable sandbox")) || said == "" && root { return .Some(ROOT) }
@@ -55,8 +55,13 @@ pub fn trouble(exe: str, said: str) -> Option<str> needs { t3.World } {
     if refused { return .Some(sandbox) }
     let lacks = missing(exe)
     if lacks.len() > 0 { return .Some("$LACKS${std.text.join(lacks, ", ")}). Run `${command()}` on the host to install them, then try again.") }
-    if said == "" && !free() && restricted() { .Some(sandbox) } else { .None }
+    // Words that name no fault of the profile leave the guess standing for a caller that asks for it.
+    let blind = said == "" || denied(said) || guess && !locked(said) && !unwritable(said)
+    if blind && !free() && restricted() { .Some(sandbox) } else { .None }
 }
+
+/// Whether what a browser printed says that it may not make the namespaces of its sandbox.
+priv fn denied(said: str) -> bool { said.contains("Operation not permitted") || said.contains("Failed to move to new namespace") }
 
 /// How much of what a browser printed is kept: its end.
 pub const PRINTED: u64 = 2048
@@ -83,7 +88,7 @@ pub fn printed(kept: str, more: str) -> str {
         line.push(parts[i])
         if t3.wire.units(line) > LINE {
             let head = t3.wire.head_units(line, LINE)
-            line = "${t3.wire.redact(head[0..t3.cut.at(head, if head.contains(" ") { head.rfind(" ") ?? 0 } else { 0 })])}$CUT"
+            line = "${t3.wire.redact(whole(head))}$CUT"
         }
     }
     let all = "$done$line"
@@ -91,6 +96,18 @@ pub fn printed(kept: str, more: str) -> str {
     // A line that is cut here was redacted. Where others follow it goes, as half a line tells little.
     if end.len == all.len || all.byte(all.len - end.len - 1) == 10 || !end.contains("\n") { return end.clone() }
     end[t3.cut.at(end, (end.find("\n") ?? 0) + 1)..end.len].clone()
+}
+
+/// `head` to its last space, and to before a `"` that is still open there: a quoted secret can hold spaces.
+priv fn whole(head: str) -> str {
+    let end = if head.contains(" ") { head.rfind(" ") ?? 0 } else { 0 }
+    let open = end
+    let i: u64 = 0
+    while i < end {
+        if head.byte(i) == 92 { i += 1 } else if head.byte(i) == 34 { open = if open == end { i } else { end } }
+        i += 1
+    }
+    head[0..t3.cut.at(head, open)].clone()
 }
 
 /// The end of what a browser printed, fit to tell: secrets and the private parts of links taken out, on one line
@@ -107,7 +124,7 @@ const LOCKS: [str; 3] = ["SingletonLock", "SingletonSocket", "SingletonCookie"]
 /// Whether what a browser printed says that another browser holds its profile. That it could not make its lock says
 /// so only when the lock was there already: a folder it may not write to fails at the same place.
 pub fn locked(said: str) -> bool {
-    for mark in ["profile appears to be in use", "already in use", "SingletonLock: File exists"] { if said.contains(mark) { return true } }
+    for mark in ["profile appears to be in use", "profile is already in use", "SingletonLock: File exists"] { if said.contains(mark) { return true } }
     false
 }
 
@@ -133,7 +150,8 @@ pub fn unstarted(what: str, dir: str, said: str, held: Vec<str>) -> str {
     // A profile it may not write to is not freed by deleting its locks.
     if (held.len() > 0 || locked(said)) && !unwritable(said) {
         let files = if held.len() > 0 { std.text.join(held, ", ") } else { std.text.join(LOCKS.to_vec(), ", ") }
-        out.push(". The browser profile in $dir is locked by another browser, or by one that left its lock behind. End it, or when none is running delete $files there, then try again")
+        let at = if t3.wire.units(dir) > 120 { "…${t3.wire.tail_units(dir, 119)}" } else { dir.clone() }
+        out.push(". The browser profile in $at is locked by another browser, or by one that left its lock behind. End it, or when none is running delete $files there, then try again")
     }
     let lead = ". Browser stderr: "
     let used = t3.wire.units(out) + t3.wire.units(lead) + 1
@@ -255,11 +273,12 @@ test "what a browser printed loses its secrets before it is cut to its end" {
         assert !unstarted("closed", "/p", printed("", "[1:1:ERROR:a.cc(2)] $label$long"), []).contains("sss")
     }
     assert printed("", long) == "…" && printed("…", "${long}\nnext") == "…\nnext"
+    assert printed("", "x \"api_key\": \"a \\\" hunter2 $long") == "x \"api_key\":…" && printed("", "\"a b\" c hunter2$long") == "\"a b\" c…"
 }
 
 test "a profile that another browser holds is told with the way to free it, within what an agent is told" {
     for said in ["[1:1:ERROR:process_singleton_posix.cc(340)] Failed to create /p/SingletonLock: File exists (17)", "The profile appears to be in use by another Chromium process (7) on another computer (h)."] { assert locked(said) }
-    for said in ["", "[1:1:ERROR:gpu.cc(1)] GPU process exited unexpectedly", "Failed to create /p/SingletonLock: Permission denied (13)", "Failed to create a ProcessSingleton for your profile directory."] { assert !locked(said) }
+    for said in ["", "bind: Address already in use", "[1:1:ERROR:gpu.cc(1)] GPU process exited unexpectedly", "Failed to create /p/SingletonLock: Permission denied (13)", "Failed to create a ProcessSingleton for your profile directory."] { assert !locked(said) }
     let what = "browserType.launchPersistentContext: Target page, context or browser has been closed"
     let how = "The browser profile in /s/profiles/default is locked by another browser, or by one that left its lock behind. End it, or when none is running delete"
     assert unstarted(what, "/s/profiles/default", "", []) == what
@@ -279,6 +298,7 @@ test "a profile that another browser holds is told with the way to free it, with
     let noise = std.text.repeat("[1:1:ERROR:noise.cc(1)] padding padding padding\n", 40)
     let dir = "/${std.text.repeat("d", 120)}/profiles/default"
     let long = unstarted(what, dir, "${noise}[1:1:ERROR:gpu.cc(9)] the last line says why\n", ["SingletonLock", "SingletonSocket", "SingletonCookie"])
-    assert t3.wire.units(long) == TOLD && t3.wire.head_units(long, 500) == long
+    assert t3.wire.units(long) == TOLD && t3.wire.head_units(long, 500) == long && long.contains(" in …${std.text.repeat("d", 102)}/profiles/default is locked")
+    assert denied("Failed to move to new namespace: PID namespaces supported, but failed: errno = Operation not permitted") && !denied("cannot open display")
     assert long.contains(" delete SingletonLock, SingletonSocket, SingletonCookie there, then try again. Browser stderr: …") && long.ends_with("[1:1:ERROR:gpu.cc(9)] the last line says why")
 }

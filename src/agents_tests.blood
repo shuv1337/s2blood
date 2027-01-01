@@ -147,24 +147,24 @@ test "Cursor worker: a failure says why in the message that callers show" {
     assert peek(unspawned, "message") == "Cursor Agent SDK worker.spawn failed: Could not start the Cursor SDK worker /opt/t3/t3 in /work: No such file or directory (ENOENT)."
     assert peek(cu_unspawned("/opt/t3/t3", "/work", std.os.Errno { code: 9999 }), "message").ends_with(" (errno 9999).")
     // What the SDK says keeps its code and status. Without a cause only the method is known.
-    assert peek(cu_error("run.start", "{\"message\":\" boom \",\"code\":\"resource_exhausted\",\"status\":429}"), "message") == "Cursor Agent SDK run.start failed: boom (resource_exhausted, HTTP 429)"
+    assert cu_words_of("run.start", "{\"message\":\" boom \",\"code\":\"resource_exhausted\",\"status\":429}") == "Cursor Agent SDK run.start failed: boom (resource_exhausted, HTTP 429)"
     assert peek(cu_error("run.wait", ""), "message") == "Cursor Agent SDK run.wait failed."
     let gone = with(cu_plain_error("Cursor SDK worker exited unexpectedly (code 1)."), [("cause", cu_plain_error("stderr of the worker"))])
-    assert peek(cu_error("agent.create", gone), "message") == "Cursor Agent SDK agent.create failed: Cursor SDK worker exited unexpectedly (code 1)."
+    assert cu_words_of("agent.create", gone) == "Cursor Agent SDK agent.create failed: Cursor SDK worker exited unexpectedly (code 1)." && peek(cu_error("agent.create", gone), "message") == "Cursor Agent SDK agent.create failed."
     assert dig(cu_error("agent.create", gone), "cause.cause.message") == "stderr of the worker"
     // The message is shown and stored, so it loses its secrets and is bounded. The cause keeps what it was given.
-    let leaky = cu_error("agent.create", cu_plain_error("GET https://user:hunter2@api.example.invalid/v1/agents?key=hunter3 failed (ECONNRESET) with token=hunter4 and Authorization: Bearer hunter5"))
+    let leaky = cu_error("worker.spawn", cu_plain_error("GET https://user:hunter2@api.example.invalid/v1/agents?key=hunter3 failed (ECONNRESET) with token=hunter4 and Authorization: Bearer hunter5"))
     for secret in ["hunter2", "hunter3", "hunter4", "hunter5"] { assert !peek(leaky, "message").contains(secret) }
-    assert peek(leaky, "message").starts_with("Cursor Agent SDK agent.create failed: GET https://api.example.invalid/v1/agents failed (ECONNRESET) with token=[REDACTED] and ")
+    assert peek(leaky, "message").starts_with("Cursor Agent SDK worker.spawn failed: GET https://api.example.invalid/v1/agents failed (ECONNRESET) with token=[REDACTED] and ") && !cu_words_of("run.wait", raw(leaky, "cause")).contains("hunter")
     assert dig(leaky, "cause.message").contains("hunter5")
-    assert t3.wire.units(peek(cu_error("agent.create", cu_plain_error(std.text.repeat("long ", 2000))), "message")) == 4096
+    assert t3.wire.units(peek(cu_error("worker.launch", cu_plain_error(std.text.repeat("long ", 2000))), "message")) == 4096
     // A person is shown why the worker did not start, not only that the turn did not. What the SDK said stays out.
     for e in [missing, unspawned, cu_no_folder("/work/gone")] {
         let turn = wrapped(Who { session: "s1", driver: "cursor", instance: "seat" }, "turn", "{}", e)
         assert t3.failures.shown(t3.js(turn)) == peek(e, "message") && t3.failures.known(t3.js(turn)) == peek(e, "message")
     }
-    let refused = wrapped(Who { session: "s1", driver: "cursor", instance: "seat" }, "turn", "{}", leaky)
-    assert t3.failures.shown(t3.js(refused)).starts_with("The provider could not start this turn. ") && t3.failures.known(t3.js(refused)) == ""
+    let refused = wrapped(Who { session: "s1", driver: "cursor", instance: "seat" }, "turn", "{}", cu_error("run.start", raw(leaky, "cause")))
+    assert dig(refused, "cause.message") == "Cursor Agent SDK run.start failed." && t3.failures.shown(t3.js(refused)).starts_with("The provider could not start this turn. ") && t3.failures.known(t3.js(refused)) == ""
 }
 
 test "Cursor worker: a seat that cannot launch sits out until it opens an agent" {
