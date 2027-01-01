@@ -1,0 +1,178 @@
+namespace t3.ingest
+
+priv fn seed_stream() needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.Store.writer().script(r#"
+        insert into orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, provider_instance_id, runtime_mode,
+            interaction_mode, created_at, updated_at, payload_json
+        ) values ('t', 'p', 'Stream', 'p', 'p', 'full-access', 'default', 't', 't', '{"id":"t","projectId":"p"}');
+        insert into orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, status, requested_at, payload_json
+        ) values ('r', 't', 1, 'p', 'running', 't', '{"id":"r","threadId":"t","status":"running","ordinal":1}')
+    "#)?
+}
+
+priv fn sample(kind: str, id: str, text: str, streaming: bool = true) -> t3.V {
+    let v = t3.js("{\"type\":\"$kind.updated\",\"driver\":\"codex\"}")
+    let m = t3.js(r#"{"threadId":"t","runId":"r","role":"assistant","type":"assistant_message","createdAt":"t","updatedAt":"t","ordinal":0}"#)
+    m.sets("id", id)
+    m.sets("text", text)
+    m.sets("status", if streaming { "running" } else { "completed" })
+    m.setb("streaming", streaming)
+    v.set(if kind == "message" { "message" } else { "turnItem" }, m)
+    v
+}
+
+priv fn owing(v: t3.V, due: i64 = 0) -> t3.V {
+    let t = t3.js("{}")
+    t.set("held", v)
+    t.seti("due", due)
+    t
+}
+
+priv fn pending(kind: str, id: str, t: t3.V) -> str needs { t3.World } {
+    let key = "stream:s:$kind.updated:$id"
+    t3.memory.Memory.put(key, t.bytes().view_of())
+    key
+}
+
+priv fn sequence() -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    t3.events.sequence(db)?
+}
+
+priv fn check_batch() needs { t3.World } fails { t3.sqlite.SqlError } {
+    seed_stream()?
+    let slot = t3.hub.Hub.open(100_000) ?? { assert false; return }
+    t3.hub.Hub.hold(slot, "\"1\"", "thread:t")
+    assert t3.jobs.Jobs.open("threads.live")
+    defer t3.jobs.Jobs.close("threads.live")
+    let db = t3.store.Store.writer()
+    db.script("create trigger reject_item before insert on orchestration_v2_projection_turn_items when new.turn_item_id='i' begin select raise(abort, 'bad item'); end")?
+    let msg = owing(sample("message", "m", "first"))
+    let item = owing(sample("turn_item", "i", "second"))
+    let m = pending("message", "m", msg)
+    let i = pending("turn_item", "i", item)
+    assert (try commit_text("s", [(m.clone(), msg.clone()), (i.clone(), item.clone())], t3.core.now_ms())) is .Err(_)
+    assert sequence()? == 0 && t3.jobs.Jobs.try_take("threads.live") is .None
+    assert t3.store.read_int("select count(*) from orchestration_v2_projection_messages", [])? == 0
+    assert t3.store.read_int("select count(*) from orchestration_v2_turn_item_positions", [])? == 0
+    assert t3.store.read_int("select schema_version from orchestration_v2_projection_metadata where projection_name='thread-projections'", [])? == 1
+    assert t3.memory.Memory.get(m).is_some() && t3.memory.Memory.get(i).is_some()
+
+    db.script("drop trigger reject_item; create table cuts(sequence integer); create trigger count_cut after update on orchestration_v2_projection_metadata when new.projection_name='thread-projections' begin insert into cuts values (new.last_sequence); end")?
+    let before = t3.store.Store.reader()
+    defer t3.store.Store.release(before)
+    before.script("BEGIN")?
+    assert t3.events.sequence(before)? == 0
+    let order = t3.memory.Memory.keys("stream:s:")
+    assert flush("s", false)? == 0
+    assert t3.events.sequence(before)? == 0
+    assert t3.store.int(before, "select count(*) from orchestration_v2_projection_messages", [])? == 0
+    before.script("ROLLBACK")?
+    assert sequence()? == 2
+    assert t3.store.read_int("select count(*) from cuts where sequence=2", [])? == 1
+    assert t3.store.read_int("select count(*) from cuts", [])? == 1
+    for n in 0..order.len() {
+        let seq = (n + 1).to_i64()
+        let expected = if order[n] == m { "message.updated" } else { "turn-item.updated" }
+        let bytes = t3.jobs.Jobs.try_take("threads.live") ?? { assert false; return }
+        assert std.text.from_utf8_lossy(bytes.view_of()).starts_with("e\n$seq\n$expected\n")
+        assert t3.store.read_text("select event_type from orchestration_events where sequence=?", [.Int(seq)])? == .Some(expected)
+    }
+    assert t3.jobs.Jobs.try_take("threads.live") is .None
+    assert t3.store.read_text("select json_extract(payload_json,'$.text') from orchestration_v2_projection_turn_items where turn_item_id='i'", [])? == .Some("second")
+    assert t3.store.read_int("select ordinal from orchestration_v2_turn_item_positions where turn_item_id='i'", [])? == 1_000_001
+
+    let _ = pending("message", "m", owing(sample("message", "m", "future"), t3.core.now_ms() + 60_000))
+    t3.ingest.take("s", sample("message", "m", "final", false))?
+    let _ = pending("message", "discard", owing(sample("message", "discard", "incomplete")))
+    t3.ingest.over("s")?
+    assert flush("s", false)? == 0 && sequence()? == 3
+    assert t3.store.read_text("select json_extract(payload_json,'$.text') from orchestration_v2_projection_messages where message_id='m'", [])? == .Some("final")
+
+    db.script("create trigger reject_next before insert on orchestration_v2_projection_turn_items when new.turn_item_id='bad' begin select raise(abort, 'bad item'); end")?
+    let good = owing(sample("message", "next", "kept"))
+    let bad = owing(sample("turn_item", "bad", "rejected"))
+    let good_key = pending("message", "next", good)
+    let bad_key = pending("turn_item", "bad", bad)
+    flush_text("s", [(good_key, good), (bad_key, bad)], t3.core.now_ms())?
+    let job = t3.jobs.Jobs.next() ?? { assert false; return }
+    assert job.kind == "runs.lost" && t3.js(job.arg).str("event.turnItem.id") == "bad"
+    assert sequence()? == 4
+    assert t3.store.read_int("select count(*) from orchestration_v2_projection_turn_items where turn_item_id='bad'", [])? == 0
+}
+
+test "held stream flush commits sequence, projections and cursor together before publishing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = "$root/t3b-stream-${t3.core.uuid()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let file = "$dir/stream.sqlite"
+        {
+            let conns = t3.store.Connections.open(file)?
+            defer conns.close()
+            let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "test", started: "", env: [] }
+            provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([1, 2]) } {
+                check_batch()?
+            }
+        }
+        let reopened = t3.sqlite.Db.open(file, true)?
+        defer reopened.close()
+        assert t3.events.sequence(reopened)? == 4
+        assert t3.store.int(reopened, "select last_sequence from orchestration_v2_projection_metadata where projection_name='thread-projections'", [])? == 4
+        assert t3.store.int(reopened, "select streaming from orchestration_v2_projection_messages where message_id='m'", [])? == 0
+    }
+}
+
+priv fn write_pattern(batched: bool) -> (i64, i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    seed_stream()?
+    let writer = t3.store.Store.writer()
+    writer.script("pragma wal_autocheckpoint=0; pragma wal_checkpoint(truncate)")?
+    let text = ""
+    let start = std.sys.Clock.wall().ns
+    for n in 0..64 {
+        text.push("${"chunk".repeat(51)}\n")
+        let msg = owing(sample("message", "m", text))
+        let item = owing(sample("turn_item", "i", text))
+        let m = pending("message", "m", msg)
+        let i = pending("turn_item", "i", item)
+        if batched {
+            assert flush("s", false)? == 0
+        } else {
+            flush_one("s", m, msg, n.to_i64())?
+            flush_one("s", i, item, n.to_i64())?
+        }
+    }
+    let micros = (std.sys.Clock.wall().ns - start) / 1000
+    let wal = writer.prepare("pragma wal_checkpoint(passive)")?
+    defer wal.finish()
+    assert wal.step()? && wal.i64(0) == 0
+    let frames = wal.i64(1)
+    assert sequence()? == 128
+    assert t3.store.read_int("select last_sequence from orchestration_v2_projection_metadata where projection_name='thread-projections'", [])? == 128
+    assert t3.store.read_int("select length(json_extract(payload_json,'$.text')) from orchestration_v2_projection_turn_items where turn_item_id='i'", [])? == text.len.to_i64()
+    (frames, micros)
+}
+
+test "held stream flush writes fewer WAL frames for paired growing snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = "$root/t3b-stream-wal-${t3.core.uuid()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "test", started: "", env: [] }
+        let baseline: i64 = 0
+        for batched in [false, true] {
+            let conns = t3.store.Connections.open("$dir/batch-$batched.sqlite")?
+            defer conns.close()
+            provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([1, 2]) } {
+                let (frames, micros) = write_pattern(batched)?
+                std.sys.Stdio.eprintln("batched=$batched events=128 frames=$frames elapsed_us=$micros")
+                if batched { assert frames > 0 && frames < baseline } else { baseline = frames }
+            }
+        }
+    }
+}

@@ -27,3 +27,91 @@ test "only images a browser would load are taken from this machine" {
         assert (if found.len() == 0 { "" } else { found[0].path.clone() }) == want
     }
 }
+
+test "Chrome for Testing pins use the platform's native directory" {
+    let cases: Vec<(std.os.Os, std.os.CpuArch, str)> = [
+        (.Linux, .X86_64, "linux64"), (.Linux, .Aarch64, "linux-arm64"),
+        (.MacOs, .Aarch64, "mac-arm64"), (.MacOs, .X86_64, "mac-x64"),
+    ]
+    for (os, arch, expected) in cases {
+        let pin = t3.browser_install.archive_for(os, arch)
+        assert pin is .Some(_)
+        if pin is .Some(archive) { assert archive.platform == expected }
+    }
+    assert t3.browser_install.archive_for(.Windows, .X86_64) is .None
+}
+
+test "HTML browser discovery falls back to installed Linux packages when the native pin is absent" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = "$tmp/t3b-html-fallback-${t3.core.uuid()}"
+        let bin = "$dir/bin"
+        std.sys.Fs.make_dir_all(bin)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let missing = t3.browser_install.installed_at(dir)
+        assert missing is .None
+        assert available_browser(missing, bin) is .None
+        for name in ["google-chrome-stable", "google-chrome", "chromium-browser", "chromium"] {
+            let path = "$bin/$name"
+            std.sys.Fs.symlink("/bin/sh", path)?
+            assert available_browser(missing, bin) == .Some(path.clone())
+        }
+        let native = t3.browser_install.archive_for(.Linux, std.os.host_cpu())
+        assert native is .Some(_)
+        let pin = native ?? return
+        let native_dir = "$dir/tools/chrome-headless-shell/${pin.platform}/${t3.browser_install.VERSION}"
+        std.sys.Fs.make_dir_all(native_dir)?
+        std.sys.Fs.symlink("/bin/sh", "$native_dir/chrome-headless-shell")?
+        assert available_browser(t3.browser_install.installed_at(dir), bin) == .Some("$native_dir/chrome-headless-shell")
+    }
+}
+
+// Set T3B_TEST_CHROME to an absolute path to Chrome or Chromium to run this integration test.
+test "html_preview captures a PNG with real headless Chrome on Linux x86-64" {
+    if !std.os.linux() || !(std.os.host_cpu() is .X86_64) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let executable = std.sys.Env.var("T3B_TEST_CHROME") ?? return
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = "$tmp/t3b-html-${t3.core.uuid()}"
+        let cfg = t3.acp_registry.lab(dir)
+        std.sys.Fs.make_dir_all(cfg.home)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        cfg.env.push("TMPDIR=$dir")
+        if std.sys.Env.var("T3CODE_SERVER_BROWSER_SANDBOX") == .Some("0") { cfg.env.push("T3CODE_SERVER_BROWSER_SANDBOX=0") }
+        let version = t3.browser_install.VERSION
+        let pin = "$dir/tools/chrome-headless-shell/linux64/$version"
+        std.sys.Fs.make_dir_all(pin)?
+        std.sys.Fs.symlink(executable, "$pin/chrome-headless-shell")?
+        // An old ARM64 install can coexist with the native one on an x86-64 server.
+        let arm = "$dir/tools/chrome-headless-shell/linux-arm64/$version"
+        std.sys.Fs.make_dir_all(arm)?
+        std.sys.Fs.symlink("/bin/false", "$arm/chrome-headless-shell")?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            assert installed_browser() == .Some("$pin/chrome-headless-shell")
+            t3.store.tx { db => let _ = db.exec(r#"insert into orchestration_v2_projection_threads
+                (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+                values ('t', 'p', 'test', 'test', 'full-access', 'default', '', '', '{"runtimeMode":"full-access"}')"#, [])? }?
+            let input = r#"{"html":"<!doctype html><html style='padding:0'><body style='margin:0;height:96px'>Chrome</body></html>","width":320,"appearance":"light"}"#
+            let who = t3.tools.Caller { session: "test", thread: "t" }
+            let answer = tool(who, "html_preview", std.json.Cursor.new(std.bytes.of_str(input)))?
+            assert answer is .Raw(_)
+            let result = if answer is .Raw(raw) { t3.js_bytes(raw.view_of()) } else { return }
+            if result.bool("isError") {
+                std.sys.Stdio.eprintln(result.str("structuredContent.error.message"))
+                assert false
+                return
+            }
+            assert result.int("structuredContent.contentHeight") == 96
+            assert result.int("structuredContent.capturedHeight") == 96
+            let image = result.get("content").item(1)
+            assert image.str("mimeType") == "image/png"
+            let png = std.enc.base64_decode_vec(image.str("data"), .Standard)?
+            assert png.len() > 24
+            assert png[0..8].to_vec() == [137u8, 80, 78, 71, 13, 10, 26, 10]
+            assert png[12..24].to_vec() == [73u8, 72, 68, 82, 0, 0, 1, 64, 0, 0, 0, 96]
+        }
+    }
+}

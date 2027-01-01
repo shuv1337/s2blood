@@ -1781,6 +1781,26 @@ priv fn is_loopback_origin(origin: ParsedOrigin) -> bool {
     low == "127.0.0.1" || low == "localhost"
 }
 
+fn credential_origin(url: str) -> bool {
+    let origin = parse_env_origin(url) ?? return false
+    origin.tls || is_loopback_origin(origin)
+}
+
+priv fn origin_host(origin: ParsedOrigin) -> str {
+    if is_loopback_origin(origin) { return "localhost" }
+    if origin.bracketed_ipv6 {
+        if (try std.sys.SocketAddr.parse("[${origin.host}]:80")) is .Ok(addr) { return addr.text() }
+    }
+    let host = std.text.ascii_lower_str(origin.host)
+    if host.ends_with(".") { host[0..host.len - 1].clone() } else { host }
+}
+
+fn same_environment_origin(a: str, b: str) -> bool {
+    let left = parse_env_origin(a) ?? return false
+    let right = parse_env_origin(b) ?? return false
+    left.tls == right.tls && left.port == right.port && origin_host(left) == origin_host(right)
+}
+
 /// Builds `<origin>/pair#token=<percent-encoded>` so pairing tokens stay in the URL fragment
 /// and are never sent in HTTP `Referer` headers or query logs.
 /// Without an active HTTPS tunnel, `http://` pairing URLs are restricted strictly to loopback
