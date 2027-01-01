@@ -108,6 +108,12 @@ not load or update the desktop profile.
   toggles the inspector, which opens by default at 1360 points or wider.
   Select **Changes** for the latest turn diff, or open a related conversation
   alongside the main timeline. File links preview up to 160 lines near the target.
+- On servers that advertise **Lead supervision**, the inspector lists active leads
+  and supervised workers. Select a thread to open it. The header shows its
+  role, and the inspector shows the mode ceiling from the thread, its supervisors
+  and server policy. Remote bindings open only on an existing connection, and
+  a read-only connection can only link to another read-only connection.
+  Supervision itself is read-only, including on writable connections.
 - **Fork** starts a side chat from the latest stable point. **Add to chat**
   inserts a conversation link into the main draft. Read-only connections skip
   VCS and diff requests and disable composers, runtime responses and mutations.

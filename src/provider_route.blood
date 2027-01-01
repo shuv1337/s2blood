@@ -522,23 +522,36 @@ pub fn prepare(mut c: t3.V, t: t3.V, launch: bool = false) -> Option<t3.orch.Ref
     if c.bool("launchResolved") || c.str("dispatchMode.type") is "steer_active" | "restart_active" { return .None }
     let alias = if launch { c.str("initialMessage.modelAlias") } else if c.str("deliveryIntent") is "steer" | "restart" { "" } else { c.str("modelAlias") }
     let seat = t.get("modelSelection")
-    let id = if c.has("modelSelection") { c.str("modelSelection.instanceId") } else { seat.str("instanceId") }
+    let selection = if c.has("modelSelection") { c.get("modelSelection") } else { seat.clone() }
+    let id = selection.str("instanceId")
     let s = t3.V { raw: t3.settings.now() }
-    if alias.len == 0 && !c.has("modelRouting.alias") && !c.has("namedInstance") && pool(s, id).len == 0 && !spent(s, id) { return .None }
+    let checked_alias = c.str("creationSource") == "mcp" && c.str("modelRouting.alias").len > 0
+    let saved_alias = c.str("type") == "message.dispatch" && alias.len == 0 && !checked_alias &&
+        !c.has("namedInstance") && !c.bool("modelSelectionExplicit") && t.str("modelRouting.alias").len > 0 &&
+        t3.send.same_model(seat, selection)
+    if alias.len == 0 && !checked_alias && !saved_alias && !c.has("namedInstance") && pool(s, id).len == 0 && !spent(s, id) { return .None }
     let first = launch || c.str("type") == "delegated_task.request" || t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ?", [.Text(t.str("id"))])? == 0
+    let first_alias_send = first && saved_alias
     let project = if launch { c.str("projectId") } else { t.str("projectId") }
     // Use the same workspace catalog that MCP checked before handing the start to dispatch.
     let cwd = ""
-    if c.str("creationSource") == "mcp" {
+    if first_alias_send { cwd = t3.tool_models.folder(t)? }
+    else if c.str("creationSource") == "mcp" {
         if launch { cwd = if c.str("workspaceStrategy.type") == "existing_worktree" { c.str("workspaceStrategy.worktreePath") } else { t3.projects.root(project)? } }
         else if c.str("type") == "delegated_task.request" { cwd = t3.tool_models.folder(t)? }
     }
     let e = inputs(s, project, if c.has("runtimeMode") { c.str("runtimeMode") } else { t.str("runtimeMode") }, cwd)
-    // This is a concrete, already validated MCP alias candidate. Do not rerank
-    // into an unlisted account or use another candidate's model options.
-    if c.has("modelRouting.alias") && c.str("creationSource") == "mcp" {
-        let why = issue(e, t3.tool_models.provider_of(e.providers, id), c.get("modelSelection"), true)
-        return if why.len > 0 { .Some(alias_error(c.str("modelRouting.alias"), why)) } else { .None }
+    // Keep the validated alias candidate and its options on the first turn, even
+    // when the thread was created without a prompt and the send carries no alias.
+    if checked_alias || first_alias_send {
+        let route = if first_alias_send { t.get("modelRouting") } else { c.get("modelRouting") }
+        let why = issue(e, t3.tool_models.provider_of(e.providers, id), selection, true)
+        if why.len > 0 { return .Some(alias_error(route.str("alias"), why)) }
+        if first_alias_send {
+            c.set("modelRouting", route)
+            c.set("namedInstance", t3.tool_models.named(t3.js_null()))
+        }
+        return .None
     }
     resolve(e, seat, first, alias, mut c)
 }

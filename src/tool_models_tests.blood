@@ -278,16 +278,25 @@ priv fn alias_cases(dir: str) needs { t3.World } fails { std.sys.IoError, std.js
     let launched_run = t3.orch.one("runs", "run_id", launched.str("runId"))?
     assert launched_run.str("modelRouting.alias") == "review"
     assert launched_run.str("modelRouting.rationale") == "Usage pool selected an eligible alias candidate."
+    let linked = outside.clone()
+    linked.linked = true
+    linked.access = "full-access"
+    assert call(linked, "t3_thread_launch", launch_request)?.str("code") == "invalid_request"
     let batch_request = r#"{"clientRequestId":"alias-batch","threads":[{"title":"Idle","target":{"pool":"alias:review"}},{"prompt":"Start","target":{"pool":"alias:review"}}]}"#
     let batch = call(who, "create_threads", batch_request)?.get("threads")
     for n in 0..batch.len() {
         let row = batch.item(n)
-        assert row.str("providerInstanceId") == "b"
+        assert row.str("providerInstanceId") == "b" && row.str("resolvedInstanceId") == "b"
         let thread = t3.orch.thread(row.str("threadId"))?
         assert thread.get("modelSelection").same(chosen) && thread.str("modelRouting.alias") == "review"
     }
     assert batch.len() == 2 && batch.item(0).str("status") == "idle"
     assert t3.orch.one("runs", "run_id", batch.item(1).str("runId"))?.str("modelRouting.alias") == "review"
+    // c has more quota but isn't a candidate. Sending the first prompt must keep b and its options.
+    let idle = batch.item(0).str("threadId")
+    let send = call(who, "t3_thread_send", "{\"threadId\":${t3.q(idle)},\"message\":\"Start the idle thread\"}")?
+    let first_run = t3.orch.one("runs", "run_id", send.str("runId"))?
+    assert first_run.get("modelSelection").same(chosen) && first_run.str("modelRouting.alias") == "review"
     // The next batches rotate tied quota seats, even without an initial run.
     b.set("usageLimits", c.get("usageLimits"))
     t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
@@ -304,7 +313,9 @@ priv fn alias_cases(dir: str) needs { t3.World } fails { std.sys.IoError, std.js
     }
     assert call(outside, "t3_thread_launch", r#"{"title":"Mixed","projectId":"p","pool":"alias:review","allowPoolFailover":false}"#)?.str("code") == "invalid_request"
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"alias:Review"}}"#)?.str("code") == "invalid_request"
-    assert call(who, "create_threads", r#"{"threads":[{"title":"Malformed","target":{"pool":"alias:"}}]}"#)?.str("code") == "invalid_request"
+    let count = t3.orch.count("select count(*) from orchestration_v2_projection_threads", [])?
+    assert call(who, "create_threads", r#"{"threads":[{"title":"Valid first item"},{"title":"Malformed","target":{"pool":"alias:"}}]}"#)?.str("code") == "invalid_request"
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_threads", [])? == count
 
     b.set("usageLimits", t3.js(r#"{"windows":[{"id":"totalPercentUsed","usedPercent":100}]}"#))
     t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
