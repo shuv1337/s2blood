@@ -1,0 +1,146 @@
+/// The scheme and host a client used to reach this server (`requestUrl.ts`). A proxy on this machine, such as
+/// Tailscale Serve or a tunnel's connector, may call the server by its loopback address; the host the client asked
+/// for then comes in `X-Forwarded-Host`, or from `T3CODE_FORWARDED_PUBLIC_ORIGIN` when the proxy names none.
+namespace t3.auth
+
+priv const PUBLIC_ORIGIN: str = "T3CODE_FORWARDED_PUBLIC_ORIGIN"
+
+/// One host and its port, as a URL writes them.
+priv struct Named {
+    /// Lower case; an IPv6 address in brackets and in its shortest form.
+    host: str,
+    /// 0 when none was given.
+    port: u64,
+    /// `localhost` or a loopback address: this machine itself.
+    near: bool,
+}
+
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+/// Whether a URL reads a name's last label as a number, and so the whole name as an IPv4 address.
+priv fn numeric(label: str) -> bool {
+    let plain = true
+    for i in 0..label.len { if !digit(label.byte(i)) { plain = false } }
+    if plain { return true }
+    if !label.starts_with("0x") { return false }
+    for i in 2..label.len { let b = label.byte(i); if !(digit(b) || (b >= 97 && b <= 102)) { return false } }
+    true
+}
+
+/// A DNS name in lower case, or an IPv4 address in the one spelling a URL leaves as it is. A shortened, octal or
+/// hexadecimal address is refused: a URL would take it for another host than the text says.
+priv fn dns(host: str) -> bool {
+    let name = if host.ends_with(".") { host[0..host.len - 1].clone() } else { host.clone() }
+    if name.len == 0 || name.len > 253 { return false }
+    let labels = std.text.split(name, ".")
+    for l in labels {
+        if l.len == 0 || l.len > 63 || l.byte(0) == 45 || l.byte(l.len - 1) == 45 { return false }
+        for i in 0..l.len { let b = l.byte(i); if !(b == 45 || digit(b) || (b >= 97 && b <= 122)) { return false } }
+    }
+    if !numeric(labels[labels.len() - 1]) { return true }
+    if name.len != host.len || labels.len() != 4 { return false }
+    for l in labels {
+        if l.len > 3 || (l.len > 1 && l.byte(0) == 48) { return false }
+        let n: u64 = 0
+        for i in 0..l.len { if !digit(l.byte(i)) { return false }; n = n * 10 + (l.byte(i) - 48).to_u64() }
+        if n > 255 { return false }
+    }
+    true
+}
+
+/// The single host a `Host` or `X-Forwarded-Host` header names. `None` for a list, a path, a user, a control
+/// character, a letter outside ASCII, a port that is 0 or past 65535, and every host `dns` refuses.
+priv fn named(header: str) -> Option<Named> {
+    for i in 0..header.len { let b = header.byte(i); if b < 32 || b >= 127 { return .None } }
+    let from: u64 = 0
+    let end = header.len
+    while from < end && header.byte(from) == 32 { from += 1 }
+    while end > from && header.byte(end - 1) == 32 { end -= 1 }
+    if from == end { return .None }
+    let a = std.text.ascii_lower_str(header[from..end].clone())
+    let host = ""
+    let rest = ""
+    let near = false
+    if a.byte(0) == 91 {
+        let close = a.find("]") ?? return .None
+        let inner = a[1..close].clone()
+        for i in 0..inner.len { let b = inner.byte(i); if !(digit(b) || (b >= 97 && b <= 102) || b == 58 || b == 46) { return .None } }
+        let text = t3.hosts.v6_text(inner) ?? return .None
+        host = "[$text]"
+        near = t3.hosts.loopback_ip(inner)
+        rest = a[close + 1..a.len].clone()
+    } else {
+        let colon = a.find(":") ?? a.len
+        host = a[0..colon].clone()
+        rest = a[colon..a.len].clone()
+        if !dns(host) { return .None }
+        near = host == "localhost" || t3.hosts.loopback_ip(host)
+    }
+    let port: u64 = 0
+    if rest.len > 0 {
+        if rest.byte(0) != 58 || rest.len == 1 { return .None }
+        for i in 1..rest.len {
+            if !digit(rest.byte(i)) { return .None }
+            port = port * 10 + (rest.byte(i) - 48).to_u64()
+            if port > 65535 { return .None }
+        }
+        if port == 0 { return .None }
+    }
+    .Some(Named { host, port, near })
+}
+
+/// Host and port as they stand in an origin of `scheme`, whose own port goes unsaid.
+priv fn shown(n: Named, scheme: str) -> str {
+    if n.port == 0 || n.port == (if scheme == "https" { 443 } else { 80 }) { n.host.clone() } else { "${n.host}:${n.port}" }
+}
+
+/// The host of a configured public origin: `https://host`, with a port and one closing slash at most. `None` for
+/// any other text, so a path, a query or a user in it is never taken for part of the host.
+pub fn public_host(origin: str) -> Option<str> {
+    let head = t3.cut.at(origin, 8)
+    if head != 8 || std.text.ascii_lower_str(origin[0..head].clone()) != "https://" { return .None }
+    let end = if origin.ends_with("/") { origin.len - 1 } else { origin.len }
+    let rest = origin[t3.cut.from(origin, head, end)..t3.cut.at(origin, end)].clone()
+    if rest.len == 0 || rest.byte(0) == 32 || rest.byte(rest.len - 1) == 32 { return .None }
+    let n = named(rest) ?? return .None
+    .Some(shown(n, "https"))
+}
+
+/// `origin_of` with the configured public origin's host given: `public_host`'s answer.
+///
+/// `Host` is replaced only when both it and the peer are this machine, so a proxy that passes the client's own
+/// `Host` on keeps it, and nobody on the network can name another host. The configured one stands in for a
+/// proxy that sends `X-Forwarded-Proto: https` and no `X-Forwarded-Host`.
+pub fn origin_from(req: t3.server.Request, public: Option<str>) -> str {
+    let scheme = if (req.header("x-forwarded-proto") ?? "") == "https" { "https" } else { "http" }
+    let told = req.header("x-forwarded-host")
+    let set: Option<str> = if scheme == "https" { public.clone() } else { Option.None }
+    if (told is .Some(_) || set is .Some(_)) && t3.hosts.loopback_ip(req.peer) {
+        let own = if named(req.header("host") ?? "") is .Some(n) { n.near } else { false }
+        if own {
+            // A forwarded host that cannot be read leaves `Host` as it came: the configured one is no second guess.
+            if told is .Some(t) {
+                if named(t) is .Some(n) { return "$scheme://${shown(n, scheme)}" }
+            } else if set is .Some(h) { return "$scheme://$h" }
+        }
+    }
+    let host = std.text.ascii_lower_str(req.header("host") ?? "localhost")
+    let default = if scheme == "https" { ":443" } else { ":80" }
+    if host.ends_with(default) { host = host[0..t3.cut.at(host, t3.cut.less(host.len, default.len))].clone() }
+    "$scheme://$host"
+}
+
+/// The configured public origin's host; `None` without one, or with one that cannot be used.
+pub fn public_origin() -> Option<str> needs { t3.core.Cfg } {
+    let given = t3.core.env(PUBLIC_ORIGIN) ?? return .None
+    public_host(given)
+}
+
+/// What to say at startup about a public origin that is set and cannot be used, "" otherwise.
+pub fn public_origin_warning() -> str needs { t3.core.Cfg } {
+    let given = t3.core.env(PUBLIC_ORIGIN) ?? return ""
+    if public_host(given) is .Some(_) { "" } else { "Ignoring $PUBLIC_ORIGIN: expected an absolute HTTPS origin." }
+}
+
+/// The scheme and host the client used.
+pub fn origin_of(req: t3.server.Request) -> str needs { t3.core.Cfg } { origin_from(req, public_origin()) }

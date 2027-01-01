@@ -90,6 +90,12 @@ test "a slash too many or capitals still find the MCP server and its sign-in" {
     assert tidy("/mcp/up/Docs/") == "/mcp/up/Docs/" && tidy("/") == "/" && tidy("//") == "//" && tidy("/assets/A.js") == "/assets/A.js"
 }
 
+/// The response headers a page from another origin may read (`browserApiCorsExposedHeaders`). `content-encoding` is one:
+/// a client that sizes a file by its `content-length` has to see when that counts compressed bytes.
+pub const EXPOSED: str = "etag,content-range,content-encoding"
+/// What lets a page from anywhere read an answer.
+pub const CORS: str = "access-control-allow-origin: *\r\naccess-control-expose-headers: etag,content-range,content-encoding\r\n"
+
 pub struct Request {
     method: http.Method,
     path: str,
@@ -1046,7 +1052,7 @@ priv fn send_response(fd: std.os.Fd, res: Response, keep: bool, head_only: bool,
     // A compressed answer to HEAD comes without its body, and so without a length.
     if res.status != 204 && res.status != 304 && !(head_only && res.body.len() == 0) { tx.push_str("content-length: ${res.body.len()}\r\n") }
     tx.push_str(res.headers)
-    if res.cors { tx.push_str("access-control-allow-origin: *\r\naccess-control-expose-headers: etag,content-range\r\n") }
+    if res.cors { tx.push_str(CORS) }
     tx.push_bytes(date)
     tx.push_str(if keep { "Connection: keep-alive\r\nKeep-Alive: timeout=95\r\n\r\n" } else { "Connection: close\r\n\r\n" })
     if head_only || res.body.len() == 0 { send(fd, tx.view_of(), ms)?; return }
@@ -1069,7 +1075,7 @@ priv fn send_file(fd: std.os.Fd, res: Response, part: Part, keep: bool, head_onl
     let tx = std.bytes.Bytes.with_capacity(512)
     tx.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\ncontent-type: ${res.content_type}\r\ncontent-length: ${part.len}\r\n")
     tx.push_str(res.headers)
-    if res.cors { tx.push_str("access-control-allow-origin: *\r\naccess-control-expose-headers: etag,content-range\r\n") }
+    if res.cors { tx.push_str(CORS) }
     tx.push_bytes(date)
     tx.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
     send(fd, tx.view_of(), ms)?
@@ -1098,7 +1104,7 @@ priv fn send_stream(fd: std.os.Fd, res: Response, date: [u8]) needs { std.sys.Ne
     let tx = std.bytes.Bytes.with_capacity(4096)
     tx.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\ncontent-type: ${res.content_type}\r\ntransfer-encoding: chunked\r\n")
     tx.push_str(res.headers)
-    if res.cors { tx.push_str("access-control-allow-origin: *\r\naccess-control-expose-headers: etag,content-range\r\n") }
+    if res.cors { tx.push_str(CORS) }
     tx.push_bytes(date)
     tx.push_str("Connection: close\r\n\r\n")
     let part = std.bytes.Bytes.new()
