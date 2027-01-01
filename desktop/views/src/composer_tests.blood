@@ -192,6 +192,23 @@ test "R3-B: non-empty read-only composer keeps draft and attachments visible" {
     assert audit(scene, 960.0, 640.0, .Dark, "ro-content") == 0u64
 }
 
+test "uploaded files support attachment-only send, removal and read-only fencing" {
+    let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    let file = s2blood.views.composer.Attachment { kind: .File, path: "notes.txt", id: "pending-notes", mime: "text/plain", size: 7 }
+    c.set_read_only(true)
+    c.uploaded(file.clone())
+    assert !c.has_content() && s2blood.views.composer.update(mut c, .Attach) is .None
+    c.set_read_only(false)
+    c.uploaded(file.clone())
+    c.busy = true
+    assert s2blood.views.composer.update(mut c, .Submit) is .None && c.has_content()
+    c.busy = false
+    c.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "photo.jpg", id: "pending-photo", mime: "image/jpeg", size: 42 })
+    let _ = s2blood.views.composer.update(mut c, .Detach { attachment: 1 })
+    let .Send { submission } = s2blood.views.composer.update(mut c, .Send) else { assert false; return }
+    assert submission.text == "" && submission.attachments == [file.clone()] && !c.has_content()
+}
+
 test "R3-B: 442pt active-turn toolbar keeps the branch label visible as main" {
     let total_bad = 0u64
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {

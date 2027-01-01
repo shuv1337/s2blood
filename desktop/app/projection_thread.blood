@@ -297,6 +297,38 @@ fn format_projected_timestamp(raw_iso: str, now_s: u64 = 0u64) -> str {
     }
 }
 
+// The shared renderer reserves `answer` for text on cards without options.
+// On option cards keep multi-select state there, local to the timeline entry,
+// so identical request IDs in two environments never share checked options.
+@derive(std.Json)
+struct MultiChoice {
+    minimum: u64
+    indices: Vec<u64>
+}
+
+fn toggle_choice(mut t: s2blood.render.TimelineState, index: u64, option: u64) -> bool {
+    if index >= t.entries.len() { return true }
+    let .Question { card } = t.entries[index].item else { return true }
+    if card.read_only || card.submitted || option >= card.options.len() { return true }
+    if card.answer == "" { return false }
+    let picks = std.json.decode<MultiChoice>(card.answer) ?? return true
+    let next = card.clone()
+    let mark = "Selected · "
+    let label = card.options[option].label
+    if picks.indices.contains(option) {
+        for i in 0..picks.indices.len() {
+            if picks.indices[i] == option { let _ = try picks.indices.remove(i); break }
+        }
+        if label.starts_with(mark) { next.options[option].label = label[mark.len..label.len].clone() }
+    } else {
+        picks.indices.push(option)
+        next.options[option].label = "$mark$label"
+    }
+    next.answer = std.json.encode(picks)
+    let _ = t.set_item(index, .Question { card: move next })
+    true
+}
+
 fn question_records(c: std.json.Cursor, now_s: u64 = 0u64) -> Vec<s2blood.render.TimelineEntry> {
     let rows: Vec<s2blood.render.TimelineEntry> = []
     let request = string_at(c, "requestId", string_at(c, "id"))
@@ -315,6 +347,12 @@ fn question_records(c: std.json.Cursor, now_s: u64 = 0u64) -> Vec<s2blood.render
         }
         let card = s2blood.render.QuestionCard { request_id: request.clone(), question_id: id.clone(),
             prompt: string_at(question, "question"), options, submitted: done }
+        if !card.options.is_empty() && ((question.bool_or("multiSelect", false) ?? false) || (question.bool_or("isMultiSelect", false) ?? false)) {
+            let minimum = std.num.max<u64>(number_at(question, "minSelections"), if question.bool_or("required", false) ?? false { 1 } else { 0 })
+            let hint = if minimum == 0 { "Select any" } else { "Select at least $minimum" }
+            card.prompt = "${card.prompt} ($hint)"
+            card.answer = std.json.encode(MultiChoice { minimum, indices: [] })
+        }
         rows.push(s2blood.render.TimelineEntry { id: "question:${request.len}:$request:$id", timestamp: ts.clone(), item: .Question { card } })
     }
     rows
@@ -507,6 +545,24 @@ priv fn canonical_message_id(raw: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// Keep attachment labels inert: filenames are data, never Markdown links
+/// or paths for the local file picker. No signed URLs in the transcript.
+fn message_with_files(c: std.json.Cursor, text: str) -> str {
+    let files = c.field("attachments") ?? return text.clone()
+    let body = text.clone()
+    while (try files.next_elem()) is .Ok(.Some(file)) {
+        let name = string_at(file, "name")
+        if name == "" { continue }
+        let safe = std.text.replace(std.text.replace(std.text.replace(name, "`", "'"), "\n", " "), "\r", " ")
+        let kind = if string_at(file, "type") == "image" { "Image" } else { "File" }
+        let size = number_at(file, "sizeBytes")
+        let detail = if size == 0 { "" } else if size < 1024 { " · $size B" } else { " · ${size / 1024} KiB" }
+        if body != "" { body = "$body\n\n" }
+        body = "$body**$kind**  `$safe`$detail"
+    }
+    body
+}
+
 priv fn timeline_record_with_catalog(c: std.json.Cursor, fallback: str, cat: SubagentCatalog, now_s: u64 = 0u64) -> Option<s2blood.render.TimelineEntry> {
     let kind = string_at(c, "type", fallback)
     let id = string_at(c, "id")
@@ -515,6 +571,7 @@ priv fn timeline_record_with_catalog(c: std.json.Cursor, fallback: str, cat: Sub
     let item: s2blood.render.TimelineItem = match kind {
         "message" | "assistant_message" | "user_message" => {
             id = canonical_message_id(string_at(c, "messageId", id))
+            text = message_with_files(c, text)
             if kind == "user_message" || string_at(c, "role") == "user" {
                 classify_user_or_subagent_item(c, text, cat)
             } else {

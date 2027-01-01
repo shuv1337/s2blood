@@ -35,6 +35,7 @@ struct SettingsCall {
 }
 
 enum SettingsResult {
+    LocalProfileError(str)
     Config { providers: Vec<ProviderSettingRow>, bindings: Vec<KeybindingRow>, access: AccessSummary, failures: Vec<McpServerRow> }
     Preferences { state: ServerSettingsState, sources: Vec<s2blood.views.settings.SecretProviderEntry> }
     Tools(Vec<McpServerRow>)
@@ -900,6 +901,7 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
         }
         .Checked { sequence, provider, ok } => s.desk.settings.connections.set_secret_check_result(sequence, provider, ok, "Check failed")
         .Saved => s.pending.push(.Settings { slot: s.settings_slot, epoch: s.settings_epoch, request: .Load })
+        .LocalProfileError(message) => s.desk.settings.notice = move message
         .Unavailable => {}
         .Failed => {
             s.desk.settings.connections.creating_pairing_link = false
@@ -915,5 +917,190 @@ fn Live.apply_settings(mut s: Live, move result: SettingsResult) {
                 s.pending.push(.Settings { slot: s.settings_slot, epoch: s.settings_epoch, request: .Load })
             }
         }
+    }
+}
+
+// Profile operations run on the same worker as the live routes. In particular,
+// the bearer returned from a one-use pairing code never travels back to the UI.
+enum ConfiguredJob {
+    Wire(Job)
+    Preferences { change: PreferenceChange, active_slot: Option<u64> }
+}
+
+struct ConfiguredConnections {
+    saved: Map<u64, SavedEnvironment> = Map.new<u64, SavedEnvironment>()
+    retry: Map<u64, Connection> = Map.new<u64, Connection>()
+    read_only_url: str = ""
+    read_only_id: str = ""
+}
+
+priv fn profile_error(out: std.sync.Channel<Notice>, message: str) {
+    let _ = out.send(Notice { slot: 0, change: .Settings { epoch: 0, result: .LocalProfileError(message.clone()) } })
+}
+
+priv fn add_profile_connection(
+    mut manager: s2blood.net.Manager, mut state: ConfiguredConnections, slot: u64, spec: Connection,
+    out: std.sync.Channel<Notice>, dir: str,
+) -> Route needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs, std.sys.Random } fails { s2blood.net.Error } {
+    let i = manager.add(endpoint(spec.url)?)?
+    let env = manager.clients[i].environment()
+    errdefer manager.remove(env)
+    if spec.read_only && spec.launch_only && same_environment_origin(state.read_only_url, spec.url) {
+        if state.read_only_id != "" && state.read_only_id != env { fail .Auth }
+        state.read_only_id = env.clone()
+    }
+    if !spec.read_only && env == state.read_only_id { fail .Auth }
+    let bearer = if spec.saved is .Some(row) {
+        private_token(row.token_path(dir)) catch { _ => fail s2blood.net.Error.Auth }
+    } else if spec.code != "" {
+        if spec.read_only { fail .Auth }
+        manager.clients[i].pair(spec.code)?
+    } else { spec.bearer.clone() }
+    if spec.code == "" { manager.clients[i].set_bearer(bearer)? }
+    let route = Route { slot, env: env.clone(), read_only: spec.read_only }
+    connect(mut manager.clients[i], mut route, out)?
+    if dir != "" && !spec.launch_only && spec.saved is .None {
+        match move try remember_environment(dir, spec.url, spec.label, spec.read_only, bearer) {
+            .Ok(row) => state.saved.insert(slot, move row)
+            .Err(_) => profile_error(out, "Connected for this session. Could not save the environment to the desktop profile.")
+        }
+    }
+    route
+}
+
+fn ConfiguredConnections.denial(s: ConfiguredConnections, spec: Connection) -> str {
+    if !spec.launch_only && !credential_origin(spec.url) {
+        return "Use HTTPS or a loopback HTTP origin to add an environment."
+    }
+    if spec.read_only || s.read_only_url == "" { return "" }
+    if same_environment_origin(s.read_only_url, spec.url) { return "This server is locked to read-only by --ro-env." }
+    if s.read_only_id == "" { return "Reconnect the --ro-env server before opening a writable connection." }
+    ""
+}
+
+priv fn configured_add(
+    mut manager: s2blood.net.Manager, mut routes: Vec<Route>, mut state: ConfiguredConnections,
+    slot: u64, spec: Connection, out: std.sync.Channel<Notice>, dir: str,
+) needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    if spec.saved is .Some(row) { state.saved.insert(slot, row.clone()) }
+    let ro_launch = spec.read_only && spec.launch_only && same_environment_origin(state.read_only_url, spec.url)
+    let reason = state.denial(spec)
+    if reason != "" {
+        // Keep startup rows available to retry after the read-only identity can
+        // be discovered. A rejected Settings submission retains no credential.
+        if spec.launch_only { state.retry.insert(slot, spec.clone()) }
+        let _ = out.send(Notice { slot, change: if spec.launch_only || spec.saved is .Some(_) { .Offline } else { .Failed } })
+        profile_error(out, reason)
+        return
+    }
+    let _ = state.retry.remove(slot)
+    match move try add_profile_connection(mut manager, mut state, slot, spec, out, dir) {
+        .Ok(route) => routes.push(move route)
+        .Err(_) => {
+            if ro_launch { state.retry.insert(slot, spec.clone()) }
+            let _ = out.send(Notice { slot, change: if ro_launch || spec.saved is .Some(_) { .Offline } else { .Failed } })
+        }
+    }
+}
+
+priv fn configured_job(
+    mut manager: s2blood.net.Manager, mut routes: Vec<Route>, mut state: ConfiguredConnections,
+    move job: ConfiguredJob, out: std.sync.Channel<Notice>, dir: str,
+) needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    match move job {
+        .Preferences { change, active_slot } => {
+            if dir == "" { return }
+            if active_slot is .Some(slot) {
+                if slot == 0 { change.active_label = .Some("") }
+                else if state.saved.lookup(slot) is .Some(row) { change.active_label = .Some(row.label.clone()) }
+            }
+            if change.theme is .None && change.inspector is .None && change.active_label is .None { return }
+            if (try save_profile_preferences(dir, change)) is .Err(_) {
+                profile_error(out, "Could not save desktop preferences.")
+            }
+        }
+        .Wire(wire) => {
+            if wire is .Add { slot, spec } {
+                configured_add(mut manager, mut routes, mut state, slot, spec, out, dir)
+                return
+            }
+            if wire is .Remove(slot) {
+                let _ = state.retry.remove(slot)
+                if state.saved.lookup(slot) is .Some(row) {
+                    if (try forget_saved_environment(dir, row)) is .Err(_) {
+                        profile_error(out, "Could not forget the saved environment. Reopen the app to retry.")
+                    } else { let _ = state.saved.remove(slot) }
+                }
+            }
+            if wire is .Reconnect(slot) {
+                let registered = false
+                for route in routes { if route.slot == slot { registered = true; break } }
+                if !registered {
+                    if state.retry.lookup(slot) is .Some(spec) {
+                        configured_add(mut manager, mut routes, mut state, slot, spec, out, dir)
+                    } else if state.saved.lookup(slot) is .Some(row) {
+                        let spec = Connection { label: row.label.clone(), url: row.url.clone(), read_only: row.read_only, saved: .Some(row.clone()) }
+                        configured_add(mut manager, mut routes, mut state, slot, spec, out, dir)
+                    }
+                    return
+                }
+            }
+            process_job(mut manager, mut routes, move wire, out)
+        }
+    }
+}
+
+priv fn configured_network(
+    jobs: std.sync.Channel<ConfiguredJob>, out: std.sync.Channel<Notice>, dir: str, cli_read_only_url: str,
+) needs { s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    let manager = s2blood.net.Manager.new()
+    defer manager.close()
+    let routes: Vec<Route> = []
+    let state = ConfiguredConnections { read_only_url: cli_read_only_url.clone() }
+    let last = std.sys.Clock.now()
+    loop {
+        if jobs.try_recv() is .Ok(job) {
+            if job is .Wire(.Quit) { return }
+            configured_job(mut manager, mut routes, mut state, move job, out, dir)
+        }
+        let heartbeat = std.sys.Clock.now() - last > 20_000_000_000
+        if heartbeat { last = std.sys.Clock.now() }
+        let busy = false
+        for i in 0..routes.len() {
+            let ix = manager.lookup(routes[i].env) ?? continue
+            if manager.clients[ix].state() is .Offline { continue }
+            let result: Option<()> = try {
+                if heartbeat { manager.clients[ix].heartbeat()? }
+                let batch = manager.clients[ix].poll()?
+                for event in batch {
+                    busy = true
+                    route_event(mut manager.clients[ix], mut routes[i], event, out)?
+                }
+            }
+            if result is .None {
+                manager.clients[ix].disconnect()
+                routes[i].following.clear()
+                let _ = routes[i].side.on_slot_offline(routes[i].slot)
+                notify(out, routes[i], .Offline)
+            }
+        }
+        if !busy { std.sys.Clock.sleep(std.time.millis(8)) }
+    }
+}
+
+fn run_configured_live(
+    move all: Vec<Connection>, theme: ui.tokens.Theme, prefs: DesktopPreferences, dir: str, cli_read_only_url: str,
+) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    let jobs = std.sync.Channel.unbounded<ConfiguredJob>()
+    defer std.sync.Channel.release(move jobs)
+    let out = std.sync.Channel.unbounded<Notice>()
+    defer std.sync.Channel.release(move out)
+    scope {
+        let worker = fork { configured_network(jobs, out, dir, cli_read_only_url) }
+        defer {
+            let _ = jobs.send(.Wire(.Quit))
+            std.tasks.Task.join_ok(move worker)
+        }
+        configured_window(move all, theme, prefs, jobs, out)
     }
 }
