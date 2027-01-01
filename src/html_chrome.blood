@@ -81,7 +81,8 @@ pub fn draw(a: Ask) -> Shot needs { t3.World } fails { Failed } {
         std.sys.Clock.sleep(std.time.millis(50))
     }
     defer { let _ = t3.memory.Memory.remove(place) }
-    let base = t3.core.env("TMPDIR") ?? "/tmp"
+    let temp = t3.core.env("TMPDIR") ?? ""
+    let base = if temp == "" { "/tmp" } else { temp.clone() }
     let dir = "${if base.ends_with("/") { base[0..t3.cut.at(base, t3.cut.less(base.len, 1))].clone() } else { base }}/t3-html-preview-${t3.core.uuid()}"
     std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => fail Failed { reason: "a temporary directory could not be created" } }
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -117,11 +118,27 @@ priv fn launch(executable: str, profile: str, port: u16) -> Browser needs { t3.W
         // Loopback would otherwise skip the proxy, and WebRTC would send UDP around it.
         "--proxy-server=socks5://127.0.0.1:$port", "--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]
+    // Match the upstream Linux launcher: a WebAssembly trap can otherwise kill the headless shell.
+    if std.os.linux() { argv.push("--disable-features=WebAssemblyTrapHandler") }
     if free { argv.push("--no-sandbox") }
     argv.push("--user-data-dir=$profile")
     argv.push("about:blank")
-    let c = t3.child.spawn_debugged(t3.agent_scopes.raised(argv), t3.child.environment([]))?
+    // Keep Chrome's private SingletonSocket under a short path even when the profile lives in a deep TMPDIR.
+    let extra: Vec<(str, str)> = if std.os.linux() { [("TMPDIR", socket_tmpdir(t3.core.env("TMPDIR") ?? ""))] } else { [] }
+    let c = t3.child.spawn_debugged(t3.agent_scopes.raised(argv), t3.child.environment(extra[0..extra.len()]))?
     Browser { pid: c.pid, to: c.stdin, from: c.stdout, err: c.stderr, sending: std.bytes.Bytes.new(), coming: std.bytes.Bytes.new() }
+}
+
+priv fn socket_tmpdir(configured: str) -> str {
+    if configured.len == 0 || configured.len > 60 { "/tmp" } else { configured.clone() }
+}
+
+test "Chrome's socket temp directory preserves short paths and avoids long ones" {
+    let path = "/${std.text.repeat("t", 59)}"
+    assert socket_tmpdir(path) == path
+    assert socket_tmpdir("$path/t") == "/tmp"
+    assert socket_tmpdir("") == "/tmp"
+    assert socket_tmpdir("/${std.text.repeat("é", 30)}") == "/tmp"
 }
 
 /// Queues a command and returns its id. `params` is a JSON object.
