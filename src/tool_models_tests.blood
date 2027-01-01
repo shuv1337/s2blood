@@ -73,6 +73,23 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     let other_launch = call(outside, "t3_thread_launch", r#"{"title":"Peer model","projectId":"p","modelSelection":{"instanceId":"b","model":"only-a"},"allowPoolFailover":true,"workspaceStrategy":{"type":"root","branch":"main"}}"#)?
     assert other_launch.str("modelSelection.instanceId") == "a"
 
+    let full = outside.clone()
+    full.access = "full-access"
+    let wide = call(full, "t3_thread_launch", r#"{"title":"Parent","projectId":"p","pool":"cursor","model":"shared","runtimeMode":"full-access","message":"Start","workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+    let caller = who.clone()
+    caller.thread = wide.str("threadId")
+    assert t3.orch.thread(caller.thread)?.str("runtimeMode") == "full-access"
+    let seats: Vec<t3.V> = [a.clone(), b.clone()]
+    for narrow in move seats {
+        narrow.set("supportedRuntimeModes", t3.js(r#"["approval-required"]"#))
+        t3.memory.Memory.put("providers:snap:${narrow.str("instanceId")}", narrow.bytes().view_of())
+    }
+    let narrowed = call(caller, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"shared"}}"#)?
+    assert t3.orch.thread(narrowed.str("childThreadId"))?.str("runtimeMode") == "approval-required"
+    let inherited = call(caller, "t3_thread_launch", r#"{"title":"Inherit","modelSelection":{"instanceId":"b","model":"only-a"},"allowPoolFailover":true,"workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+    assert inherited.str("modelSelection.instanceId") == "a" && t3.orch.thread(inherited.str("threadId"))?.str("runtimeMode") == "approval-required"
+    assert call(caller, "delegate_task", r#"{"task":"Check","runtimeMode":"full-access","target":{"pool":"cursor","model":"shared"}}"#)?.str("code") == "provider_unavailable"
+
     // The lowest-usage seat cannot run this mode. Validate options on the seat that can.
     b.set("supportedRuntimeModes", t3.js(r#"["full-access"]"#))
     t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
@@ -97,7 +114,10 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
         assert call(outside, "t3_thread_launch", r#"{"title":"Blocked","projectId":"p","modelSelection":{"instanceId":"a","model":"shared"},"allowPoolFailover":true}"#)?.str("code") == "provider_unavailable"
     }
 
+    assert (try t3.settings.disable_spent("a", t3.js(r#"{"at":"2023-11-14T22:13:20.000Z","message":"Usage limit reached."}"#).raw)) is .Ok(true)
+    assert t3.V { raw: t3.settings.now() }.has("providerInstances.a.usageLimitDisabled")
     a.setb("enabled", false)
+    a.sets("status", "disabled")
     t3.memory.Memory.put("providers:snap:a", a.bytes().view_of())
     assert call(outside, "orchestrator_capabilities", "{}")?.get("pools").len() == 0
     let replacement = call(who, "delegate_task", failover)?

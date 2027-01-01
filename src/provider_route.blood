@@ -281,19 +281,19 @@ pub fn pools(settings: t3.V, move providers: Vec<t3.V>, project: str) -> Vec<Poo
 }
 
 /// Both MCP entry points retry a missing model once against the pool's workspace catalogs.
-pub fn pool_start(project: str, cwd: str, mode: str, want: t3.V, inherited: t3.V) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+pub fn pool_start(project: str, cwd: str, mode: str, want: t3.V, inherited: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
     let e = inputs(t3.V { raw: t3.settings.now() }, project, mode, cwd)
-    let r = start(e, want, inherited)
+    let r = start(mut e, want, inherited, can_narrow)
     if cwd.len > 0 && r is .Err(.Fail(b)) && t3.js_bytes(b.view_of()).str("code") == "model_unavailable" {
         for id in members(e, want.str("pool")).ids { t3.provider_store.refresh_directory(id, cwd, false) }
         e.providers = t3.tool_models.providers(cwd)
-        return start(e, want, inherited)
+        return start(mut e, want, inherited, can_narrow)
     }
     r
 }
 
 /// Only dispatch advances the rotation, after it has checked for a receipt.
-priv fn start(e: Inputs, want: t3.V, inherited: t3.V) -> Result<t3.V, t3.tools.Answer> {
+priv fn start(mut e: Inputs, want: t3.V, inherited: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> {
     let driver = want.str("pool")
     let label = pool_label(driver)
     let count: u64 = 0
@@ -312,6 +312,8 @@ priv fn start(e: Inputs, want: t3.V, inherited: t3.V) -> Result<t3.V, t3.tools.A
     selection.sets("instanceId", group.ids[0])
     selection.sets("model", model)
     let id = pick(e, selection, true, 0)
+    // Only an inherited mode can narrow to what the selected provider offers.
+    if id.len == 0 && can_narrow { e.mode = ""; id = pick(e, selection, true, 0) }
     if id.len == 0 { return .Err(none) }
     selection.sets("instanceId", id)
     .Ok(selection)
@@ -323,7 +325,7 @@ priv fn unavailable(id: str, why: str) -> t3.orch.Refused {
 
 /// Failover can cover a temporary outage, but not a disabled driver or a missing adapter.
 priv fn replaceable(p: t3.V) -> bool {
-    t3.instances.known(p.str("driver")) && p.str("availability") != "unavailable" && p.str("status") != "disabled"
+    t3.instances.known(p.str("driver")) && p.str("availability") != "unavailable" && (!p.bool("enabled") || p.str("status") != "disabled")
 }
 
 priv fn named_seat(e: Inputs, selection: t3.V, allow: bool) -> Result<str, t3.orch.Refused> {
@@ -340,13 +342,15 @@ priv fn named_seat(e: Inputs, selection: t3.V, allow: bool) -> Result<str, t3.or
 }
 
 /// Check the replacement's catalog and modes while keeping the original request for dispatch.
-pub fn failover(project: str, mode: str, all: Vec<t3.V>, selection: t3.V) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+pub fn failover(project: str, mode: str, all: Vec<t3.V>, selection: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
     let p = t3.tool_models.provider_of(all, selection.str("instanceId"))
     if !replaceable(p) {
         return .Err(t3.tools.failed("provider_unavailable", "Provider ${selection.str("instanceId")} is disabled or has no V2 adapter."))
     }
     let e = Inputs { settings: t3.V { raw: t3.settings.now() }, providers: all.clone(), project: project.clone(), mode: mode.clone(), now: t3.core.now_ms() }
-    match named_seat(e, selection, true) {
+    let seat = named_seat(e, selection, true)
+    if seat is .Err(_) && can_narrow { e.mode = ""; seat = named_seat(e, selection, true) }
+    match seat {
         .Ok(id) => .Ok(t3.tool_models.provider_of(all, id))
         .Err(err) => .Err(t3.tools.failed("invalid_request", err.message))
     }
@@ -374,8 +378,8 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
         to = pick(e, selection, true, rotation.to_u64())
         if to.len == 0 && alias.len == 0 { return .Some(unavailable(id, "has no eligible pool member for this model")) }
     }
-    if to.len > 0 && to != id {
-        // Rotation can select a different seat than the MCP preflight, even on a quota tie.
+    if to.len > 0 && (to != id || c.bool("namedInstance.allowPoolFailover")) {
+        // Preflight may have validated a peer even when dispatch keeps the named seat.
         if first && alias.len == 0 && c.str("creationSource") == "mcp" && selection.get("options").len() > 0 {
             let p = t3.tool_models.provider_of(e.providers, to)
             let model = selection.str("model")
@@ -391,7 +395,7 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
         }
         selection.sets("instanceId", to)
         c.set("modelSelection", selection)
-        if moved && c.str("type") != "delegated_task.request" { c.sets("movedOffSpentInstanceId", id) }
+        if moved && to != id && c.str("type") != "delegated_task.request" { c.sets("movedOffSpentInstanceId", id) }
     }
     .None
 }

@@ -204,16 +204,18 @@ priv fn parameter(option: str) -> str { match option { "contextWindow" => "conte
 priv fn plain(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
 
 priv fn worker_at(entry: str, original: Vec<str>) -> Option<(Vec<str>, Vec<str>)> needs { t3.World } {
+    // The worker starts in the session's directory, which can differ from the server's.
+    let real = std.sys.Fs.resolve(entry) ?? return .None
     let lower = std.text.ascii_lower_str(entry)
     if !lower.ends_with(".mjs") && !lower.ends_with(".js") && !lower.ends_with(".cjs") {
-        if !t3.launchers.runs(entry) || t3.instances.real(entry) == t3.launchers.program() { return .None }
-        return .Some(([entry.clone(), "__cursor-sdk-worker"], original.clone()))
+        if !t3.launchers.runs(real) || real == t3.launchers.program() { return .None }
+        return .Some(([real, "__cursor-sdk-worker"], original.clone()))
     }
-    if !t3.paths.is_file(entry) { return .None }
+    if !t3.paths.is_file(real) { return .None }
     let env = original.clone()
     let node = t3.instances.which("node", env) ?? return .None
     t3.instances.put(mut env, "ELECTRON_RUN_AS_NODE", "1")
-    .Some(([node, entry.clone(), "__cursor-sdk-worker"], env))
+    .Some(([node, real, "__cursor-sdk-worker"], env))
 }
 
 /// An explicit worker wins. Only absolute clients identify an install: never search a project
@@ -257,14 +259,19 @@ test "Cursor worker: scripts need Node, standalone installs beside linked client
             assert sibling("client", cfg.env) is .None
             assert worker_at("$dir/self", cfg.env) is .None
             assert worker_at("$dir/t3", cfg.env) is .None
-            assert worker() is .Some(w) && w.0 == ["$dir/runtime/t3", "__cursor-sdk-worker"] && w.1 == cfg.env
+            let shell = std.sys.Fs.resolve("/bin/sh")?
+            let up = "."
+            for part in std.text.split(std.sys.Fs.resolve(".")?, "/") { if part.len > 0 { up = "$up/.." } }
+            assert worker_at("$up$dir/runtime/t3", cfg.env) is .Some(rel) && rel.0[0] == shell
+            assert worker() is .Some(w) && w.0 == [shell.clone(), "__cursor-sdk-worker"] && w.1 == cfg.env
             std.sys.Fs.write_atomic("$dir/runtime/bin.mjs", "")?
+            assert worker_at("$up$dir/runtime/bin.mjs", ["PATH=$dir"]) is .Some(script) && script.0[1] == "$dir/runtime/bin.mjs"
             t3.core.Cfg.set_env(["PATH=$dir"])
             assert worker() is .Some(js) && js.0 == ["$dir/node", "$dir/runtime/bin.mjs", "__cursor-sdk-worker"] && js.1.contains("ELECTRON_RUN_AS_NODE=1")
             std.sys.Fs.write_atomic("$dir/bin.mjs", "")?
             assert worker() is .Some(local) && local.0[1] == "$dir/bin.mjs"
             t3.core.Cfg.set_env(["T3CODE_CURSOR_WORKER=$dir/runtime/t3"])
-            assert worker() is .Some(bin) && bin.0 == ["$dir/runtime/t3", "__cursor-sdk-worker"]
+            assert worker() is .Some(bin) && bin.0 == [shell, "__cursor-sdk-worker"]
             std.sys.Fs.write_atomic("$dir/main.CJS", "")?
             t3.core.Cfg.set_env(["T3CODE_CURSOR_WORKER=$dir/main.CJS"])
             assert worker() is .None

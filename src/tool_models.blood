@@ -362,14 +362,14 @@ pub fn named(want: t3.V) -> t3.V {
 
 /// The agent, model and options for new work asked for with `want`, taken from the calling thread where left out.
 /// `again` repeats an accepted request, which nothing that changed since may refuse.
-pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "") -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "", can_narrow: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
     let cwd = folder(t)?
     if want.has("pool") {
         if want.has("providerInstanceId") || want.has("driverKind") { return .Err(no("invalid_request", "Pass target.pool, or providerInstanceId or driverKind, not both.")) }
-        let chosen = match t3.provider_route.pool_start(t.str("projectId"), cwd, mode, want, t.get("modelSelection")) { .Ok(s) => s, .Err(a) => return .Err(a) }
+        let chosen = match t3.provider_route.pool_start(t.str("projectId"), cwd, mode, want, t.get("modelSelection"), can_narrow) { .Ok(s) => s, .Err(a) => return .Err(a) }
         return resolve(t, want, providers(cwd), again, mode, chosen)
     }
-    let r = resolve(t, want, providers(cwd), again, mode, t3.js_null())
+    let r = resolve(t, want, providers(cwd), again, mode, t3.js_null(), can_narrow)
     let id = if want.has("providerInstanceId") { want.str("providerInstanceId") } else if want.has("driverKind") { "" } else { t.str("modelSelection.instanceId") }
     if id.len > 0 && !again && !want.bool("allowPoolFailover") {
         if r is .Err(.Fail(b)) {
@@ -385,7 +385,7 @@ pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "") -> Result<Target, 
     r
 }
 
-priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, chosen: t3.V) -> Result<Target, t3.tools.Answer> needs { t3.World } {
+priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, chosen: t3.V, can_narrow: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } {
     let had = t.get("modelSelection")
     let driver = want.str("driverKind")
     let id = if chosen.is_null() { want.str("providerInstanceId") } else { chosen.str("instanceId") }
@@ -419,7 +419,7 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, cho
     s.sets("instanceId", id)
     s.sets("model", model)
     if replaceable && !again {
-        p = match t3.provider_route.failover(t.str("projectId"), mode, all, s) { .Ok(peer) => peer, .Err(a) => return .Err(a) }
+        p = match t3.provider_route.failover(t.str("projectId"), mode, all, s, can_narrow) { .Ok(peer) => peer, .Err(a) => return .Err(a) }
         same = p.str("instanceId") == had.str("instanceId")
     }
     let other = if asked.len > 0 { switched(p, model, want.get("options")) } else { t3.js_null() }
