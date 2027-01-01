@@ -17,7 +17,11 @@ priv const MEASURE: str = "(() => { const root = document.documentElement; retur
 /// The original's `HtmlRenderBrowserError`. `output` is what the browser last printed, when it ended by itself.
 pub struct Failed { reason: str, exit: str = "", output: Option<str> = .None }
 
-pub fn Failed.message(f: Failed) -> str { "Headless Chrome could not render the page: ${f.reason}${f.exit}." }
+/// What happened, with the end of what the browser printed when it ended by itself.
+pub fn Failed.message(f: Failed) -> str {
+    let last = t3.browser_host.excerpt(f.output ?? "")
+    "Headless Chrome could not render the page: ${f.reason}${f.exit}.${if last.len > 0 { " Browser stderr: $last" } else { "" }}"
+}
 
 pub struct Shot {
     png: str = "",
@@ -81,9 +85,7 @@ pub fn draw(a: Ask) -> Shot needs { t3.World } fails { Failed } {
         std.sys.Clock.sleep(std.time.millis(50))
     }
     defer { let _ = t3.memory.Memory.remove(place) }
-    let temp = t3.core.env("TMPDIR") ?? ""
-    let base = if temp == "" { "/tmp" } else { temp.clone() }
-    let dir = "${if base.ends_with("/") { base[0..t3.cut.at(base, t3.cut.less(base.len, 1))].clone() } else { base }}/t3-html-preview-${t3.core.uuid()}"
+    let dir = scratch(t3.core.env("TMPDIR") ?? "", t3.core.uuid())
     std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => fail Failed { reason: "a temporary directory could not be created" } }
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let at = std.sys.SocketAddr.localhost(0)
@@ -111,8 +113,14 @@ priv fn browse(a: Ask, profile: str, port: u16, until: i64) -> Shot needs { t3.W
     r?
 }
 
-priv fn launch(executable: str, profile: str, port: u16) -> Browser needs { t3.World } fails { std.os.Errno } {
-    let free = t3.browser_host.free()
+/// A preview's own folder, made for it and removed after it: `id` is new every time, so its profile inside is never
+/// another preview's, nor one of the profiles `t3.browser` keeps in the server's state.
+priv fn scratch(temp: str, id: str) -> str {
+    let base = if temp == "" { "/tmp" } else { temp.clone() }
+    "${if base.ends_with("/") { base[0..t3.cut.at(base, t3.cut.less(base.len, 1))].clone() } else { base }}/t3-html-preview-$id"
+}
+
+priv fn flags(executable: str, profile: str, port: u16, free: bool) -> Vec<str> {
     let argv: Vec<str> = [
         executable.clone(), "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--block-new-web-contents",
         // Loopback would otherwise skip the proxy, and WebRTC would send UDP around it.
@@ -123,6 +131,11 @@ priv fn launch(executable: str, profile: str, port: u16) -> Browser needs { t3.W
     if free { argv.push("--no-sandbox") }
     argv.push("--user-data-dir=$profile")
     argv.push("about:blank")
+    argv
+}
+
+priv fn launch(executable: str, profile: str, port: u16) -> Browser needs { t3.World } fails { std.os.Errno } {
+    let argv = flags(executable, profile, port, t3.browser_host.free())
     // Keep Chrome's private SingletonSocket under a short path even when the profile lives in a deep TMPDIR.
     let extra: Vec<(str, str)> = if std.os.linux() { [("TMPDIR", socket_tmpdir(t3.core.env("TMPDIR") ?? ""))] } else { [] }
     let c = t3.child.spawn_debugged(t3.agent_scopes.raised(argv), t3.child.environment(extra[0..extra.len()]))?
@@ -139,6 +152,24 @@ test "Chrome's socket temp directory preserves short paths and avoids long ones"
     assert socket_tmpdir("$path/t") == "/tmp"
     assert socket_tmpdir("") == "/tmp"
     assert socket_tmpdir("/${std.text.repeat("é", 30)}") == "/tmp"
+}
+
+test "a preview's profile is in a folder of its own, and Chrome is told no other" {
+    assert scratch("/tmp/", "a") == "/tmp/t3-html-preview-a" && scratch("", "b") == "/tmp/t3-html-preview-b" && scratch("/deep/tmp", "c") == "/deep/tmp/t3-html-preview-c"
+    let argv = flags("/chrome", "${scratch("/tmp", "a")}/profile", 9, false)
+    assert argv[0] == "/chrome" && argv[argv.len() - 2] == "--user-data-dir=/tmp/t3-html-preview-a/profile" && argv[argv.len() - 1] == "about:blank"
+    let profiles: u64 = 0
+    for a in argv { if a.starts_with("--user-data-dir") { profiles += 1 } }
+    assert profiles == 1 && argv.contains("--proxy-server=socks5://127.0.0.1:9") && argv.contains("--headless=new")
+    assert !argv.contains("--no-sandbox") && flags("/chrome", "/p", 9, true).contains("--no-sandbox")
+}
+
+test "a browser that ended by itself is told with the end of what it printed" {
+    let plain = "Headless Chrome could not render the page: the browser exited unexpectedly"
+    assert Failed.message(Failed { reason: "the browser exited unexpectedly" }) == "$plain."
+    assert Failed.message(Failed { reason: "the browser exited unexpectedly", exit: " (exit code 1)", output: .Some(" \n") }) == "$plain (exit code 1)."
+    let said = "[1:1:ERROR:a.cc(2)] cannot open display\n[1:1:ERROR:b.cc(3)] token=hunter2\n"
+    assert Failed.message(Failed { reason: "the browser exited unexpectedly", exit: " (signal SIGTRAP)", output: .Some(said) }) == "$plain (signal SIGTRAP). Browser stderr: [1:1:ERROR:a.cc(2)] cannot open display [1:1:ERROR:b.cc(3)] token=[REDACTED]"
 }
 
 /// Queues a command and returns its id. `params` is a JSON object.
@@ -368,8 +399,7 @@ priv fn exchange(mut b: Browser, ms: i32) -> bool needs { t3.World } {
 priv fn print(mut b: Browser) -> bool needs { t3.World } {
     let said = std.bytes.Bytes.new()
     if t3.child.read(b.err, mut said) == 0 { t3.child.close(b.err); b.err = -1; return false }
-    let all = "${b.printed}${std.text.from_utf8_lossy(said.view_of())}"
-    b.printed = t3.wire.tail_units(all, 2048).clone()
+    b.printed = t3.browser_host.printed(b.printed, std.text.from_utf8_lossy(said.view_of()))
     true
 }
 

@@ -244,6 +244,14 @@ priv fn flags(dir: str) -> Vec<str> needs { t3.World } {
     v
 }
 
+/// Why a browser that was started never answered. `said` is what it printed, `held` what `t3.browser_host.locks`
+/// found in its profile before it started.
+priv fn unstarted(exe: str, profile: str, dir: str, said: str, held: Vec<str>) -> str needs { t3.World } {
+    // Only a profile that was held, or words that name the profile, explain its end better than a guess about this machine.
+    let why = t3.browser_host.trouble(exe, if held.len() > 0 { "$said " } else { said.clone() }, held.len() == 0)
+    why ?? t3.browser_host.unstarted("browserType.${if profile == "" { "launch" } else { "launchPersistentContext" }}: ${t3.browser_cdp.CLOSED}", dir, said, held)
+}
+
 /// The running browser for a profile, started when it is not; "" is the one that isolated tabs share.
 pub fn browser_for(profile: str) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
     // Before the lock: a first installation takes minutes, and clearing a profile need not wait for it.
@@ -261,9 +269,13 @@ pub fn browser_for(profile: str) -> str needs { t3.World } fails { t3.browser_cd
     }
     let dir = if profile == "" { "${root_dir()}/shared-${t3.core.uuid()}" } else { profile_dir(profile) }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail t3.browser_cdp.Failed { tag: "", message: "The browser profile's folder could not be made." } }
+    // A shared folder is new, so only a kept profile can be another browser's already.
+    let held: Vec<str> = if profile == "" { [] } else { t3.browser_host.locks(dir) }
     let b = t3.browser_cdp.launch(exe, flags(dir))?
     if profile == "" { t3.memory.Memory.put("browser:shared:$b", std.bytes.of_str(dir)) }
-    let version = t3.browser_cdp.call(b, "", "Browser.getVersion") catch { t3.browser_cdp.Failed { .. } => { t3.browser_cdp.shut(b); fail t3.browser_cdp.Failed { tag: "", message: t3.browser_host.trouble(exe, "") ?? "browserType.${if profile == "" { "launch" } else { "launchPersistentContext" }}: ${t3.browser_cdp.CLOSED}" } } }
+    let version = t3.browser_cdp.call(b, "", "Browser.getVersion") catch { t3.browser_cdp.Failed { .. } => { t3.browser_cdp.shut(b); fail t3.browser_cdp.Failed { tag: "", message: unstarted(exe, profile, dir, t3.browser_cdp.stderr_of(b), held) } } }
+    // It answered, so what it printed meanwhile explains nothing.
+    let _ = t3.browser_cdp.stderr_of(b)
     t3.memory.Memory.put("browser:version:$b", version.bytes().view_of())
     // Each new page waits until it is watched, so that nothing it does first is missed.
     let _ = t3.browser_cdp.call(b, "", "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true}")?

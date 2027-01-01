@@ -197,6 +197,12 @@ priv fn browser() -> str needs { t3.World } fails { t3.preview.NoBrowser } {
     t3.preview.browser()?
 }
 
+/// What a preview that failed tells: this machine's trouble when it is to blame, else how the browser ended
+/// and what it printed last.
+priv fn unrendered(executable: str, f: t3.chrome.Failed) -> str needs { t3.World } {
+    t3.browser_host.trouble(executable, "${f.output ?? ""} ") ?? f.message()
+}
+
 priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError, Refused, regex.Refused } {
     let input = source(who, i)?
     let width = std.num.max(240, std.num.min(1600, number(i, "width") ?? COLUMN)).to_u64()
@@ -218,7 +224,7 @@ priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer need
     let shot = t3.chrome.draw(t3.chrome.Ask {
         executable: executable.clone(), html: page.html.clone(), widths: [width], fragment: "#t3-theme=${t3.media.component(theme.encode())}", appearance,
         picture: true, until: 0, late: "the page did not finish loading within 20 seconds",
-    }) catch { t3.chrome.Failed { reason, exit, output } => fail Refused { code: "orchestration_error", message: t3.browser_host.trouble(executable, "${output ?? ""} ") ?? t3.chrome.Failed.message(t3.chrome.Failed { reason, exit }) } }
+    }) catch { t3.chrome.Failed { reason, exit, output } => fail Refused { code: "orchestration_error", message: unrendered(executable, t3.chrome.Failed { reason, exit, output }) } }
     let b = std.bytes.Bytes.new()
     t3.json.obj(mut b)
     t3.json.kint(mut b, "width", width.to_i64())

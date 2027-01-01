@@ -115,3 +115,52 @@ test "html_preview captures a PNG with real headless Chrome on Linux x86-64" {
         }
     }
 }
+
+/// A stand-in for Chrome: tells the profile and the temp directory it was given, then ends as a browser that cannot start.
+priv const FAKE_CHROME: str = r#"#!/bin/sh
+for a in "$@"; do case "$a" in --user-data-dir=*) echo "profile=${a#--user-data-dir=}" >&2 ;; esac; done
+echo "tmp=$TMPDIR" >&2
+echo "[1:1:ERROR:ozone.cc(1)] cannot open display token=hunter2" >&2
+exit 7
+"#
+
+priv fn line_of(said: str, key: str) -> str {
+    for l in std.text.split(said, "\n") { if l.starts_with(key) { return l[t3.cut.at(l, key.len)..l.len].clone() } }
+    ""
+}
+
+test "html_preview keeps what a failed browser printed and gives every run a profile of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-html-${t3.core.uuid()}"
+        let cfg = t3.acp_registry.lab(dir)
+        std.sys.Fs.make_dir_all(cfg.home)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        cfg.env.push("TMPDIR=$dir")
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let exe = "$dir/chrome"
+            std.sys.Fs.write_atomic(exe, FAKE_CHROME)?
+            assert t3.paths.run(["/bin/chmod", "755", exe.clone()], "/", 100, 5000).code == 0
+            let profiles: Vec<str> = []
+            for _ in 0..2 {
+                let r: Result<t3.chrome.Shot, t3.chrome.Failed> = try t3.chrome.draw(t3.chrome.Ask { executable: exe.clone(), html: "<p>page", widths: [320], fragment: "", appearance: "dark", picture: true, until: 0, late: "late" })
+                let f = match r { .Err(f) => f.clone(), .Ok(_) => t3.chrome.Failed { reason: "it drew" } }
+                assert f.reason == "the browser exited unexpectedly" && f.exit == " (exit code 7)"
+                let said = f.output ?? ""
+                let profile = line_of(said, "profile=")
+                // Its own folder under the temp directory, gone with the preview, and no profile a tab's browser keeps.
+                assert profile.starts_with("$dir/t3-html-preview-") && profile.ends_with("/profile") && !profiles.contains(profile)
+                assert !(std.sys.Fs.exists(t3.paths.dir(profile)) ?? true)
+                assert !profile.starts_with(t3.paths.dir(t3.browser.profile_dir("default")))
+                if std.os.linux() { assert line_of(said, "tmp=") == (if dir.len > 60 { "/tmp" } else { dir.clone() }) }
+                profiles.push(profile)
+                // This machine is not to blame, so the browser's own words are what is told.
+                let told = unrendered(exe, f)
+                assert told.starts_with("Headless Chrome could not render the page: the browser exited unexpectedly (exit code 7). Browser stderr: profile=")
+                assert told.ends_with("[1:1:ERROR:ozone.cc(1)] cannot open display token=[REDACTED]") && !told.contains("hunter2")
+            }
+            assert t3.memory.Memory.keys("chrome:").len() == 0
+        }
+    }
+}

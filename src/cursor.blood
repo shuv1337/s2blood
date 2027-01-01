@@ -203,20 +203,38 @@ priv fn parameter(option: str) -> str { match option { "contextWindow" => "conte
 
 priv fn plain(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
 
-priv fn worker_at(entry: str, original: Vec<str>) -> Option<(Vec<str>, Vec<str>)> needs { t3.World } {
+/// The worker at `entry`, or why it is none, in words that follow "which".
+priv fn located(entry: str, original: Vec<str>) -> Result<(Vec<str>, Vec<str>), str> needs { t3.World } {
     // The worker starts in the session's directory, which can differ from the server's.
-    let real = std.sys.Fs.resolve(entry) ?? return .None
+    let real = std.sys.Fs.resolve(entry) ?? return .Err("does not exist")
+    // A path that is not there still resolves.
+    if !(std.sys.Fs.exists(real) ?? false) { return .Err("does not exist") }
     let lower = std.text.ascii_lower_str(entry)
     if !lower.ends_with(".mjs") && !lower.ends_with(".js") && !lower.ends_with(".cjs") {
-        if !t3.launchers.runs(real) || real == t3.launchers.program() { return .None }
-        return .Some(([real, "__cursor-sdk-worker"], original.clone()))
+        if !t3.launchers.runs(real) { return .Err("is not an executable file") }
+        if real == t3.launchers.program() { return .Err("is this server itself, which has no Cursor SDK worker") }
+        return .Ok(([real, "__cursor-sdk-worker"], original.clone()))
     }
-    if !t3.paths.is_file(real) { return .None }
+    if !t3.paths.is_file(real) { return .Err("is not a file") }
     let env = original.clone()
-    let node = t3.instances.which("node", env) ?? return .None
-    let executable = std.sys.Fs.resolve(node) ?? return .None
+    let node = t3.instances.which("node", env) ?? return .Err(NO_NODE)
+    let executable = std.sys.Fs.resolve(node) ?? return .Err(NO_NODE)
     t3.instances.put(mut env, "ELECTRON_RUN_AS_NODE", "1")
-    .Some(([executable, real, "__cursor-sdk-worker"], env))
+    .Ok(([executable, real, "__cursor-sdk-worker"], env))
+}
+
+priv const NO_NODE: str = "is a script, and Node.js is not on the server's PATH"
+
+priv fn worker_at(entry: str, original: Vec<str>) -> Option<(Vec<str>, Vec<str>)> needs { t3.World } { located(entry, original).ok() }
+
+/// Why `worker()` found none, for whoever runs the server.
+pub fn worker_missing() -> str needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    let entry = t3.instances.get(cfg.env, "T3CODE_CURSOR_WORKER") ?? ""
+    if entry.len > 0 {
+        if located(entry, cfg.env) is .Err(why) { return "T3CODE_CURSOR_WORKER is set to $entry, which $why. Point it at the standalone t3 executable of a T3 Code server with the Cursor SDK, or at its bin.mjs with Node.js on the server's PATH." }
+    }
+    "Grok Build needs a T3 Code server with the Cursor SDK. Set T3CODE_CURSOR_WORKER to its standalone t3 executable or its bin.mjs with Node.js on the server's PATH."
 }
 
 /// An explicit worker wins. Only absolute clients identify an install: never search a project

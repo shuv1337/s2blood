@@ -9,10 +9,42 @@ struct Inputs {
     mode: str,
     now: i64,
     can_narrow: bool = false,
+    /// Seats that sit out after a failed launch: `cooling`.
+    cooling: Vec<str> = [],
+    /// The thread has a turn in progress, whose session holds its seat.
+    active_run: bool = false,
 }
 
 priv fn inputs(s: t3.V, project: str, mode: str, cwd: str = "") -> Inputs needs { t3.World } {
-    Inputs { settings: s.clone(), project: project.clone(), mode: mode.clone(), providers: t3.tool_models.providers(cwd), now: t3.core.now_ms() }
+    let providers = t3.tool_models.providers(cwd)
+    let now = t3.core.now_ms()
+    Inputs { settings: s.clone(), project: project.clone(), mode: mode.clone(), cooling: cooling(providers, now), providers, now }
+}
+
+/// How long a seat sits out after its agent failed to launch. One failure starts it. It ends when the
+/// time is up, so the next start is the one that tries the seat again, or sooner once the seat opens an
+/// agent. A health check does not end it: it cannot tell that a launch would work. It is kept in memory:
+/// a restarted server tries every seat again.
+pub const LAUNCH_COOLDOWN_MS: i64 = 300_000
+priv const COOLING: str = "providers:launch_cooldown:"
+
+pub fn record_launch_failure(id: str, now: i64) needs { t3.memory.Memory } {
+    if id.len > 0 { t3.memory.Memory.put("$COOLING$id", std.bytes.of_str("${now + LAUNCH_COOLDOWN_MS}")) }
+}
+
+pub fn clear_launch_failure(id: str) needs { t3.memory.Memory } { let _ = t3.memory.Memory.remove("$COOLING$id") }
+
+/// When the seat may launch again, 0 when it may now. A clock that was set back cannot stretch the wait.
+pub fn launch_cooldown_until(id: str, now: i64) -> i64 needs { t3.memory.Memory } {
+    let kept = t3.memory.Memory.get("$COOLING$id") ?? return 0
+    let until = std.text.parse_i64(std.text.from_utf8_lossy(kept.view_of())) ?? 0
+    if until > now && until - now <= LAUNCH_COOLDOWN_MS { until } else { 0 }
+}
+
+priv fn cooling(providers: Vec<t3.V>, now: i64) -> Vec<str> needs { t3.memory.Memory } {
+    let out: Vec<str> = []
+    for p in providers { let id = p.str("instanceId"); if launch_cooldown_until(id, now) > 0 { out.push(id) } }
+    out
 }
 
 priv fn instance(s: t3.V, id: str) -> t3.V { s.get("providerInstances").get_key(id) }
@@ -133,6 +165,7 @@ priv fn member_issue(e: Inputs, p: t3.V, id: str) -> str {
     if p.str("auth.status") == "unauthenticated" { return "is signed out" }
     if p.str("availability") == "unavailable" { return "is unavailable" }
     if p.str("status") == "error" { return "is failing: status error" }
+    if e.cooling.contains(id) { return "is cooling down after a launch failure" }
     ""
 }
 priv fn unfit(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
@@ -302,7 +335,8 @@ pub fn alias_start(project: str, cwd: str, mode: str, pool_id: str, caller: t3.m
 pub fn alias_pools(settings: t3.V, move providers: Vec<t3.V>, caller: t3.mcp_access.Ground) -> Vec<t3.V> needs { std.sys.Clock, t3.memory.Memory } {
     let out: Vec<t3.V> = []
     if !settings.bool("modelAliasesEnabled") { return out }
-    let e = Inputs { settings: settings.clone(), providers, project: caller.thread.str("projectId"), mode: caller.runtime.clone(), now: t3.core.now_ms(), can_narrow: true }
+    let now = t3.core.now_ms()
+    let e = Inputs { settings: settings.clone(), cooling: cooling(providers, now), providers, project: caller.thread.str("projectId"), mode: caller.runtime.clone(), now, can_narrow: true }
     let aliases = settings.get("modelAliases")
     for i in 0..aliases.len() {
         let a = aliases.item(i)
@@ -381,6 +415,7 @@ priv fn members(e: Inputs, driver: str) -> Pool {
     group
 }
 
+/// A cooldown is too short to change which pools there are: it only steers starts.
 pub fn pools(settings: t3.V, move providers: Vec<t3.V>, project: str) -> Vec<Pool> {
     let e = Inputs { settings: settings.clone(), providers, project: project.clone(), mode: "", now: 0 }
     let seen: Vec<str> = []
@@ -465,7 +500,8 @@ pub fn failover(project: str, mode: str, all: Vec<t3.V>, selection: t3.V, can_na
     if allow && !replaceable(p) {
         return .Err(t3.tools.failed("provider_unavailable", "Provider ${selection.str("instanceId")} is disabled or has no V2 adapter."))
     }
-    let e = Inputs { settings: t3.V { raw: t3.settings.now() }, providers: all.clone(), project: project.clone(), mode: mode.clone(), now: t3.core.now_ms() }
+    let now = t3.core.now_ms()
+    let e = Inputs { settings: t3.V { raw: t3.settings.now() }, providers: all.clone(), project: project.clone(), mode: mode.clone(), now, cooling: cooling(all, now) }
     let seat = named_seat(e, selection, allow)
     if seat is .Err(_) && can_narrow { e.can_narrow = true; seat = named_seat(e, selection, allow) }
     match seat {
@@ -494,6 +530,17 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
     } else if first && driver.len > 0 && enabled(e, id) {
         to = pick(e, selection, true, next_rotation(driver))
         if to.len == 0 && alias.len == 0 { return .Some(unavailable(id, "has no eligible pool member for this model")) }
+    }
+    // A thread does not stay on a pool seat that just failed to launch while a peer can take its next turn. A named
+    // seat was decided above, and one picked on purpose is tried again. With no peer the thread keeps its seat: its
+    // session there may be running, and its turn is what tries the seat again.
+    let stay = if to.len > 0 { to.clone() } else { id.clone() }
+    // What belongs to the session the thread has stays on its seat: anything sent while a turn is in progress, a
+    // steer or restart, and a bare `/logout` or `/compact`.
+    let bound = e.active_run || (c.str("deliveryIntent") is "steer" | "restart") || (c.get("attachments").len() == 0 && (std.text.lower(c.str("text").trim()) is "/logout" | "/compact"))
+    if !first && !bound && !c.has("namedInstance") && !c.bool("modelSelectionExplicit") && e.cooling.contains(stay) && pool(e.settings, stay).len > 0 {
+        let peer = pick(e, selection, true, 0)
+        if peer.len > 0 { to = peer }
     }
     if to.len > 0 && (to != id || c.bool("namedInstance.allowPoolFailover")) {
         // Preflight already checked the parent's held mode on the validated seat.
@@ -541,6 +588,7 @@ pub fn prepare(mut c: t3.V, t: t3.V, launch: bool = false) -> Option<t3.orch.Ref
         else if c.str("type") == "delegated_task.request" { cwd = t3.tool_models.folder(t)? }
     }
     let e = inputs(s, project, if c.has("runtimeMode") { c.str("runtimeMode") } else { t.str("runtimeMode") }, cwd)
+    e.active_run = !first && t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status in ('preparing','starting','running','waiting')", [.Text(t.str("id"))])? > 0
     // Keep the validated alias candidate and its options on the first turn, even
     // when the thread was created without a prompt and the send carries no alias.
     if checked_alias || first_alias_send {
