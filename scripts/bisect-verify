@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/bisect-verify --good <ref> [--bad <ref>] [--cmd <command>]
+                             [--receipt <path>] [--dry-run]
+
+Find the first commit after a good ref at which a check fails.
+
+The check runs in a disposable git worktree under $TMPDIR, which is removed
+when the run ends. Your working tree, index, HEAD, branches and bisect state
+are not touched.
+
+Options:
+  --good <ref>      A commit at which the check passes. Required, and must be
+                    an ancestor of --bad.
+  --bad <ref>       The commit to test (default HEAD).
+  --cmd <command>   The check, run with bash -c at the top of the worktree
+                    (default ./scripts/verify fast, as committed at each
+                    commit). Exit 0 marks the commit good, 125 marks it
+                    untestable, any other status below 128 marks it bad, and
+                    128 or above stops the run. The worktree is reset and
+                    cleaned after every run of the check.
+  --receipt <path>  Write a one-line JSON receipt of the result to <path>.
+                    Fields: schema, repo, status, reason, good, bad,
+                    first_bad, commits, runs, command (default|custom),
+                    started_at, finished_at, duration_ms. It holds names and
+                    commit ids only, never a path, a hostname, the command or
+                    its output. It replaces <path> in one rename.
+  --dry-run         Print the plan. Run nothing, create no worktree and write
+                    no receipt.
+
+Exit status:
+  0  --bad passes, so there is nothing to bisect
+  1  --bad fails; the first bad commit is printed
+  2  usage error, refs that cannot be bisected, or an unusable TMPDIR or
+     receipt path
+  3  no verdict: --good fails too, a commit could not be tested, git bisect
+     stopped early, or the run itself failed
+
+Environment:
+  TMPDIR  Parent of the worktree (defaults to /mnt/data/tmp when writable, else /tmp)
+EOF
+}
+
+usage_error() {
+  echo "bisect-verify: $*" >&2
+  usage >&2
+  exit 2
+}
+
+GOOD_REF=""
+BAD_REF=HEAD
+DEFAULT_CMD="./scripts/verify fast"
+CMD=$DEFAULT_CMD
+RECEIPT_PATH=""
+DRY_RUN=0
+
+# require_value <flag> <argument count> <next argument>: the flag has a value.
+require_value() {
+  [ "$2" -ge 2 ] && [ -n "${3:-}" ] || usage_error "$1 requires a value"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    --good)
+      require_value "$1" "$#" "${2:-}"
+      GOOD_REF=$2
+      shift
+      ;;
+    --good=*) GOOD_REF=${1#--good=} ;;
+    --bad)
+      require_value "$1" "$#" "${2:-}"
+      BAD_REF=$2
+      shift
+      ;;
+    --bad=*) BAD_REF=${1#--bad=} ;;
+    --cmd)
+      require_value "$1" "$#" "${2:-}"
+      CMD=$2
+      shift
+      ;;
+    --cmd=*) CMD=${1#--cmd=} ;;
+    --receipt)
+      require_value "$1" "$#" "${2:-}"
+      RECEIPT_PATH=$2
+      shift
+      ;;
+    --receipt=*) RECEIPT_PATH=${1#--receipt=} ;;
+    --dry-run) DRY_RUN=1 ;;
+    *) usage_error "unexpected argument: $1" ;;
+  esac
+  shift
+done
+
+[ -n "$GOOD_REF" ] || usage_error "--good <ref> is required"
+[ -n "$BAD_REF" ] || usage_error "--bad requires a value"
+[ -n "$CMD" ] || usage_error "--cmd requires a value"
+case "$GOOD_REF" in -*) usage_error "--good is not a ref: $GOOD_REF" ;; esac
+case "$BAD_REF" in -*) usage_error "--bad is not a ref: $BAD_REF" ;; esac
+
+log() {
+  echo "bisect-verify: $*" >&2
+}
+
+die() {
+  log "$*"
+  exit 2
+}
+
+canonical_dir() { (CDPATH='' cd -P -- "$1" && pwd -P); }
+
+# Milliseconds since the epoch. BSD date prints a literal N for %N, so stock
+# macOS bash 3.2 falls back to whole seconds.
+now_ms() {
+  local t
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    t=${EPOCHREALTIME/[.,]/}
+    printf '%s\n' "${t%???}"
+    return 0
+  fi
+  t=$(date +%s%N 2>/dev/null || true)
+  case "$t" in
+    ''|*[!0-9]*) printf '%s000\n' "$(date +%s)" ;;
+    *) printf '%s\n' "${t%??????}" ;;
+  esac
+}
+
+# A relative receipt path is relative to the caller's directory.
+if [ -n "$RECEIPT_PATH" ]; then
+  case "$RECEIPT_PATH" in
+    /*) ;;
+    *) RECEIPT_PATH="$PWD/$RECEIPT_PATH" ;;
+  esac
+fi
+
+STARTED_MS=$(now_ms)
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+
+# Run from a hook or another git command, the caller's GIT_DIR, GIT_INDEX_FILE
+# and the like would point the worktree's git commands at the caller's repo.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
+
+git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git work tree: $ROOT"
+
+GOOD=$(git -C "$ROOT" rev-parse --verify --quiet "${GOOD_REF}^{commit}") || die "--good is not a commit: $GOOD_REF"
+BAD=$(git -C "$ROOT" rev-parse --verify --quiet "${BAD_REF}^{commit}") || die "--bad is not a commit: $BAD_REF"
+[ "$GOOD" != "$BAD" ] || die "--good and --bad are the same commit: $GOOD"
+git -C "$ROOT" merge-base --is-ancestor "$GOOD" "$BAD" || die "--good ($GOOD_REF) is not an ancestor of --bad ($BAD_REF)"
+COMMITS=$(git -C "$ROOT" rev-list --count "$GOOD..$BAD")
+
+# On a linear history, bisecting N commits whose last one is known bad takes
+# at most ceil(log2(N)) runs of the check. Merges can add a run.
+MAX_STEPS=0
+span=1
+while [ "$span" -lt "$COMMITS" ]; do
+  span=$((span * 2))
+  MAX_STEPS=$((MAX_STEPS + 1))
+done
+
+# Prefer /mnt/data/tmp only when it is known writable.
+if [ -z "${TMPDIR:-}" ]; then
+  if [ -d /mnt/data/tmp ] && [ -w /mnt/data/tmp ] && [ -x /mnt/data/tmp ]; then
+    TMPDIR=/mnt/data/tmp
+  else
+    TMPDIR=/tmp
+  fi
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+  cat <<EOF
+bisect-verify: dry run, nothing was run
+  good:     $GOOD
+  bad:      $BAD
+  commits:  $COMMITS after good, up to and including bad
+  runs:     about $((MAX_STEPS + 2)) (bad, good, and some $MAX_STEPS bisect steps)
+  command:  $CMD
+  worktree: a new directory under $TMPDIR, removed afterwards
+EOF
+  exit 0
+fi
+
+mkdir -p "$TMPDIR" || die "cannot create TMPDIR: $TMPDIR"
+TMPDIR_REAL=$(canonical_dir "$TMPDIR") || die "cannot resolve TMPDIR: $TMPDIR"
+[ -w "$TMPDIR_REAL" ] && [ -x "$TMPDIR_REAL" ] || die "TMPDIR is not writable: $TMPDIR"
+export TMPDIR=$TMPDIR_REAL
+
+WORK=""
+WORKTREE=""
+STATUS=error
+REASON=""
+FIRST_BAD=""
+RUNS_FILE=""
+
+# Receipt strings are reduced to a fixed character set rather than escaped, so
+# no quote, backslash, control character or space can reach the JSON.
+json_value() {
+  local v
+  v=$(printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9._/:+-' | cut -c1-128)
+  if [ -n "$v" ]; then
+    printf '"%s"' "$v"
+  else
+    printf 'null'
+  fi
+}
+
+# owner/name from the origin URL, without its host, user, port or credentials.
+# A local-path remote contributes its last component only.
+repo_slug() {
+  local url path name owner="" slug
+  url=$(git -C "$ROOT" config --get remote.origin.url 2>/dev/null || true)
+  url=${url%/}
+  url=${url%.git}
+  case "$url" in
+    '') path="" ;;
+    file:*|/*|.*|~*) path=${url##*/} ;;
+    *://*)
+      path=${url#*://}
+      case "$path" in
+        */*) path=${path#*/} ;;
+        *) path="" ;;
+      esac
+      ;;
+    *:*) path=${url#*:} ;;
+    *) path=${url##*/} ;;
+  esac
+  name=${path##*/}
+  case "$path" in
+    */*)
+      owner=${path%/*}
+      owner=${owner##*/}
+      ;;
+  esac
+  slug=$(printf '%s' "${owner:+$owner/}$name" | LC_ALL=C tr -cd 'A-Za-z0-9._/-')
+  if [ -z "$slug" ]; then
+    slug=$(printf '%s' "${ROOT##*/}" | LC_ALL=C tr -cd 'A-Za-z0-9._-')
+  fi
+  printf '%s' "${slug:-unknown}"
+}
+
+count_runs() {
+  if [ -n "$RUNS_FILE" ] && [ -f "$RUNS_FILE" ]; then
+    wc -l <"$RUNS_FILE" | tr -d ' '
+  else
+    echo 0
+  fi
+}
+
+write_receipt() {
+  local runs=$1 dir tmp finished_ms finished_at command=custom
+  [ -n "$RECEIPT_PATH" ] || return 0
+  [ "$CMD" != "$DEFAULT_CMD" ] || command=default
+  finished_ms=$(now_ms)
+  finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  dir=$(dirname -- "$RECEIPT_PATH")
+  mkdir -p -- "$dir" 2>/dev/null || return 1
+  [ ! -d "$RECEIPT_PATH" ] || return 1
+  # The temporary file sits beside the target so the final mv is one rename.
+  tmp=$(mktemp "$dir/.bisect-verify-receipt.XXXXXX") || return 1
+  if ! printf '{"schema":"s2blood.bisect-verify.receipt/v1","repo":%s,"status":"%s","reason":%s,"good":%s,"bad":%s,"first_bad":%s,"commits":%s,"runs":%s,"command":"%s","started_at":"%s","finished_at":"%s","duration_ms":%s}\n' \
+    "$(json_value "$(repo_slug)")" \
+    "$STATUS" \
+    "$(json_value "$REASON")" \
+    "$(json_value "$GOOD")" \
+    "$(json_value "$BAD")" \
+    "$(json_value "$FIRST_BAD")" \
+    "$COMMITS" \
+    "$runs" \
+    "$command" \
+    "$STARTED_AT" \
+    "$finished_at" \
+    "$((finished_ms - STARTED_MS))" >"$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if ! mv -f -- "$tmp" "$RECEIPT_PATH"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  log "receipt ($STATUS) written to $RECEIPT_PATH"
+}
+
+# Remove the worktree and its parent, and only those: the parent must be a real
+# directory made by this run directly under TMPDIR.
+remove_work() {
+  local real stale=0
+  [ -n "$WORK" ] || return 0
+  if [ -L "$WORK" ] || [ ! -d "$WORK" ]; then
+    return 0
+  fi
+  real=$(canonical_dir "$WORK") || return 0
+  case "$real" in
+    "${TMPDIR_REAL:?}"/s2blood-bisect.*) ;;
+    *)
+      log "refusing to remove unexpected path: $real"
+      return 0
+      ;;
+  esac
+  if [ -n "$WORKTREE" ] && [ ! -L "$WORKTREE" ] && [ -d "$WORKTREE" ]; then
+    git -C "$ROOT" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || stale=1
+  fi
+  rm -rf -- "${real:?}"
+  # worktree remove failed, so the repo still lists the directory just deleted.
+  if [ "$stale" = 1 ]; then
+    git -C "$ROOT" worktree prune >/dev/null 2>&1 || true
+  fi
+}
+
+cleanup() {
+  local rc=$? runs
+  trap - EXIT
+  set +e
+  runs=$(count_runs)
+  remove_work
+  # The exit status follows the verdict. Without one, a git command that
+  # failed on the way must not read as "the check passes" (0) or "first bad
+  # commit found" (1).
+  case "$STATUS" in
+    pass) rc=0 ;;
+    fail) rc=1 ;;
+    inconclusive) rc=3 ;;
+    *) [ "$rc" -ge 2 ] || rc=3 ;;
+  esac
+  if ! write_receipt "$runs"; then
+    log "cannot write receipt: $RECEIPT_PATH"
+    [ "$rc" -ne 0 ] || rc=3
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ -n "$RECEIPT_PATH" ]; then
+  # Find an unwritable receipt location now, not after the bisect has run.
+  receipt_dir=$(dirname -- "$RECEIPT_PATH")
+  if ! mkdir -p -- "$receipt_dir" 2>/dev/null || [ ! -w "$receipt_dir" ] || [ -d "$RECEIPT_PATH" ]; then
+    unwritable_receipt=$RECEIPT_PATH
+    RECEIPT_PATH=""
+    die "cannot write receipt: $unwritable_receipt"
+  fi
+fi
+
+# Deprioritize the check so other sessions stay usable.
+PRIORITY=()
+if command -v nice >/dev/null 2>&1 && nice -n 19 true >/dev/null 2>&1; then
+  PRIORITY=(nice -n 19)
+  if command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1; then
+    PRIORITY=(ionice -c3 nice -n 19)
+  fi
+fi
+
+WORK=$(mktemp -d "$TMPDIR_REAL/s2blood-bisect.XXXXXX")
+chmod 700 "$WORK"
+WORKTREE="$WORK/worktree"
+RUNS_FILE="$WORK/runs"
+: >"$RUNS_FILE"
+
+log "testing $COMMITS commits after $GOOD, up to $BAD"
+git -C "$ROOT" worktree add --quiet --detach "$WORKTREE" "$BAD" >&2
+WORKTREE_REAL=$(canonical_dir "$WORKTREE")
+
+# One run of the check, for the two ends and for every git bisect step. It
+# counts the run, runs the check, then puts the worktree back to a clean
+# checkout so the next checkout cannot be blocked by what the check left
+# behind.
+#
+# git bisect run exports GIT_DIR for the worktree. Left set, a check that runs
+# git init, or git in any other directory, would act on the caller's repo, so
+# the step drops it first.
+#
+# The step refuses to reset or clean any directory but the worktree, which
+# matters when the check removed the worktree's .git and git would otherwise
+# find a repo further up.
+# Arguments: <runs file> <worktree> <command> [priority prefix...]
+# shellcheck disable=SC2016
+STEP='
+runs=$1
+worktree=$2
+check=$3
+shift 3
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
+[ "$(pwd -P)" = "$worktree" ] || exit 255
+printf "run\n" >>"$runs" || exit 255
+"$@" bash -c "$check"
+rc=$?
+cd "$worktree" || exit 255
+[ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$worktree" ] || exit 255
+git reset --quiet --hard || exit 255
+git clean --quiet -ffdx || exit 255
+exit "$rc"
+'
+
+run_check() {
+  (
+    cd "$WORKTREE_REAL" &&
+      bash -c "$STEP" bisect-verify-step "$RUNS_FILE" "$WORKTREE_REAL" "$CMD" ${PRIORITY[@]+"${PRIORITY[@]}"}
+  ) </dev/null >&2
+}
+
+describe() {
+  git -C "$ROOT" show --no-patch --format='  %h %s (%cs)' "$1"
+}
+
+no_verdict() {
+  STATUS=inconclusive
+  REASON=$1
+  shift
+  echo "bisect-verify: NO VERDICT: $*"
+  echo "  good $GOOD"
+  echo "  bad  $BAD"
+  exit 3
+}
+
+log "bad: running the check at $BAD"
+rc=0
+run_check || rc=$?
+if [ "$rc" -eq 0 ]; then
+  STATUS=pass
+  echo "bisect-verify: PASS: the check passes at $BAD, nothing to bisect"
+  describe "$BAD"
+  exit 0
+fi
+if [ "$rc" -eq 125 ] || [ "$rc" -ge 128 ]; then
+  no_verdict bad-untestable "the check could not test --bad (exit $rc)"
+fi
+BAD_RC=$rc
+
+log "good: running the check at $GOOD"
+git -C "$WORKTREE_REAL" checkout --quiet --detach "$GOOD"
+rc=0
+run_check || rc=$?
+if [ "$rc" -ne 0 ]; then
+  no_verdict good-fails "the check fails at --good too (exit $rc), so choose an older --good"
+fi
+
+if [ "$COMMITS" -eq 1 ]; then
+  FIRST_BAD=$BAD
+else
+  log "bisecting $((COMMITS - 1)) untested commits, about $MAX_STEPS more runs"
+  git -C "$WORKTREE_REAL" bisect start "$BAD" "$GOOD" >&2
+  rc=0
+  git -C "$WORKTREE_REAL" bisect run \
+    bash -c "$STEP" bisect-verify-step "$RUNS_FILE" "$WORKTREE_REAL" "$CMD" ${PRIORITY[@]+"${PRIORITY[@]}"} \
+    </dev/null >&2 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    no_verdict bisect-stopped "git bisect stopped without naming a first bad commit (exit $rc)"
+  fi
+  FIRST_BAD=$(git -C "$WORKTREE_REAL" rev-parse --verify --quiet 'refs/bisect/bad^{commit}') ||
+    no_verdict bisect-stopped "git bisect finished without a bad ref"
+  if ! git -C "$ROOT" merge-base --is-ancestor "$FIRST_BAD" "$BAD" ||
+    git -C "$ROOT" merge-base --is-ancestor "$FIRST_BAD" "$GOOD"; then
+    bogus=$FIRST_BAD
+    FIRST_BAD=""
+    no_verdict bisect-stopped "git bisect named $bogus, which is outside the range"
+  fi
+fi
+
+STATUS=fail
+echo "bisect-verify: FAIL: the check fails at $BAD (exit $BAD_RC)"
+echo "bisect-verify: first bad commit: $FIRST_BAD"
+describe "$FIRST_BAD"
+echo "  good $GOOD"
+echo "  bad  $BAD"
+echo "  $COMMITS commits in range, $(count_runs) runs of the check"
+# The EXIT trap turns STATUS=fail into exit status 1.
