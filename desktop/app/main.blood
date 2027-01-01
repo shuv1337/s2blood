@@ -11,6 +11,7 @@ pub struct CliOptions {
     pub token_file: str = ""
     pub ro_token_file: str = ""
     pub config: str = ""
+    pub state_dir: str = ""
     pub demo: bool = false
     pub ro_env_url: str = ""
     pub headless_shot: str = ""
@@ -77,14 +78,19 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
         } else if arg == "--demo" {
             opts.demo = true
             i += 1
-        } else if arg is "--token-file" | "--ro-token-file" | "--config" {
+        } else if arg is "--token-file" | "--ro-token-file" | "--config" | "--state-dir" {
             if missing_flag_value(args, i + 1) { return .Err("missing flag value") }
             match arg {
                 "--token-file" => opts.token_file = args[i+1].clone()
                 "--ro-token-file" => opts.ro_token_file = args[i+1].clone()
-                _ => opts.config = args[i+1].clone()
+                "--config" => opts.config = args[i+1].clone()
+                _ => opts.state_dir = args[i+1].clone()
             }
             i += 2
+        } else if split_eq_flag(arg, "--state-dir=") is .Some(val) {
+            if val == "" { return .Err("missing value for --state-dir=<path>") }
+            opts.state_dir = move val
+            i += 1
         } else if arg == "--ro-env" {
             if missing_flag_value(args, i + 1u64) {
                 return .Err("missing value for --ro-env <url>")
@@ -157,7 +163,7 @@ pub fn parse_cli_args(args: [str]) -> Result<CliOptions, str> {
 }
 
 pub fn usage_text() -> str {
-    "Usage: s2blood-desktop [--env https://host[:port] [--token-file path]] [--ro-env https://host[:port] [--ro-token-file path]] [--config path] [--dark|--light] [--headless-shot path [--settings section] [--side-chat] [--width pt] [--height pt]]\nCredentials: S2BLOOD_TOKEN and S2BLOOD_RO_TOKEN, or --config for pairing codes and token files. HTTP and HTTPS origins only; never pass pairing credentials on argv.\nOffline: --demo [--headless-shot path [--settings section] [--side-chat] [--width pt] [--height pt]]\n--settings: capture a settings section, e.g. general, appearance, access or connections.\n--side-chat: capture a side chat (default 1680x960 pt), using a local preview when there is no side chat.\nCapture size: --width 960–4096 pt, --height 640–4096 pt.\n"
+    "Usage: s2blood-desktop [--env https://host[:port] [--token-file path]] [--ro-env https://host[:port] [--ro-token-file path]] [--config path | --state-dir path] [--dark|--light] [--headless-shot path [--settings section] [--side-chat] [--width pt] [--height pt]]\nCredentials: S2BLOOD_TOKEN and S2BLOOD_RO_TOKEN, or --config for pairing codes and token files. Use HTTPS or loopback HTTP for saved environments. Never pass pairing credentials on argv.\nOffline: --demo [--headless-shot path [--settings section] [--side-chat] [--width pt] [--height pt]]\n--settings: capture a settings section, e.g. general, appearance, access or connections.\n--side-chat: capture a side chat (default 1680x960 pt), using a local preview when there is no side chat.\nCapture size: --width 960–4096 pt, --height 640–4096 pt.\n"
 }
 
 @derive(Copy)
@@ -172,15 +178,17 @@ struct Connection {
     read_only: bool
     bearer: str = ""
     code: str = ""
+    saved: Option<SavedEnvironment> = .None
+    launch_only: bool = false
 }
 
 fn credentials(url: str, label: str, ro: bool, file: str, code: str, fallback: Option<str>) -> Connection needs { std.sys.Fs } fails { s2blood.net.Error } {
     if parse_env_origin(url) is .None { fail .Environment }
-    if code != "" && (ro || file != "") { fail .Auth }
-    let token = if file != "" { std.sys.Fs.read_text(file) catch { _ => fail s2blood.net.Error.Auth } }
+    if code != "" && (ro || file != "" || !credential_origin(url)) { fail .Auth }
+    let token = if file != "" { private_token(file) catch { _ => fail s2blood.net.Error.Auth } }
         else if code != "" { "" } else { fallback.clone() ?? "" }
     if code.trim() == "" && token.trim() == "" { fail .Auth }
-    Connection { url: url.clone(), label: label.clone(), read_only: ro, bearer: token.trim().clone(), code: code.clone() }
+    Connection { url: url.clone(), label: label.clone(), read_only: ro, bearer: token.trim().clone(), code: code.clone(), launch_only: true }
 }
 
 fn parse_config(text: str) -> Vec<Connection> needs { std.sys.Fs } fails { std.json.Bad, s2blood.net.Error } {
@@ -195,11 +203,33 @@ fn parse_config(text: str) -> Vec<Connection> needs { std.sys.Fs } fails { std.j
     all
 }
 
-fn connections(opts: CliOptions) -> Vec<Connection> needs { std.sys.Fs, std.sys.Env } fails { std.json.Bad, std.sys.IoError, std.Malformed, s2blood.net.Error } {
+fn CliOptions.uses_desktop_profile(opts: CliOptions) -> bool {
+    let explicit_capture = opts.headless_shot != "" && (opts.env_url != "" || opts.ro_env_url != "")
+    !opts.demo && opts.config == "" && !explicit_capture
+}
+
+fn connections(opts: CliOptions, profile: DesktopProfile, dir: str) -> Vec<Connection>
+    needs { std.sys.Fs, std.sys.Env } fails { std.json.Bad, ProfileError, s2blood.net.Error } {
+    if opts.demo { return [] }
     let all: Vec<Connection> = []
-    if opts.config != "" { all = parse_config(std.sys.Fs.read_text(opts.config)?)? }
-    if opts.env_url != "" { all.push(credentials(opts.env_url, opts.env_url, false, opts.token_file, "", std.sys.Env.var("S2BLOOD_TOKEN"))?) }
     if opts.ro_env_url != "" { all.push(credentials(opts.ro_env_url, opts.ro_env_url, true, opts.ro_token_file, "", std.sys.Env.var("S2BLOOD_RO_TOKEN"))?) }
+    if opts.config != "" {
+        let text = private_text(opts.config, 1_048_576)? ?? fail ProfileError.Invalid
+        for spec in move parse_config(text)? {
+            if !same_environment_origin(opts.ro_env_url, spec.url) { all.push(move spec) }
+        }
+    }
+    if opts.env_url != "" && !same_environment_origin(opts.ro_env_url, opts.env_url) {
+        all.push(credentials(opts.env_url, opts.env_url, false, opts.token_file, "", std.sys.Env.var("S2BLOOD_TOKEN"))?)
+    }
+    if opts.uses_desktop_profile() {
+        for row in profile.environments {
+            if same_environment_origin(opts.ro_env_url, row.url) || same_environment_origin(opts.env_url, row.url) { continue }
+            let spec = Connection { label: row.label.clone(), url: row.url.clone(), read_only: row.read_only, saved: .Some(row.clone()) }
+            if opts.headless_shot != "" { spec.bearer = private_token(row.token_path(dir))? }
+            all.push(move spec)
+        }
+    }
     all
 }
 
@@ -285,10 +315,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     std.sys.IoError { .. } => 1u8
                 }
             }
-            let theme = opts.theme_override ?? ThemeMode.Dark
+            let dir = profile_directory(opts)
+            let profile = load_desktop_profile(dir) catch { _ => {
+                std.sys.Stdio.eprintln("s2blood-desktop: cannot read desktop settings; check the configuration directory and file permissions")
+                return 2u8
+            } }
+            let theme = opts.theme_override ?? profile.prefs.theme
             provide { ui.WindowHost, std.tasks.PoolTasks } {
                 if !opts.demo || opts.side_chat || opts.settings_section is .Some(_) {
-                    let all = connections(opts) catch { _ => {
+                    let all = connections(opts, profile, dir) catch { _ => {
                         std.sys.Stdio.eprintln("s2blood-desktop: invalid configuration, HTTP(S) URL or credential source")
                         return 2u8
                     } }
@@ -306,7 +341,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         return rc
                     }
-                    return run_live(move all, theme.to_ui_theme())
+                    return run_configured_live(move all, theme.to_ui_theme(), profile.prefs, dir, opts.ro_env_url)
                 }
                 let state = demo_state()
                 state.theme = theme
