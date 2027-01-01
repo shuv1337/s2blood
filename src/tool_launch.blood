@@ -5,11 +5,14 @@ priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, m
 priv fn bad(message: str) -> t3.tools.Answer { no("invalid_request", message) }
 
 pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
-    let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
+    if who.linked && t3.tool_models.is_alias(i) { return bad("Model alias pools are local and cannot be used from a linked environment.") }
+    let raw = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
+    let g = match t3.tool_models.ceiling(who, raw) { .Ok(g) => g, .Err(a) => return a }
     let (runtime, interaction) = match t3.mcp_access.modes(g, i.str("runtimeMode"), i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
     let spawn = t3.lead.spawn_context(who, g.thread)?
     let named = i.has("modelSelection") && !i.bool("poolStart")
     if (i.has("pool") && (i.has("modelSelection") || i.bool("poolStart"))) || (!i.has("pool") && i.has("model")) { return bad("Pass pool with model, or modelSelection, not both.") }
+    if t3.tool_models.pool_conflict(i) is .Some(a) { return a }
     let pull = t3.js_null()
     if i.defined("reviewPullRequest") {
         if !t3.tools.has(who.capabilities, "pull-requests") { return no("capability_denied", "A review thread requires pull request access.") }
@@ -61,11 +64,15 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
     let to = t3.tool_models.Target { selection: want.clone(), modes: t3.js_null() }
     if g.thread.is_null() && !again && !i.has("runtimeMode") { if t3.tool_models.runtime(runtime, setting(project, "defaultRuntimeMode").text(), to) is .Ok(m) { runtime = m } }
     let can_narrow = i.str("runtimeMode") is "" | "inherit"
-    if !again && i.has("pool") {
+    if !again && t3.tool_models.is_alias(i) {
+        to = match t3.provider_route.alias_start(project, cwd, runtime, i.str("pool"), g, can_narrow) { .Ok(to) => to, .Err(a) => return a }
+        want = to.selection.clone()
+    } else if !again && i.has("pool") {
         want = match t3.provider_route.pool_start(project, cwd, runtime, i, g.thread.get("modelSelection"), can_narrow) { .Ok(m) => m, .Err(a) => return a }
     } else if !again && named && i.bool("allowPoolFailover") {
         let peer = match t3.provider_route.failover(project, runtime, t3.tool_models.providers(cwd), want, can_narrow) { .Ok(p) => p, .Err(a) => return a }
         to.modes = peer.get("supportedRuntimeModes")
+        to.validated_instance = peer.str("instanceId")
         want = match fitting(g, want, peer) { .Ok(m) => m, .Err(a) => return a }
     } else if !want.is_null() && !again {
         want = match model(g, want, cwd) { .Ok(m) => m, .Err(a) => return a }
@@ -83,7 +90,7 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
     if sel.is_null() { return bad("Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.") }
     if !again {
         to.selection = sel.clone()
-        if !(named && i.bool("allowPoolFailover")) { to.modes = t3.tool_models.provider_of(t3.tool_models.providers(""), sel.str("instanceId")).get("supportedRuntimeModes") }
+        if to.validated_instance.len == 0 { to.modes = t3.tool_models.provider_of(t3.tool_models.providers(""), sel.str("instanceId")).get("supportedRuntimeModes") }
         runtime = match t3.tool_models.runtime(runtime, i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
     }
     let c = t3.js(r#"{"createdBy":"agent","creationSource":"mcp"}"#)
@@ -96,7 +103,8 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
     c.sets("title", title)
     if i.defined("generateTitle") { c.setb("generateTitle", naming) }
     if !naming { c.setb("titleRenamed", true) }
-    if named && !again { c.set("namedInstance", t3.tool_models.named(i)) }
+    if named && !again { c.set("namedInstance", t3.tool_models.named(i, to.validated_instance)) }
+    if !to.routing.is_null() { c.set("modelRouting", to.routing) }
     c.set("modelSelection", sel)
     c.sets("runtimeMode", runtime)
     c.sets("interactionMode", interaction)
@@ -125,6 +133,7 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
             if !t3.tool_shared.known(id)? { t3.tool_files.release(claims) }
             if e.cause == t3.lead.SPAWN_REFUSED { return no("capability_denied", e.cause) }
             if e.name == "ThreadManagementProviderInstanceUnavailableError" { return bad(e.message) }
+            if e.name == "ThreadManagementModelAliasUnavailableError" { return no("model_alias_unavailable", e.message) }
             if e.name == "OrchestratorRuntimeModeAboveCeilingError" { return no("runtime_mode_escalation_denied", e.message) }
             return if e.name == "OrchestratorDispatchError" { bad(e.message) } else if e.cause.contains("above the administrator's") { bad(e.cause) } else { t3.tool_shared.unavailable() }
         }

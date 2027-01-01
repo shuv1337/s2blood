@@ -3,9 +3,19 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/verify <fast|merge>
+Usage: scripts/verify <fast|merge> [--receipt <path>]
 
 Verification harness for s2blood.
+
+Options:
+  --receipt <path>  Write a one-line JSON receipt of this run to <path>, on pass
+                    and on fail. The flag wins over S2BLOOD_VERIFY_RECEIPT.
+                    Fields: schema, repo, mode, head, base, clean, status
+                    (pass|fail), toolchains, checks (name, status,
+                    duration_ms), started_at, finished_at, duration_ms.
+                    It holds names, versions and commit ids only, never a
+                    path, a hostname or command output. It replaces <path> in
+                    one rename. A run whose receipt cannot be written fails.
 
 Modes:
   fast   git diff --check, *_tests.blood leakage lint, Blood check --frozen,
@@ -21,6 +31,7 @@ Environment:
   BLOOD_026                  Override Blood 0.0.26 path ($HOME/.blood/toolchains/v0.0.26/blood)
   S2BLOOD_ALLOW_HEADLESS_STUB  Honored for desktop builds without WebGPU; enabled automatically if unset and SDK absent
   S2BLOOD_VERIFY_BASE        Override the git base ref used for diff/secret scans
+  S2BLOOD_VERIFY_RECEIPT     Receipt path, used when --receipt is not given
   S2BLOOD_BUILD_LOCK         Lock file for heavy steps (default $TMPDIR/s2blood-build.lock)
   TMPDIR                     Temp directory (defaults to /mnt/data/tmp when writable, else /tmp)
   XDG_CACHE_HOME             Cache directory (defaults to /mnt/data/cache/s2blood-wgpu when writable)
@@ -28,29 +39,46 @@ Environment:
 EOF
 }
 
-case "${1:-}" in
-  -h|--help|help)
-    usage
-    exit 0
-    ;;
-  fast|merge)
-    MODE=$1
-    if [ "$#" -gt 1 ]; then
-      echo "verify: unexpected argument: $2" >&2
-      usage >&2
-      exit 2
-    fi
-    ;;
-  "")
-    usage >&2
-    exit 2
-    ;;
-  *)
-    echo "verify: unknown mode: $1" >&2
-    usage >&2
-    exit 2
-    ;;
-esac
+usage_error() {
+  echo "verify: $*" >&2
+  usage >&2
+  exit 2
+}
+
+MODE=""
+RECEIPT_PATH=${S2BLOOD_VERIFY_RECEIPT:-}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    fast|merge)
+      [ -z "$MODE" ] || usage_error "unexpected argument: $1"
+      MODE=$1
+      ;;
+    --receipt)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || usage_error "--receipt requires a path"
+      RECEIPT_PATH=$2
+      shift
+      ;;
+    --receipt=*)
+      RECEIPT_PATH=${1#--receipt=}
+      [ -n "$RECEIPT_PATH" ] || usage_error "--receipt requires a path"
+      ;;
+    *)
+      if [ -z "$MODE" ]; then
+        usage_error "unknown mode: $1"
+      fi
+      usage_error "unexpected argument: $1"
+      ;;
+  esac
+  shift
+done
+if [ -z "$MODE" ]; then
+  usage >&2
+  exit 2
+fi
 
 die() {
   echo "verify: $*" >&2
@@ -63,7 +91,191 @@ step() {
 
 canonical_dir() { (CDPATH='' cd -P -- "$1" && pwd -P); }
 
+# Milliseconds since the epoch. BSD date prints a literal N for %N, so stock
+# macOS bash 3.2 falls back to whole seconds.
+now_ms() {
+  local t
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    t=${EPOCHREALTIME/[.,]/}
+    printf '%s\n' "${t%???}"
+    return 0
+  fi
+  t=$(date +%s%N 2>/dev/null || true)
+  case "$t" in
+    ''|*[!0-9]*) printf '%s000\n' "$(date +%s)" ;;
+    *) printf '%s\n' "${t%??????}" ;;
+  esac
+}
+
+# A relative receipt path is relative to the caller's directory, so resolve it
+# before changing into the repo.
+if [ -n "$RECEIPT_PATH" ]; then
+  case "$RECEIPT_PATH" in
+    /*) ;;
+    *) RECEIPT_PATH="$PWD/$RECEIPT_PATH" ;;
+  esac
+fi
+
+STARTED_MS=$(now_ms)
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+
+OUT_DIR=""
+TMPDIR_REAL=""
+HEAD_SHA=""
+DIFF_BASE=""
+TREE_CLEAN=""
+PRIMARY_LABEL=""
+BLOOD_028_BIN=""
+BLOOD_026_BIN=""
+GITLEAKS_BIN=""
+RECEIPT_CHECKS=""
+CURRENT_CHECK=""
+CURRENT_CHECK_STARTED_MS=0
+
+record_check() {
+  RECEIPT_CHECKS="${RECEIPT_CHECKS}${RECEIPT_CHECKS:+,}{\"name\":\"$1\",\"status\":\"$2\",\"duration_ms\":$3}"
+}
+
+# check_begin/check_end bracket a check instead of wrapping it in a function
+# call, so errexit still stops the check at its first failing command. The EXIT
+# trap records a check that never reached check_end as failed.
+check_begin() {
+  CURRENT_CHECK=$1
+  CURRENT_CHECK_STARTED_MS=$(now_ms)
+}
+
+check_end() {
+  [ -n "$CURRENT_CHECK" ] || return 0
+  record_check "$CURRENT_CHECK" "${1:-pass}" "$(($(now_ms) - CURRENT_CHECK_STARTED_MS))"
+  CURRENT_CHECK=""
+}
+
+check_skip() {
+  record_check "$1" skipped 0
+}
+
+# Receipt strings are reduced to a fixed character set rather than escaped, so
+# no quote, backslash, control character or space can reach the JSON.
+json_value() {
+  local v
+  v=$(printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9._/:+-' | cut -c1-128)
+  if [ -n "$v" ]; then
+    printf '"%s"' "$v"
+  else
+    printf 'null'
+  fi
+}
+
+# owner/name from the origin URL, without its host, user, port or credentials.
+# A local-path remote contributes its last component only.
+repo_slug() {
+  local url path name owner="" slug
+  url=$(git config --get remote.origin.url 2>/dev/null || true)
+  # A query or fragment can carry a token, so it goes before anything else.
+  url=${url%%[?#]*}
+  url=${url%/}
+  url=${url%.git}
+  case "$url" in
+    '') path="" ;;
+    file:*|/*|.*|~*) path=${url##*/} ;;
+    *://*)
+      path=${url#*://}
+      case "$path" in
+        */*) path=${path#*/} ;;
+        *) path="" ;;
+      esac
+      ;;
+    *:*) path=${url#*:} ;;
+    *) path=${url##*/} ;;
+  esac
+  name=${path##*/}
+  case "$path" in
+    */*)
+      owner=${path%/*}
+      owner=${owner##*/}
+      ;;
+  esac
+  slug=$(printf '%s' "${owner:+$owner/}$name" | LC_ALL=C tr -cd 'A-Za-z0-9._/-')
+  if [ -z "$slug" ]; then
+    slug=$(printf '%s' "${ROOT##*/}" | LC_ALL=C tr -cd 'A-Za-z0-9._-')
+  fi
+  printf '%s' "${slug:-unknown}"
+}
+
+# The version a tool reports, or "unknown" when it reports none. Empty when the
+# tool is not installed.
+reported_version() {
+  local out
+  [ -n "$1" ] || return 0
+  out=$("$@" 2>/dev/null </dev/null | sed -n '1s/^[^0-9]*\([0-9][0-9]*\.[0-9][0-9A-Za-z.+-]*\).*$/\1/p') || true
+  printf '%s' "${out:-unknown}"
+}
+
+write_receipt() {
+  local rc=$1 status=pass dir tmp finished_ms finished_at
+  [ -n "$RECEIPT_PATH" ] || return 0
+  [ "$rc" -eq 0 ] || status=fail
+  finished_ms=$(now_ms)
+  finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  dir=$(dirname -- "$RECEIPT_PATH")
+  mkdir -p -- "$dir" 2>/dev/null || return 1
+  [ ! -d "$RECEIPT_PATH" ] || return 1
+  # The temporary file sits beside the target so the final mv is one rename.
+  tmp=$(mktemp "$dir/.verify-receipt.XXXXXX") || return 1
+  if ! printf '{"schema":"s2blood.verify.receipt/v1","repo":%s,"mode":"%s","head":%s,"base":%s,"clean":%s,"status":"%s","toolchains":{"blood_primary":%s,"blood_028":%s,"blood_026":%s,"gitleaks":%s,"bash":%s,"os":%s,"arch":%s},"checks":[%s],"started_at":"%s","finished_at":"%s","duration_ms":%s}\n' \
+    "$(json_value "$(repo_slug)")" \
+    "$MODE" \
+    "$(json_value "$HEAD_SHA")" \
+    "$(json_value "$DIFF_BASE")" \
+    "${TREE_CLEAN:-null}" \
+    "$status" \
+    "$(json_value "$PRIMARY_LABEL")" \
+    "$(json_value "$(reported_version "$BLOOD_028_BIN" --version)")" \
+    "$(json_value "$(reported_version "$BLOOD_026_BIN" --version)")" \
+    "$(json_value "$(reported_version "$GITLEAKS_BIN" version)")" \
+    "$(json_value "${BASH_VERSION%%[!0-9.]*}")" \
+    "$(json_value "$(uname -s 2>/dev/null || true)")" \
+    "$(json_value "$(uname -m 2>/dev/null || true)")" \
+    "$RECEIPT_CHECKS" \
+    "$STARTED_AT" \
+    "$finished_at" \
+    "$((finished_ms - STARTED_MS))" >"$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if ! mv -f -- "$tmp" "$RECEIPT_PATH"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  echo "verify: receipt ($status) written to $RECEIPT_PATH" >&2
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  set +e
+  if [ -n "$CURRENT_CHECK" ]; then
+    if [ "$rc" -eq 0 ]; then
+      check_end pass
+    else
+      check_end fail
+    fi
+  fi
+  if [ -n "${OUT_DIR:-}" ] && [ ! -L "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+    if [[ "$(canonical_dir "${OUT_DIR:?}")" == "${TMPDIR_REAL:?}"/s2blood-verify.* ]]; then
+      rm -rf -- "${OUT_DIR:?}"
+    fi
+  fi
+  if ! write_receipt "$rc"; then
+    echo "verify: cannot write receipt: $RECEIPT_PATH" >&2
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+check_begin preflight
 cd "$ROOT"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git work tree: $ROOT"
 
@@ -226,21 +438,24 @@ find_diff_base() {
 }
 find_diff_base
 
-OUT_DIR=""
+if [ -n "$RECEIPT_PATH" ]; then
+  # Find an unwritable receipt location now, not after the checks have run.
+  receipt_dir=$(dirname -- "$RECEIPT_PATH")
+  if ! mkdir -p -- "$receipt_dir" 2>/dev/null || [ ! -w "$receipt_dir" ] || [ -d "$RECEIPT_PATH" ]; then
+    unwritable_receipt=$RECEIPT_PATH
+    RECEIPT_PATH=""
+    die "cannot write receipt: $unwritable_receipt"
+  fi
+  if tree_status=$(git status --porcelain 2>/dev/null) && [ -z "$tree_status" ]; then
+    TREE_CLEAN=true
+  else
+    TREE_CLEAN=false
+  fi
+fi
+check_end
+
 T3B_BIN=""
 DESKTOP_BIN=""
-
-cleanup() {
-  local rc=$?
-  trap - EXIT
-  if [ -n "${OUT_DIR:-}" ] && [ ! -L "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
-    if [[ "$(canonical_dir "${OUT_DIR:?}")" == "${TMPDIR_REAL:?}"/s2blood-verify.* ]]; then
-      rm -rf -- "${OUT_DIR:?}"
-    fi
-  fi
-  exit "$rc"
-}
-trap cleanup EXIT
 
 check_git_diff() {
   step "git diff --check"
@@ -371,13 +586,23 @@ desktop_prepare() {
 }
 
 # --- fast checks ---
+check_begin git-diff-check
 check_git_diff
+check_end
+
+check_begin leakage-lint
 leakage_lint
+check_end
 
 if [ "$MODE" = fast ]; then
+  check_begin blood-check
   step "Blood $PRIMARY_LABEL: check --frozen"
   heavy "$PRIMARY_BLOOD" check --frozen
+  check_end
+
+  check_begin gitleaks
   run_gitleaks
+  check_end
   echo "verify fast: OK" >&2
   exit 0
 fi
@@ -388,36 +613,58 @@ chmod 700 "$OUT_DIR"
 T3B_BIN="$OUT_DIR/t3b"
 DESKTOP_BIN="$OUT_DIR/s2blood-desktop"
 
+check_begin blood-check
 step "Blood $PRIMARY_LABEL: check --frozen"
 heavy "$PRIMARY_BLOOD" check --frozen
-blood_smoke_test "$PRIMARY_LABEL" "$PRIMARY_BLOOD"
+check_end
 
+check_begin blood-smoke
+blood_smoke_test "$PRIMARY_LABEL" "$PRIMARY_BLOOD"
+check_end
+
+check_begin blood-release-build
 step "Blood $PRIMARY_LABEL: release build (t3b)"
 heavy "$PRIMARY_BLOOD" build --frozen --release -o "$T3B_BIN"
 [ -x "$T3B_BIN" ] || die "release build did not produce executable: $T3B_BIN"
 echo "ok: Blood $PRIMARY_LABEL release binary built" >&2
+check_end
 
 if [ -n "$BLOOD_026_BIN" ] && [ "$BLOOD_026_BIN" != "$PRIMARY_BLOOD" ]; then
+  check_begin blood-026-check
   step "Blood 0.0.26: check --frozen"
   heavy "$BLOOD_026_BIN" check --frozen
+  check_end
+
+  check_begin blood-026-smoke
   blood_smoke_test 0.0.26 "$BLOOD_026_BIN"
+  check_end
 elif [ -z "$BLOOD_026_BIN" ]; then
   echo "verify: Blood 0.0.26 not installed; skipping its check/tests" >&2
+  check_skip blood-026-check
+  check_skip blood-026-smoke
 fi
 
 desktop_prepare
 export BLOOD="$PRIMARY_BLOOD"
 
+check_begin desktop-check
 step "Desktop: check --frozen"
 heavy ./desktop/build.sh check --frozen
+check_end
 
+check_begin desktop-test
 step "Desktop: test --frozen"
 heavy ./desktop/build.sh test --frozen
+check_end
 
+check_begin desktop-release-build
 step "Desktop: release build --frozen"
 heavy ./desktop/build.sh --frozen --release -o "$DESKTOP_BIN"
 [ -x "$DESKTOP_BIN" ] || die "desktop release build did not produce executable: $DESKTOP_BIN"
 echo "ok: desktop release binary built" >&2
+check_end
 
+check_begin gitleaks
 run_gitleaks
+check_end
 echo "verify merge: OK" >&2
