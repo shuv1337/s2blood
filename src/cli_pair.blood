@@ -24,7 +24,7 @@ pub fn find(p: t3.cli.Place) -> Found needs { t3.World, std.sys.Env } fails { t3
     }
     let looked = ""
     for state in states(p.base) { looked = "$looked\n  checked $state/server-runtime.json" }
-    fail refuse("NoRunningServerError", "No running T3 Code server found.$looked\nStart one with `${t3.cli.hint_here(p, "serve")}`, or connect this machine with T3 Connect: `${t3.cli.hint_here(p, "connect")}`.")
+    fail refuse("NoRunningServerError", "No running T3 Code server found.$looked\nStart one with `${t3.cli.hint_here(p, "serve")}`, or connect this machine with S2 Connect: `${t3.cli.hint_here(p, "connect")}`.")
 }
 
 /// Mints the code and returns what the command prints.
@@ -35,7 +35,7 @@ pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place, f: Found) -> str needs { t3.Wo
     let base = if a.on("tailscale") { tailnet(f, whole(a.get("tailscale-serve-port") ?? "443"), mut notes)? } else {
         let direct = if r.dev_url.len > 0 { r.dev_url.clone() } else { t3.cli.address(if r.host.len > 0 { r.host } else { "127.0.0.1" }, r.port, r.private_only) }
         if t3.cli.is_loopback(direct) { notes.push("This URL is only reachable from this machine. To reach it from your other devices, run `${t3.cli.hint_here(p, "up")}`, or re-run with --tailscale.") }
-        else if r.private_only { notes.push("This URL works only from this machine's local network. From elsewhere, re-run with --tailscale or use T3 Connect.") }
+        else if r.private_only { notes.push("This URL works only from this machine's local network. From elsewhere, re-run with --tailscale or use S2 Connect.") }
         if f.state.ends_with("/dev") && r.dev_url.len == 0 { notes.push("This dev server did not record its web URL; restart it so pairing can go through the web origin.") }
         direct
     }
@@ -52,6 +52,7 @@ priv fn whole(text: str) -> u16 { (std.text.parse_u64(text) ?? 443).to_u16() }
 priv fn tailnet(f: Found, https: u16, mut notes: Vec<str>) -> str needs { t3.World } fails { t3.cli.Mistake } {
     let down = refuse("TailscaleUnavailableError", "Could not talk to Tailscale. Is tailscaled running? Try `tailscale status`.")
     let s = t3.cli_tailscale.status() ?? fail down
+    if s.stopped { fail refuse("TailscaleStoppedError", "Tailscale is stopped. Run `tailscale up`, then run this command again.") }
     if s.name.len == 0 { fail refuse("MagicDnsNameMissingError", "This machine has no MagicDNS name. Run `tailscale up` and enable MagicDNS.") }
     if s.https == .Some(false) { fail refuse("TailscaleServeNotEnabledError", "Tailscale Serve is not enabled on your tailnet. Enable HTTPS certificates at https://login.tailscale.com/admin/dns, then run this command again.") }
     let base = t3.cli_tailscale.origin(s.name, https)
@@ -64,7 +65,14 @@ priv fn tailnet(f: Found, https: u16, mut notes: Vec<str>) -> str needs { t3.Wor
         if there.str("environmentId") != me { fail someone }
         // A dev server's backend answers this too, but its pages need the dev server's own address.
         if r.dev_url.len == 0 { return base }
-    } else if there.text() == "other" { fail taken }
+    } else if there.text() == "other" {
+        fail taken
+    } else {
+        // Nothing of ours answered. Publishing at the root would hide a listener Serve does not show, end another
+        // app's Funnel on the port, or share this server's own paths with another app's handler, even a dead one.
+        let free = t3.cli_tailscale.shareable(s.name, https, there.text() == "unmounted") ?? fail down
+        if !free { fail taken }
+    }
     let to = t3.cli_tailscale.Route { https, host: if r.host.len == 0 || t3.hosts.is_wildcard(r.host) { "127.0.0.1" } else { r.host.clone() }, port: r.port }
     if r.dev_url.len > 0 {
         let u = (try http.parse_url(r.dev_url)).ok()

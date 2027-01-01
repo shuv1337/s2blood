@@ -35,6 +35,48 @@ pub fn loopback(host: str) -> Option<str> {
     .None
 }
 
+/// Whether an address is this machine itself: `127.x.x.x`, `::1`, or the first as IPv6 carries it. No name is one.
+pub fn loopback_ip(host: str) -> bool {
+    if v4(host) is .Some(ip) { return ip[0] == 127 }
+    let ip = v6(host) ?? return false
+    for i in 0..10 { if ip[i] != 0 { return false } }
+    if ip[10] == 0xff && ip[11] == 0xff { return ip[12] == 127 }
+    ip[10] == 0 && ip[11] == 0 && ip[12] == 0 && ip[13] == 0 && ip[14] == 0 && ip[15] == 1
+}
+
+/// Whether two texts are one address, however each is written. No name is an address.
+pub fn same_ip(a: str, b: str) -> bool {
+    if v4(a) is .Some(x) { return if v4(b) is .Some(y) { x == y } else { false } }
+    if v6(a) is .Some(x) { return if v6(b) is .Some(y) { x == y } else { false } }
+    false
+}
+
+/// An IPv6 address as a URL writes it: lower case, its first longest run of empty groups as `::`. `None` for anything else.
+pub fn v6_text(host: str) -> Option<str> {
+    let ip = v6(host) ?? return .None
+    let groups: Vec<u64> = []
+    for i in 0..8 { groups.push((ip[i * 2].to_u64() << 8) | ip[i * 2 + 1].to_u64()) }
+    let gap: u64 = 8
+    let width: u64 = 0
+    let at: u64 = 0
+    while at < 8 {
+        let end = at
+        while end < 8 && groups[end] == 0 { end += 1 }
+        if end - at > width { gap = at; width = end - at }
+        at = end + 1
+    }
+    if width < 2 { gap = 8 }
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < 8 {
+        if k == gap { out.push_str(if k == 0 { "::" } else { ":" }); k += width; continue }
+        out.push_hex(groups[k], 1, .Lower)
+        if k < 7 { out.push_str(":") }
+        k += 1
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
 pub fn is_shared(host: str) -> bool {
     if v4(normal(host)) is .Some(ip) { ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 } else { false }
 }
@@ -78,4 +120,12 @@ test "hosts are told apart the way the original does" {
     assert is_tailnet("fd7a:115c:a1e0::5")
     assert !is_tailnet("100.100.1.1")
     assert is_shared("100.100.1.1")
+    for h in ["127.0.0.1", "127.12.34.56", "::1", "::ffff:127.0.0.1"] { assert loopback_ip(h) }
+    for h in ["localhost", "192.0.2.10", "::ffff:192.0.2.10", "::", "::2", "unknown", "127.0.0.1.example", ""] { assert !loopback_ip(h) }
+    for (given, shown) in [("2001:0DB8::1", "2001:db8::1"), ("::1", "::1"), ("::", "::"), ("1:0:0:2:0:0:0:3", "1:0:0:2::3"), ("1:0:2:0:3:0:4:0", "1:0:2:0:3:0:4:0"), ("fe80:0:0:0:1:0:0:0", "fe80::1:0:0:0"), ("::ffff:127.0.0.1", "::ffff:7f00:1")] {
+        assert (v6_text(given) ?? "") == shown
+    }
+    assert v6_text("2001:::1") is .None && v6_text("127.0.0.1") is .None
+    assert same_ip("192.0.2.10", "192.0.2.10") && same_ip("2001:DB8::1", "2001:db8:0:0:0:0:0:1") && !same_ip("192.0.2.10", "192.0.2.11") && !same_ip("192.0.2.10", "::ffff:192.0.2.10")
+    assert !same_ip("box.lan", "box.lan") && !same_ip("", "") && !same_ip("0.0.0.0", "192.0.2.10")
 }

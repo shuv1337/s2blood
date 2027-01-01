@@ -65,9 +65,21 @@ priv fn dev_cookie(req: t3.server.Request) -> Option<str> needs { t3.core.Cfg } 
 
 priv fn dev_origin(cfg: t3.core.Config) -> str { let u: Option<std.url.Url> = if cfg.dev_url.len > 0 { try std.url.parse(cfg.dev_url) } else { Option.None }; if u is .Some(x) { x.origin() } else { "" } }
 
+/// The desktop app's own pages, packaged and in development, under each name the app has had (`DESKTOP_RENDERER_ORIGINS`).
+priv fn desktop_origin(origin: str) -> bool {
+    for o in [
+        "t3code://app", "t3code-dev://app",
+        "s2code://app", "s2code-dev://app", "s2code-nightly://app", "s2code-preview://app",
+        "shuv2code://app", "shuv2code-dev://app", "shuv2code-nightly://app", "shuv2code-preview://app",
+    ] { if o == origin { return true } }
+    false
+}
+
 /// Pages other than this server's own that may use its cookies.
 priv fn trusted_origin(origin: str) -> bool needs { t3.core.Cfg } {
-    if origin == "t3code://app" || origin == "t3code-dev://app" || origin == dev_origin(t3.core.Cfg.get()) { return true }
+    // Without a development server its origin is "", and so is an empty entry of the list: neither names a page.
+    if origin.len == 0 { return false }
+    if desktop_origin(origin) || origin == dev_origin(t3.core.Cfg.get()) { return true }
     for o in std.text.split(t3.core.env("T3CODE_DEV_ALLOWED_ORIGINS") ?? "", ",") { if o.len > 0 && o.trim() == origin { return true } }
     false
 }
@@ -87,7 +99,9 @@ pub fn dev_page(req: t3.server.Request) -> Option<t3.server.Response> needs { t3
     let cfg = t3.core.Cfg.get()
     if cfg.dev_url.len == 0 { return .None }
     for p in ["/api", "/oauth", "/.well-known", "/ws", "/mcp"] { if req.path == p || req.path.starts_with("$p/") { return .Some(t3.server.Response { status: 404, content_type: "text/plain", body: t3.json.bytes("Not Found") }) } }
-    let host = (try http.parse_url("http://${req.header("host") ?? ""}")).ok() ?? return .None
+    // The host the client used: one that came through a proxy on this machine is not sent to an address only this machine has.
+    if req.header("host") is .None { return .None }
+    let host = (try http.parse_url(origin_of(req))).ok() ?? return .None
     if t3.hosts.loopback(host.host) is .None { return .None }
     .Some(t3.server.Response { status: 302, content_type: "", headers: "location: ${dev_origin(cfg)}${req.path}${if req.query.len > 0 { "?${req.query}" } else { "" }}\r\n", body: std.bytes.Bytes.new() })
 }
@@ -98,7 +112,7 @@ pub fn dev_cors(req: t3.server.Request, mut res: t3.server.Response) needs { t3.
     let vary = if res.headers.contains("vary: Accept-Encoding\r\n") { std.text.replace(res.headers, "vary: Accept-Encoding\r\n", "vary: Accept-Encoding, Origin\r\n") } else { "${res.headers}vary: Origin\r\n" }
     let origin = req.header("origin") ?? { res.headers = vary; return }
     res.cors = false
-    res.headers = "$vary${if trusted_origin(origin) { "access-control-allow-origin: $origin\r\n" } else { "" }}access-control-allow-credentials: true\r\naccess-control-expose-headers: etag,content-range\r\n"
+    res.headers = "$vary${if trusted_origin(origin) { "access-control-allow-origin: $origin\r\n" } else { "" }}access-control-allow-credentials: true\r\naccess-control-expose-headers: ${t3.server.EXPOSED}\r\n"
 }
 
 test "the desktop's rotating token counts in its own window and the next" {

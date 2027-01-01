@@ -6,6 +6,8 @@ pub struct Status {
     name: str,
     /// Whether the tailnet may serve HTTPS; `None` when Tailscale does not say.
     https: Option<bool>,
+    /// Tailscale is there and was turned off. Narrower than "not running": Serve still works while it starts.
+    stopped: bool = false,
 }
 
 /// Where a published port leads: this server.
@@ -27,12 +29,17 @@ priv fn fine(o: std.sys.Output) -> bool { !o.timed_out && o.status is .Code { co
 pub fn status() -> Option<Status> needs { std.sys.Process } {
     let o = call(["status", "--json"], STATUS_MS) ?? return .None
     if !fine(o) { return .None }
-    let v = t3.js(o.stdout)
+    read_status(o.stdout)
+}
+
+/// What `tailscale status --json` printed; `None` when that is no JSON.
+priv fn read_status(printed: str) -> Option<Status> {
+    let v = t3.js(printed)
     if v.is_null() { return .None }
     let name = v.str("Self.DNSName").trim().clone()
     if name.ends_with(".") { name = name[0..t3.cut.at(name, t3.cut.less(name.len, 1))].clone() }
     let may = v.get("Self.CapMap")
-    .Some(Status { name, https: if may.raw.is_object() { .Some(may.defined("https")) } else { .None } })
+    .Some(Status { name, https: if may.raw.is_object() { .Some(may.defined("https")) } else { .None }, stopped: v.str("BackendState") == "Stopped" })
 }
 
 /// The HTTPS origin of a port on this machine's tailnet name.
@@ -53,6 +60,56 @@ pub fn holder(r: Route) -> str needs { std.sys.Process, std.sys.Net } {
         if local.len > 0 && !listens(local, port) { if found == "none" { found = "dead" } } else { found = "other" }
     }
     found
+}
+
+/// The paths this server answers itself, apart from its pages. Serve sends a request to the handler mounted closest to
+/// its path, so another app's handler at one of these, below it or above it would get requests meant for this server,
+/// with the codes and cookies they carry.
+priv const OWN_PATHS: [str; 7] = ["/pair", "/api", "/oauth", "/ws", "/mcp", "/.well-known", "/connect-agent"]
+
+/// Whether a handler mounted at `mount` takes requests for `path`, or one at `path` takes the mount's.
+priv fn crosses(mount: str, path: str) -> bool {
+    let end = mount.len
+    while end > 0 && mount.byte(end - 1) == 47 { end -= 1 }
+    let m = mount[0..t3.cut.at(mount, end)].clone()
+    m == path || path.starts_with("$m/") || m.starts_with("$path/")
+}
+
+/// Whether Serve itself answers HTTPS on a port under this machine's own name `name`, outside any Service, and this
+/// server can be added at its root. Another name's port is not this machine's to publish on. Publishing ends Funnel for
+/// every path on its port, so a port another app has opened to the internet is not one either, under any name. And a
+/// handler that crosses one of the server's own paths would split the server between two programs.
+priv fn shares(v: t3.V, name: str, https: u16, rooted: bool = false) -> bool {
+    let port = ":$https"
+    for site in v.get("AllowFunnel").keys() { if site.ends_with(port) && v.get("AllowFunnel").get_key(site).json() == "true" { return false } }
+    if name.len == 0 { return false }
+    let own = std.text.ascii_lower_str("$name$port")
+    let open = false
+    for site in v.get("Web").keys() {
+        if std.text.ascii_lower_str(site) != own { continue }
+        open = true
+        for mount in v.get("Web").get_key(site).get("Handlers").keys() { for path in OWN_PATHS { if crosses(mount, path) && !(rooted && mount.len < 2) { return false } } }
+    }
+    open
+}
+
+/// Whether this server may take the root of a port that did not answer as a server of ours. `said` is whether Serve
+/// itself answered that nothing is mounted there, and then the port has to share. One that gave no answer is free
+/// when Serve has nothing on it, and has to share otherwise: a handler that is dead still takes the server's paths.
+/// Only its root handler, a route of ours or of a server that is gone, is left for `holder` to judge.
+priv fn free(v: t3.V, name: str, https: u16, said: bool) -> bool {
+    if said { return shares(v, name, https) }
+    let port = ":$https"
+    let used = false
+    for site in v.get("Web").keys() { if site.ends_with(port) { used = true } }
+    for site in v.get("AllowFunnel").keys() { if site.ends_with(port) && v.get("AllowFunnel").get_key(site).json() == "true" { used = true } }
+    !used || shares(v, name, https, true)
+}
+
+/// `free` for what Serve has now; `None` when that cannot be read.
+pub fn shareable(name: str, https: u16, said: bool) -> Option<bool> needs { std.sys.Process } {
+    let v = served() ?? return .None
+    .Some(free(v, name, https, said))
 }
 
 priv fn served() -> Option<t3.V> needs { std.sys.Process } {
@@ -174,12 +231,77 @@ pub fn stop() needs { t3.World } {
     log(if off { "INFO" } else { "WARN" }, if off { "Tailscale Serve disabled" } else { "Failed to disable Tailscale Serve" }, r, false)
 }
 
-/// What a T3 server says about itself; `Null` when nothing answered or a proxy found nothing behind it, `"other"` for something else.
+/// What a T3 server says about itself; `Null` when nothing answered or a proxy found nothing behind it, `"unmounted"`
+/// when Tailscale Serve answered that it has nothing at this path, `"other"` for something else.
 pub fn environment_at(origin: str) -> t3.V needs { t3.World } {
     let a = t3.web.ask(.Get, "$origin/.well-known/t3/environment", [], "", 3, 1 << 20) ?? return t3.js("null")
-    if a.status == 502 || a.status == 503 || a.status == 504 { return t3.js("null") }
-    let v = t3.js_bytes(a.body.view_of())
-    if a.status == 200 && v.has("environmentId") && v.has("serverVersion") { v } else { t3.js("\"other\"") }
+    told(a.status, a.body.view_of())
+}
+
+/// Serve's answer for a path without a handler. It is Go's stock one, so other servers send it too.
+priv const NOT_FOUND: str = "404 page not found\n"
+
+priv fn told(status: u16, body: [u8]) -> t3.V {
+    if status == 502 || status == 503 || status == 504 { return t3.js("null") }
+    if status == 404 { return t3.js(if std.text.from_utf8_lossy(body) == NOT_FOUND { "\"unmounted\"" } else { "\"other\"" }) }
+    let v = t3.js_bytes(body)
+    if status == 200 && v.has("environmentId") && v.has("serverVersion") { v } else { t3.js("\"other\"") }
+}
+
+test "Tailscale that was turned off is told from one that is starting" {
+    let on = read_status(r#"{"BackendState":"Running","Self":{"DNSName":"Box.example.ts.net.","CapMap":{"https":null}}}"#)
+    assert on is .Some(s) && s.name == "Box.example.ts.net" && s.https == .Some(true) && !s.stopped
+    let off = read_status(r#"{"BackendState":"Stopped","Self":{"DNSName":"box.example.ts.net.","CapMap":{}}}"#)
+    assert off is .Some(s) && s.stopped && s.https == .Some(false)
+    for state in ["Starting", "NeedsLogin", "NoState", "stopped"] {
+        let s = read_status("{\"BackendState\":\"$state\",\"Self\":{\"DNSName\":\"\"}}")
+        assert s is .Some(x) && !x.stopped && x.name == "" && x.https is .None
+    }
+    let unsaid = read_status(r#"{"Self":{"DNSName":"box.example.ts.net"}}"#)
+    assert unsaid is .Some(s) && !s.stopped
+    assert read_status("not json") is .None
+}
+
+/// What Serve says it has when another app has one handler on HTTPS port 443 of `site`.
+priv fn mounted(site: str, mount: str) -> t3.V {
+    t3.js("{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"$site:443\":{\"Handlers\":{\"$mount\":{\"Proxy\":\"http://127.0.0.1:8080\"}}}}}")
+}
+
+test "a port where another app has only a path of its own is still free for this server" {
+    let site = "box.example.ts.net"
+    let other = mounted(site, "/app")
+    assert shares(other, site, 443) && !shares(other, site, 8443)
+    // Serve writes the name in lower case; the machine's own may not be.
+    assert shares(other, "Box.Example.TS.net", 443)
+    // A port that Serve has under another name, such as a Service's, is not this machine's to publish on.
+    for name in ["other.example.ts.net", "box.example.ts.net.evil.example", "example.ts.net", "box", ""] { assert !shares(other, name, 443) }
+    // Publishing would end the other app's Funnel on the port, and hide a listener Serve does not show.
+    let funnel = t3.js("{\"Web\":{\"$site:443\":{\"Handlers\":{\"/app\":{\"Proxy\":\"http://127.0.0.1:8080\"}}},\"$site:8443\":{\"Handlers\":{}}},\"AllowFunnel\":{\"$site:443\":true,\"$site:8443\":false}}")
+    assert !shares(funnel, site, 443) && shares(funnel, site, 8443)
+    // Funnel counts for the whole port, whichever name has it.
+    let theirs = t3.js("{\"Web\":{\"$site:443\":{\"Handlers\":{\"/app\":{\"Proxy\":\"http://127.0.0.1:8080\"}}}},\"AllowFunnel\":{\"other.example.ts.net:443\":true}}")
+    assert !shares(theirs, site, 443)
+    assert !shares(t3.js("{}"), site, 443) && !shares(t3.js("{\"TCP\":{\"443\":{\"TCPForward\":\"127.0.0.1:22\"}}}"), site, 443)
+    // A handler at one of the server's own paths, below it, or above it would get the server's requests.
+    for mount in [
+        "/", "/pair", "/pair/", "/api", "/api/", "/api/v1", "/oauth", "/oauth/mcp/token", "/ws", "/mcp", "/mcp/up/x", "/.well-known",
+        "/.well-known/acme-challenge", "/connect-agent", "/connect-agent/install.sh",
+    ] { assert !shares(mounted(site, mount), site, 443) }
+    for mount in ["/app", "/app/", "/app/api", "/apiary", "/pairing", "/wsx", "/mcp-tools", "/oauth2", "/.well-knownx", "/connect", "/API"] { assert shares(mounted(site, mount), site, 443) }
+    assert crosses("/api", "/api") && crosses("/api/x", "/api") && crosses("/", "/api") && crosses("", "/api") && !crosses("/ap", "/api") && !crosses("/apix", "/api")
+    // A port that gave no answer is looked at as well: a handler that is dead still takes the server's paths.
+    assert !free(mounted(site, "/.well-known"), site, 443, false) && !free(funnel, site, 443, false) && !free(other, "other.example.ts.net", 443, false) && !free(t3.js("{\"AllowFunnel\":{\"$site:443\":true}}"), site, 443, false)
+    // Nothing of Serve's on it, another app's own path, or a root that `holder` judges leaves it free.
+    assert free(t3.js("{}"), site, 443, false) && free(other, site, 8443, false) && free(other, site, 443, false) && free(mounted(site, "/"), site, 443, false)
+    assert !free(mounted(site, "/"), site, 443, true) && free(other, site, 443, true) && !free(t3.js("{}"), site, 443, true)
+    // Only Serve's own answer says that a path is free; another server's 404 is that server's.
+    assert told(404, std.bytes.of_str("404 page not found\n")).text() == "unmounted"
+    for (status, body) in [(404u16, "404 page not found"), (404u16, "Not Found"), (404u16, ""), (200u16, "<html>"), (200u16, "{\"environmentId\":\"e\"}"), (401u16, "404 page not found\n")] {
+        assert told(status, std.bytes.of_str(body)).text() == "other"
+    }
+    for status in [502u16, 503u16, 504u16] { assert told(status, std.bytes.of_str("404 page not found\n")).is_null() }
+    let here = told(200, std.bytes.of_str("{\"environmentId\":\"e\",\"serverVersion\":\"1\"}"))
+    assert here.str("environmentId") == "e"
 }
 
 test "a handler's target is read the ways Tailscale writes it" {

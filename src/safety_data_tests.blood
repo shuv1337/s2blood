@@ -97,10 +97,14 @@ priv fn shut(dir: str) needs { t3.World } {
     for f in ["keybindings.json", "environment-id"] { assert t3.paths.run(["/bin/chmod", "600", "$dir/$f"], "/", 100, 5000).code == 0 && at("$dir/$f") == "mine" }
 }
 
-/// Only Git hears of Git's own settings, and a command that will not end is made to.
-priv fn commands(cwd: str) needs { t3.World } {
+/// Only Git hears of Git's own settings, and a command that will not end is made to. `ambient` is the
+/// `GIT_CONFIG_COUNT` this program itself was started with, "" for none.
+priv fn commands(cwd: str, ambient: str) needs { t3.World } {
     assert !sees(cwd, ["/usr/bin/env"]) && sees(cwd, [t3.git.program(), "-c", "alias.x=!env", "x"])
-    assert !std.text.from_utf8_lossy(t3.paths.run(["/usr/bin/env"], cwd, 65536, 5000).out.view_of()).contains("GIT_CONFIG_COUNT")
+    // A plain command gets the environment this program was started in, to the letter. Whoever started it may have set
+    // Git's settings there, as an agent's shell does; those are theirs, and the server's own are not added to them.
+    let plain = t3.paths.run(["/bin/sh", "-c", "printf %s \"$${GIT_CONFIG_COUNT-}\""], cwd, 4096, 5000)
+    assert plain.code == 0 && std.text.from_utf8_lossy(plain.out.view_of()) == ambient
     let began = t3.core.now_ms()
     for (script, every) in [("trap '' TERM; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do echo x; sleep 0.1; done", 0i64), ("trap 'sleep 0.4; echo tidy >> $cwd/said; exit' TERM; while :; do sleep 0.05; done", 50i64)] {
         let r: Option<t3.git.Out> = try t3.git.exec(["/bin/sh", "-c", script.clone()], cwd, t3.git.Options { timeout_ms: 200, every_ms: every }, { _, _ => () })
@@ -122,12 +126,13 @@ test "what is kept stays whole" {
         put("$dir/repo/a", "1\n")
         let conns = t3.store.Connections.open("$dir/a.sqlite") catch { t3.sqlite.SqlError { .. } => { assert false; return } }
         defer conns.close()
+        let ambient = std.sys.Env.var("GIT_CONFIG_COUNT") ?? ""
         let env: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=$dir", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=lab", "GIT_AUTHOR_EMAIL=lab@example.invalid", "GIT_COMMITTER_NAME=lab", "GIT_COMMITTER_EMAIL=lab@example.invalid"]
         let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "laptop", started: "", env }
         provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
             settings("$dir/settings.json")
             shut(dir)
-            commands("$dir/repo")
+            commands("$dir/repo", ambient)
             moves("$dir/repo")
             try { attachments()? } catch { t3.sqlite.SqlError { message, .. } => { std.sys.Stdio.eprintln(message); assert false } }
         }

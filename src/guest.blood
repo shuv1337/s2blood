@@ -381,19 +381,35 @@ fn file(path: str, mime: str, headers: str, weak: str = "") -> Option<t3.server.
     .Some(t3.server.Response { content_type: mime.clone(), headers: "${headers}last-modified: ${std.bytes.to_str(date[6..35]) ?? ""}\r\netag: $tag\r\n", body: std.bytes.Bytes.new(), file: .Some(t3.server.Part { path: path.clone(), at: 0, len: st.len, inode: st.inode, dev: st.dev }) })
 }
 
-// ---- A guest sees that a file changed, never the text of the change
+// ---- A guest sees that a file changed, never the text of the change, and a command, never where the host keeps its output
 
 fn bare(v: str) -> str {
-    if !v.contains("\"diffStr\"") && !v.contains("\"oldStr\"") && !v.contains("\"newStr\"") { return v.clone() }
+    if !v.contains("\"diffStr\"") && !v.contains("\"oldStr\"") && !v.contains("\"newStr\"") && !v.contains("\"savedOutputPath\"") { return v.clone() }
     let f = t3.doc.fields(v)
     let hit = false
+    let ran = false
     for i in 0..f.len() {
         let k = f[i].key.clone()
         if k == "type" && f[i].raw == "\"file_change\"" { hit = true }
+        if k == "type" && f[i].raw == "\"command_execution\"" { ran = true }
         if k == "item" || k == "event" || k == "payload" || k == "projection" { f[i].raw = bare(f[i].raw) }
         if k == "items" || k == "turnItems" || k == "visibleTurnItems" { f[i].raw = t3.item.list(t3.doc.items(f[i].raw).map(|x| bare(x))) }
     }
     if hit { for k in ["diffStr", "oldStr", "newStr"] { t3.doc.drop(mut f, k) } }
+    if ran { unplaced(mut f) }
+    t3.doc.encode(f)
+}
+
+/// Says that a command's output was cut, without the path of the log on the host that has all of it.
+fn unplaced(mut f: Vec<t3.doc.Field>) {
+    for i in 0..f.len() { if f[i].key == "savedOutputPath" && f[i].raw != "\"\"" { f[i].raw = "null" } }
+}
+
+/// A frame of a command's output as a guest gets it.
+fn quiet(v: str) -> str {
+    if !v.contains("\"savedOutputPath\"") { return v.clone() }
+    let f = t3.doc.fields(v)
+    unplaced(mut f)
     t3.doc.encode(f)
 }
 
@@ -506,7 +522,7 @@ pub fn pass_on(arg: str) needs { t3.World } {
         if t3.doc.text(frame, "_tag") != "Chunk" { return }
         t3.hub.Hub.ack(slot, "1")
         for v in t3.doc.items(t3.doc.raw(frame, "values")) {
-            if !whole { if !say(box, v) { return }; continue }
+            if !whole { if !say(box, quiet(v)) { return }; continue }
             let e = t3.doc.raw(v, "event")
             let kind = if t3.doc.text(v, "kind") == "event" { t3.doc.text(e, "type") } else { "" }
             let now_is = if kind is "thread.guest-share-updated" | "thread.metadata-updated" | "thread.model-selection-updated" | "thread.provider-switched" { t3.js(t3.doc.raw(e, "payload")) } else { t3.js_null() }

@@ -335,13 +335,20 @@ pub fn sign_in(code: str, client: Client, previous: Option<str>) -> Issued needs
 
 /// Spends a pairing code for an access token, bound to the proof's key when there is one.
 /// Spending, trusting and starting are one transaction, so nothing revoked in between comes back.
-pub fn exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3.dpop.Proof>) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+pub fn exchange(code: str, wanted: Option<str>, given: Client, proof: Option<t3.dpop.Proof>) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+    // What a device says of itself is kept, and shown to whoever decides about it, as one plain line.
+    let client = given.clone()
+    client.label = plain_name(given.label)
+    client.os = plain_name(given.os)
+    // A name with nothing left in it is not the same as none given: wherever the device is kept, it is "S2 Connect".
+    let shown = client.clone()
+    if given.label is .Some(_) && client.label is .None { shown.label = .Some("S2 Connect") }
     let now = t3.core.now_ms()
     let jkt: Option<str> = if proof is .Some(p) { Option.Some(p.thumbprint.clone()) } else { Option.None }
     let state = t3.core.Cfg.get().state
-    let done = try_exchange(code, wanted, client, proof, jkt, state, now) catch {
+    let done = try_exchange(code, wanted, client, shown, proof, jkt, state, now) catch {
         Denied { reason, session, dpop } => {
-            if reason == "connect_approval_pending" { note_request(code, client)? }
+            if reason == "connect_approval_pending" { note_request(code, shown)? }
             fail Denied { reason, session, dpop }
         }
         _ => ?
@@ -354,19 +361,40 @@ pub fn exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3
     got
 }
 
-priv fn try_exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3.dpop.Proof>, jkt: Option<str>, state: str, now: i64) -> (Grant, Option<Issued>) needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+priv const NAME_BYTES: u64 = 120
+
+/// A name as a device gave it, fit to be kept and listed: at most 120 bytes of one line, without the characters that
+/// end a line, cannot be seen, or turn the text around them, so that it cannot pass for another name in a list or
+/// write to a terminal. `None` when nothing is left, and then the code's own label stands.
+pub fn plain_name(given: Option<str>) -> Option<str> {
+    let text = given ?? return .None
+    let out = ""
+    for ch in text.chars() {
+        let c: u32 = ch
+        let control = c < 0x20 || (c >= 0x7f && c < 0xa0)
+        let unseen = c == 0xad || c == 0x34f || c == 0x180e || (c >= 0x200b && c <= 0x200f) || c == 0x2028 || c == 0x2029 || (c >= 0x2060 && c <= 0x2064) || (c >= 0x206a && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe01ef)
+        let turning = c == 0x61c || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if !(control || unseen || turning) { std.text.push_scalar(mut out, c) }
+    }
+    let kept = t3.shape.trim(out)
+    if kept.len > NAME_BYTES { kept = t3.shape.trim(kept[0..t3.cut.at(kept, NAME_BYTES)].clone()) }
+    if kept.len > 0 { .Some(kept) } else { .None }
+}
+
+priv fn try_exchange(code: str, wanted: Option<str>, client: Client, shown: Client, proof: Option<t3.dpop.Proof>, jkt: Option<str>, state: str, now: i64) -> (Grant, Option<Issued>) needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
     t3.store.tx { db =>
         let g = spend(db, code, Spend { jkt: jkt.clone(), any_of: wanted.clone() }, now)?
         let scopes = if wanted is .Some(w) { overlap(w, g.scopes) } else { g.scopes.clone() }
         let c = client.clone()
-        if g.label is .Some(l) { c.label = .Some(l.clone()) }
+        // A pairing link's label may be a name someone chose. S2 Connect's is the same for all, so a device that says its own name keeps it.
+        if g.label is .Some(l) { if !(g.subject == CONNECT && c.label is .Some(_)) { c.label = .Some(l.clone()) } }
         let n = NewSession { subject: g.subject.clone(), scopes, client: c, jkt: jkt.clone() }
         if proof is .Some(p) {
             n.method = "dpop-access-token"
-            n.ttl = HOUR
-            // Every T3 Connect device that gets in is remembered, so asking for approval later keeps it.
+            n.ttl = if g.subject == CONNECT { connect_ttl(p.thumbprint) } else { HOUR }
+            // Every S2 Connect device that gets in is remembered, so asking for approval later keeps it.
             if g.subject == CONNECT {
-                let _ = db.exec("insert into auth_connect_devices (proof_key_thumbprint, client_json, approved_at) values (?1, ?2, ?3) on conflict (proof_key_thumbprint) do update set client_json = coalesce(excluded.client_json, auth_connect_devices.client_json)", [t(p.thumbprint), t(client_json(client)), t(t3.core.iso(now))])?
+                let _ = db.exec("insert into auth_connect_devices (proof_key_thumbprint, client_json, approved_at) values (?1, ?2, ?3) on conflict (proof_key_thumbprint) do update set client_json = coalesce(excluded.client_json, auth_connect_devices.client_json)", [t(p.thumbprint), t(client_json(shown)), t(t3.core.iso(now))])?
             }
             // Only plain pairing links renew. The others keep their own lifetimes, so unlinking still cuts off.
             if g.subject == "one-time-token" {
@@ -378,6 +406,15 @@ priv fn try_exchange(code: str, wanted: Option<str>, client: Client, proof: Opti
         }
         (g, Option.Some(insert(db, n, now)?))
     }?
+}
+
+/// How long a device's S2 Connect login lasts: 50 to 60 minutes, so that apps which signed in together do not all ask
+/// the relay for new ones together. Fixed for each device and never random for each login: a device can hold two, and
+/// the app counts on the newest ending last.
+priv fn connect_ttl(jkt: str) -> i64 {
+    let d = std.crypto.sha256(jkt)
+    let n = (d[0].to_u64() << 24) | (d[1].to_u64() << 16) | (d[2].to_u64() << 8) | d[3].to_u64()
+    (3600 - (n % 601).to_i64()) * 1000
 }
 
 /// The scopes of `wanted` that `granted` has, each once.
@@ -511,9 +548,9 @@ priv fn sessions_ended(gone: Vec<str>) needs { t3.World } {
     for s in sockets() { for id in gone { if s.ids.contains(id) { t3.hub.Hub.send(s.slot, std.bytes.Bytes.new()); break } } }
 }
 
-// T3 Connect devices
+// S2 Connect devices
 
-/// A code for a device that reached this server through T3 Connect. With `ask`, one nobody has
+/// A code for a device that reached this server through S2 Connect. With `ask`, one nobody has
 /// approved yet gets a code it can only spend after someone does; asking again returns the same one.
 pub fn connect_code(jkt: str, ask: bool) -> (str, str) needs { t3.World } fails { t3.sqlite.SqlError, std.os.Errno, Denied } {
     let db = t3.store.Store.reader()
@@ -525,7 +562,7 @@ pub fn connect_code(jkt: str, ask: bool) -> (str, str) needs { t3.World } fails 
         st.bind_all([t(jkt), t(t3.core.now_iso())])?
         if st.step()? { return (st.text(0), st.text(1)) }
     }
-    let l = pair(NewLink { subject: CONNECT, ttl: if wait { 600_000 } else { 120_000 }, label: .Some("T3 Connect"), jkt: .Some(jkt.clone()), approval: ask })?
+    let l = pair(NewLink { subject: CONNECT, ttl: if wait { 600_000 } else { 120_000 }, label: .Some("S2 Connect"), jkt: .Some(jkt.clone()), approval: ask })?
     (l.code, l.expires)
 }
 

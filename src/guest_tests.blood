@@ -1,0 +1,58 @@
+/// What a guest is never shown of the host, and how a guest is turned away (`GuestShareService.ts`, `guest/http.ts`).
+namespace t3.guest
+
+test "a guest sees that a command's output was cut, never where the host keeps it" {
+    let command = r#"{"id":"i1","type":"command_execution","input":"make","output":"…","savedOutputPath":"/home/someone/.claude/projects/p/tool-results/b1.txt"}"#
+    let shown = r#"{"id":"i1","type":"command_execution","input":"make","output":"…","savedOutputPath":null}"#
+    assert bare(command) == shown
+    // Wherever the item stands: alone, in a page of history, in the thread's stream and its first picture.
+    assert bare("{\"item\":$command}") == "{\"item\":$shown}"
+    assert bare("{\"items\":[{\"item\":$command,\"ordinal\":1}],\"hasMore\":false}") == "{\"items\":[{\"item\":$shown,\"ordinal\":1}],\"hasMore\":false}"
+    assert bare("{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":$command}}") == "{\"kind\":\"event\",\"event\":{\"type\":\"turn-item.updated\",\"payload\":$shown}}"
+    assert bare("{\"kind\":\"snapshot\",\"projection\":{\"visibleTurnItems\":[{\"item\":$command}]}}") == "{\"kind\":\"snapshot\",\"projection\":{\"visibleTurnItems\":[{\"item\":$shown}]}}"
+    assert !bare("{\"turnItems\":[$command,$command]}").contains("/home/someone")
+    // A command whose output was cut with no log to name says so already, and one with none is left alone.
+    for same in [
+        r#"{"type":"command_execution","input":"ls","savedOutputPath":null}"#, r#"{"type":"command_execution","input":"ls","savedOutputPath":""}"#,
+        r#"{"type":"command_execution","input":"ls"}"#, r#"{"type":"dynamic_tool","input":{"savedOutputPath":"/tmp/mine"}}"#,
+        r#"{"type":"assistant_message","text":"\"savedOutputPath\": \"/tmp/said\""}"#,
+    ] { assert bare(same) == same }
+    // The frames of the output itself carry it too.
+    assert quiet(r#"{"type":"settled","output":"x","savedOutputPath":"/home/someone/b1.txt"}"#) == r#"{"type":"settled","output":"x","savedOutputPath":null}"#
+    for same in [r#"{"type":"chunk","text":"\"savedOutputPath\":\"/x\""}"#, r#"{"type":"settled","output":"x","savedOutputPath":null}"#, r#"{"type":"settled","output":"x"}"#] { assert quiet(same) == same }
+}
+
+test "a guest sees that a file changed, never the text of the change" {
+    let change = r#"{"type":"file_change","fileName":"a.txt","diffStr":"-secret\n+other","oldStr":"secret","newStr":"other","status":"failed"}"#
+    assert bare(change) == r#"{"type":"file_change","fileName":"a.txt","status":"failed"}"#
+    assert bare("{\"items\":[{\"item\":$change}]}") == r#"{"items":[{"item":{"type":"file_change","fileName":"a.txt","status":"failed"}}]}"#
+    // Another tool's own fields of those names are its own.
+    let tool = r#"{"type":"dynamic_tool","input":{"oldStr":"a","newStr":"b"}}"#
+    assert bare(tool) == tool
+}
+
+test "a guest is turned away with the status its reason has" {
+    // The page leaves on 403, asks again on 409 and shows what to change on 400.
+    for (reason, status) in [
+        ("invalid", 403u16), ("inactive", 403u16), ("unavailable", 403u16), ("empty", 400u16), ("too_many_files", 400u16), ("too_large", 400u16),
+        ("unsupported_file", 400u16), ("used", 409u16), ("busy", 409u16), ("files_busy", 409u16), ("stale_page", 409u16), ("rejected", 409u16),
+    ] {
+        let r = refusal(reason)
+        assert r.status == status && r.headers == "cache-control: no-store\r\n" && t3.js_bytes(r.body.view_of()).str("reason") == reason
+    }
+    // What is said comes from the reason alone, never from what went wrong on the host.
+    assert t3.js_bytes(refusal("inactive").body.view_of()).str("message") == "This guest link is no longer active."
+    assert t3.js_bytes(refusal("anything the host said").body.view_of()).str("message") == "The owner's server rejected this request."
+    // A file a guest attached never runs as a page of this server.
+    for h in ["cache-control: no-store\r\n", "x-content-type-options: nosniff\r\n", "content-security-policy: default-src 'none'; sandbox\r\n"] { assert SAFE.contains(h) }
+}
+
+test "a picture's address names one file on this machine, or none" {
+    for (src, path) in [
+        ("/tmp/a.png", "/tmp/a.png"), ("file:///tmp/a.png", "/tmp/a.png"), ("file://localhost/tmp/a.png", "/tmp/a.png"), ("FILE:///tmp/a%20b.png?x=1#y", "/tmp/a b.png"),
+        // Another machine's file is nobody's to fetch.
+        ("file://other.example/tmp/a.png", ""),
+    ] { assert on_disk(src) == path }
+    // What would break a name in a header or on disk, or show it backwards, is taken out of it.
+    assert safe_name("in\u{202e}voice/../x\r\n.pdf", "file") == "in_voice_.._x__.pdf" && safe_name("   ", "image") == "image"
+}
