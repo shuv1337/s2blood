@@ -58,6 +58,14 @@ pub fn trouble(exe: str, said: str) -> Option<str> needs { t3.World } {
     if said == "" && !free() && restricted() { .Some(sandbox) } else { .None }
 }
 
+/// The end of what a browser printed, fit to tell: secrets and the private parts of links taken out, on one line.
+/// "" when it printed nothing.
+pub fn excerpt(said: str) -> str {
+    let line = t3.wire.single_line(t3.wire.redact(said))
+    if t3.wire.units(line) > EXCERPT { "…${t3.wire.tail_units(line, EXCERPT)}" } else { line }
+}
+priv const EXCERPT: u64 = 600
+
 /// What the client is told to show for such a message: `{"need":...,"command":...}`, shortened for the reason a socket closes with.
 pub fn need(message: str, short: bool) -> Option<str> needs { t3.World } {
     let word = if message.starts_with(BLOCKED) { "sandbox" } else if message.starts_with(LACKS) { "libraries" } else { return .None }
@@ -140,4 +148,11 @@ pub fn setup(base: str) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
 
 test "the libraries a browser lacks are read from ldd" {
     assert not_found("\tlinux-vdso.so.1 (0x1)\n\tlibnss3.so => not found\n\tlibm.so.6 => /lib/libm.so.6 (0x2)\n\tlibgbm.so.1 => not found\n") == ["libnss3.so", "libgbm.so.1"]
+}
+
+test "what a browser printed is told as one bounded line without secrets" {
+    assert excerpt("") == "" && excerpt(" \n ") == ""
+    assert excerpt("[1:1:ERROR:a.cc(2)] first\n  second token=hunter2\n") == "[1:1:ERROR:a.cc(2)] first second token=[REDACTED]"
+    let cut = excerpt("${std.text.repeat("x", 700)} the end")
+    assert cut.starts_with("…x") && cut.ends_with("x the end") && t3.wire.units(cut) == EXCERPT + 1
 }
