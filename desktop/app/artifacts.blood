@@ -1,0 +1,345 @@
+/// Inline cards for the pages and files an agent makes, and the panel that
+/// inspects one. A page is untrusted: it is only ever shown as text. Nothing
+/// here asks for an asset link, follows a URL or keeps an attachment ID.
+namespace s2blood.desktop
+
+priv const LABEL_BYTES: u64 = 200
+priv const SOURCE_BYTES: u64 = 16384
+priv const SOURCE_LINES: u64 = 160
+/// The reply column pages are laid out for.
+priv const PAGE_COLUMN: u64 = 728
+
+/// The T3 page tool a provider's label names, or "". Another server's tool of the same name is not one.
+priv fn page_tool(label: str) -> str {
+    let low = std.text.ascii_lower_str(std.text.trim(label))
+    for end in [" completed", " complete"] {
+        if low.ends_with(end) { low = std.text.trim(low[0..low.len - end.len]); break }
+    }
+    for prefix in ["mcp__", "mcp--", "mcp_", "mcp-"] {
+        if low.starts_with(prefix) { low = low[prefix.len..low.len].clone(); break }
+    }
+    for name in ["html_render", "html_preview"] {
+        if low == name { return name.clone() }
+        if !low.ends_with(name) || !separator(low.byte(low.len - name.len - 1)) { continue }
+        for server in ["t3-code", "t3_code", "t3 code", "t3code"] {
+            if low.starts_with(server) && separator(low.byte(server.len)) { return name.clone() }
+        }
+    }
+    ""
+}
+
+priv fn separator(b: u8) -> bool { b == '_' || b == '-' || b == '.' || b == ':' || b == '/' || b == ' ' }
+
+priv fn link_end(b: u8) -> bool { b <= ' ' || b == '"' || b == '<' || b == '>' }
+
+/// Cut credentials from links: user info, queries, fragments and T3's signed
+/// routes. A cut runs to the next space, double quote or angle bracket, so it
+/// can only hide too much.
+fn without_link_secrets(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let linked = false
+    while i < text.len {
+        let b = text.byte(i)
+        if b == '/' {
+            let rest: view str = text[i..text.len]
+            let route: u64 = if rest.starts_with("/api/assets/") { 12 } else if rest.starts_with("/api/attachments/") { 17 } else { 0 }
+            if route != 0 {
+                out.push_str("${text[i..i + route]}…")
+                i += route
+                while i < text.len && !link_end(text.byte(i)) { i += 1 }
+                linked = false
+                continue
+            }
+        }
+        if b == ':' {
+            let rest: view str = text[i..text.len]
+            let mark = if rest.starts_with("://") { "://" } else if rest.starts_with(":\\/\\/") { ":\\/\\/" } else { "" }
+            if mark != "" {
+                out.push_str(mark)
+                i += mark.len
+                linked = true
+                let at = i
+                while at < text.len && !link_end(text.byte(at)) && !(text.byte(at) is '/' | '\\' | '?' | '#') {
+                    if text.byte(at) == '@' { i = at + 1 }
+                    at += 1
+                }
+                continue
+            }
+        }
+        if linked && (b == '?' || b == '#') {
+            out.push_str("?…")
+            while i < text.len && !link_end(text.byte(i)) { i += 1 }
+            linked = false
+            continue
+        }
+        if link_end(b) || b == '\'' || b == '`' || b == ')' { linked = false }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// One bounded line that cannot reorder or hide the text around it.
+priv fn label_text(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        // Controls and bidirectional overrides.
+        if c <= 0x20 || (c >= 0x7f && c <= 0xa0) { gap = out != ""; continue }
+        if (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2069) || c == 0xfeff { continue }
+        if gap { out.push(" "); gap = false }
+        out.push_char(c)
+        if out.len > LABEL_BYTES * 8 { break }
+    }
+    let safe = without_link_secrets(out)
+    if safe.len <= LABEL_BYTES { safe } else { "${safe[0..safe.floor_char_boundary(LABEL_BYTES)]}…" }
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = std.text.split(std.text.replace(path, "\\", "/"), "/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The format a card names and whether its file reads as text. `None` is an ordinary file.
+priv fn artifact_format(path: str) -> Option<(str, bool)> {
+    let parts = std.text.split(std.text.ascii_lower_str(base_name(path)), ".")
+    if parts.len() < 2 { return .None }
+    match parts[parts.len() - 1] {
+        "html" | "htm" => .Some(("HTML", true))
+        "svg" => .Some(("SVG", true))
+        "md" | "markdown" => .Some(("Markdown", true))
+        "csv" => .Some(("CSV", true))
+        "png" => .Some(("PNG", false))
+        "jpg" | "jpeg" => .Some(("JPEG", false))
+        "gif" => .Some(("GIF", false))
+        "webp" => .Some(("WebP", false))
+        "pdf" => .Some(("PDF", false))
+        "mp4" => .Some(("MP4", false))
+        "webm" => .Some(("WebM", false))
+        _ => .None
+    }
+}
+
+/// The page's measured size nearest the reply column, else the height the agent asked for.
+priv fn page_size(page: std.json.Cursor) -> str {
+    let width: u64 = 0
+    let height: u64 = 0
+    if (try page.field("heights")) is .Ok(sizes) && (try sizes.kind()) is .Ok(.Array) {
+        let list = sizes
+        while (try list.next_elem()) is .Ok(.Some(pair)) {
+            if !((try pair.kind()) is .Ok(.Array)) { break }
+            let side = pair
+            let w = if (try side.next_elem()) is .Ok(.Some(n)) { n.as_u64() ?? 0 } else { 0 }
+            let h = if (try side.next_elem()) is .Ok(.Some(n)) { n.as_u64() ?? 0 } else { 0 }
+            if w == 0 || h == 0 || w > PAGE_COLUMN || w < width { continue }
+            width = w
+            height = h
+        }
+    }
+    if width != 0 { return "$width × $height px" }
+    let asked = number_at(page, "height")
+    if asked == 0 { "" } else { "$asked px tall" }
+}
+
+fn tool_status(c: std.json.Cursor) -> s2blood.render.ToolStatus {
+    match string_at(c, "status") {
+        "running" | "pending" | "starting" => .Running
+        "failed" | "cancelled" => .Failed
+        _ => .Succeeded
+    }
+}
+
+priv fn page_card(c: std.json.Cursor) -> Option<s2blood.render.ArtifactCard> {
+    let name = string_at(c, "toolName")
+    let tool = page_tool(name)
+    let status = tool_status(c)
+    let page: Option<std.json.Cursor> = .None
+    if object_field(c, "output") is .Some(out) {
+        if out.bool_or("isError", false) ?? false { status = .Failed }
+        page = object_field(out, "htmlRender")
+    }
+    // A script can publish a page without a call of its own.
+    if name == "execute" && page is .Some(_) && status is .Succeeded { tool = "html_render" }
+    if tool == "" { return .None }
+    let card = s2blood.render.ArtifactCard { title: "", format: "HTML", status }
+    if object_field(c, "input") is .Some(input) && name != "execute" {
+        card.title = label_text(string_at(input, "title"))
+        card.path = string_at(input, "path")
+        let source = string_at(input, "html")
+        card.source = without_link_secrets(source[0..source.floor_char_boundary(std.num.min(source.len, SOURCE_BYTES))])
+        if tool == "html_preview" {
+            let width = number_at(input, "width")
+            card.size = "${if width == 0 { PAGE_COLUMN } else { width }} px wide"
+        } else { card.size = page_size(input) }
+    }
+    if page is .Some(shown) && tool == "html_render" {
+        card.title = label_text(string_at(shown, "title", card.title))
+        card.size = page_size(shown)
+    }
+    if card.title == "" { card.title = label_text(base_name(card.path)) }
+    if card.title == "" { card.title = if tool == "html_preview" { "HTML preview" } else { "HTML page" } }
+    card.summary = match (tool == "html_render", status) {
+        (true, .Running) => "Rendering page"
+        (true, .Failed) => "The page could not be rendered"
+        (true, .Succeeded) => "Rendered page"
+        (false, .Running) => "Checking layout"
+        (false, .Failed) => "The layout check failed"
+        (false, .Succeeded) => "Layout check by the agent"
+    }
+    .Some(move card)
+}
+
+/// A created file in a format people open rather than edit. Edits, deletes and
+/// failures keep the ordinary card, which has their diff or error.
+priv fn file_card(c: std.json.Cursor) -> Option<s2blood.render.ArtifactCard> {
+    let path = string_at(c, "fileName", string_at(c, "path"))
+    let operation = string_at(c, "operation")
+    if (try c.field("changes")) is .Ok(changes) && (try changes.kind()) is .Ok(.Array) {
+        let list = changes
+        if (try list.next_elem()) is .Ok(.Some(first)) {
+            if operation == "" { operation = string_at(first, "operation") }
+            if (try list.next_elem()) is .Ok(.Some(_)) { return .None }
+        }
+    }
+    let status = tool_status(c)
+    let (format, text) = artifact_format(path)?
+    // Some providers name no operation. Only a binary file is then surely whole.
+    if status is .Failed || !(operation is "create" | "add" || (operation == "" && !text)) { return .None }
+    .Some(s2blood.render.ArtifactCard { title: label_text(base_name(path)), format, path, status,
+        summary: if status is .Running { "Writing file" } else { "Generated file" } })
+}
+
+priv fn viewed_card(c: std.json.Cursor) -> Option<s2blood.render.ArtifactCard> {
+    let path = string_at(c, "viewedImagePath")
+    let status = tool_status(c)
+    if status is .Failed { return .None }
+    let (format, _) = artifact_format(path)?
+    .Some(s2blood.render.ArtifactCard { title: label_text(base_name(path)), format, path, status, summary: "Image viewed by the agent" })
+}
+
+fn artifact_card(c: std.json.Cursor, kind: str) -> Option<s2blood.render.ArtifactCard> {
+    match kind {
+        "file_change" => file_card(c)
+        "dynamic_tool" | "tool_call" | "mcp_tool" => {
+            if page_card(c) is .Some(card) { return .Some(card) }
+            viewed_card(c)
+        }
+        _ => .None
+    }
+}
+
+/// A text file in the checkout opens in the file viewer. Anything else, such
+/// as a page sent inline, shows what the thread already holds.
+fn Live.open_artifact(mut s: Live, side: bool, index: u64) {
+    let t: view s2blood.render.TimelineState = if side { s.side_timeline } else { s.timeline }
+    if index >= t.entries.len() { return }
+    let .Artifact { card: shown } = t.entries[index].item else { return }
+    if shown.status is .Running { return }
+    let card = shown.clone()
+    let id = "${if side { s.binding.thread_id } else { s.opened.id }}:${t.entries[index].id}"
+    let tree = s.desk.composer.workspace.worktree
+    let cwd = if tree == "" { s.checkout_root() } else { tree.clone() }
+    if card.source == "" && artifact_format(card.path) is .Some((_, true)) && preview_path(cwd, card.path) is .Some(_) {
+        s.timeline_action(side, .OpenFileChip { path: card.path.clone(), line: 0 })
+        return
+    }
+    let title = card.title.clone()
+    s.artifacts.insert(id.clone(), move card)
+    s.open_tab(.Artifact { id, title })
+}
+
+fn draw_artifact(card: s2blood.render.ArtifactCard, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
+    let muted = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+    let ink = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.text)
+    v.scroll("artifact", ui.Box { h: .Fill, pad: ui.Insets.all(12.0), gap: 6.0 }) { mut v =>
+        let facts = [("Format", card.format.clone()), ("Size", card.size.clone()), ("Status", card.summary.clone()), ("Path", label_text(card.path))]
+        for (name, value) in facts {
+            if value == "" { continue }
+            v.row("fact-$name", ui.Box { gap: 8.0 }) { mut v =>
+                v.text_box("name", name, .Fixed(52.0), .Hug, muted)
+                v.text_box("value", value, .Fill, .Hug, ink)
+            }
+        }
+        let lines = std.text.split(card.source, "\n")
+        let note = if card.source == "" {
+            if card.format == "HTML" { "This thread doesn't include the page's source. Open the thread in a browser to see the page." }
+            else { "No preview is available for this file." }
+        } else if lines.len() > SOURCE_LINES { "First $SOURCE_LINES lines of source. The page does not run here, and link credentials are hidden." }
+        else { "Source only. The page does not run here, and link credentials are hidden." }
+        v.text_box("note", note, .Fill, .Hug, muted)
+        if card.source == "" { return }
+        let font = ui.Font.sized(12.0, ui.FACE_MONO)
+        let code = v.style(ui.Style { font, color: .Some(p.text) })
+        for j in 0..std.num.min(lines.len(), SOURCE_LINES) {
+            let line = s2blood.views.fit_title(mut v, "${j + 1}  ${lines[j]}", font, width - 30.0)
+            v.text_box("line-$j", line, .Fill, .Fixed(17.0), code)
+        }
+    }
+}
+
+priv fn card_of(json: str) -> Option<s2blood.render.ArtifactCard> {
+    let entry = timeline_record(std.json.Cursor.new(json), "") ?? return .None
+    if entry.item is .Artifact { card } { .Some(card.clone()) } else { .None }
+}
+
+test "artifacts: rendered and previewed pages keep their title, size and source, never the attachment" {
+    for name in ["mcp__t3-code__html_render", "t3-code.html_render", "t3_code_html_render", "T3 Code · html_render completed", "t3-code-14229544_html_render", "html_render"] {
+        let json = "{\"id\":\"i\",\"type\":\"dynamic_tool\",\"toolName\":\"$name\",\"status\":\"completed\",\"input\":{\"title\":\"Draft\",\"html\":\"<!doctype html>\\n<p>Hi</p>\",\"height\":300},\"output\":{\"htmlRender\":{\"attachmentId\":\"thread-secret-html\",\"title\":\"Build times\",\"height\":300,\"heights\":[[320,610],[728,412],[1000,380]]}},\"outputOmitted\":true}"
+        let .Some(card) = card_of(json) else { assert false; return }
+        assert card.title == "Build times" && card.format == "HTML" && card.size == "728 × 412 px" && card.status is .Succeeded
+        assert card.source == "<!doctype html>\n<p>Hi</p>" && card.path == ""
+        assert !std.json.encode(card.title).contains("secret") && !card.summary.contains("secret") && !card.source.contains("secret")
+    }
+    // Past 16 KB the server replaces the input. The result still names the page.
+    let .Some(long) = card_of(r#"{"id":"i","type":"dynamic_tool","toolName":"html_render","status":"completed","input":{"summary":"{\"html\":","truncated":true},"output":{"htmlRender":{"attachmentId":"a","title":"Long","height":900}}}"#) else { assert false; return }
+    assert long.title == "Long" && long.size == "900 px tall" && long.source == ""
+    let .Some(script) = card_of(r#"{"id":"i","type":"dynamic_tool","toolName":"execute","status":"completed","input":{"title":"No","html":"const x = 1"},"output":{"htmlRender":{"attachmentId":"a","title":"From a script","height":200}}}"#) else { assert false; return }
+    assert script.title == "From a script" && script.source == ""
+    let .Some(check) = card_of(r#"{"id":"i","type":"dynamic_tool","toolName":"mcp__t3-code__html_preview","status":"completed","input":{"path":"/work/out/chart.html","width":390},"outputOmitted":true}"#) else { assert false; return }
+    assert check.title == "chart.html" && check.size == "390 px wide" && check.summary == "Layout check by the agent"
+    let .Some(failed) = card_of(r#"{"id":"i","type":"dynamic_tool","toolName":"html_render","status":"completed","input":{"title":"T","html":"x"},"output":{"isError":true}}"#) else { assert false; return }
+    assert failed.status is .Failed && failed.summary == "The page could not be rendered"
+    for name in ["mcp__other__html_render", "mcp__t3-codex__html_render", "my_html_render", "execute", "Read", "html_rendered"] {
+        assert card_of("{\"id\":\"i\",\"type\":\"dynamic_tool\",\"toolName\":\"$name\",\"status\":\"completed\",\"input\":{\"html\":\"x\"}}") is .None
+    }
+}
+
+test "artifacts: created documents and images become cards while edits and failures keep theirs" {
+    let cases: [(str, str); 6] = [
+        (r#""fileName":"docs/plan.md","operation":"create""#, "Markdown"),
+        (r#""fileName":"/work/shot.PNG""#, "PNG"),
+        (r#""fileName":"a/index.html","changes":[{"operation":"add","path":"a/index.html"}]"#, "HTML"),
+        (r#""fileName":"a/index.html","operation":"edit""#, ""),
+        (r#""fileName":"a/index.html""#, ""),
+        (r#""fileName":"src/main.blood","operation":"create""#, ""),
+    ]
+    for (fields, format) in cases {
+        let card = card_of("{\"id\":\"i\",\"type\":\"file_change\",\"status\":\"completed\",$fields}")
+        assert if card is .Some(made) { made.format == format && made.summary == "Generated file" } else { format == "" }
+        assert card_of("{\"id\":\"i\",\"type\":\"file_change\",\"status\":\"failed\",$fields}") is .None
+    }
+    assert card_of(r#"{"id":"i","type":"file_change","status":"completed","fileName":"a.html","changes":[{"operation":"add","path":"a.html"},{"operation":"add","path":"b.html"}]}"#) is .None
+    let .Some(seen) = card_of(r#"{"id":"i","type":"dynamic_tool","toolName":"Read","status":"completed","viewedImagePath":"/work/shot.webp"}"#) else { assert false; return }
+    assert seen.title == "shot.webp" && seen.summary == "Image viewed by the agent"
+}
+
+test "artifacts: link credentials, signed routes and hidden characters never reach a label or the source" {
+    let cases: [(str, str); 9] = [
+        ("<img src=\"https://cdn.test/a.png?sig=SECRET&amp;e=1\"> ok", "<img src=\"https://cdn.test/a.png?…\"> ok"),
+        ("url(https://cdn.test/a.png?a=(1)&sig=SECRET) next", "url(https://cdn.test/a.png?… next"),
+        ("fetch('https://me:SECRET@cdn.test/a')", "fetch('https://cdn.test/a')"),
+        ("https://a@b:SECRET@cdn.test/a", "https://cdn.test/a"),
+        ("https://cdn.test/a#token=SECRET", "https://cdn.test/a?…"),
+        ("{\"u\":\"https:\\/\\/cdn.test\\/a?sig=SECRET\"}", "{\"u\":\"https:\\/\\/cdn.test\\/a?…\"}"),
+        ("src='/api/assets/SECRET.mac/page.html' x", "src='/api/assets/… x"),
+        ("https://host.test/api/assets/SECRET/a b", "https://host.test/api/assets/… b"),
+        ("a ? b : c // naïve — 日本", "a ? b : c // naïve — 日本"),
+    ]
+    for (text, want) in cases { assert without_link_secrets(text) == want }
+    assert label_text("  Plan\n\t\u{202E}fdp.exe\u{200B}  ") == "Plan fdp.exe"
+    assert label_text("https://x.test/?key=SECRET") == "https://x.test/?…"
+    assert label_text(std.text.repeat("é", 400)).len <= LABEL_BYTES + 3
+    let .Some(card) = card_of(r#"{"id":"i","type":"dynamic_tool","toolName":"html_render","status":"completed","input":{"title":"See https://x.test/?k=SECRET","html":"<a href=\"https://x.test/?k=SECRET\">"}}"#) else { assert false; return }
+    assert !card.title.contains("SECRET") && !card.source.contains("SECRET")
+}

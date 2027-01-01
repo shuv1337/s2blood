@@ -865,7 +865,7 @@ priv fn frame_out(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sy
     std.sys.Net.send(fd, buf)?
 }
 
-priv fn mock_connect(listener: std.os.Fd, name: str) -> std.os.Fd needs { s2blood.net.Transport } fails { std.sys.IoError } {
+priv fn mock_connect(listener: std.os.Fd, name: str, config: str = "") -> std.os.Fd needs { s2blood.net.Transport } fails { std.sys.IoError } {
     mock_http(listener, "POST /api/auth/websocket-ticket/rpc", name, r#"{"ticket":"example"}"#)?
     readable(listener)?
     let ws = std.sys.Net.accept(listener)?
@@ -879,8 +879,9 @@ priv fn mock_connect(listener: std.os.Fd, name: str) -> std.os.Fd needs { s2bloo
     let accept = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
     std.sys.Net.send(ws, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
     assert frame_in(ws)?.contains("server.getConfig")
-    frame_out(ws, r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Success","value":{"providers":[{"instanceId":"local","models":[{"slug":"demo","name":"Sample","capabilities":{"optionDescriptors":[{"id":"reasoningEffort","options":[{"id":"high"}]}]}}]}]}}}"#)?
-    mock_http(listener, "GET /api/orchestration/shell", name, r#"{"projects":[{"id":"p","title":"Example","workspaceRoot":"workspace"}],"threads":[{"id":"t","projectId":"p","title":"Shared ID","status":"idle","updatedAt":"2026-01-01T00:00:00Z"}],"counts":[{"count":5}]}"#)?
+    let models = r#""providers":[{"instanceId":"local","models":[{"slug":"demo","name":"Sample","capabilities":{"optionDescriptors":[{"id":"reasoningEffort","options":[{"id":"high"}]}]}}]}]"#
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"1\",\"exit\":{\"_tag\":\"Success\",\"value\":{$config$models}}}")?
+    mock_http(listener, "GET /api/orchestration/shell", name, r#"{"projects":[{"id":"p","title":"Example","workspaceRoot":"workspace"}],"threads":[{"id":"t","projectId":"p","title":"Shared ID","status":"idle","runtimeMode":"full-access","interactionMode":"default","updatedAt":"2026-01-01T00:00:00Z"}],"counts":[{"count":5}]}"#)?
     assert frame_in(ws)?.contains("orchestration.subscribeShell")
     assert frame_in(ws)?.contains("subscribeServerConfig")
     assert frame_in(ws)?.contains("scheduledTasks.subscribe")
@@ -1151,6 +1152,161 @@ test "lead supervision: optional stream acknowledges chunks and fails independen
             assert s.inspector.supervision.badge == "Lead · gen 2"
             wait_for(mut s, out, { x => x.servers[0].tasks_loaded })
             assert s.inspector.supervision.failed && s.inspector.supervision.badge == "" && s.servers[0].view.link is .Online
+        }
+    }
+}
+
+/// `config` holds what getConfig answers ahead of its providers.
+priv fn capability_server(listener: std.os.Fd, discovery: str, config: str, offered: bool) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /.well-known/t3/environment", "", "{\"environmentId\":\"reader\",\"orchestrationProtocolVersion\":2,\"capabilities\":$discovery}")?
+    let ws = mock_connect(listener, "reader", config)?
+    defer std.sys.Net.close_quiet(move ws)
+    if offered {
+        assert frame_in(ws)? == (s2blood.net.request(5, "server.subscribeLeadSupervision", "{}") ?? "")
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"bindings":[{"lead":{"homeEnvironmentId":"reader","leadId":"ops"},"target":{"environmentId":"reader","projectId":"p","threadId":"t"},"role":"lead","generation":2,"state":"active"}],"edges":[]}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(5)
+    }
+    // Without the capability, opening a thread is the next thing the client asks for.
+    mock_http(listener, "GET /api/orchestration/threads/t?limit=50", "reader", r#"{"projection":{"thread":{"id":"t"}}}"#)?
+    assert frame_in(ws)?.contains("orchestration.subscribeThread")
+    assert frame_in(ws)?.contains("orchestration.getThreadFamily")
+    let _ = frame_in(ws, true)?
+}
+
+test "lead supervision: getConfig decides the capability and supplies the managed ceiling" {
+    let yes = r#"{"leadSupervision":true}"#
+    let cases: [(str, str, bool); 4] = [
+        // As server.getConfig answers on trunk, with a policy installed.
+        ("{}", r#""environment":{"environmentId":"reader","label":"Example","platform":{"os":"linux","arch":"x64"},"serverVersion":"1.0.0","orchestrationProtocolVersion":2,"capabilities":{"leadSupervision":true,"threadSettlement":true}},"managedPolicy":{"source":"file","organization":"Example","limits":{"maxRuntimeMode":"auto-accept-edits"}},"#, true),
+        // The server was replaced by one without the feature since discovery.
+        (yes.clone(), r#""environment":{"environmentId":"reader","capabilities":{}},"managedPolicy":{"limits":{"maxRuntimeMode":"auto"}},"#, false),
+        ("{}", "", false),
+        (yes, "", true),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (discovery, config, offered) in cases {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let jobs = std.sync.Channel.unbounded<Job>()
+            defer std.sync.Channel.release(move jobs)
+            let out = std.sync.Channel.unbounded<Notice>()
+            defer std.sync.Channel.release(move out)
+            let s = Live.new(.Dark, 0)
+            scope {
+                let server = fork { capability_server(listener, discovery, config, offered)? }
+                let worker = fork { network(jobs, out) }
+                defer {
+                    let _ = jobs.send(Job.Quit)
+                    std.tasks.Task.join_ok(move worker)
+                    assert std.tasks.Task.join(move server) is .Ok(_)
+                }
+                s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: true, bearer: "reader" })
+                flush_jobs(mut s, jobs)
+                wait_for(mut s, out, { x => !x.servers[0].providers.is_empty() && (!offered || (x.servers[0].supervision is .Some(g) && !g.nodes.is_empty())) })
+                s.select_thread(0)
+                flush_jobs(mut s, jobs)
+                wait_for(mut s, out, { x => x.loaded })
+                assert s.inspector.supervision.available == offered && s.servers[0].supervision.is_some() == offered
+                assert s.inspector.supervision.badge == (if offered { "Lead · gen 2" } else { "" })
+                assert s.inspector.supervision.ceiling == (if !offered { "" } else if config == "" { "Ceiling: Full access" } else { "Ceiling: Auto-accept edits" })
+            }
+        }
+    }
+}
+
+test "lead supervision: a snapshot from a closed connection is dropped until it is online again" {
+    let s = live_fixture(.Dark, true)?
+    let data = r#"{"bindings":[{"lead":{"homeEnvironmentId":"one","leadId":"ops"},"target":{"environmentId":"one","projectId":"p","threadId":"t"},"state":"active","role":"lead","generation":3}],"edges":[]}"#
+    s.receive(Notice { slot: 1, change: .Offline })
+    s.receive(Notice { slot: 1, change: .Supervision(supervision_snapshot(std.json.Cursor.new(data), "one", "")?) })
+    assert s.servers[0].supervision is .None && !s.inspector.supervision.available && s.inspector.supervision.badge == ""
+    s.receive(Notice { slot: 1, change: .Online })
+    assert !s.inspector.supervision.available
+    s.receive(Notice { slot: 1, change: .Supervision(supervision_snapshot(std.json.Cursor.new(data), "one", "")?) })
+    assert s.inspector.supervision.available && s.inspector.supervision.badge == "Lead · gen 3"
+}
+
+test "lead supervision: archived and missing workers collapse into one count" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, true)?
+        let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Test"}],"threads":[
+            {"id":"t","projectId":"p","title":"Release","runtimeMode":"full-access","interactionMode":"default"},
+            {"id":"w","projectId":"p","title":"Build","runtimeMode":"auto","interactionMode":"default"},
+            {"id":"old","projectId":"p","title":"Finished","archivedAt":"2026-01-01T00:00:00Z"}]}"#))?
+        s.receive(Notice { slot: 1, change: .Shell(move shell) })
+        let data = std.bytes.Bytes.new()
+        data.push_str(r#"{"bindings":[
+            {"lead":{"homeEnvironmentId":"one","leadId":"ops"},"target":{"environmentId":"one","projectId":"p","threadId":"t"},"state":"active","role":"lead","generation":3},
+            {"lead":{"homeEnvironmentId":"one","leadId":"gone"},"target":{"environmentId":"one","projectId":"p","threadId":"deleted"},"state":"active","role":"lead","generation":1}],"edges":["#)
+        for i in 0..40 { data.push_str("{\"parent\":{\"homeEnvironmentId\":\"one\",\"leadId\":\"ops\"},\"child\":{\"kind\":\"worker\",\"environmentId\":\"one\",\"projectId\":\"p\",\"threadId\":\"${if i == 0 { "old" } else { "missing-$i" }}\"}},") }
+        data.push_str(r#"{"parent":{"homeEnvironmentId":"one","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"w"}}]}"#)
+        s.receive(Notice { slot: 1, change: .Supervision(supervision_snapshot(std.json.Cursor.new(data.view_of()), "one", "")?) })
+        let panel = s.inspector.supervision.clone()
+        assert panel.unavailable == 40 && panel.rows.len() == 3
+        assert panel.rows[0].current && panel.rows[1].title == "deleted (unavailable)" && panel.rows[2].thread_id == "w" && panel.rows[2].slot == 1
+        s.desk.inspector_open = true
+        assert lint_live(mut s, 1440.0, 900.0, "collapsed workers") == 0
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let group = ui.key("workbench").child("frame").child("card").child("panel").child("inspector").child("body").child("supervision")
+        assert scene.rect_of(group.child("unavailable")) is .Some(_) && scene.rect_of(group.child("pages")) is .None
+        assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("+ 40 archived/unavailable")
+        // Unarchiving brings the worker back without a new graph.
+        s.receive(Notice { slot: 1, change: .Row(shell_row(std.json.Cursor.new(r#"{"id":"old","projectId":"p","title":"Finished"}"#))?) })
+        assert s.inspector.supervision.unavailable == 39 && s.inspector.supervision.rows.len() == 4
+    }
+}
+
+test "artifact cards open inert source or a checkout file on a read-only connection" {
+    provide { ui.WindowHost } {
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            let s = live_fixture(theme, true)?
+            s.servers[0].shell.projects[0].root = "/work"
+            let data = transcript(std.json.Cursor.new(r#"{"projection":{"thread":{"runtimeMode":"full-access","interactionMode":"default"},"turnItems":[
+                {"id":"page","type":"dynamic_tool","toolName":"mcp__t3-code__html_render","status":"completed","input":{"title":"Build times by week across every supported platform and toolchain","html":"<!doctype html>\n<script>fetch('https://me:SECRET@cdn.test/a?sig=SECRET')</script>"},"output":{"htmlRender":{"attachmentId":"SECRET-html","title":"Build times by week across every supported platform and toolchain","height":300,"heights":[[728,412]]}},"outputOmitted":true},
+                {"id":"bad","type":"dynamic_tool","toolName":"html_preview","status":"completed","input":{"path":"/tmp/x.html"},"output":{"isError":true}},
+                {"id":"report","type":"file_change","status":"completed","operation":"create","fileName":"/work/docs/report.md"},
+                {"id":"shot","type":"file_change","status":"completed","fileName":"/work/shot.png"}]}}"#))?
+            s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+            s.receive(Notice { slot: 1, thread: "t", change: .Entry(timeline_record(std.json.Cursor.new(r#"{"id":"live","type":"dynamic_tool","toolName":"html_render","status":"running","input":{"title":"Next","html":"<p>"}}"#), "") ?? return) })
+            for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] { assert lint_live(mut s, w, h, "artifact cards") == 0 }
+            s.resize(1440.0, 900.0)
+            s.pending.clear()
+            let sh = ui.Window.headless(theme)
+            defer sh.close()
+            let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            let frame = ui.key("workbench").child("frame")
+            let entries = frame.child("main").child("timeline").child("timeline-root").child("entries")
+            assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("HTML · 728 × 412 px · Rendered page")
+            click_live(mut scene, mut s, entries.child("entry-live").child("artifact"))
+            assert !s.side_open
+            click_live(mut scene, mut s, entries.child("entry-page").child("artifact"))
+            assert s.side.active_tab() is .Some(.Artifact { id: "t:page", .. }) && s.pending.is_empty()
+            for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] { assert lint_live(mut s, w, h, "artifact source") == 0 }
+            s.resize(1440.0, 900.0)
+            scene.invalidate()
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+            assert shown.contains("fetch('https://cdn.test/a") && shown.contains("does not run here") && !shown.contains("SECRET")
+            s.timeline_action(false, .OpenArtifact { entry_index: 3 })
+            assert s.side.active_tab() is .Some(.Artifact { id: "t:shot", .. }) && s.pending.is_empty()
+            s.timeline_action(false, .OpenArtifact { entry_index: 1 })
+            assert s.side.active_tab() is .Some(.Artifact { id: "t:bad", .. }) && s.pending.is_empty()
+            assert lint_live(mut s, 1440.0, 900.0, "artifact without source") == 0
+            s.timeline_action(false, .OpenArtifact { entry_index: 2 })
+            assert s.side.active_tab() is .Some(.File { path: "docs/report.md", .. })
+            assert s.pending.len() == 1 && s.pending[0] is .File { slot: 1, path: "docs/report.md", .. }
+            s.timeline_action(false, .OpenArtifact { entry_index: 99 })
+            assert s.side.tabs.len() == 4
+            s.reset_thread()
+            assert s.artifacts.lookup("t:page") is .None
         }
     }
 }
