@@ -1,5 +1,5 @@
 /// Far-right tabbed Side Chat pane: horizontal tabs for side chats, subagents,
-/// diffs, and files; side-chat sub-header (`Add to chat`, delete, close); and a
+/// diffs, files, and artifacts; side-chat sub-header (`Add to chat`, delete, close); and a
 /// decoupled `draw_side_chat_chrome` body slot for `app/pane_side.blood`.
 namespace s2blood.views.side_chat
 
@@ -16,6 +16,7 @@ pub enum PanelTab {
     Subagent { thread_id: str, title: str }
     Diff
     File { path: str, title: str }
+    Artifact { id: str, title: str }
 }
 
 priv fn is_blank_text(s: str) -> bool {
@@ -42,13 +43,14 @@ pub fn PanelTab.label(tab: PanelTab) -> str {
         .Subagent { title, .. } => if !is_blank_text(title) { title.clone() } else { "Subagent" }
         .Diff => "Diff"
         .File { path, title } => if !is_blank_text(title) { title.clone() } else { path.clone() }
+        .Artifact { title, .. } => if !is_blank_text(title) { title.clone() } else { "Artifact" }
     }
 }
 
 pub fn PanelTab.thread_id(tab: PanelTab) -> Option<str> {
     match tab {
         .SideChat { thread_id, .. } | .Subagent { thread_id, .. } => .Some(thread_id.clone())
-        .Diff | .File { .. } => .None
+        .Diff | .File { .. } | .Artifact { .. } => .None
     }
 }
 
@@ -58,6 +60,7 @@ pub fn PanelTab.icon(tab: PanelTab) -> s2blood.views.S2Icon {
         .Subagent { .. } => .GitBranch
         .Diff => .FileDiff
         .File { .. } => .Folder
+        .Artifact { .. } => .Globe
     }
 }
 
@@ -139,6 +142,9 @@ priv fn same_tab_identity(a: PanelTab, b: PanelTab) -> bool {
         .Diff => b is .Diff
         .File { path, .. } => {
             b is .File { path: other, .. } && path == other
+        }
+        .Artifact { id, .. } => {
+            b is .Artifact { id: other, .. } && id == other
         }
     }
 }
@@ -469,6 +475,7 @@ priv fn draw_sub_header(s: SideChatPane, tab: PanelTab, mut v: ui.View<Msg>, p: 
         .Subagent { .. } => v.measure_text("Subagent", chip_font) + 12.0 + gap + btn_side + gap
         .Diff => v.measure_text("Diff", chip_font) + 12.0 + gap + btn_side + gap
         .File { .. } => v.measure_text("File", chip_font) + 12.0 + gap + btn_side + gap
+        .Artifact { .. } => v.measure_text("Artifact", chip_font) + 12.0 + gap + btn_side + gap
     }
 
     let exact_avail = inner_w - done_w - controls_w - 4.0
@@ -509,6 +516,7 @@ priv fn draw_sub_header(s: SideChatPane, tab: PanelTab, mut v: ui.View<Msg>, p: 
             .Subagent { .. } => s2blood.views.chip(mut v, "kind-chip", "Subagent", p.muted, p.raised)
             .Diff => s2blood.views.chip(mut v, "kind-chip", "Diff", p.muted, p.raised)
             .File { .. } => s2blood.views.chip(mut v, "kind-chip", "File", p.muted, p.raised)
+            .Artifact { .. } => s2blood.views.chip(mut v, "kind-chip", "Artifact", p.muted, p.raised)
         }
 
         tool_button(mut v, "close-tab", "Close tab", .Close, btn_side, p, .CloseTab { index: s.active })
@@ -601,6 +609,7 @@ pub fn draw(s: SideChatPane, mut v: ui.View<Msg>) {
                 let fitted = s2blood.views.fit_title(mut v, path, body_font, body_w)
                 v.text("status", fitted, body_ink)
             }
+            .Some(.Artifact { title, .. }) => v.text("status", s2blood.views.fit_title(mut v, title, body_font, body_w), body_ink)
             .None => {
                 let empty = if s.read_only { "No open side tabs." } else { "Start a side chat with +." }
                 v.text("empty", s2blood.views.fit_title(mut v, empty, body_font, body_w), body_ink)

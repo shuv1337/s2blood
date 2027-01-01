@@ -108,11 +108,19 @@ not load or update the desktop profile.
   toggles the inspector, which opens by default at 1360 points or wider.
   Select **Changes** for the latest turn diff, or open a related conversation
   alongside the main timeline. File links preview up to 160 lines near the target.
+- HTML pages from `html_render` and `html_preview`, created documents and images
+  appear as cards with their format, size and status. Select a card to inspect it.
+  Text files in the checkout open in the file viewer. Other cards show their details
+  and, when the thread includes it, up to 160 lines of page source. Pages never run
+  in the desktop, and it requests no asset links. The artifact view hides link
+  queries, fragments and credentials. The server omits the source of pages whose
+  tool input exceeds 16 KB.
 - On servers that advertise **Lead supervision**, the inspector lists active leads
   and supervised workers. Select a thread to open it. The header shows its
   role, and the inspector shows the mode ceiling from the thread, its supervisors
   and server policy. Remote bindings open only on an existing connection, and
   a read-only connection can only link to another read-only connection.
+  Archived or unavailable workers are counted below the list.
   Supervision itself is read-only, including on writable connections.
 - **Fork** starts a side chat from the latest stable point. **Add to chat**
   inserts a conversation link into the main draft. Read-only connections skip
