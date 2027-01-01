@@ -109,6 +109,10 @@ pub struct ScheduledTaskItem {
     pub prompt: str = ""
     pub enabled: bool = true
     pub running: bool = false
+    pub is_webhook: bool = false
+    pub last_status: str = "never"
+    pub last_run: str = ""
+    pub next_run: str = ""
 }
 
 /// Detect embedded `scheme://user@host` or `scheme://user:pass@host` credentials anywhere in `text`.
@@ -254,6 +258,8 @@ pub enum AgentsMsg {
     EditTaskPrompt { change: ui.FieldChange }
     SaveTask
     CancelTaskEdit
+    InspectTask { id: str }
+    CancelTaskDelete
     ToggleTaskEnabled { id: str }
     RunTaskNow { id: str }
     DeleteTask { id: str }
@@ -346,6 +352,9 @@ pub struct AgentsSettings {
     pub next_device_seq: u64 = 1
     // Scheduled tasks
     pub scheduled_tasks: Vec<ScheduledTaskItem> = []
+    pub task_notice: str = ""
+    pub inspected_task: str = ""
+    pub deleting_task: str = ""
     pub task_editor_open: bool = false
     pub editing_task_id: str = ""
     pub task_error: str = ""
@@ -465,6 +474,8 @@ pub fn AgentsSettings.advance_task_seq_past_existing(mut s: AgentsSettings) {
 
 pub fn AgentsSettings.set_scheduled_tasks(mut s: AgentsSettings, move tasks: Vec<ScheduledTaskItem>) {
     s.scheduled_tasks = move tasks
+    if !s.has_task_id(s.inspected_task) { s.inspected_task = "" }
+    if !s.has_task_id(s.deleting_task) { s.deleting_task = "" }
     s.advance_task_seq_past_existing()
 }
 
@@ -476,6 +487,7 @@ pub fn AgentsSettings.set_thread_title_instructions(mut s: AgentsSettings, text:
 pub fn AgentsSettings.set_read_only(mut s: AgentsSettings, read_only: bool) {
     s.read_only = read_only
     if read_only {
+        s.deleting_task = ""
         s.task_editor_open = false
         s.editing_task_id = ""
         s.task_error = ""
@@ -512,6 +524,7 @@ priv fn ag_pick_settle(index: u64) -> AgentsMsg {
 }
 
 pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent {
+    if !(msg is .DeleteTask { .. }) { s.deleting_task = "" }
     match move msg {
         .SelectProvider { index } => {
             if index < s.providers.len() && index != s.selected_provider {
@@ -821,39 +834,36 @@ pub fn update_agents(mut s: AgentsSettings, move msg: AgentsMsg) -> AgentsIntent
             s.task_prompt_field.set("")
             .None
         }
+        .InspectTask { id } => {
+            s.inspected_task = if id == s.inspected_task || !s.has_task_id(id) { "" } else { id }
+            .None
+        }
+        .CancelTaskDelete => .None
         .ToggleTaskEnabled { id } => {
             if s.read_only { return .None }
-            for i in 0..s.scheduled_tasks.len() {
-                if s.scheduled_tasks[i].id == id {
-                    let next = !s.scheduled_tasks[i].enabled
-                    s.scheduled_tasks[i].enabled = next
-                    return .SetScheduledTaskEnabled { id, enabled: next }
-                }
+            // Keep the last subscribed state until the server confirms a change.
+            for task in s.scheduled_tasks {
+                if task.id == id { return .SetScheduledTaskEnabled { id, enabled: !task.enabled } }
             }
             .None
         }
         .RunTaskNow { id } => {
             if s.read_only { return .None }
             for task in s.scheduled_tasks {
-                if task.id == id && !task.running {
+                if task.id == id && !task.running && !task.is_webhook {
                     return .RunScheduledTaskNow { id }
                 }
             }
             .None
         }
         .DeleteTask { id } => {
-            if s.read_only { return .None }
-            for i in 0..s.scheduled_tasks.len() {
-                if s.scheduled_tasks[i].id == id {
-                    let _ = try s.scheduled_tasks.remove(i)
-                    if s.editing_task_id == id {
-                        s.task_editor_open = false
-                        s.editing_task_id = ""
-                    }
-                    return .DeleteScheduledTask { id }
-                }
+            if s.read_only || !s.has_task_id(id) { return .None }
+            if s.deleting_task != id {
+                s.deleting_task = id
+                return .None
             }
-            .None
+            s.deleting_task = ""
+            .DeleteScheduledTask { id }
         }
     }
 }
@@ -1314,7 +1324,9 @@ pub fn draw_scheduled_tasks(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2b
             v.describe_heading()
             status_badge(mut v, "ro-badge", state, p)
             v.spacer("space", .Fill, .Fixed(1.0))
-            s2blood.views.button(mut v, "new-task", "+ New task", .Outline, !s.read_only && s.task_editor_available, p, .OpenNewTask)
+            if s.task_editor_available {
+                s2blood.views.button(mut v, "new-task", "+ New task", .Outline, !s.read_only, p, .OpenNewTask)
+            }
         }
 
         if s.task_editor_open && !s.read_only {
@@ -1349,36 +1361,60 @@ pub fn draw_scheduled_tasks(s: AgentsSettings, mut v: ui.View<AgentsMsg>, p: s2b
 
         let card_st = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 12.0 })
         v.col("tasks-card", ui.Box { style: card_st, pad: ui.Insets.xy(16.0, 8.0), gap: 8.0 }) { mut v =>
-            if s.scheduled_tasks.is_empty() {
+            if s.task_notice != "" {
+                v.text("notice", s.task_notice, s2blood.views.ink(mut v, 13.0, ui.FACE_REGULAR, p.muted))
+            } else if s.scheduled_tasks.is_empty() {
                 v.col("empty", ui.Box { pad: ui.Insets.xy(0.0, 10.0), gap: 4.0 }) { mut v =>
                     v.text("title", "No scheduled tasks", s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
-                    v.text("detail", "No tasks match this environment and project selection.",
+                    v.text("detail", "This environment has no scheduled tasks.",
                         s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
                 }
             } else {
                 for i in 0..s.scheduled_tasks.len() {
                     let task = s.scheduled_tasks[i]
+                    let expanded = s.inspected_task == task.id
+                    let activity = if task.enabled { "Enabled" } else { "Paused" }
+                    let outcome = if task.running { "running" } else { task.last_status.clone() }
+                    let last = if task.last_run == "" { outcome.clone() } else { "$outcome · ${task.last_run}" }
+                    let schedule = if s.task_editor_available { format_pacific_schedule(task.schedule) } else { task.schedule.clone() }
                     if i > 0 { s2blood.views.rule(mut v, "rule-$i", p.border) }
                     v.row_at("task", i, ui.Box { min_h: 58.0, pad: ui.Insets.xy(0.0, 8.0), gap: 10.0, align: .Center }) { mut v =>
                         s2blood.views.draw_icon(mut v, "icon", .CalendarClock, 16.0, if task.enabled { p.accent } else { p.muted })
                         v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
-                            v.text("title", task.title, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
-                            v.text("schedule", format_pacific_schedule(task.schedule),
-                                s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
-                            if task.prompt != "" {
-                                let prompt_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
-                                v.text("prompt", s2blood.views.fit_title(mut v, task.prompt, prompt_font, 320.0),
-                                    v.style(ui.Style { font: prompt_font, color: .Some(p.faint) }))
+                            v.text_box("title", task.title, .Fill, .Hug, s2blood.views.ink(mut v, 14.0, ui.FACE_MEDIUM, p.text))
+                            v.text_box("schedule", "$activity · $schedule", .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+                            v.text_box("last", "Last run: $last", .Fill, .Hug,
+                                s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, if outcome == "failed" { p.danger } else { p.muted }))
+                        }
+                        s2blood.views.button(mut v, "details", if expanded { "Hide" } else { "Details" }, .Outline, true, p,
+                            .InspectTask { id: task.id.clone() })
+                        s2blood.views.button(mut v, "enabled", if task.enabled { "Pause" } else { "Resume" }, .Outline, !s.read_only, p,
+                            .ToggleTaskEnabled { id: task.id.clone() })
+                        s2blood.views.button(mut v, "run-now", "Run now", .Outline, !s.read_only && !task.running && !task.is_webhook, p,
+                            .RunTaskNow { id: task.id.clone() })
+                    }
+                    if expanded {
+                        v.col("details-${task.id}", ui.Box { gap: 8.0, pad: ui.Insets { left: 26.0, bottom: 8.0 } }) { mut v =>
+                            let muted = s2blood.views.ink(mut v, 12.0, ui.FACE_MEDIUM, p.muted)
+                            if task.is_webhook { v.text("hook", "Runs when its webhook receives a request.", muted) }
+                            else if task.enabled && task.next_run != "" { v.text("next", "Next run: ${task.next_run}", muted) }
+                            v.text("label", "Prompt", muted)
+                            v.text_box("prompt", if task.prompt == "" { "Prompt unavailable." } else { task.prompt.clone() },
+                                .Fill, .Hug, s2blood.views.ink(mut v, 13.0, ui.FACE_REGULAR, p.text))
+                            if !s.read_only {
+                                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                                    if s.deleting_task == task.id {
+                                        s2blood.views.button(mut v, "confirm", "Delete permanently", .Danger, true, p, .DeleteTask { id: task.id.clone() })
+                                        s2blood.views.button(mut v, "cancel", "Cancel", .Quiet, true, p, .CancelTaskDelete)
+                                    } else {
+                                        if s.task_editor_available {
+                                            s2blood.views.button(mut v, "edit", "Edit", .Quiet, true, p, .BeginEditTask { id: task.id.clone() })
+                                        }
+                                        s2blood.views.button(mut v, "delete", "Delete", .Danger, true, p, .DeleteTask { id: task.id.clone() })
+                                    }
+                                }
                             }
                         }
-                        toggle_switch(mut v, "enabled", "Enable ${task.title}", task.enabled, state, p,
-                            .ToggleTaskEnabled { id: task.id.clone() })
-                        s2blood.views.button(mut v, "run-now", "Run now", .Outline, !s.read_only && !task.running, p,
-                            .RunTaskNow { id: task.id.clone() })
-                        s2blood.views.button(mut v, "edit", "Edit", .Quiet, !s.read_only && s.task_editor_available, p,
-                            .BeginEditTask { id: task.id.clone() })
-                        s2blood.views.button(mut v, "delete", "Delete", .Danger, !s.read_only, p,
-                            .DeleteTask { id: task.id.clone() })
                     }
                 }
             }

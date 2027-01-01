@@ -42,7 +42,7 @@ enum Change {
     Deleted(str)
     Models(Vec<s2blood.views.composer.Provider>)
     Quotas { host: str, providers: Vec<s2blood.views.inspector.Provider> }
-    Tasks(Vec<s2blood.views.inspector.Automation>)
+    Tasks { rows: Vec<s2blood.views.inspector.Automation>, failed: bool = false }
     Vcs(Option<s2blood.views.inspector.Changes>)
     Family { lineage: Vec<s2blood.views.inspector.Thread>, chats: Vec<s2blood.views.inspector.Thread> }
     ProviderThread(str)
@@ -293,7 +293,14 @@ fn preview_path(cwd: str, path: str) -> Option<str> {
     .Some(move relative)
 }
 
+fn cancel_file(mut c: s2blood.net.Client, mut r: Route) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    // A reply may already be in this poll batch. Forget the key even then.
+    let key = std.mem.replace(mut r.file, .None) ?? return
+    if c.pending(key) { c.cancel(key)? }
+}
+
 fn request_file(mut c: s2blood.net.Client, mut r: Route, path: str) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    cancel_file(mut c, mut r)?
     let relative = preview_path(r.cwd, path) ?? fail s2blood.net.Error.Protocol
     r.path = path.clone()
     r.file = .Some(c.call("projects.readFile", "{\"cwd\":${std.json.encode(r.cwd)},\"relativePath\":${std.json.encode(relative)}}")?)
@@ -452,6 +459,7 @@ fn checkout_result(mut c: s2blood.net.Client, mut r: Route, move req: CheckoutRe
             return
         }
     }
+    cancel_file(mut c, mut r)?
     if r.thread != "" && req.tree != req.previous {
         if r.vcs is .Some(key) && c.pending(key) { c.cancel(key)? }
         r.cwd = if req.tree == "" { req.root.clone() } else { req.tree.clone() }
@@ -501,7 +509,8 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
         if r.shell == key || r.stream == key || e.kind is .Defect { fail s2blood.net.Error.Disconnected }
         if r.file == key { notify(out, r, .File { path: r.path.clone(), contents: "File unavailable." }, true) }
         else if r.side.accepts_event(r.slot, e.key) { r.side.stream_key = .None; notify(out, r, .Error, true, true) }
-        else if r.diff != key && r.quotas != key && r.tasks != key && r.family != key && r.vcs != key { notify(out, r, .Error) }
+        else if r.tasks == key { notify(out, r, .Tasks { rows: [], failed: true }) }
+        else if r.diff != key && r.quotas != key && r.family != key && r.vcs != key { notify(out, r, .Error) }
         return
     }
     if r.config == key {
@@ -541,7 +550,7 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
             } else if r.tasks == key {
                 let panel = s2blood.views.inspector.Inspector {}
                 let _ = inspector_tasks(mut panel, value)?
-                notify(out, r, .Tasks(move panel.automations))
+                notify(out, r, .Tasks { rows: move panel.automations })
             } else if r.vcs == key {
                 r.repo = inspector_vcs(value, r.repo)?
                 notify(out, r, .Vcs(r.repo.changes.clone()), true)
@@ -568,12 +577,11 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             if routes[i].side.clear() is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             if routes[i].vcs is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             if routes[i].family is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
-            if routes[i].file is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
+            let _ = try cancel_file(mut m.clients[ix], mut routes[i])
             routes[i].vcs = .None
             routes[i].upload = .None
             routes[i].checkout = .None
             routes[i].family = .None
-            routes[i].file = .None
             routes[i].repo = InspectorVcs {}
             routes[i].thread = ""
             routes[i].stream = .None

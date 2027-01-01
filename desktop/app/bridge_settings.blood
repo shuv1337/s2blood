@@ -21,6 +21,7 @@ enum SettingsRead {
     RelayClient
     InstallRelay
     Saved
+    TaskAction
     Provider(s2blood.views.settings.AgentsIntent)
     ConfiguredMcp { name: str, enabled: bool }
     SecretProvider { id: str, enabled: bool }
@@ -60,9 +61,14 @@ fn Live.settings_tasks(mut s: Live, i: u64) {
     for task in s.servers[i].panel.automations {
         rows.push(s2blood.views.settings.ScheduledTaskItem {
             id: task.id.clone(), title: task.title.clone(), schedule: task.schedule.clone(),
-            enabled: task.enabled, running: task.running
+            enabled: task.enabled, running: task.running, is_webhook: task.is_webhook,
+            prompt: task.prompt.clone(), last_status: task.last_status.clone(),
+            last_run: task.last_run.clone(), next_run: task.next_run.clone()
         })
     }
+    s.desk.settings.agents.task_editor_available = false
+    s.desk.settings.agents.task_notice = if s.servers[i].tasks_failed { "Scheduled tasks unavailable. Reconnect to try again." }
+        else if !s.servers[i].tasks_loaded { "Loading scheduled tasks…" } else { "" }
     s.desk.settings.agents.set_scheduled_tasks(move rows)
 }
 
@@ -100,7 +106,6 @@ fn Live.sync_settings(mut s: Live) {
     s.disabled_mcp.clear()
     s.desk.settings.reset_environment()
     if slot == 0 { return }
-    s.desk.settings.agents.task_editor_available = false
     s.desk.settings.connections.credential_store_available = false
     s.desk.settings.set_read_only(!s.writable(slot))
     s.desk.settings.connections.host_name = s.servers[i].view.name.clone()
@@ -335,9 +340,9 @@ fn dispatch_settings(
             let _ = c.revoke_connect_device(proof_key_thumbprint, ro)?
             r.track_settings(epoch, c.subscribe_auth_access()?, .Access)
         }
-        .Agents(.SetScheduledTaskEnabled { id, enabled }) => r.track_settings(epoch, c.set_scheduled_task_enabled(id, enabled)?, .Saved)
-        .Agents(.RunScheduledTaskNow { id }) => r.track_settings(epoch, c.run_scheduled_task_now(id)?, .Saved)
-        .Agents(.DeleteScheduledTask { id }) => r.track_settings(epoch, c.call("scheduledTasks.delete", "{\"id\":${std.json.encode(id)}}")?, .Saved)
+        .Agents(.SetScheduledTaskEnabled { id, enabled }) => r.track_settings(epoch, c.set_scheduled_task_enabled(id, enabled)?, .TaskAction)
+        .Agents(.RunScheduledTaskNow { id }) => r.track_settings(epoch, c.run_scheduled_task_now(id)?, .TaskAction)
+        .Agents(.DeleteScheduledTask { id }) => r.track_settings(epoch, c.call("scheduledTasks.delete", "{\"id\":${std.json.encode(id)}}")?, .TaskAction)
         .Agents(.SetConfiguredMcpServerEnabled { name, enabled }) => {
             r.track_settings(epoch, c.get_settings()?, .ConfiguredMcp { name, enabled })
         }
@@ -567,7 +572,7 @@ fn settings_result(read: SettingsRead, text: str) -> SettingsResult fails { std.
         .Archive => .Archive(archive_rows(text)?)
         .Saved => .Saved
         .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: string_at(std.json.Cursor.new(text), "_tag") == "Resolved" }
-        .Project { .. } | .Provider(_) | .ConfiguredMcp { .. } | .SecretProvider { .. } => .Failed
+        .TaskAction | .Project { .. } | .Provider(_) | .ConfiguredMcp { .. } | .SecretProvider { .. } => .Failed
     }
 }
 
@@ -585,6 +590,11 @@ fn settings_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event,
         }
         let call = r.settings.swap_remove(i) ?? return false
         let epoch = call.epoch
+        // Task changes arrive on scheduledTasks.subscribe. Don't reload unrelated settings.
+        if call.read is .TaskAction {
+            if !(e.kind is .Success) { notify(out, r, .Settings { epoch, result: .Failed }) }
+            return true
+        }
         if e.kind is .Failure {
             let result: SettingsResult = match call.read {
                 .Checked { sequence, provider } => .Checked { sequence, provider: provider.clone(), ok: false }
