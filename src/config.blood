@@ -287,8 +287,8 @@ priv fn orchestrator_weights() -> str {
 priv fn wrapped_history() -> str { "{\"threads\":[],\"models\":[],\"prompts\":[],\"settled\":[],\"turns\":[],\"tasks\":[]}" }
 
 /// Lead bindings and supervision edges as the database keeps them.
-priv fn lead_supervision() -> str needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
-    let bindings = t3.store.read_text(r###"select coalesce(json_group_array(json(binding)), '[]') from (
+pub fn lead_snapshot(db: t3.sqlite.Db, latest: bool) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let bindings = t3.store.text(db, r###"select coalesce(json_group_array(json(binding)), '[]') from (
         select case
           when retired_at is null then json_remove(json_object(
             'lead', json_object('homeEnvironmentId', home_environment_id, 'leadId', lead_id),
@@ -309,10 +309,12 @@ priv fn lead_supervision() -> str needs { t3.store.Store, t3.sqlite.Lib } fails 
             'retiredAt', retired_at
           )
         end as binding
-        from shuv_lead_bindings
+        from shuv_lead_bindings b
+        where ? = 0 or not exists (select 1 from shuv_lead_bindings n where
+          n.home_environment_id=b.home_environment_id and n.lead_id=b.lead_id and n.generation>b.generation)
         order by home_environment_id, lead_id, generation desc
-      )"###, [])? ?? "[]"
-    let edges = t3.store.read_text(r###"select coalesce(json_group_array(json(edge)), '[]') from (
+      )"###, [.Int(if latest { 1 } else { 0 })])? ?? "[]"
+    let edges = t3.store.text(db, r###"select coalesce(json_group_array(json(edge)), '[]') from (
         select case when revalidation_pending_at is not null
           then json_set(json_object(
             'child', json(child_json),
@@ -339,6 +341,12 @@ priv fn lead_supervision() -> str needs { t3.store.Store, t3.sqlite.Lib } fails 
         order by child_key
       )"###, [])? ?? "[]"
     "{\"bindings\":$bindings,\"edges\":$edges}"
+}
+
+priv fn lead_supervision() -> str needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    defer t3.store.Store.release(db)
+    lead_snapshot(db, false)?
 }
 
 /// Answers this module's RPC methods; `.Unknown` for any other.
@@ -394,8 +402,8 @@ pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World 
         "server.subscribeOrchestratorWeights" => if !t3.settings.flag("projectOrchestrationEnabled") { orchestrator_error("disabled", ORCHESTRATOR_DISABLED) } else { t3.rpc.stream(c, "server.orchestratorWeights", t3.json.bytes(orchestrator_weights())) }
         "server.clearOrchestratorTrials" => if !t3.settings.flag("projectOrchestrationEnabled") { orchestrator_error("disabled", ORCHESTRATOR_DISABLED) } else { orchestrator_error("writeFailed", "Orchestrator model trials cannot be changed by this server.") }
         "server.getLeadSupervision" => .Ok(t3.json.bytes(lead_supervision()?))
-        "server.subscribeLeadSupervision" => t3.rpc.stream(c, "server.leadSupervision", t3.json.bytes(lead_supervision()?))
-        "server.dispatchLeadSupervision" => .Fail(t3.json.bytes("{\"_tag\":\"LeadSupervisionError\",\"reason\":\"capability_denied\",\"detail\":\"Lead supervision changes are not supported by this server.\"}"))
+        "server.subscribeLeadSupervision" => t3.rpc.stream(c, "server.leadSupervision", t3.lead.snapshot()?.bytes())
+        "server.dispatchLeadSupervision" => t3.lead.rpc(c, t3.V { raw: v })?
         _ => .Unknown
     }
 }
