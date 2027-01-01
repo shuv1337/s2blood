@@ -30,6 +30,17 @@ test "offline pin, settle and archive preserve the selected thread, timeline and
     assert s.desk.sidebar.selected() == .Some(0) && !s.desk.sidebar.threads()[0].archived
 }
 
+test "optional multi-select accepts an empty array and submits exact values when toggled" {
+    let s = live_fixture(.Dark, false)?
+    let data = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"type":"user_input_request","requestId":"request","questions":[{"id":"q","isMultiSelect":true,"question":"Pick any","options":[{"label":"One"},{"label":"Two","value":" 2 "}]}]}]}}"#))?
+    s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+    s.timeline_action(false, .SubmitAnswer { entry_index: 0 })
+    assert s.pending[0] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":[]}"#
+    for i in [1u64, 0u64] { s.timeline_action(false, .SelectAnswer { entry_index: 0, option_index: i }) }
+    s.timeline_action(false, .SubmitAnswer { entry_index: 0 })
+    assert s.pending[1] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":["One"," 2 "]}"#
+}
+
 test "file previews accept only workspace paths without traversal or control characters" {
     let cwd = "/work/project"
     for path in ["", "/etc/passwd", "~/secret", "~", "../secret", "a/../b", "$cwd/../secret", "$cwd/",
@@ -366,6 +377,51 @@ priv fn click_live(mut scene: ui.Scene<LiveMsg>, mut s: Live, id: ui.Id) {
     scene.input_with(mut s, .Up { x, y }, draw_live, scene_live_on)
 }
 
+test "live attachment panel and branch menu accept clicks and fit the conversation" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, false)?
+        s.servers[0].shell.projects[0].root = "workspace"
+        s.resize(1120.0, 760.0)
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let main = ui.key("workbench").child("frame").child("main")
+        click_live(mut scene, mut s, main.child("header").child("checkout"))
+        assert s.pending.len() == 1 && s.pending[0] is .Checkout { .. }
+        let page = RefPage { refs: [RefChoice { name: "topic", tree: "workspace", current: true },
+            RefChoice { name: "review", tree: "trees/review", current: false }] }
+        s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page } })
+        assert lint_live(mut s, 1120.0, 760.0, "checkout") == 0
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, main.child("branches").child("refs").child("ref-0"))
+        assert !s.show_refs && s.desk.composer.workspace.branch == "topic"
+        let dock = main.child("dock").child("composer")
+        let composer = dock.child("composer").child("composer")
+        click_live(mut scene, mut s, composer.child("bar").child("attach"))
+        assert s.picker is .Some(_)
+        assert lint_live(mut s, 1120.0, 760.0, "upload") == 0
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, dock.child("attachment").child("input").child("cancel"))
+        assert s.picker is .None
+        s.desk.composer.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "Example photo.jpg", id: "pending-photo", mime: "image/jpeg", size: 22 })
+        s.desk.composer.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "Notes.txt", id: "pending-note", mime: "text/plain", size: 32 })
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, composer.child("chips").index(0).child("remove").child("action"))
+        assert s.pending[1] is .Write { mutation: .DiscardUpload("pending-photo"), .. }
+        assert s.desk.composer.attachments().len == 1 && s.desk.composer.attachments()[0].path == "Notes.txt"
+        s.request(.NewThread { project: .Some(0) })
+        assert s.desk.composer.attachments().is_empty()
+        s.select_thread(0)
+        assert s.desk.composer.attachments().len == 1 && s.desk.composer.attachments()[0].id == "pending-note"
+    }
+}
+
 test "draw_live inspector popover leaves header clicks and command shortcuts available" {
     provide { ui.WindowHost } {
         let s = live_fixture(.Dark, false)?
@@ -635,7 +691,7 @@ priv fn take_bytes(fd: std.os.Fd, count: u64) -> std.bytes.Bytes needs { s2blood
     b
 }
 
-priv fn request_head(fd: std.os.Fd) -> str needs { s2blood.net.Transport } fails { std.sys.IoError } {
+priv fn request_head(fd: std.os.Fd, expected: [u8] = b"") -> str needs { s2blood.net.Transport } fails { std.sys.IoError } {
     let b = std.bytes.Bytes.new()
     loop {
         readable(fd)?
@@ -648,6 +704,10 @@ priv fn request_head(fd: std.os.Fd) -> str needs { s2blood.net.Transport } fails
                 let end = n + 4 + (std.num.parse_u64(line[16..line.len]) ?? 0)
                 if b.len() < end { b.push_bytes(take_bytes(fd, end-b.len())?) }
             }
+        }
+        if expected.len > 0 {
+            assert b.view_of()[n+4..] == expected
+            return head.clone()
         }
         return b.to_str() ?? ""
     }
@@ -708,6 +768,36 @@ priv fn mock_connect(listener: std.os.Fd, name: str) -> std.os.Fd needs { s2bloo
     assert frame_in(ws)?.contains("subscribeServerConfig")
     assert frame_in(ws)?.contains("scheduledTasks.subscribe")
     move ws
+}
+
+priv fn mock_reply(ws: std.os.Fd, request: str, value: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let id = string_at(std.json.Cursor.new(request), "id")
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}")?
+}
+
+priv fn mock_refs(ws: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let list = frame_in(ws)?
+    assert list.contains("vcs.listRefs") && list.contains("\"cwd\":\"workspace\"") && list.contains("\"refKind\":\"local\"")
+    mock_reply(ws, list, r#"{"refs":[{"name":"topic","current":true,"worktreePath":"workspace"},{"name":"feature","current":false,"worktreePath":null},{"name":"review","current":false,"worktreePath":"trees/review"}],"nextCursor":null}"#)?
+}
+
+priv fn mock_upload(listener: std.os.Fd, ws: std.os.Fd, image: bool, status: u16) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let offer = frame_in(ws)?
+    assert offer.contains("attachments.createUploadUrl") && !offer.contains("./")
+    if image {
+        assert offer.contains("\"type\":\"image\"") && offer.contains("image/png") && offer.contains("\"sizeBytes\":6")
+    } else {
+        assert offer.contains("\"type\":\"file\"") && offer.contains("text/plain") && offer.contains("\"sizeBytes\":4")
+    }
+    let id = if image { "pending-photo" } else { "pending-note-txt" }
+    mock_reply(ws, offer, "{\"attachmentId\":\"$id\",\"relativeUrl\":\"/api/attachments/upload/offer.signed\"}")?
+    readable(listener)?
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let head = if image { request_head(fd, b"\x89PNG\x00\xff")? } else { request_head(fd, b"note")? }
+    assert head.starts_with("POST /api/attachments/upload/offer.signed HTTP/1.1")
+    assert head.contains(if image { "Content-Length: 6" } else { "Content-Length: 4" }) && !head.contains("Authorization:")
+    std.sys.Net.send(fd, "HTTP/1.1 $status Reply\r\nContent-Length: 0\r\n\r\n")?
 }
 
 priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<bool>) needs { s2blood.net.Transport } fails { std.sys.IoError } {
@@ -771,8 +861,33 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"2\",\"values\":[{\"kind\":\"thread.removed\",\"threadId\":\"$child\"}]}")?
         assert frame_in(ws)? == s2blood.net.ack(2)
         assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(child_id) ?? 0)
+        mock_refs(ws)?
+        let switch = frame_in(ws)?
+        assert switch.contains("vcs.switchRef") && switch.contains("\"refName\":\"feature\"") && switch.contains("\"cwd\":\"workspace\"")
+        mock_reply(ws, switch, r#"{"refName":"feature"}"#)?
+        let change = frame_in(ws)?
+        assert change.contains("thread.metadata.update") && change.contains("\"branch\":\"feature\"") && change.contains("\"worktreePath\":null")
+        mock_reply(ws, change, "{}")?
+        mock_refs(ws)?
+        let move_tree = frame_in(ws)?
+        assert move_tree.contains("thread.metadata.update") && move_tree.contains("\"worktreePath\":\"trees/review\"") && move_tree.contains("\"expectedWorktreePath\":null")
+        mock_reply(ws, move_tree, "{}")?
+        assert frame_in(ws)? == s2blood.net.interrupt(7)
+        let subscription = frame_in(ws)?
+        assert subscription.contains("subscribeVcsStatus") && subscription.contains("\"cwd\":\"trees/review\"")
+        let tree_id = std.num.parse_u64(string_at(std.json.Cursor.new(subscription), "id")) ?? 0
+        let malformed = frame_in(ws)?
+        assert malformed.contains("attachments.createUploadUrl")
+        mock_reply(ws, malformed, r#"{"relativeUrl":"/api/attachments/upload/incomplete"}"#)?
+        mock_upload(listener, ws, false, 413)?
+        mock_upload(listener, ws, false, 204)?
+        mock_upload(listener, ws, true, 204)?
         let message = frame_in(ws)?
         assert message.contains("message.dispatch") && message.contains("Hello") && message.contains("reasoningEffort")
+        assert message.contains("\"id\":\"pending-photo\"") && message.contains("\"id\":\"pending-note-txt\"")
+        assert !message.contains("offer.signed") && !message.contains("./")
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"message.updated","payload":{"role":"user","id":"m","text":"Hello","attachments":[{"type":"file","name":"notes.txt","sizeBytes":4},{"type":"image","name":"photo.png","sizeBytes":6}]}}}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(5)
         // Ignore the identity-only snapshot, then process the next row in the same batch.
         frame_out(ws, r#"{"_tag":"Chunk","requestId":"2","values":[{"kind":"snapshot","snapshot":{"projects":[{"id":"p","title":"Partial"}],"threads":[]},"resolvedRepositoryIdentityRoots":["example"]},{"kind":"thread.updated","thread":{"id":"t","projectId":"p","title":"Shared ID","status":"running","activeRunId":"next"}}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(2)
@@ -781,12 +896,13 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         assert frame_in(ws)? == s2blood.net.ack(5)
         frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"message.updated","payload":{"role":"assistant","id":"a","text":"Hi","streaming":true}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"assistant_message","id":"mirror-a","messageId":"a","text":"Hi","streaming":true}}},{"kind":"text-delta","id":"a","target":"message","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" 👋","offset":2},{"kind":"text-delta","id":"mirror-a","target":"turn-item","chunk":" there","offset":5,"done":true}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(5)
-        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"running"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"completed","output":"sample"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"item","type":"approval_request","requestId":"approval","prompt":"Review command","status":"waiting"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"questions","type":"user_input_request","requestId":"ask","status":"waiting","questions":[{"id":"q","question":"Which?","options":[{"label":"First","value":"first"}]},{"id":"note","question":"Why?"}]}}}]}"#)?
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"running"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"tool","type":"command_execution","command":"echo sample","status":"completed","output":"sample"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"item","type":"approval_request","requestId":"approval","prompt":"Review command","status":"waiting"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"id":"questions","type":"user_input_request","requestId":"ask","status":"waiting","questions":[{"id":"q","question":"Which?","options":[{"label":"First","value":"first"}]},{"id":"note","question":"Why?"},{"id":"many","question":"Targets?","multiSelect":true,"minSelections":2,"options":[{"label":"One","value":"a"},{"label":"Two"},{"label":"Three","value":"c"}]}]}}}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(5)
         let approval = frame_in(ws)?
         assert approval.contains("runtime-request.respond") && approval.contains("\"decision\":\"accept\"")
         let answers = frame_in(ws)?
         assert answers.contains("\"q\":\"first\"") && answers.contains("\"note\":\"example\"")
+        assert answers.contains("\"many\":[\"a\",\"c\"]")
         assert frame_in(ws)?.contains("queue_after_active")
         let interrupt = frame_in(ws)?
         assert interrupt.contains("run.interrupt") && interrupt.contains("\"runId\":\"next\"")
@@ -803,14 +919,16 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         assert preview.contains("projects.readFile")
         let preview_id = std.num.parse_u64(string_at(std.json.Cursor.new(preview), "id")) ?? 0
         assert frame_in(ws)? == s2blood.net.interrupt(5)
-        assert frame_in(ws)? == s2blood.net.interrupt(7)
+        assert frame_in(ws)? == s2blood.net.interrupt(tree_id)
         assert frame_in(ws)? == s2blood.net.interrupt(refresh_id)
         assert frame_in(ws)? == s2blood.net.interrupt(preview_id)
+        mock_refs(ws)?
         let create = frame_in(ws)?
         let command = std.json.Cursor.new(create)
         let id = string_at(command, "id")
         let thread = string_at(command.field("payload") ?? fail std.sys.io(.Invalid, "mock"), "threadId")
         assert create.contains("thread.create") && thread != ""
+        assert create.contains("\"worktreePath\":\"trees/review\"") && create.contains("\"branch\":\"review\"")
         frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":{}}}")?
         let sent = frame_in(ws)?
         assert sent.contains("message.dispatch") && sent.contains(thread) && sent.contains("Fresh")
@@ -833,7 +951,7 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         assert frame_in(ws)?.contains("thread.archive")
     }
     if ro {
-        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"approval_request","id":"item","requestId":"approval","status":"waiting","prompt":"Read only"}}}]}"#)?
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"approval_request","id":"item","requestId":"approval","status":"waiting","prompt":"Read only"}}},{"kind":"event","event":{"type":"turn-item.updated","payload":{"type":"user_input_request","requestId":"ask","questions":[{"id":"many","isMultiSelect":true,"question":"Targets?","options":[{"label":"One"}]}]}}}]}"#)?
         assert frame_in(ws)? == s2blood.net.ack(5)
         assert frame_in(ws)?.contains("orchestration.subscribeThread")
         frame_out(ws, r#"{"_tag":"Chunk","requestId":"7","values":[{"kind":"snapshot","projection":{"messages":[{"role":"user","id":"q","text":"Read only side"}]}}]}"#)?
@@ -1166,6 +1284,12 @@ test "settings: live projects preserve overrides and diagnostics handle zero sam
 
 test "live desktop hydrates two environments, sends and streams, then rejects read-only writes" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let note = "./draft-${receipt()?}.txt"
+        let image = "./draft-${receipt()?}.png"
+        std.sys.Fs.write(note, b"note")?
+        defer { let _ = try std.sys.Fs.remove(note) }
+        std.sys.Fs.write(image, b"\x89PNG\x00\xff")?
+        defer { let _ = try std.sys.Fs.remove(image) }
         let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move a)
         let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -1230,7 +1354,41 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, side_msg(.DeleteActive), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => !x.binding.is_active() })
+            update_live(mut s, composer_msg(.Branch), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.refs.refs.len() == 3 })
+            update_live(mut s, .PickRef(1), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.composer.workspace.branch == "feature" })
+            update_live(mut s, .ListRefs(0), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.refs.refs.len() == 3 })
+            update_live(mut s, .PickRef(2), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.composer.workspace.worktree == "trees/review" })
+            assert s.inspector.worktree && s.inspector.changes is .None
             s.desk.composer.set_text("Hello")
+            update_live(mut s, composer_msg(.Attach), mut cmds)
+            update_live(mut s, .FilePath(note.clone()), mut cmds)
+            update_live(mut s, .UploadFile, mut cmds)
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            assert s.desk.composer.text() == "Hello" && s.pending.len() == 1
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.picker is .Some(p) && p.error != "" })
+            assert s.desk.composer.attachments().is_empty()
+            update_live(mut s, .UploadFile, mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.picker is .Some(p) && p.error != "" })
+            assert s.desk.composer.attachments().is_empty()
+            update_live(mut s, .UploadFile, mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.composer.attachments().len == 1 })
+            update_live(mut s, composer_msg(.Attach), mut cmds)
+            update_live(mut s, .FilePath(image.clone()), mut cmds)
+            update_live(mut s, .UploadFile, mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.desk.composer.attachments().len == 2 })
+            assert s.desk.composer.attachments()[1].mime == "image/png"
             update_live(mut s, composer_msg(.Send), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.timeline.entries.len() == 2 && x.timeline.entries[1].item is .AssistantMessage { streaming: false, .. } })
@@ -1246,12 +1404,19 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             defer scene.close()
             s.desk.inspector_open = true
             let _ = scene.step_host_with(s, mut sh, draw_live)
+            let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+            assert shown.contains("photo.png") && shown.contains("notes.txt") && shown.contains("Image")
             assert measure_live(mut s, scene)
-            wait_for(mut s, out, { x => x.timeline.entries.len() == 6 })
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 7 })
             assert s.timeline.entries[2].item is .ToolCall { call } && call.status is .Succeeded
             update_live(mut s, timeline_msg(.RespondApproval { entry_index: 3, decision: .Accepted }), mut cmds)
             update_live(mut s, timeline_msg(.SelectAnswer { entry_index: 4, option_index: 0 }), mut cmds)
             update_live(mut s, timeline_msg(.EditAnswer { entry_index: 5, text: "example" }), mut cmds)
+            update_live(mut s, timeline_msg(.SelectAnswer { entry_index: 6, option_index: 2 }), mut cmds)
+            update_live(mut s, timeline_msg(.SubmitAnswer { entry_index: 6 }), mut cmds)
+            assert s.pending.len() == 1 && s.status.contains("at least 2")
+            for k in [1u64, 0u64, 1u64] { update_live(mut s, timeline_msg(.SelectAnswer { entry_index: 6, option_index: k }), mut cmds) }
+            assert s.timeline.entries[6].item is .Question { card } && card.options[1].label == "Two" && card.options[2].label.contains("Selected")
             update_live(mut s, timeline_msg(.SubmitAnswer { entry_index: 5 }), mut cmds)
             s.desk.composer.set_text("Later")
             update_live(mut s, composer_msg(.Queue), mut cmds)
@@ -1259,12 +1424,17 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, composer_msg(.Interrupt), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.active == "replacement" })
-            assert s.timeline.entries.len() == 7 && s.timeline.entries[6].item is .ThinkingBlock { body: "Proposed changes", .. }
+            assert s.timeline.entries.len() == 8 && s.timeline.entries[7].item is .ThinkingBlock { body: "Proposed changes", .. }
             update_live(mut s, composer_msg(.Stop), mut cmds)
             update_live(mut s, sidebar_msg(.Pin { thread: 0 }), mut cmds)
             update_live(mut s, sidebar_msg(.Settle { thread: 0 }), mut cmds)
             update_live(mut s, timeline_msg(.OpenFileChip { path: "pending.md", line: 1 }), mut cmds)
             update_live(mut s, command_msg(.NewThread), mut cmds)
+            update_live(mut s, .ListRefs(0), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.refs.refs.len() == 3 })
+            update_live(mut s, .PickRef(2), mut cmds)
+            assert s.desk.composer.workspace.worktree == "trees/review"
             s.desk.composer.set_text("Fresh")
             update_live(mut s, composer_msg(.Send), mut cmds)
             flush_jobs(mut s, jobs)
@@ -1290,7 +1460,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             assert s.opened.slot == 2
             update_live(mut s, sidebar_msg(.Archive { thread: 0 }), mut cmds)
             flush_jobs(mut s, jobs)
-            wait_for(mut s, out, { x => x.timeline.entries.len() == 2 })
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 3 })
             assert s.desk.composer.is_read_only() && s.diff.files.len() == 0
             assert s.desk.composer.text() == ""
             assert s.timeline.entries[1].item is .Approval { card } && card.read_only
@@ -1307,12 +1477,27 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, side_composer_msg(.Send), mut cmds)
             assert s.desk.composer.text() == ""
             update_live(mut s, timeline_msg(.RespondApproval { entry_index: 1, decision: .Accepted }), mut cmds)
+            update_live(mut s, timeline_msg(.SelectAnswer { entry_index: 2, option_index: 0 }), mut cmds)
+            update_live(mut s, timeline_msg(.SubmitAnswer { entry_index: 2 }), mut cmds)
+            assert s.timeline.entries[2].item is .Question { card } && card.read_only && card.options[0].label == "One"
+            update_live(mut s, composer_msg(.Attach), mut cmds)
+            update_live(mut s, .FilePath(note.clone()), mut cmds)
+            update_live(mut s, .UploadFile, mut cmds)
+            update_live(mut s, .ListRefs(0), mut cmds)
+            update_live(mut s, .PickRef(1), mut cmds)
+            assert s.picker is .None && !s.show_refs
             s.desk.composer.set_text("Blocked")
             update_live(mut s, composer_msg(.Send), mut cmds)
             update_live(mut s, sidebar_msg(.Pin { thread: 2 }), mut cmds)
             update_live(mut s, sidebar_msg(.Settle { thread: 2 }), mut cmds)
             update_live(mut s, sidebar_msg(.Archive { thread: 2 }), mut cmds)
             assert s.pending.len() == 0
+            let _ = jobs.send(Job.Upload { slot: 2, thread: "t", path: image.clone(), serial: 10 })
+            assert out.recv()?.change is .Uploaded { file: .None, .. }
+            let _ = jobs.send(Job.Checkout { slot: 2, thread: "t", request: CheckoutRequest { serial: 11, root: "workspace", previous: "", branch: "feature", switch_ref: true } })
+            assert out.recv()?.change is .CheckoutFailed(11)
+            let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Respond { id: "ask", response: .Answers(std.json.Value.parse(r#"{"many":["One"]}"#)?) } })
+            assert out.recv()?.change is .Error
             let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Stop })
             assert out.recv()?.change is .Error
             let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Fork })

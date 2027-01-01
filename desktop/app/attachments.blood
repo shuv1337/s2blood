@@ -1,0 +1,122 @@
+namespace s2blood.desktop
+
+struct Upload {
+    key: s2blood.net.Key
+    serial: u64
+    file: s2blood.views.composer.Attachment
+    bytes: std.bytes.Bytes
+}
+
+struct FilePicker {
+    path: str = ""
+    side_gen: u64 = 0
+    pending: bool = false
+    error: str = ""
+}
+
+fn file_mime(name: str) -> str {
+    let parts = std.text.split(std.text.ascii_lower_str(name), ".")
+    match parts[parts.len() - 1] {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "txt" | "log" => "text/plain"
+        "md" => "text/markdown"
+        "csv" => "text/csv"
+        "json" => "application/json"
+        "pdf" => "application/pdf"
+        _ => "application/octet-stream"
+    }
+}
+
+fn file_metadata(file: s2blood.views.composer.Attachment) -> std.json.Value {
+    let data = std.json.object()
+    data.push("type", .Str { value: if file.mime.starts_with("image/") { "image" } else { "file" } })
+    data.push("name", .Str { value: file.path.clone() })
+    data.push("mimeType", .Str { value: file.mime.clone() })
+    data.push("sizeBytes", std.json.Value.from_u64(file.size))
+    if file.id != "" { data.push("id", .Str { value: file.id.clone() }) }
+    data.finish()
+}
+
+/// Read the selected file once, off the UI thread. The RPC receives only
+/// the basename. A later reply cannot cause a second read of a changed path.
+fn begin_upload(mut c: s2blood.net.Client, mut r: Route, path: str, serial: u64) needs { std.sys.Fs, s2blood.net.Wire } fails { std.sys.IoError, s2blood.net.Error } {
+    if r.read_only || !(c.state() is .Online) || r.upload is .Some(_) { fail s2blood.net.Error.Auth }
+    let parts = std.text.split(path, "/")
+    let name = parts[parts.len() - 1].trim().clone()
+    if name == "" || name.len > 255 || path.contains("\0") || path.contains("\n") || path.contains("\r") { fail s2blood.net.Error.Protocol }
+    let mime = file_mime(name)
+    let limit: u64 = if mime.starts_with("image/") { 10 << 20 } else { 50 << 20 }
+    let stat = std.sys.Fs.stat(path)?
+    if !(stat.kind is .File) || stat.len == 0 || stat.len > limit { fail s2blood.net.Error.Limit }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < stat.len {
+        if std.sys.Fs.read_at(fd, bytes.len(), stat.len - bytes.len(), mut bytes)? == 0 { fail s2blood.net.Error.Protocol }
+    }
+    let file = s2blood.views.composer.Attachment { kind: .File, path: name, mime, size: bytes.len() }
+    let key = c.call("attachments.createUploadUrl", file_metadata(file).encode())?
+    r.upload = .Some(Upload { key, file, bytes: move bytes, serial })
+}
+
+fn finish_upload(c: s2blood.net.Client, read_only: bool, e: s2blood.net.Event, move upload: Upload) -> s2blood.views.composer.Attachment needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if read_only || !(e.kind is .Success) { fail .Protocol }
+    let reply = std.json.Cursor.new(e.json)
+    let id = string_at(reply, "attachmentId")
+    if !id.starts_with("pending-") || id.len <= 8 || id.len > 128 { fail .Protocol }
+    for b in std.bytes.of_str(id) {
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail .Protocol }
+    }
+    c.upload(string_at(reply, "relativeUrl"), move upload.bytes, read_only)?
+    upload.file.id = id
+    move upload.file
+}
+
+fn Live.pick_file(mut s: Live, side: bool) {
+    if !s.writable(s.destination()) || s.picker is .Some(_) || s.creating != 0 || s.show_refs { return }
+    if side && !s.side_allowed(s.binding.thread_id) { return }
+    s.picker = .Some(FilePicker { side_gen: if side { s.binding.generation } else { 0 } })
+}
+
+fn Live.close_picker(mut s: Live) {
+    s.picker = .None
+    s.upload_serial += 1
+    s.side_composer.busy = false
+    s.desk.composer.busy = false
+}
+
+fn Live.upload_file(mut s: Live) {
+    let picker = s.picker.clone() ?? return
+    if picker.pending || !s.writable(s.destination()) || picker.path.trim() == "" { return }
+    let side = picker.side_gen != 0
+    if side && (picker.side_gen != s.binding.generation || !s.side_allowed(s.binding.thread_id)) { return }
+    s.upload_serial += 1
+    s.pending.push(.Upload { slot: s.destination(), thread: if side { s.binding.thread_id.clone() } else { s.opened.id.clone() },
+        side_gen: picker.side_gen, path: picker.path.trim().clone(), serial: s.upload_serial })
+    s.picker = .Some(FilePicker { pending: true, error: "", ..picker })
+    if side { s.side_composer.busy = true } else { s.desk.composer.busy = true }
+}
+
+fn draw_file_picker(picker: FilePicker, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors) {
+    let field = v.style(ui.Style { bg: .Some(p.surface), color: .Some(p.text), border: .Some(p.border), border_w: 1.0,
+        radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let hint = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+    v.col("attachment", ui.Box { gap: 6.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        if picker.pending {
+            v.text("progress", "Uploading attachment…", hint)
+        } else {
+            v.key(.Escape, ui.Mods {}, LiveMsg.CancelUpload)
+            v.row("input", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.field("path", if picker.side_gen == 0 { "Local file path" } else { "File path for side chat" }, picker.path,
+                    ui.FieldSpec { h: .Fixed(30.0), style: field }) { move text => LiveMsg.FilePath(move text) }
+                v.on_key(.Enter, ui.Mods {}, LiveMsg.UploadFile)
+                s2blood.views.button(mut v, "upload", "Upload", .Accent, picker.path.trim() != "", p, .UploadFile)
+                s2blood.views.button(mut v, "cancel", "Cancel", .Quiet, true, p, .CancelUpload)
+            }
+            if picker.error != "" { v.text("error", picker.error, hint) }
+        }
+    }
+}

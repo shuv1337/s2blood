@@ -25,6 +25,7 @@ struct Header {
     read_only: bool = false
     inspector_open: bool = false
     side_chat_open: bool = false
+    checkout: str = ""
 }
 
 /// The header for the sidebar's thread at index `thread`. `parent_title` is the title of the
@@ -71,7 +72,7 @@ priv fn header_toggle<M>(mut v: ui.View<M>, key: str, label: str, icon: s2blood.
 /// Declares the header, `width` points wide. The thread's title keeps its room first; the
 /// crumbs before it share what is left, the middle one going first when there is too little.
 /// A read-only thread gets one `RO` badge, between the title and the toggles.
-fn draw_conversation_header<M>(mut v: ui.View<M>, h: Header, theme: ui.tokens.Theme, width: f32, move inspector: M, move side_chat: M) {
+fn draw_conversation_header<M>(mut v: ui.View<M>, h: Header, theme: ui.tokens.Theme, width: f32, move inspector: M, move side_chat: M, move checkout: Option<M> = .None) {
     let p = s2blood.views.Colors.of(theme)
     let pad = v.style(ui.Style { pad: ui.Insets { left: HEADER_PAD, right: HEADER_PAD } })
     v.row("header", ui.Box { style: pad, h: .Fixed(HEADER_H), gap: HEADER_GAP, align: .Center }) { mut v =>
@@ -82,6 +83,8 @@ fn draw_conversation_header<M>(mut v: ui.View<M>, h: Header, theme: ui.tokens.Th
         let room = width - 2.0 * HEADER_PAD - 2.0 * HEADER_TOGGLE - 2.0 * HEADER_GAP
         if h.project != "" { room -= s2blood.views.sidebar.MONOGRAM + HEADER_GAP }
         if h.read_only { room -= v.measure_text("RO", ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM)) + 10.0 + HEADER_GAP }
+        let checkout_w = std.num.min<f32>(230.0, room * 0.4)
+        if h.checkout != "" { room -= checkout_w + HEADER_GAP }
         room = ui.nonneg_f32(room)
 
         let title_w = v.measure_text(h.title, header_title_font())
@@ -117,10 +120,61 @@ fn draw_conversation_header<M>(mut v: ui.View<M>, h: Header, theme: ui.tokens.Th
             v.decorative()
         }
         v.text_box("title", title, .Fill, .Fixed(17.0), v.style(ui.Style { font: header_title_font(), color: .Some(p.text) }))
+        if h.checkout != "" { checkout_button(mut v, h.checkout, checkout_w, p, move checkout) }
         if h.read_only { s2blood.views.read_only_chip(mut v, "ro", p) }
         let rim = ui.Color.from_rgb(s2blood.tokens.S2Tokens.of(theme).border_strong, 1.0)
         header_toggle(mut v, "side-chat", "Side chat", .Chat, h.side_chat_open, p, rim, move side_chat)
         header_toggle(mut v, "inspector", "Inspector", .Inspector, h.inspector_open, p, rim, move inspector)
+    }
+}
+
+fn checkout_button<M>(mut v: ui.View<M>, label: str, width: f32, p: s2blood.views.Colors, move action: Option<M>) {
+    let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let fitted = s2blood.views.fit_title(mut v, label, font, ui.nonneg_f32(width - 32.0))
+    let st = v.style(ui.Style { radius: 6.0, hover_bg: if action is .Some(_) { .Some(p.hover) } else { .None },
+        focus_for: v.scope_id().child("checkout") })
+    v.row("checkout", ui.Box { w: .Fixed(width), h: .Fixed(26.0), align: .Center, justify: .Center, gap: 5.0, style: st }) { mut v =>
+        s2blood.views.draw_icon(mut v, "git", .GitBranch, 14.0, p.muted)
+        if fitted != "" { v.text("name", fitted, v.style(ui.Style { font, color: .Some(p.muted) })) }
+    }
+    v.describe_label("Branch and worktree: $label")
+    if move action is .Some(msg) { v.on_click(move msg) }
+}
+
+fn checkout_label(workspace: s2blood.views.composer.Workspace) -> str {
+    let branch = if workspace.branch == "" { "Branch" } else { workspace.branch.clone() }
+    if workspace.worktree == "" { branch } else { "$branch · ${workspace.worktree}" }
+}
+
+fn draw_refs(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
+    let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let ink = v.style(ui.Style { font, color: .Some(p.text), text_trim: .Cap })
+    let row = v.style(ui.Style { font, color: .Some(p.text), hover_bg: .Some(p.hover), radius: 5.0, text_trim: .Cap })
+    v.col("branches", ui.Box { gap: 4.0, pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
+        v.row("controls", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let title = if s.changing_ref { "Switching…" } else if s.loading_refs { "Loading…" } else if s.refs.refs.is_empty() { "No local branches" } else { "Local branches" }
+            v.text_box("title", title, .Fill, .Fixed(18.0), ink)
+            if !s.changing_ref {
+                v.key(.Escape, ui.Mods {}, LiveMsg.CloseRefs)
+                if s.ref_cursor > 0 { s2blood.views.button(mut v, "back", "Back", .Quiet, !s.loading_refs, p, .ListRefs(s.ref_cursor - REF_PAGE_SIZE)) }
+                if s.refs.next > 0 { s2blood.views.button(mut v, "more", "Next", .Quiet, !s.loading_refs, p, .ListRefs(s.refs.next)) }
+                s2blood.views.button(mut v, "close", "Close", .Quiet, true, p, .CloseRefs)
+            }
+        }
+        if !s.loading_refs && !s.changing_ref && !s.refs.refs.is_empty() {
+            let h = std.num.min<f32>(168.0, 28.0 * s.refs.refs.len().to_f32())
+            v.scroll("refs", ui.Box { h: .Fixed(h) }) { mut v =>
+                for i in 0..s.refs.refs.len() {
+                    let r = s.refs.refs[i]
+                    let verb = if r.current { "Current" } else if r.tree == "" { "Switch here" } else { "Use worktree" }
+                    let suffix = if r.tree == "" { "" } else { " · ${r.tree}" }
+                    let label = "$verb   ${r.name}$suffix"
+                    let fitted = s2blood.views.fit_title(mut v, label, font, width - 48.0)
+                    v.button_box("ref-$i", fitted, .Fill, .Fixed(28.0), row, LiveMsg.PickRef(i))
+                    v.describe_label(label)
+                }
+            }
+        }
     }
 }
 

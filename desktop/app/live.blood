@@ -11,6 +11,7 @@ struct Server {
     tasks_loaded: bool = false
     settings_attention: bool = false
     drafts: Map<str, str> = Map.new<str, str>()
+    draft_files: Map<str, Vec<s2blood.views.composer.Attachment>> = Map.new<str, Vec<s2blood.views.composer.Attachment>>()
 }
 
 @derive(Eq)
@@ -44,6 +45,14 @@ struct Live {
     project: Target = Target {}
     opened: Target = Target {}
     draft: Target = Target {}
+    picker: Option<FilePicker> = .None
+    upload_serial: u64 = 0
+    ref_serial: u64 = 0
+    ref_cursor: u64 = 0
+    refs: RefPage = RefPage {}
+    show_refs: bool = false
+    loading_refs: bool = false
+    changing_ref: bool = false
     choice: ModelChoice = ModelChoice {}
     creating: u64 = 0
     active: str = ""
@@ -76,6 +85,12 @@ enum LiveMsg {
     ToggleFile(u64)
     Mode(s2blood.render.DiffMode)
     NextProject
+    FilePath(str)
+    UploadFile
+    CancelUpload
+    ListRefs(u64)
+    PickRef(u64)
+    CloseRefs
 }
 
 fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
@@ -151,17 +166,23 @@ fn Live.writable(s: Live, slot: u64) -> bool {
 
 fn Live.destination(s: Live) -> u64 { if s.opened.slot != 0 { s.opened.slot } else { s.project.slot } }
 
-// Keep unsent text with its environment and thread. The empty ID denotes
-// that environment's new-thread draft.
+// Keep unsent text and uploaded IDs with their environment and thread.
+// Each project has its own new-thread draft.
 fn Live.switch_draft(mut s: Live) {
-    let next = Target { slot: s.destination(), id: s.opened.id.clone() }
+    let next = Target { slot: s.destination(), id: if s.opened.slot == 0 { "project:${s.project.id}" } else { "thread:${s.opened.id}" } }
     if s.draft == next { return }
+    s.close_picker()
+    let files = s.desk.composer.take_attachments()
     if s.index(s.draft.slot) is .Some(i) {
+        if !files.is_empty() { s.servers[i].draft_files.insert(s.draft.id.clone(), move files) }
         let text = s.desk.composer.text()
         if text != "" { s.servers[i].drafts.insert(s.draft.id.clone(), move text) }
     }
     let saved = ""
-    if s.index(next.slot) is .Some(i) { saved = s.servers[i].drafts.remove(next.id) ?? "" }
+    if s.index(next.slot) is .Some(i) {
+        saved = s.servers[i].drafts.remove(next.id) ?? ""
+        s.desk.composer.restore_attachments(s.servers[i].draft_files.remove(next.id) ?? [])
+    }
     s.desk.composer.set_text(saved)
     s.draft = move next
 }
@@ -174,6 +195,7 @@ fn Live.catalog(mut s: Live) {
 }
 
 fn Live.choose_project(mut s: Live, start: u64) {
+    let previous = s.project.clone()
     s.project = Target {}
     for n in 0..s.projects.len() {
         let j = (start + n) % s.projects.len()
@@ -181,10 +203,71 @@ fn Live.choose_project(mut s: Live, start: u64) {
         if s.desk.sidebar.environment() is .Some(filter) && i != filter { continue }
         if s.writable(s.projects[j].slot) { s.project = s.projects[j].clone(); break }
     }
-    if s.opened.slot == 0 { s.catalog() }
+    if s.opened.slot == 0 {
+        if previous != s.project {
+            s.close_refs()
+            s.close_picker()
+            s.desk.composer.workspace = s2blood.views.composer.Workspace {}
+        }
+        s.catalog()
+    }
+}
+
+fn Live.checkout_root(s: Live) -> str {
+    let i = s.index(s.destination()) ?? return ""
+    let project = if s.desk.sidebar.selected() is .Some(j) { s.projects[s.desk.sidebar.threads()[j].project].id.clone() } else { s.project.id.clone() }
+    for p in s.servers[i].shell.projects { if p.id == project { return p.root.clone() } }
+    ""
+}
+
+fn Live.can_checkout(s: Live) -> bool {
+    s.writable(s.destination()) && s.creating == 0 && (s.opened.slot == 0 || (s.loaded && s.desk.composer.turn is .Idle))
+}
+
+fn Live.close_refs(mut s: Live) {
+    s.ref_serial += 1
+    s.show_refs = false
+    s.loading_refs = false
+    if s.changing_ref { s.desk.composer.busy = false }
+    s.changing_ref = false
+    s.refs = RefPage {}
+}
+
+fn Live.list_refs(mut s: Live, cursor: u64) {
+    if !s.can_checkout() || s.loading_refs || s.changing_ref || s.picker is .Some(_) { return }
+    let root = s.checkout_root()
+    if root == "" { s.status = "No project directory available."; return }
+    s.ref_serial += 1
+    s.ref_cursor = cursor
+    s.show_refs = true
+    s.loading_refs = true
+    s.pending.push(.Checkout { slot: s.destination(), thread: s.opened.id.clone(),
+        request: CheckoutRequest { serial: s.ref_serial, root, previous: s.desk.composer.workspace.worktree.clone(), cursor } })
+}
+
+fn Live.pick_ref(mut s: Live, i: u64) {
+    if !s.show_refs || s.loading_refs || s.changing_ref || !s.can_checkout() || i >= s.refs.refs.len() { return }
+    let ref = s.refs.refs[i].clone()
+    let root = s.checkout_root()
+    let previous = s.desk.composer.workspace.worktree.clone()
+    let switch_ref = !ref.current && ref.tree == ""
+    let tree = if switch_ref || ref.current { previous.clone() } else if ref.tree == root { "" } else { ref.tree.clone() }
+    if ref.current || (!switch_ref && s.opened.slot == 0) {
+        s.desk.composer.workspace.branch = ref.name
+        s.desk.composer.workspace.worktree = tree
+        s.close_refs()
+        return
+    }
+    s.ref_serial += 1
+    s.changing_ref = true
+    s.desk.composer.busy = true
+    s.pending.push(.Checkout { slot: s.destination(), thread: s.opened.id.clone(),
+        request: CheckoutRequest { serial: s.ref_serial, root, previous, branch: ref.name, tree, switch_ref } })
 }
 
 fn Live.reset_thread(mut s: Live) {
+    s.close_refs()
+    s.close_picker()
     s.inspector = s2blood.views.inspector.Inspector {}
     s.provider_thread = ""
     s.side_open = false
@@ -439,6 +522,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             if s.opened.slot == n.slot && s.desk.sidebar.selected() is .Some(j) { s.open_subscription(j) }
         }
         .Offline => {
+            if s.destination() == n.slot { s.close_picker(); s.close_refs() }
             s.servers[i].view.link = .Offline
             s.desk.set_link(i, .Offline)
             if n.slot == s.settings_slot {
@@ -488,7 +572,31 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.inspector.lineage = move lineage
             s.inspector.side_chats = move chats
         }
-        .Vcs(changes) => { if s.writable(n.slot) { s.inspector.changes = move changes } }
+        .Vcs(changes) => {
+            if s.writable(n.slot) {
+                if changes is .Some(ch) { s.desk.composer.workspace.branch = ch.branch.clone() }
+                s.inspector.changes = move changes
+            }
+        }
+        .Refs { serial, page } => {
+            if n.slot != s.destination() || serial != s.ref_serial || !s.writable(n.slot) { return }
+            s.loading_refs = false
+            s.refs = move page
+        }
+        .CheckoutFailed(serial) => {
+            if n.slot != s.destination() || serial != s.ref_serial { return }
+            s.close_refs()
+            s.status = "Git request failed. Check the checkout and local changes."
+        }
+        .CheckoutDone { serial, branch, tree } => {
+            if n.slot != s.destination() || serial != s.ref_serial || !s.writable(n.slot) { return }
+            s.close_refs()
+            s.status = ""
+            if tree != s.desk.composer.workspace.worktree { s.inspector.changes = .None }
+            s.inspector.worktree = tree != ""
+            s.desk.composer.workspace.branch = branch
+            s.desk.composer.workspace.worktree = tree
+        }
         .ProviderThread(id) => {
             if id != s.provider_thread {
                 s.provider_thread = id
@@ -503,6 +611,18 @@ fn Live.receive(mut s: Live, move n: Notice) {
             }
         }
         .Forked(id) => { if s.writable(n.slot) { s.open_chat(id, true) } }
+        .Uploaded { serial, file } => {
+            if serial != s.upload_serial || n.slot != s.destination() || !s.writable(n.slot) { return }
+            let picker = s.picker.clone() ?? return
+            s.close_picker()
+            if picker.side_gen != 0 && (picker.side_gen != s.binding.generation || !s.side_allowed(s.binding.thread_id)) { return }
+            if move file is .Some(a) {
+                if picker.side_gen == 0 { s.desk.composer.uploaded(move a) }
+                else { s.side_composer.uploaded(move a) }
+            } else {
+                s.picker = .Some(FilePicker { pending: false, error: "Upload failed. Check the path and size (10 MiB images, 50 MiB files).", ..picker })
+            }
+        }
         .File { path, contents } => {
             if s.side.active_tab() is .Some(.File { path: active, .. }) && path == active {
                 let line = s.file_lines.lookup(path) ?? 0
@@ -565,6 +685,9 @@ fn Live.receive(mut s: Live, move n: Notice) {
             apply_workspace(mut s.inspector, s.opened.id, data.workspace.worktree, data.choice.provider, meter)
             s.choice = move data.choice
             s.desk.composer.choose(s.choice.provider, s.choice.model, s.choice.effort)
+            if data.workspace.branch == "" && s.inspector.changes is .Some(ch) {
+                data.workspace.branch = ch.branch.clone()
+            }
             s.desk.composer.workspace = move data.workspace
             s.set_run(if data.active != "" { .Running } else { .Idle }, data.active)
         }
@@ -585,6 +708,7 @@ fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.
     let target = if thread is .Some(t) { s.threads[t].clone() } else { Target { slot: s.project.slot } }
     if !s.writable(target.slot) || s.creating != 0 || (interrupt && s.active == "") {
         s.desk.composer.set_text(submission.text)
+        s.desk.composer.restore_attachments(move submission.attachments)
         s.status = "Choose a connected project or wait for the current request."
         return
     }
@@ -615,6 +739,7 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
             s.forget(environment)
         }
         .Reconnect { environment } => {
+            if s.destination() == s.servers[environment].slot { s.close_picker(); s.close_refs() }
             if s.servers[environment].slot == s.settings_slot {
                 s.invalidate_pairing_requests()
             }
@@ -644,7 +769,8 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
             s.write(t, .Archive)
             if s.opened == t { s.reset_thread(); s.pending.push(.Clear); s.catalog() }
         }
-        .Attach | .Branch => s.status = "File attachment and branch changes are unavailable."
+        .Attach => s.pick_file(false)
+        .Branch => s.list_refs(0)
     }
 }
 
@@ -675,12 +801,26 @@ fn Live.respond(mut s: Live, side: bool, j: u64, decision: Option<s2blood.render
             let answers = std.json.object()
             for entry in timeline.entries {
                 if entry.item is .Question { card: q } && q.request_id == card.request_id {
+                    if q.options.len() > 0 && q.answer != "" {
+                        let picks = std.json.decode<MultiChoice>(q.answer) ?? return
+                        if picks.indices.len() < picks.minimum {
+                            s.status = "Select at least ${picks.minimum} options before confirming."
+                            return
+                        }
+                        let values = std.buf.new<std.json.Value>()
+                        for k in 0..q.options.len() {
+                            if picks.indices.contains(k) { values.push(.Str { value: q.options[k].id.clone() }) }
+                        }
+                        answers.push(q.question_id, .List { items: move values })
+                        continue
+                    }
                     let value = if q.selected is .Some(k) && k < q.options.len() { q.options[k].id.clone() } else { q.answer.clone() }
                     if value.trim() == "" { s.status = "Answer each question before confirming."; return }
                     answers.push(q.question_id, .Str { value })
                 }
             }
             let id = card.request_id.clone()
+            s.status = ""
             s.timeline_write(side, .Respond { id, response: .Answers(answers.finish()) })
         }
         _ => {}
@@ -692,6 +832,15 @@ fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.Timeline
     if a is .RespondApproval { entry_index, decision } { s.respond(side, entry_index, .Some(decision)); return }
     if a is .SubmitAnswer { entry_index } { s.respond(side, entry_index, .None); return }
     if a is .SelectAnswer { .. } | .EditAnswer { .. } | .ForkFromTurn { .. } && !s.writable(s.opened.slot) { return }
+    if a is .SelectAnswer { entry_index, option_index } {
+        if side {
+            if toggle_choice(mut s.side_timeline, entry_index, option_index) { return }
+        } else if toggle_choice(mut s.timeline, entry_index, option_index) { return }
+    }
+    if a is .EditAnswer { entry_index, .. } {
+        let t: view s2blood.render.TimelineState = if side { s.side_timeline } else { s.timeline }
+        if entry_index >= t.entries.len() || (t.entries[entry_index].item is .Question { card } && !card.options.is_empty()) { return }
+    }
     if a is .CopyCode { code, .. } { s.copy = code.clone() }
     if a is .CopyTurnText { text, .. } { s.copy = text.clone() }
     if a is .ForkFromTurn { .. } {
@@ -709,7 +858,29 @@ fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.Timeline
 }
 
 fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
+    if msg is .View(.Composer { msg: .Detach { attachment } }) | .SideComposer(.Detach { attachment }) {
+        let side = msg is .SideComposer(_)
+        let composer: view s2blood.views.composer.Composer = if side { s.side_composer } else { s.desk.composer }
+        if !composer.is_read_only() && attachment < composer.attachments().len {
+            let id = composer.attachments()[attachment].id.clone()
+            if id != "" {
+                if side { s.write_side(.DiscardUpload(id)) }
+                else { s.write(Target { slot: s.destination(), id: s.opened.id.clone() }, .DiscardUpload(id)) }
+            }
+        }
+    }
+    let opening_picker = s.picker is .None
     match move msg {
+        .FilePath(path) => {
+            if s.picker is .Some(p) && !p.pending && s.writable(s.destination()) {
+                s.picker = .Some(FilePicker { path: path.clone(), side_gen: p.side_gen })
+            }
+        }
+        .UploadFile => s.upload_file()
+        .CancelUpload => { if s.picker is .Some(p) && !p.pending { s.close_picker() } }
+        .ListRefs(cursor) => s.list_refs(cursor)
+        .PickRef(i) => s.pick_ref(i)
+        .CloseRefs => { if !s.changing_ref { s.close_refs() } }
         .View(m) => {
             s.sync_settings()
             let was_access = s.desk.page is .Settings && s.desk.settings.section is .Access
@@ -736,7 +907,10 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
         }
         .Timeline(a) => s.timeline_action(false, move a)
         .SideTimeline(a) => s.timeline_action(true, move a)
-        .SideComposer(m) => s.compose_side(move m)
+        .SideComposer(m) => {
+            if m is .Attach { s.pick_file(true) }
+            else { s.compose_side(move m) }
+        }
         .Inspector(m) => s.inspect_action(move m)
         .Side(m) => s.side_action(move m)
         .ToggleSide => {
@@ -758,6 +932,9 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
             for j in 0..s.projects.len() { if s.projects[j] == s.project { s.choose_project(j+1); break } }
         }
     }
+    if opening_picker && s.picker is .Some(_) {
+        cmds.focus(ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("attachment").child("input").child("path"))
+    }
     s.layout()
 }
 
@@ -778,7 +955,9 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
         let h = Header.of(s.desk.sidebar, i, parent)
         h.inspector_open = s.desk.inspector_open
         h.side_chat_open = s.side_open
-        draw_conversation_header(mut v, h, s.desk.theme(), width, command_msg(.ToggleInspector), LiveMsg.ToggleSide)
+        h.checkout = checkout_label(s.desk.composer.workspace)
+        draw_conversation_header(mut v, h, s.desk.theme(), width, command_msg(.ToggleInspector), LiveMsg.ToggleSide,
+            if s.can_checkout() { .Some(LiveMsg.ListRefs(0)) } else { .None })
     } else {
         v.row("bar", ui.Box { pad: ui.Insets.xy(12.0, 8.0), align: .Center, gap: 6.0 }) { mut v =>
             s2blood.views.button(mut v, "sidebar", "Threads", .Quiet, true, p, command_msg(.ToggleSidebar))
@@ -787,17 +966,21 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
                 if s.projects[j] != s.project { continue }
                 let pr = s.desk.sidebar.projects()[j]
                 let name = "${s.servers[pr.environment].view.name} · ${pr.name}"
-                let label = s2blood.views.fit_title(mut v, name, ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM), width - 340.0)
+                let branch_w = std.num.min<f32>(180.0, width * 0.23)
+                let label = s2blood.views.fit_title(mut v, name, ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM), ui.nonneg_f32(width - 310.0 - branch_w))
                 s2blood.views.button(mut v, "project", label, .Outline, true, p, .NextProject)
+                checkout_button(mut v, checkout_label(s.desk.composer.workspace), branch_w, p, if s.can_checkout() { .Some(LiveMsg.ListRefs(0)) } else { .None })
                 break
             }
             s2blood.views.button(mut v, "settings", "Settings", .Quiet, true, p, command_msg(.Settings))
         }
     }
+    if s.show_refs && s.writable(s.destination()) { draw_refs(s, mut v, p, width) }
     if s.status != "" { v.text_box("status", s.status, .Fill, .Fixed(22.0), quiet) }
     v.scope("timeline", timeline_msg) { mut v => s2blood.render.draw_timeline(s.timeline, mut v) }
     v.row("dock", ui.Box { pad: ui.Insets.xy(16.0, 12.0), justify: .Center }) { mut v =>
         v.col("composer", ui.Box { max_w: 860.0 }) { mut v =>
+            if s.picker is .Some(picker) && s.writable(s.destination()) { draw_file_picker(picker, mut v, p) }
             v.scope("composer", composer_msg) { mut v => s2blood.views.composer.draw(s.desk.composer, mut v, width < 620.0, std.num.min<f32>(860.0, width - 32.0)) }
         }
     }

@@ -10,6 +10,7 @@ enum Mutation {
     Archive
     Fork
     DeleteSide
+    DiscardUpload(str)
     Inspector(s2blood.views.inspector.Intent)
     Respond { id: str, response: s2blood.net.RuntimeResponse }
 }
@@ -22,6 +23,8 @@ enum Job {
     Open { slot: u64, thread: str, root: str }
     Side { slot: u64, parent: str, thread: str, generation: u64 }
     File { slot: u64, thread: str, path: str }
+    Upload { slot: u64, thread: str, side_gen: u64 = 0, path: str, serial: u64 }
+    Checkout { slot: u64, thread: str, request: CheckoutRequest }
     Clear
     Write { slot: u64, thread: str, mutation: Mutation, side_gen: u64 = 0 }
     Quit
@@ -45,6 +48,10 @@ enum Change {
     Context { provider_thread: str, meter: ContextMeter }
     Forked(str)
     File { path: str, contents: str }
+    Uploaded { serial: u64, file: Option<s2blood.views.composer.Attachment> }
+    Refs { serial: u64, page: RefPage }
+    CheckoutDone { serial: u64, branch: str, tree: str }
+    CheckoutFailed(u64)
     Snapshot(Transcript)
     Entry(s2blood.render.TimelineEntry)
     Delta { id: str, offset: u64, chunk: str, done: bool }
@@ -61,6 +68,19 @@ struct Follow {
     created: bool
     side_gen: u64 = 0
 }
+
+struct RefChoice { name: str, tree: str, current: bool }
+struct RefPage { refs: Vec<RefChoice> = [], next: u64 = 0 }
+struct CheckoutRequest {
+    serial: u64
+    root: str
+    previous: str
+    branch: str = ""
+    tree: str = ""
+    cursor: u64 = 0
+    switch_ref: bool = false
+}
+struct CheckoutCall { key: s2blood.net.Key, request: CheckoutRequest }
 
 struct Route {
     slot: u64
@@ -85,6 +105,8 @@ struct Route {
     diff: Option<s2blood.net.Key> = .None
     thread: str = ""
     following: Vec<Follow> = []
+    upload: Option<Upload> = .None
+    checkout: Option<CheckoutCall> = .None
 }
 
 pub struct ParsedOrigin {
@@ -189,6 +211,8 @@ fn load_shell(c: s2blood.net.Client, r: Route, out: std.sync.Channel<Notice>) ne
 
 fn connect(mut c: s2blood.net.Client, mut r: Route, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     r.settings.clear()
+    r.upload = .None
+    r.checkout = .None
     r.following.clear()
     r.forks.clear()
     let _ = r.side.clear()
@@ -274,6 +298,16 @@ fn receipt() -> str needs { std.sys.Random } fails { s2blood.net.Error } {
 }
 
 fn send_text(mut c: s2blood.net.Client, thread: str, s: s2blood.views.composer.Submission, queue: bool) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    let files = std.buf.new<std.json.Value>()
+    for a in s.attachments {
+        if a.kind is .Mention { continue }
+        if a.id == "" { fail .Protocol }
+        files.push(file_metadata(a))
+    }
+    if files.len() > 0 {
+        let _ = c.dispatch_attached(receipt()?, thread, receipt()?, s.text, .List { items: move files }, queue, s.provider, s.model, s.effort, s.effort_id)?
+        return
+    }
     let _ = c.dispatch_message(receipt()?, thread, receipt()?, s.text, queue, s.provider, s.model, s.effort, s.effort_id)?
 }
 
@@ -296,6 +330,10 @@ fn write_action(mut c: s2blood.net.Client, mut r: Route, thread: str, side_gen: 
             r.forks.push((key, r.thread.clone(), child))
         }
         .DeleteSide => { let _ = c.delete_thread(id, thread)? }
+        .DiscardUpload(file) => {
+            if !file.starts_with("pending-") { fail .Protocol }
+            let _ = c.call("attachments.delete", "{\"attachmentId\":${std.json.encode(file)}}")?
+        }
         .Inspector(intent) => {
             if thread != r.thread || thread == "" || side_gen != 0 { fail .Auth }
             match intent {
@@ -312,7 +350,7 @@ fn write_action(mut c: s2blood.net.Client, mut r: Route, thread: str, side_gen: 
         .Send { submission, project, queue, interrupt } => {
             if thread == "" {
                 let created = receipt()?
-                let key = c.create_thread(id, created, project, "New thread", submission.provider, submission.model, submission.runtime.id(), submission.interaction.id())?
+                let key = c.create_at(id, created, project, submission.provider, submission.model, submission.runtime.id(), submission.interaction.id(), submission.branch, submission.worktree)?
                 r.following.push(Follow { key, thread: created, submission: move submission, created: true })
             } else if interrupt != "" {
                 let key = c.interrupt_run(id, thread, interrupt)?
@@ -366,7 +404,71 @@ fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out
     }
 }
 
+const REF_PAGE_SIZE: u64 = 20
+
+fn request_checkout(mut c: s2blood.net.Client, mut r: Route, thread: str, move req: CheckoutRequest) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if r.read_only || thread != r.thread || req.root == "" { fail .Auth }
+    let cwd = if req.previous == "" { req.root.clone() } else { req.previous.clone() }
+    if thread != "" && cwd != r.cwd { fail .Stale }
+    let key = if req.branch == "" {
+        c.call("vcs.listRefs", "{\"cwd\":${std.json.encode(cwd)},\"refKind\":\"local\",\"cursor\":${req.cursor},\"limit\":$REF_PAGE_SIZE}")?
+    } else if req.switch_ref {
+        c.call("vcs.switchRef", "{\"cwd\":${std.json.encode(cwd)},\"refName\":${std.json.encode(req.branch)}}")?
+    } else {
+        if thread == "" { fail .Protocol }
+        c.set_checkout(receipt()?, thread, req.branch, req.tree, req.previous)?
+    }
+    r.checkout = .Some(CheckoutCall { key, request: move req })
+}
+
+fn checkout_result(mut c: s2blood.net.Client, mut r: Route, move req: CheckoutRequest, e: s2blood.net.Event, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error, std.json.Bad } {
+    if r.read_only || !(e.kind is .Success) { fail s2blood.net.Error.Protocol }
+    let v = std.json.Cursor.new(e.json)
+    if req.branch == "" {
+        let refs = v.field("refs")?
+        let page = RefPage { next: number_at(v, "nextCursor") }
+        while refs.next_elem()? is .Some(ref) {
+            let name = ref.field("name")?.as_str()?
+            if name == "" || ref.bool_or("isRemote", false)? { continue }
+            page.refs.push(RefChoice { name, tree: string_at(ref, "worktreePath"), current: ref.bool_or("current", false)? })
+        }
+        notify(out, r, .Refs { serial: req.serial, page: move page }, true)
+        return
+    }
+    if req.switch_ref {
+        req.branch = v.field("refName")?.as_str()?
+        if req.branch == "" { fail s2blood.net.Error.Protocol }
+        if r.thread != "" {
+            req.switch_ref = false
+            let thread = r.thread.clone()
+            request_checkout(mut c, mut r, thread, move req)?
+            return
+        }
+    }
+    if r.thread != "" && req.tree != req.previous {
+        if r.vcs is .Some(key) && c.pending(key) { c.cancel(key)? }
+        r.cwd = if req.tree == "" { req.root.clone() } else { req.tree.clone() }
+        r.repo = InspectorVcs {}
+        r.vcs = .Some(c.subscribe_vcs_status(r.cwd, true, true)?)
+    }
+    notify(out, r, .CheckoutDone { serial: req.serial, branch: req.branch, tree: req.tree }, true)
+}
+
 fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { std.json.Bad, s2blood.net.Error } {
+    if r.checkout is .Some(pending) && pending.key == e.key {
+        let .Some(call) = std.mem.replace(mut r.checkout, .None) else { return }
+        let serial = call.request.serial
+        let ok: Option<()> = try checkout_result(mut c, mut r, move call.request, e, out)
+        if ok is .None { notify(out, r, .CheckoutFailed(serial), true) }
+        return
+    }
+    if r.upload is .Some(pending) && pending.key == e.key {
+        let .Some(upload) = std.mem.replace(mut r.upload, .None) else { return }
+        let serial = upload.serial
+        let file: Option<s2blood.views.composer.Attachment> = try finish_upload(c, r.read_only, e, move upload)
+        notify(out, r, .Uploaded { serial, file: move file })
+        return
+    }
     if settings_event(mut c, mut r, e, out)? { return }
     let v = std.json.Cursor.new(e.json)
     let key: Option<s2blood.net.Key> = .Some(e.key.clone())
@@ -442,7 +544,7 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
     }
 }
 
-fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Dns } {
+fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs } {
     if job is .Add { slot, spec } {
         match move try add_connection(mut m, slot, spec, out) {
             .Ok(route) => routes.push(move route)
@@ -461,6 +563,8 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             if routes[i].family is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             if routes[i].file is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             routes[i].vcs = .None
+            routes[i].upload = .None
+            routes[i].checkout = .None
             routes[i].family = .None
             routes[i].file = .None
             routes[i].repo = InspectorVcs {}
@@ -470,7 +574,8 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
         }
     }
     let target = match job {
-        .Open { slot, .. } | .Write { slot, .. } | .Side { slot, .. } | .File { slot, .. } | .Settings { slot, .. } => slot
+        .Open { slot, .. } | .Write { slot, .. } | .Side { slot, .. } | .File { slot, .. } | .Settings { slot, .. }
+            | .Upload { slot, .. } | .Checkout { slot, .. } => slot
         .Reconnect(slot) | .Remove(slot) => slot
         _ => return
     }
@@ -478,6 +583,19 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
         if routes[i].slot != target { continue }
         let ix = m.lookup(routes[i].env) ?? return
         match move job {
+            .Checkout { thread, request, .. } => {
+                let serial = request.serial
+                if (try request_checkout(mut m.clients[ix], mut routes[i], thread, move request)) is .Err(_) {
+                    notify(out, routes[i], .CheckoutFailed(serial))
+                }
+            }
+            .Upload { thread, side_gen, path, serial, .. } => {
+                let active = if side_gen == 0 { routes[i].thread == thread } else { routes[i].side.accepts_notice(target, thread, side_gen) }
+                let started: Option<()> = if active { try begin_upload(mut m.clients[ix], mut routes[i], path, serial) } else { .None }
+                if started is .None {
+                    notify(out, routes[i], .Uploaded { serial, file: .None })
+                }
+            }
             .Settings { epoch, request, .. } => {
                 let loading = request is .Load
                 if (try dispatch_settings(mut m.clients[ix], mut routes[i], epoch, move request, out)) is .Err(_) {
@@ -523,7 +641,7 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
     }
 }
 
-fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Clock, std.sys.Dns } {
+fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
     let m = s2blood.net.Manager.new()
     defer m.close()
     let routes: Vec<Route> = []
@@ -550,6 +668,7 @@ fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) needs { s
             if result is .None {
                 m.clients[ix].disconnect()
                 routes[i].following.clear()
+                routes[i].upload = .None
                 let _ = routes[i].side.on_slot_offline(routes[i].slot)
                 notify(out, routes[i], .Offline)
             }
@@ -558,7 +677,7 @@ fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) needs { s
     }
 }
 
-fn run_live(move all: Vec<Connection>, theme: ui.tokens.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns } {
+fn run_live(move all: Vec<Connection>, theme: ui.tokens.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
     let jobs = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move jobs)
     let out = std.sync.Channel.unbounded<Notice>()
@@ -573,7 +692,7 @@ fn run_live(move all: Vec<Connection>, theme: ui.tokens.Theme) -> u8 needs { ui.
     }
 }
 
-fn run_live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, width_pt: f32, height_pt: f32, settings: Option<SettingsCapture>) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns } {
+fn run_live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, width_pt: f32, height_pt: f32, settings: Option<SettingsCapture>) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
     let jobs = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move jobs)
     let out = std.sync.Channel.unbounded<Notice>()

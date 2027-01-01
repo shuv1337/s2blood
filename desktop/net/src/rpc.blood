@@ -28,6 +28,63 @@ pub fn interrupt(id: u64) -> str { "{\"_tag\":\"Interrupt\",\"requestId\":\"$id\
 pub fn ping() -> str { "{\"_tag\":\"Ping\"}" }
 pub fn eof() -> str { "{\"_tag\":\"Eof\"}" }
 
+/// The upload URL is a same-origin, single-use capability. Never follow
+/// redirects, copy it into a message, or send the session bearer with it.
+fn upload_target(path: str) -> bool {
+    let prefix = "/api/attachments/upload/"
+    if !path.starts_with(prefix) || path.len == prefix.len { return false }
+    for i in prefix.len..path.len {
+        let b = path.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+/// `http` takes UTF-8 text. Use the same transport and deadline for raw
+/// file bytes, including NULs and non-UTF-8 image data.
+pub fn Client.upload(c: Client, path: str, move bytes: std.bytes.Bytes, read_only: bool) needs { Transport } fails { Error } {
+    if read_only { fail .Auth }
+    if !upload_target(path) || bytes.len() == 0 { fail .Protocol }
+    let until = deadline(c.at.timeout_ms)
+    let conn = dial(c.at, until)?
+    defer conn.close()
+    let head = std.bytes.Bytes.new()
+    head.push_str("POST $path HTTP/1.1\r\nHost: ${c.at.authority()}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: ${bytes.len()}\r\n\r\n")
+    let _ = flush(mut conn, mut head, .Some(until))?
+    let _ = flush(mut conn, mut bytes, .Some(until))?
+    let rx = std.bytes.Bytes.new()
+    let reply = parse_head(mut conn, mut rx, until)?
+    if reply.status != 204 { fail .Http(reply.status) }
+}
+
+pub fn Client.dispatch_attached(mut c: Client, command: str, thread: str, message: str, text: str, attachments: std.json.Value,
+    queue: bool, instance: str, model: str, effort: str, effort_id: str) -> Key needs { Wire } fails { Error } {
+    let mode = if queue { "queue_after_active" } else { "start_immediately" }
+    let options = if effort == "" { "" } else { ",\"options\":[{\"id\":${q(effort_id)},\"value\":${q(effort)}}]" }
+    let selection = if instance == "" { "" } else { ",\"modelSelection\":{\"instanceId\":${q(instance)},\"model\":${q(model)}$options}" }
+    dispatch(mut c, command, thread, "message.dispatch", "$AUTHOR,\"messageId\":${q(message)},\"text\":${q(text)},\"attachments\":${attachments.encode()},\"dispatchMode\":{\"type\":\"$mode\"}$selection")?
+}
+
+fn nullable_ref(value: str) -> str { if value == "" { "null" } else { q(value) } }
+
+pub fn Client.create_at(mut c: Client, command: str, thread: str, project: str, instance: str, model: str, runtime: str, interaction: str,
+    branch: str, tree: str) -> Key needs { Wire } fails { Error } {
+    if branch == "" && tree == "" { return c.create_thread(command, thread, project, "New thread", instance, model, runtime, interaction)? }
+    let selection = "{\"instanceId\":${q(instance)},\"model\":${q(model)}}"
+    dispatch(mut c, command, thread, "thread.create", "$AUTHOR,\"projectId\":${q(project)},\"title\":\"New thread\",\"modelSelection\":$selection,\"runtimeMode\":${q(runtime)},\"interactionMode\":${q(interaction)},\"branch\":${nullable_ref(branch)},\"worktreePath\":${nullable_ref(tree)}")?
+}
+
+pub fn Client.set_checkout(mut c: Client, command: str, thread: str, branch: str, tree: str, previous: str) -> Key needs { Wire } fails { Error } {
+    dispatch(mut c, command, thread, "thread.metadata.update", ",\"branch\":${q(branch)},\"worktreePath\":${nullable_ref(tree)},\"expectedWorktreePath\":${nullable_ref(previous)}")?
+}
+
+test "upload targets stay on the signed attachment route" {
+    assert upload_target("/api/attachments/upload/a-B_0.payload")
+    for path in ["/api/attachments/upload/", "/api/attachments/upload/../other", "/api/attachments/upload/a\r\nInjected: b", "//example.test/upload", "/api/auth"] {
+        assert !upload_target(path)
+    }
+}
+
 priv fn raw(c: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
     std.text.from_utf8_lossy(c.field(field)?.raw()?)
 }
