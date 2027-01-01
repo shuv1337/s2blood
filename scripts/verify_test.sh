@@ -2,9 +2,11 @@
 set -euo pipefail
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-TMPBASE="${TMPDIR:-/tmp}"
-mkdir -p "$TMPBASE"
+canonical_dir() { (CDPATH='' cd -P -- "$1" && pwd -P); }
+mkdir -p "${TMPDIR:-/tmp}"
+TMPBASE=$(canonical_dir "${TMPDIR:-/tmp}") || exit 1
 WORK=$(mktemp -d "$TMPBASE/s2blood-verify-test.XXXXXX")
+WORK=$(canonical_dir "$WORK") || exit 1
 
 safe_remove_tree() {
   local raw=${1:?}
@@ -13,8 +15,8 @@ safe_remove_tree() {
     return 1
   }
   local root target
-  root=$(realpath -m -- "${TMPBASE:?}") || return 1
-  target=$(realpath -m -- "$raw") || return 1
+  root=$(canonical_dir "${TMPBASE:?}") || return 1
+  target=$(canonical_dir "$raw") || return 1
   case "$target" in
     "$root"/s2blood-verify-test.*)
       if [ ! -L "$target" ] && [ -d "$target" ]; then
@@ -81,12 +83,15 @@ fn uses_lab(dir: str) {
 }
 EOF
 
+git -C "$WORK/repo" add -A
+git -C "$WORK/repo" -c user.name=verify-test -c user.email=verify-test commit -qm init
+
 help_out=$("$WORK/repo/scripts/verify" --help)
 printf '%s\n' "$help_out" | grep -q 'fast' || fail "--help does not mention fast"
 printf '%s\n' "$help_out" | grep -q 'merge' || fail "--help does not mention merge"
 
 run_verify() {
-  (cd "$WORK/repo" && BLOOD_028=/bin/true BLOOD_026=/bin/true ./scripts/verify fast 2>&1)
+  (cd "$WORK/repo" && S2BLOOD_VERIFY_BASE=HEAD BLOOD_028=/bin/true BLOOD_026=/bin/true ./scripts/verify fast 2>&1)
 }
 
 expect_failure() {
@@ -135,6 +140,23 @@ EOF
 expect_failure "tests namespace" "forbidden non-test namespace *_tests declaration"
 
 cat > "$WORK/repo/src/violation.blood" <<'EOF'
+namespace t3.bad
+
+fn blood_calls() {
+    t3.example_tests.blood()
+    t3.example_tests.blood.helper()
+}
+EOF
+set +e
+blood_out=$(run_verify)
+blood_status=$?
+set -e
+if [ "$blood_status" -eq 0 ] || [ "$(printf '%s\n' "$blood_out" | grep -c 'forbidden \*_tests module reference')" -ne 2 ]; then
+  printf '%s\n' "$blood_out" >&2
+  fail "tests .blood calls: expected two forbidden references"
+fi
+
+cat > "$WORK/repo/src/violation.blood" <<'EOF'
 namespace t3.clean_again
 
 pub fn note() -> str {
@@ -158,6 +180,13 @@ pub fn ok() -> i32 {
     1
 }
 EOF
+
+secret="ghp_$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-36)"
+printf 'namespace t3.staged\npub const token = "%s"\n' "$secret" > "$WORK/repo/src/staged.blood"
+git -C "$WORK/repo" add src/staged.blood
+printf 'namespace t3.staged\npub const token = "clean"\n' > "$WORK/repo/src/staged.blood"
+expect_failure "staged secret overwritten in worktree" "gitleaks reported leaks"
+git -C "$WORK/repo" reset -q HEAD -- src/staged.blood
 
 # Clean controls (run_tests/failed_tests/t3.acp_registry.label()), a test file,
 # a file-path string, the pruned src/.blood directory, and a clean desktop file

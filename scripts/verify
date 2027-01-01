@@ -61,6 +61,8 @@ step() {
   echo "==> $*" >&2
 }
 
+canonical_dir() { (CDPATH='' cd -P -- "$1" && pwd -P); }
+
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git work tree: $ROOT"
@@ -77,10 +79,10 @@ if [ -z "${TMPDIR:-}" ]; then
   fi
 fi
 mkdir -p "$TMPDIR" || die "cannot create TMPDIR: $TMPDIR"
-TMPDIR=$(realpath -m -- "$TMPDIR") || die "cannot resolve TMPDIR: $TMPDIR"
+TMPDIR=$(canonical_dir "$TMPDIR") || die "cannot resolve TMPDIR: $TMPDIR"
 [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ] && [ -x "$TMPDIR" ] || die "TMPDIR is not writable: $TMPDIR"
 export TMPDIR
-TMPDIR_REAL=$(realpath -m -- "${TMPDIR:?}") || die "cannot resolve TMPDIR: $TMPDIR"
+TMPDIR_REAL=$(canonical_dir "${TMPDIR:?}") || die "cannot resolve TMPDIR: $TMPDIR"
 
 # Only default the cache to /mnt/data when that location is writable.
 if [ -z "${XDG_CACHE_HOME:-}" ] && [ -d /mnt/data ]; then
@@ -94,7 +96,7 @@ if [ -z "${XDG_CACHE_HOME:-}" ] && [ -d /mnt/data ]; then
 fi
 if [ -n "${XDG_CACHE_HOME:-}" ]; then
   mkdir -p "$XDG_CACHE_HOME" || die "cannot create XDG_CACHE_HOME: $XDG_CACHE_HOME"
-  XDG_CACHE_HOME=$(realpath -m -- "$XDG_CACHE_HOME") || die "cannot resolve XDG_CACHE_HOME: $XDG_CACHE_HOME"
+  XDG_CACHE_HOME=$(canonical_dir "$XDG_CACHE_HOME") || die "cannot resolve XDG_CACHE_HOME: $XDG_CACHE_HOME"
   export XDG_CACHE_HOME
 fi
 
@@ -215,10 +217,9 @@ find_diff_base() {
     DIFF_BASE=$base
     return 0
   fi
-  # No base ref or configured upstream: only local changes remain to scan.
+  # Only empty/unborn HEAD repos may skip commit scanning.
   if [ -n "$HEAD_SHA" ]; then
-    DIFF_BASE=$HEAD_SHA
-    return 0
+    die "no base ref found for commit scanning; set S2BLOOD_VERIFY_BASE=<ref>"
   fi
   DIFF_BASE=""
   return 0
@@ -232,8 +233,8 @@ DESKTOP_BIN=""
 cleanup() {
   local rc=$?
   trap - EXIT
-  if [ -n "${OUT_DIR:-}" ] && [ ! -L "$OUT_DIR" ]; then
-    if [[ "$(realpath -m -- "${OUT_DIR:?}")" == "${TMPDIR_REAL:?}"/s2blood-verify.* ]]; then
+  if [ -n "${OUT_DIR:-}" ] && [ ! -L "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+    if [[ "$(canonical_dir "${OUT_DIR:?}")" == "${TMPDIR_REAL:?}"/s2blood-verify.* ]]; then
       rm -rf -- "${OUT_DIR:?}"
     fi
   fi
@@ -244,10 +245,9 @@ trap cleanup EXIT
 check_git_diff() {
   step "git diff --check"
   git diff --check
-  if [ -n "$DIFF_BASE" ] && [ "$DIFF_BASE" = "$HEAD_SHA" ]; then
-    step "git diff --cached --check"
-    git diff --cached --check
-  elif [ -n "$DIFF_BASE" ]; then
+  step "git diff --cached --check"
+  git diff --cached --check
+  if [ -n "$DIFF_BASE" ] && [ "$DIFF_BASE" != "$HEAD_SHA" ]; then
     step "git diff --check $DIFF_BASE"
     git diff --check "$DIFF_BASE" -- .
   fi
@@ -277,8 +277,9 @@ leakage_lint() {
       rest = line
       while (match(rest, /[A-Za-z_][A-Za-z0-9_]*_tests\.[A-Za-z_][A-Za-z0-9_]*/)) {
         tok = substr(rest, RSTART, RLENGTH)
+        before = substr(rest, 1, RSTART - 1)
         after = substr(rest, RSTART + RLENGTH)
-        if (!(tok ~ /\.blood$/ && substr(after, 1, 1) !~ /[A-Za-z0-9_]/)) {
+        if (!(tok ~ /\.blood$/ && before !~ /\./ && substr(after, 1, 1) !~ /[A-Za-z0-9_.(]/)) {
           printf "verify: %s:%d: forbidden *_tests module reference (%s): %s\n", FILENAME, FNR, tok, line > "/dev/stderr"
           bad = 1
         }
@@ -294,14 +295,15 @@ leakage_lint() {
 
 emit_local_added_lines() {
   if [ -n "$HEAD_SHA" ]; then
-    git diff HEAD --no-ext-diff --no-color --unified=0 -- . || true
+    git diff HEAD --no-ext-diff --no-color --unified=0 -- .
+    git diff --cached --no-ext-diff --no-color --unified=0 -- .
   else
-    git diff --cached --no-ext-diff --no-color --unified=0 -- . || true
-    git diff --no-ext-diff --no-color --unified=0 -- . || true
+    git diff --cached --no-ext-diff --no-color --unified=0 -- .
+    git diff --no-ext-diff --no-color --unified=0 -- .
   fi
   while IFS= read -r -d '' path; do
     [ -f "$path" ] || continue
-    git diff --no-index --no-ext-diff --no-color --unified=0 -- /dev/null "$path" 2>/dev/null || true
+    git diff --no-index --no-ext-diff --no-color --unified=0 -- /dev/null "$path" 2>/dev/null || [ "$?" -eq 1 ]
   done < <(git ls-files --others --exclude-standard -z -- .)
 }
 
