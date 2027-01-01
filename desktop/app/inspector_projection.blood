@@ -34,9 +34,9 @@ pub fn inspector_vcs(c: std.json.Cursor, previous: InspectorVcs = InspectorVcs {
     result
 }
 
-priv fn schedule_label(schedule: std.json.Cursor) -> str fails { std.json.Bad } {
+priv fn schedule_label(schedule: std.json.Cursor, zone: str) -> str fails { std.json.Bad } {
     match string_at(schedule, "type") {
-        "once" => s2blood.tokens.format_once_schedule(string_at(schedule, "runAt"))
+        "once" => "Once, ${s2blood.tokens.format_pacific_timestamp(string_at(schedule, "runAt"))}"
         "fixed_time" => {
             let days = ""
             if (try schedule.field("weekdays")) is .Ok(values) && values.kind()? is .Array {
@@ -51,7 +51,7 @@ priv fn schedule_label(schedule: std.json.Cursor) -> str fails { std.json.Bad } 
             }
             let when = if days == "" { "Daily" } else { days }
             let time = s2blood.tokens.format_24h_to_12h(string_at(schedule, "timeOfDay"))
-            "$when at $time"
+            "$when at $time $zone"
         }
         "interval" => {
             let ms = number_at(schedule, "everyMs")
@@ -69,12 +69,15 @@ pub struct InspectorAutomation {
     pub schedule: str
     pub is_webhook: bool
     pub thread_id: Option<str>
+    pub prompt: str
+    pub last_run_at: str
     pub last_run_status: str
     pub last_run_in_progress: bool
 }
 
 pub fn inspector_automations(c: std.json.Cursor) -> Vec<InspectorAutomation> fails { std.json.Bad } {
     let tasks = c.field("tasks")?
+    let zone = string_at(c, "timeZone", "server time")
     let out: Vec<InspectorAutomation> = []
     while tasks.next_elem()? is .Some(a) {
         let schedule = a.field("schedule")?
@@ -83,7 +86,9 @@ pub fn inspector_automations(c: std.json.Cursor) -> Vec<InspectorAutomation> fai
                 id: a.field("id")?.as_str()?, title: a.field("title")?.as_str()?
                 enabled: a.field("enabled")?.as_bool()?, next_run_at: a.opt_str("nextRunAt")?
             }
-            schedule: schedule_label(schedule)?
+            schedule: schedule_label(schedule, if zone == "America/Los_Angeles" { "PT" } else { zone })?
+            prompt: string_at(a, "prompt")
+            last_run_at: string_at(a, "lastRunAt")
             is_webhook: string_at(schedule, "type") == "webhook"
             thread_id: a.opt_str("threadId")?
             last_run_status: string_at(a, "lastRunStatus", "never")
@@ -182,6 +187,9 @@ pub fn inspector_tasks(mut panel: s2blood.views.inspector.Inspector, c: std.json
         panel.automations.push(s2blood.views.inspector.Automation {
             id: a.row.id.clone(), title: a.row.title.clone(), enabled: a.row.enabled, schedule: a.schedule
             is_webhook: a.is_webhook
+            prompt: a.prompt, last_status: a.last_run_status.clone()
+            last_run: s2blood.tokens.format_pacific_timestamp(a.last_run_at)
+            next_run: s2blood.tokens.format_pacific_timestamp(a.row.next_run_at.clone() ?? "")
             running: a.last_run_in_progress || a.last_run_status == "running", failed: a.last_run_status == "failed"
         })
         rows.push(move a.row)
@@ -268,15 +276,15 @@ test "inspector: task snapshot keeps nullable fields and schedule details" {
     let panel = s2blood.views.inspector.Inspector {}
     let rows = inspector_tasks(mut panel, payload)?
     assert rows.len() == 2 && rows[0].next_run_at == .Some("2027-01-01T14:00:00Z") && rows[1].next_run_at is .None
-    assert panel.automations[0].running && panel.automations[0].schedule == "Once, Jan 1, 2027, 6:00 AM"
-    assert panel.automations[1].failed && !panel.automations[1].enabled && panel.automations[1].schedule == "Daily at 5:00 PM"
+    assert panel.automations[0].running && panel.automations[0].schedule == "Once, Jan 1, 2027, 6:00 AM PST"
+    assert panel.automations[1].failed && !panel.automations[1].enabled && panel.automations[1].schedule == "Daily at 5:00 PM UTC"
 }
 
 test "inspector: one-time instants cross Pacific midnight and weekday schedules retain wall time" {
     let payload = std.json.Cursor.new(r#"{"timeZone":"America/Los_Angeles","tasks":[{"id":"one","title":"Release","enabled":true,"schedule":{"type":"once","runAt":"2027-03-09T02:59:00Z"}},{"id":"weekly","title":"Review","enabled":true,"schedule":{"type":"fixed_time","weekdays":[1,3,5],"timeOfDay":"17:00"}}]}"#)
     let tasks = inspector_automations(payload)?
-    assert tasks[0].schedule == "Once, Mar 8, 2027, 6:59 PM"
-    assert tasks[1].schedule == "Mon, Wed, Fri at 5:00 PM"
+    assert tasks[0].schedule == "Once, Mar 8, 2027, 6:59 PM PST"
+    assert tasks[1].schedule == "Mon, Wed, Fri at 5:00 PM PT"
 }
 
 test "inspector: config snapshots and provider changes preserve fractional remaining quota" {
@@ -329,8 +337,8 @@ test "inspector: null optional arrays and missing working tree preserve usable r
     let panel = s2blood.views.inspector.Inspector {}
     let tasks = std.json.Cursor.new(r#"{"tasks":[{"id":"a","title":"A","enabled":true,"schedule":{"type":"fixed_time","timeOfDay":"09:00","weekdays":null},"lastRunInProgress":null},{"id":"b","title":"B","enabled":true,"schedule":{"type":"fixed_time","timeOfDay":"17:00","weekdays":[]}},{"id":"c","title":"C","enabled":true,"schedule":{"type":"webhook","signature":null}}]}"#)
     let _ = inspector_tasks(mut panel, tasks)?
-    assert panel.automations[0].schedule == "Daily at 9:00 AM" && !panel.automations[0].running
-    assert panel.automations[1].schedule == "Daily at 5:00 PM" && !panel.automations[1].is_webhook
+    assert panel.automations[0].schedule == "Daily at 9:00 AM server time" && !panel.automations[0].running
+    assert panel.automations[1].schedule == "Daily at 5:00 PM server time" && !panel.automations[1].is_webhook
     assert panel.automations[2].is_webhook
     let groups = inspector_quotas(std.json.Cursor.new(r#"{"providers":[{"instanceId":"a","enabled":null,"usageLimits":{"windows":null}}]}"#))?
     assert groups.len() == 1 && groups[0].windows.len() == 0

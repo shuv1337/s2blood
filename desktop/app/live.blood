@@ -15,6 +15,7 @@ struct Server {
     hydrated: bool = false
     quotas_loaded: bool = false
     tasks_loaded: bool = false
+    tasks_failed: bool = false
     settings_attention: bool = false
     drafts: Map<str, SavedDraft> = Map.new<str, SavedDraft>()
 }
@@ -39,7 +40,7 @@ struct Live {
     side_timeline: s2blood.render.TimelineState
     side_composer: s2blood.views.composer.Composer
     side_run: str = ""
-    side_drafts: Map<str, str> = Map.new<str, str>()
+    side_drafts: Map<str, SavedDraft> = Map.new<str, SavedDraft>()
     file_lines: Map<str, u64> = Map.new<str, u64>()
     preview: Vec<str> = []
     first_line: u64 = 1
@@ -528,6 +529,10 @@ fn Live.receive(mut s: Live, move n: Notice) {
         }
         .Offline => {
             if s.destination() == n.slot { s.close_picker(); s.close_refs() }
+            s.servers[i].tasks_loaded = false
+            s.servers[i].tasks_failed = false
+            s.servers[i].panel.automations.clear()
+            if n.slot == s.opened.slot { s.inspector.automations.clear() }
             s.servers[i].view.link = .Offline
             s.desk.set_link(i, .Offline)
             if n.slot == s.settings_slot {
@@ -566,9 +571,10 @@ fn Live.receive(mut s: Live, move n: Notice) {
                 s.inspector.providers = s.servers[i].panel.providers.clone()
             }
         }
-        .Tasks(tasks) => {
+        .Tasks { rows, failed } => {
+            s.servers[i].tasks_failed = failed
             s.servers[i].tasks_loaded = true
-            s.servers[i].panel.automations = move tasks
+            s.servers[i].panel.automations = move rows
             if s.settings_slot == n.slot { s.settings_tasks(i) }
             if s.opened.slot == n.slot { s.inspector.automations = s.servers[i].panel.automations.clone() }
         }
@@ -601,6 +607,9 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.inspector.worktree = tree != ""
             s.desk.composer.workspace.branch = branch
             s.desk.composer.workspace.worktree = tree
+            // Branch switches can replace the contents even with an unchanged cwd.
+            s.preview.clear()
+            if s.side_open && s.side.active_tab() is .Some(.File { .. }) { s.bind_side() }
         }
         .ProviderThread(id) => {
             if id != s.provider_thread {
@@ -809,6 +818,10 @@ fn Live.respond(mut s: Live, side: bool, j: u64, decision: Option<s2blood.render
                 if entry.item is .Question { card: q } && q.request_id == card.request_id {
                     if q.options.len() > 0 && q.answer != "" {
                         let picks = std.json.decode<MultiChoice>(q.answer) ?? return
+                        if picks.indices.len() > picks.maximum {
+                            s.status = "Select at most ${picks.maximum} options before confirming."
+                            return
+                        }
                         if picks.indices.len() < picks.minimum {
                             s.status = "Select at least ${picks.minimum} options before confirming."
                             return
@@ -854,9 +867,13 @@ fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.Timeline
     }
     if a is .OpenThreadChip { thread_id } { s.open_chat(thread_id); return }
     if a is .OpenFileChip { path, line } && path != "" {
-        s.file_lines.insert(path.clone(), line)
-        let parts = std.text.split(path, "/")
-        s.open_tab(.File { path: path.clone(), title: parts[parts.len()-1].clone() })
+        // Keep absolute links inside this checkout relative across worktree switches.
+        let tree = s.desk.composer.workspace.worktree
+        let cwd = if tree == "" { s.checkout_root() } else { tree.clone() }
+        let file = preview_path(cwd, path) ?? path.clone()
+        s.file_lines.insert(file.clone(), line)
+        let parts = std.text.split(file, "/")
+        s.open_tab(.File { path: file, title: parts[parts.len()-1].clone() })
         return
     }
     if side { s2blood.render.timeline_update(mut s.side_timeline, move a) }
@@ -1211,13 +1228,18 @@ fn Live.demo_shot(mut s: Live) {
         ] }]
     }
     for i in 0..6 {
-        panel.automations.push(s2blood.views.inspector.Automation { id: "$i", title: "Daily checks ${i + 1}", schedule: "Daily at 9:00 AM", enabled: i != 1 })
+        panel.automations.push(s2blood.views.inspector.Automation {
+            id: "$i", title: "Daily checks ${i + 1}", schedule: "Daily at 9:00 AM PT", enabled: i != 1,
+            prompt: "Review open changes and summarize any failing checks.",
+            last_status: if i == 2 { "failed" } else { "succeeded" }, failed: i == 2,
+            last_run: "Dec 31, 2026, 9:00 AM PST"
+        })
     }
     let shell = LiveShell {
         projects: [LiveProject { id: "sample", name: "Sample project", root: "", scripts: [] }]
         rows: [LiveRow { id: "review", project: "sample", active: "", view: s2blood.views.sidebar.Thread { title: "Review changes", run: .Done, pinned: true } }]
     }
-    s.servers.push(Server { slot: 1, view: s2blood.views.Environment { name: "Demo", read_only: true }, shell, panel })
+    s.servers.push(Server { slot: 1, view: s2blood.views.Environment { name: "Demo", read_only: true }, shell, panel, tasks_loaded: true })
     s.reindex()
     s.desk.settings.prefs.bindings = s2blood.views.settings.default_bindings()
     s.desk.settings.agents.set_providers([s2blood.views.settings.ProviderInstance {
@@ -1226,6 +1248,7 @@ fn Live.demo_shot(mut s: Live) {
     s.desk.settings.connections.host_name = "Demo"
     s.desk.settings.code.set_projects([s2blood.views.settings.ProjectConfigItem { id: "sample", name: "Sample project" }])
     s.settings_tasks(0)
+    s.desk.settings.agents.inspected_task = "0"
     let _ = s.open_first()
     s.pending.clear()
     s.receive(Notice { slot: 1, thread: "review", change: .Snapshot(Transcript {
