@@ -1,0 +1,50 @@
+namespace t3.browser
+
+/// A stand-in for Chromium: prints much, then what a held profile makes Chromium print, and ends before it answers.
+priv const FAKE_CHROMIUM: str = r#"#!/bin/sh
+i=0
+while [ $i -lt 200 ]; do echo "[1:1:ERROR:noise.cc($i)] padding padding padding padding padding" >&2; i=$((i+1)); done
+echo "[1:1:ERROR:process_singleton_posix.cc(340)] Failed to create a ProcessSingleton for your profile directory. token=hunter2" >&2
+exit 21
+"#
+
+test "a browser that ends as it starts is told with its profile's lock and the end of what it printed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-browser-${t3.core.uuid()}"
+        let cfg = t3.acp_registry.lab(dir)
+        std.sys.Fs.make_dir_all(cfg.home)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let exe = "$dir/chromium"
+            std.sys.Fs.write_atomic(exe, FAKE_CHROMIUM)?
+            assert t3.paths.run(["/bin/chmod", "755", exe.clone()], "/", 100, 5000).code == 0
+            let profile = "$dir/profile"
+            std.sys.Fs.make_dir_all(profile)?
+            assert t3.browser_host.locks(profile).len() == 0
+            // Chromium's lock is a link to the name of its machine and process, not to a file.
+            std.sys.Fs.symlink("another-machine-4242", "$profile/SingletonLock")?
+            std.sys.Fs.write_atomic("$profile/SingletonCookie", "")?
+            let held = t3.browser_host.locks(profile)
+            assert held == ["SingletonLock", "SingletonCookie"]
+
+            let b = t3.browser_cdp.launch(exe, ["--user-data-dir=$profile"])?
+            assert t3.browser_cdp.alive(b)
+            // The job that reads the browser, run here: it ends when the browser does.
+            t3.browser_cdp.read(b)
+            assert !t3.browser_cdp.alive(b)
+            let said = t3.browser_cdp.stderr_of(b)
+            assert t3.wire.units(said) == 2048 && said.ends_with("token=hunter2\n") && !said.contains("noise.cc(0)")
+            // It is told once and not kept.
+            assert t3.browser_cdp.stderr_of(b) == "" && t3.memory.Memory.keys("cdp-err").len() == 0
+
+            let why = unstarted(exe, "default", profile, said, held)
+            assert why.starts_with("browserType.launchPersistentContext: ${t3.browser_cdp.CLOSED}. The browser profile in $profile is locked: ")
+            assert why.contains(" delete SingletonLock, SingletonCookie from that folder, then try again. Browser stderr: …")
+            assert why.ends_with("Failed to create a ProcessSingleton for your profile directory. token=[REDACTED]") && !why.contains("hunter2")
+            // Without a lock, what it printed still goes with the closed browser.
+            assert unstarted(exe, "", profile, "[1:1:ERROR:gpu.cc(1)] boom\n", []) == "browserType.launch: ${t3.browser_cdp.CLOSED}. Browser stderr: [1:1:ERROR:gpu.cc(1)] boom"
+        }
+    }
+}

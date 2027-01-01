@@ -66,6 +66,37 @@ pub fn excerpt(said: str) -> str {
 }
 priv const EXCERPT: u64 = 600
 
+/// What Chromium keeps in a profile's folder while it runs there. The lock is a link that names its machine and process.
+const LOCKS: [str; 3] = ["SingletonLock", "SingletonSocket", "SingletonCookie"]
+
+/// Whether what a browser printed says that another browser holds its profile.
+pub fn locked(said: str) -> bool {
+    for mark in ["ProcessSingleton", "SingletonLock", "profile appears to be in use"] { if said.contains(mark) { return true } }
+    false
+}
+
+/// The lock files in a profile's folder. Found before a browser starts there, they are another browser's:
+/// one that runs, or one that left them behind.
+pub fn locks(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    // Not `exists`, which follows links: Chromium's lock links to a name, not to a file.
+    for name in LOCKS { if (try std.sys.Fs.lstat("$dir/$name")) is .Ok(_) { out.push(name.clone()) } }
+    out
+}
+
+/// What to tell of a browser that ended as it started, when `trouble` finds no fault with this machine: `what` failed,
+/// whether its profile in `dir` is held (`held` is what `locks` found there) and how to free it, and what it printed last.
+pub fn unstarted(what: str, dir: str, said: str, held: Vec<str>) -> str {
+    let out = what.clone()
+    if held.len() > 0 || locked(said) {
+        let files = if held.len() > 0 { std.text.join(held, ", ") } else { std.text.join(LOCKS.to_vec(), ", ") }
+        out.push(". The browser profile in $dir is locked: another browser is using it, or one that ended left its lock behind. End that browser, or when none is running delete $files from that folder, then try again")
+    }
+    let last = excerpt(said)
+    if last.len > 0 { out.push(". Browser stderr: $last") }
+    out
+}
+
 /// What the client is told to show for such a message: `{"need":...,"command":...}`, shortened for the reason a socket closes with.
 pub fn need(message: str, short: bool) -> Option<str> needs { t3.World } {
     let word = if message.starts_with(BLOCKED) { "sandbox" } else if message.starts_with(LACKS) { "libraries" } else { return .None }
@@ -155,4 +186,15 @@ test "what a browser printed is told as one bounded line without secrets" {
     assert excerpt("[1:1:ERROR:a.cc(2)] first\n  second token=hunter2\n") == "[1:1:ERROR:a.cc(2)] first second token=[REDACTED]"
     let cut = excerpt("${std.text.repeat("x", 700)} the end")
     assert cut.starts_with("…x") && cut.ends_with("x the end") && t3.wire.units(cut) == EXCERPT + 1
+}
+
+test "a profile that another browser holds is told with the way to free it" {
+    for said in ["[1:1:ERROR:process_singleton_posix.cc(340)] Failed to create /p/SingletonLock: File exists (17)", "The profile appears to be in use by another Chromium process (7) on another computer (h).", "Failed to create a ProcessSingleton for your profile directory."] { assert locked(said) }
+    assert !locked("") && !locked("[1:1:ERROR:gpu.cc(1)] GPU process exited unexpectedly")
+    let what = "browserType.launchPersistentContext: Target page, context or browser has been closed"
+    let how = "The browser profile in /s/profiles/default is locked: another browser is using it, or one that ended left its lock behind. End that browser, or when none is running delete"
+    assert unstarted(what, "/s/profiles/default", "", []) == what
+    assert unstarted(what, "/s/profiles/default", "boom token=hunter2\n", []) == "$what. Browser stderr: boom token=[REDACTED]"
+    assert unstarted(what, "/s/profiles/default", "", ["SingletonLock", "SingletonSocket"]) == "$what. $how SingletonLock, SingletonSocket from that folder, then try again"
+    assert unstarted(what, "/s/profiles/default", "Failed to create a ProcessSingleton for your profile directory.", []) == "$what. $how SingletonLock, SingletonSocket, SingletonCookie from that folder, then try again. Browser stderr: Failed to create a ProcessSingleton for your profile directory."
 }
