@@ -16,6 +16,7 @@ struct Server {
     quotas_loaded: bool = false
     tasks_loaded: bool = false
     tasks_failed: bool = false
+    supervision: Option<Supervision> = .None
     settings_attention: bool = false
     drafts: Map<str, SavedDraft> = Map.new<str, SavedDraft>()
 }
@@ -319,6 +320,7 @@ fn Live.open_subscription(mut s: Live, j: u64) {
     s.family_loaded = false
     s.inspector = s.servers[i].panel.clone()
     s.inspector.thread_id = s.opened.id.clone()
+    s.refresh_supervision()
     let project = s.desk.sidebar.threads()[j].project
     let root = ""
     for p in s.servers[i].shell.projects {
@@ -390,6 +392,7 @@ fn Live.reindex(mut s: Live) {
     }
     s.desk.set_data(move envs, move projects, move threads)
     s.desk.sidebar.select(selected)
+    s.refresh_supervision()
     if selected is .None && s.opened.slot != 0 && s.creating == 0 {
         s.reset_thread()
         s.catalog()
@@ -500,6 +503,17 @@ fn text_units(text: str) -> u64 {
     units
 }
 
+fn Live.clear_subscriptions(mut s: Live, i: u64) {
+    s.servers[i].tasks_loaded = false
+    s.servers[i].tasks_failed = false
+    s.servers[i].panel.automations.clear()
+    s.servers[i].supervision = .None
+    if s.servers[i].slot == s.opened.slot {
+        s.inspector.automations.clear()
+    }
+    s.refresh_supervision()
+}
+
 fn Live.receive(mut s: Live, move n: Notice) {
     let i = s.index(n.slot) ?? return
     if n.side_gen != 0 {
@@ -523,17 +537,15 @@ fn Live.receive(mut s: Live, move n: Notice) {
         .Online => {
             s.servers[i].view.link = .Online
             s.desk.set_link(i, .Online)
+            s.refresh_supervision()
             s.status = ""
             if s.project.slot == 0 { s.choose_project(0) }
             if s.opened.slot == n.slot && s.desk.sidebar.selected() is .Some(j) { s.open_subscription(j) }
         }
         .Offline => {
             if s.destination() == n.slot { s.close_picker(); s.close_refs() }
-            s.servers[i].tasks_loaded = false
-            s.servers[i].tasks_failed = false
-            s.servers[i].panel.automations.clear()
-            if n.slot == s.opened.slot { s.inspector.automations.clear() }
             s.servers[i].view.link = .Offline
+            s.clear_subscriptions(i)
             s.desk.set_link(i, .Offline)
             if n.slot == s.settings_slot {
                 s.invalidate_pairing_requests()
@@ -572,11 +584,17 @@ fn Live.receive(mut s: Live, move n: Notice) {
             }
         }
         .Tasks { rows, failed } => {
+            if !(s.servers[i].view.link is .Online) { return }
             s.servers[i].tasks_failed = failed
             s.servers[i].tasks_loaded = true
             s.servers[i].panel.automations = move rows
             if s.settings_slot == n.slot { s.settings_tasks(i) }
             if s.opened.slot == n.slot { s.inspector.automations = s.servers[i].panel.automations.clone() }
+        }
+        .Supervision(graph) => {
+            if !(s.servers[i].view.link is .Online) { return }
+            s.servers[i].supervision = .Some(move graph)
+            if s.opened.slot == n.slot { s.refresh_supervision() }
         }
         .Family { lineage, chats } => {
             s.family_loaded = true
@@ -667,8 +685,10 @@ fn Live.receive(mut s: Live, move n: Notice) {
                     for k in 0..s.threads.len() {
                         if s.threads[k].slot != n.slot || s.threads[k].id != row.id { continue }
                         let p = s.desk.sidebar.threads()[k].project
+                        let mode_changed = old.runtime != row.runtime || old.interaction != row.interaction
                         s.desk.sidebar.stage_thread(k, s2blood.views.sidebar.Thread { project: p, ..row.view.clone() })
                         s.servers[i].shell.rows[j] = move row
+                        if mode_changed && s.opened.slot == n.slot { s.refresh_supervision() }
                         return
                     }
                 }
@@ -759,6 +779,7 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
                 s.invalidate_pairing_requests()
             }
             s.servers[environment].view.link = .Reconnecting
+            s.clear_subscriptions(environment)
             s.sync_access()
             s.sync_settings()
             s.pending.push(.Reconnect(s.servers[environment].slot))
@@ -976,6 +997,7 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
         let parent = ""
         if parent_id != "" && s.find_thread(s.opened.slot, parent_id) is .Some(j) { parent = s.desk.sidebar.threads()[j].title.clone() }
         let h = Header.of(s.desk.sidebar, i, parent)
+        h.supervision = s.inspector.supervision.badge.clone()
         h.inspector_open = s.desk.inspector_open
         h.side_chat_open = s.side_open
         h.checkout = checkout_label(s.desk.composer.workspace)
@@ -1196,7 +1218,7 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
 // the family, Inspector subscriptions or newly opened side stream have arrived.
 fn Live.prepare_shot(mut s: Live) -> bool {
     let i = s.index(s.opened.slot) ?? return true
-    if !s.family_loaded { return false }
+    if !s.family_loaded || s.inspector.supervision.loading { return false }
     if !s.side_open {
         let id = ""
         for chat in s.inspector.side_chats {

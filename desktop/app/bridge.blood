@@ -43,6 +43,7 @@ enum Change {
     Models(Vec<s2blood.views.composer.Provider>)
     Quotas { host: str, providers: Vec<s2blood.views.inspector.Provider> }
     Tasks { rows: Vec<s2blood.views.inspector.Automation>, failed: bool = false }
+    Supervision(Supervision)
     Vcs(Option<s2blood.views.inspector.Changes>)
     Family { lineage: Vec<s2blood.views.inspector.Thread>, chats: Vec<s2blood.views.inspector.Thread> }
     ProviderThread(str)
@@ -97,6 +98,8 @@ struct Route {
     config: Option<s2blood.net.Key> = .None
     quotas: Option<s2blood.net.Key> = .None
     tasks: Option<s2blood.net.Key> = .None
+    supervision: Option<s2blood.net.Key> = .None
+    max_runtime: str = ""
     family: Option<s2blood.net.Key> = .None
     vcs: Option<s2blood.net.Key> = .None
     repo: InspectorVcs = InspectorVcs {}
@@ -212,7 +215,7 @@ fn notify(out: std.sync.Channel<Notice>, r: Route, move change: Change, scoped: 
 
 fn load_shell(c: s2blood.net.Client, r: Route, out: std.sync.Channel<Notice>) needs { s2blood.net.Transport } fails { s2blood.net.Error } {
     let body = c.fetch_shell()?
-    let data = shell_data(std.json.Cursor.new(body)) catch { _ => fail s2blood.net.Error.Protocol }
+    let data = shell_data(std.json.Cursor.new(body), r.env) catch { _ => fail s2blood.net.Error.Protocol }
     notify(out, r, .Shell(move data))
 }
 
@@ -229,6 +232,8 @@ fn connect(mut c: s2blood.net.Client, mut r: Route, out: std.sync.Channel<Notice
     r.thread = ""
     r.stream = .None
     r.diff = .None
+    r.supervision = .None
+    r.max_runtime = ""
     c.reconnect()?
     r.config = .Some(c.get_config()?)
     load_shell(c, r, out)?
@@ -487,6 +492,20 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
     if settings_event(mut c, mut r, e, out)? { return }
     let v = std.json.Cursor.new(e.json)
     let key: Option<s2blood.net.Key> = .Some(e.key.clone())
+    if r.supervision == key {
+        // This optional stream owns no other subscriptions. An RPC rejection or
+        // incompatible snapshot must never bubble up to the socket's error path.
+        if !(e.kind is .Chunk) {
+            r.supervision = .None
+            notify(out, r, .Supervision(Supervision { failed: true }))
+            return
+        }
+        while (try v.next_elem()) is .Ok(.Some(value)) {
+            let graph = supervision_snapshot(value, r.env, r.max_runtime) ?? Supervision { failed: true }
+            notify(out, r, .Supervision(move graph))
+        }
+        return
+    }
     for i in 0..r.forks.len() {
         if r.forks[i].0 != e.key { continue }
         let (_, parent, child) = r.forks.swap_remove(i) ?? return
@@ -515,6 +534,17 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
     }
     if r.config == key {
         notify(out, r, .Models(catalog_from(v)?))
+        // getConfig carries a fresh descriptor on each reconnect. Older servers
+        // may only supply the discovery descriptor.
+        let discovery = c.descriptor()
+        let env = v.field("environment") ?? std.json.Cursor.new(discovery)
+        if (try env.field("capabilities")) is .Ok(caps) && (caps.bool_or("leadSupervision", false) ?? false) {
+            if (try v.field("managedPolicy")) is .Ok(policy) && (try policy.field("limits")) is .Ok(limits) {
+                r.max_runtime = string_at(limits, "maxRuntimeMode")
+            }
+            r.supervision = .Some(c.call("server.subscribeLeadSupervision", "{}", true)?)
+            notify(out, r, .Supervision(Supervision { loading: true }))
+        }
     } else if r.family == key {
         let panel = s2blood.views.inspector.Inspector {}
         let _ = inspector_family(v, r.env, r.thread, mut panel)?
@@ -531,7 +561,7 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
                         // Repository identity resolution sends only the affected
                         // projects and an empty thread list, never a new shell.
                         if (try value.field("resolvedRepositoryIdentityRoots")) is .Ok(_) { continue }
-                        notify(out, r, .Shell(shell_data(value.field("snapshot")?)?))
+                        notify(out, r, .Shell(shell_data(value.field("snapshot")?, r.env)?))
                     }
                     "thread.updated" => notify(out, r, .Row(shell_row(value.field("thread")?)?))
                     "thread.removed" => notify(out, r, .Deleted(string_at(value, "threadId")))
