@@ -45,14 +45,14 @@ priv fn story() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
     assert first.defined("autoSettle") && first.get("autoSettle").is_null()
 
     let off = ok(writer, r#"{"threadId":"target","autoSettle":false}"#)?
-    assert off.get("autoSettle").raw.as_bool() == .Some(false)
-    assert off.str("modelSelection.model") == "claude-sonnet-4-6"
+    assert off.int("sequence") > 0
     assert t3.orch.thread("target")?.has("autoSettleDisabledAt")
     let read_off = ok(viewer, r#"{"threadId":"target"}"#)?
     assert read_off.defined("autoSettle") && read_off.get("autoSettle").raw.as_bool() == .Some(false)
+    assert read_off.str("modelSelection.model") == "claude-sonnet-4-6"
 
     let restored = ok(writer, r#"{"threadId":"target","autoSettle":null}"#)?
-    assert restored.defined("autoSettle") && restored.get("autoSettle").is_null()
+    assert restored.int("sequence") > 0
     assert !t3.orch.thread("target")?.has("autoSettleDisabledAt")
     let read_back = ok(viewer, r#"{"threadId":"target"}"#)?
     assert read_back.defined("autoSettle") && read_back.get("autoSettle").is_null()
@@ -65,15 +65,19 @@ priv fn story() needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
     assert !t3.orch.thread("target")?.has("autoSettleDisabledAt")
 
     let combined = ok(writer, r#"{"threadId":"target","modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-4-6"},"autoSettle":false}"#)?
-    assert combined.str("modelSelection.model") == "claude-opus-4-6"
-    assert combined.get("autoSettle").raw.as_bool() == .Some(false)
+    assert combined.int("sequence") > 0
     let stored = t3.orch.thread("target")?
     assert stored.str("modelSelection.model") == "claude-opus-4-6" && stored.has("autoSettleDisabledAt")
+    let read_combined = ok(viewer, r#"{"threadId":"target"}"#)?
+    assert read_combined.str("modelSelection.model") == "claude-opus-4-6"
+    assert read_combined.get("autoSettle").raw.as_bool() == .Some(false)
 
     let model_only = ok(writer, r#"{"threadId":"target","modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6"}}"#)?
-    assert model_only.str("modelSelection.model") == "claude-sonnet-4-6"
-    assert model_only.get("autoSettle").raw.as_bool() == .Some(false)
+    assert model_only.int("sequence") > 0
     assert t3.orch.thread("target")?.has("autoSettleDisabledAt")
+    let read_model = ok(viewer, r#"{"threadId":"target"}"#)?
+    assert read_model.str("modelSelection.model") == "claude-sonnet-4-6"
+    assert read_model.get("autoSettle").raw.as_bool() == .Some(false)
 
     let missing = refused(writer, r#"{"threadId":"missing","autoSettle":false}"#)?
     assert missing.str("code") == "thread_not_found"
