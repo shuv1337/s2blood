@@ -58,22 +58,60 @@ pub fn trouble(exe: str, said: str) -> Option<str> needs { t3.World } {
     if said == "" && !free() && restricted() { .Some(sandbox) } else { .None }
 }
 
-/// The end of what a browser printed, fit to tell: secrets and the private parts of links taken out, on one line.
-/// "" when it printed nothing.
-pub fn excerpt(said: str) -> str {
+/// How much of what a browser printed is kept: its end.
+pub const PRINTED: u64 = 2048
+/// The most that is kept of one line, and what marks a line that lost its end.
+priv const LINE: u64 = 2040
+priv const CUT: str = "…"
+
+/// What a browser printed so far with `more` added, its last `PRINTED` units. A secret is known by the words before
+/// it, so it goes before anything is cut: every line is redacted once it is whole, and only redacted lines are cut
+/// or dropped. A line too long to keep ends at its last space, is redacted as far as it got and marked; the rest of
+/// it is left out. Only the last line, while it is not whole, is as the browser printed it.
+pub fn printed(kept: str, more: str) -> str {
+    let from = if kept.contains("\n") { (kept.rfind("\n") ?? 0) + 1 } else { 0 }
+    let done = kept[0..t3.cut.at(kept, from)].clone()
+    let line = kept[t3.cut.at(kept, from)..kept.len].clone()
+    let parts = std.text.split(more, "\n")
+    for i in 0..parts.len() {
+        if i > 0 {
+            done.push(t3.wire.redact(line))
+            done.push("\n")
+            line = ""
+        }
+        if line.ends_with(CUT) { continue }
+        line.push(parts[i])
+        if t3.wire.units(line) > LINE {
+            let head = t3.wire.head_units(line, LINE)
+            line = "${t3.wire.redact(head[0..t3.cut.at(head, if head.contains(" ") { head.rfind(" ") ?? 0 } else { 0 })])}$CUT"
+        }
+    }
+    let all = "$done$line"
+    let end = t3.wire.tail_units(all, PRINTED)
+    // A line that is cut here was redacted. Where others follow it goes, as half a line tells little.
+    if end.len == all.len || all.byte(all.len - end.len - 1) == 10 || !end.contains("\n") { return end.clone() }
+    end[t3.cut.at(end, (end.find("\n") ?? 0) + 1)..end.len].clone()
+}
+
+/// The end of what a browser printed, fit to tell: secrets and the private parts of links taken out, on one line
+/// of `most` units after the mark of a cut. "" when it printed nothing.
+pub fn excerpt(said: str, most: u64 = EXCERPT) -> str {
     let line = t3.wire.single_line(t3.wire.redact(said))
-    if t3.wire.units(line) > EXCERPT { "…${t3.wire.tail_units(line, EXCERPT)}" } else { line }
+    if t3.wire.units(line) > most { "…${t3.wire.tail_units(line, most)}" } else { line }
 }
 priv const EXCERPT: u64 = 600
 
 /// What Chromium keeps in a profile's folder while it runs there. The lock is a link that names its machine and process.
 const LOCKS: [str; 3] = ["SingletonLock", "SingletonSocket", "SingletonCookie"]
 
-/// Whether what a browser printed says that another browser holds its profile.
+/// Whether what a browser printed says that another browser holds its profile. That it could not make its lock says
+/// so only when the lock was there already: a folder it may not write to fails at the same place.
 pub fn locked(said: str) -> bool {
-    for mark in ["ProcessSingleton", "SingletonLock", "profile appears to be in use"] { if said.contains(mark) { return true } }
+    for mark in ["profile appears to be in use", "already in use", "SingletonLock: File exists"] { if said.contains(mark) { return true } }
     false
 }
+
+priv fn unwritable(said: str) -> bool { said.contains("Permission denied") || said.contains("Read-only file system") }
 
 /// The lock files in a profile's folder. Found before a browser starts there, they are another browser's:
 /// one that runs, or one that left them behind.
@@ -84,16 +122,23 @@ pub fn locks(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// `t3.browser_tools` tells an agent the first 500 units of a failure.
+priv const TOLD: u64 = 500
+
 /// What to tell of a browser that ended as it started, when `trouble` finds no fault with this machine: `what` failed,
-/// whether its profile in `dir` is held (`held` is what `locks` found there) and how to free it, and what it printed last.
+/// whether its profile in `dir` is held (`held` is what `locks` found there) and how to free it, and what it printed
+/// last. All of it fits in `TOLD`, so the end of what it printed is never the part that is lost.
 pub fn unstarted(what: str, dir: str, said: str, held: Vec<str>) -> str {
     let out = what.clone()
-    if held.len() > 0 || locked(said) {
+    // A profile it may not write to is not freed by deleting its locks.
+    if (held.len() > 0 || locked(said)) && !unwritable(said) {
         let files = if held.len() > 0 { std.text.join(held, ", ") } else { std.text.join(LOCKS.to_vec(), ", ") }
-        out.push(". The browser profile in $dir is locked: another browser is using it, or one that ended left its lock behind. End that browser, or when none is running delete $files from that folder, then try again")
+        out.push(". The browser profile in $dir is locked by another browser, or by one that left its lock behind. End it, or when none is running delete $files there, then try again")
     }
-    let last = excerpt(said)
-    if last.len > 0 { out.push(". Browser stderr: $last") }
+    let lead = ". Browser stderr: "
+    let used = t3.wire.units(out) + t3.wire.units(lead) + 1
+    let last = if used < TOLD { excerpt(said, TOLD - used) } else { "" }
+    if last.len > 0 { out.push("$lead$last") }
     out
 }
 
@@ -186,15 +231,54 @@ test "what a browser printed is told as one bounded line without secrets" {
     assert excerpt("[1:1:ERROR:a.cc(2)] first\n  second token=hunter2\n") == "[1:1:ERROR:a.cc(2)] first second token=[REDACTED]"
     let cut = excerpt("${std.text.repeat("x", 700)} the end")
     assert cut.starts_with("…x") && cut.ends_with("x the end") && t3.wire.units(cut) == EXCERPT + 1
+    assert excerpt("one two three", 5) == "…three"
 }
 
-test "a profile that another browser holds is told with the way to free it" {
-    for said in ["[1:1:ERROR:process_singleton_posix.cc(340)] Failed to create /p/SingletonLock: File exists (17)", "The profile appears to be in use by another Chromium process (7) on another computer (h).", "Failed to create a ProcessSingleton for your profile directory."] { assert locked(said) }
-    assert !locked("") && !locked("[1:1:ERROR:gpu.cc(1)] GPU process exited unexpectedly")
+test "what a browser printed loses its secrets before it is cut to its end" {
+    assert printed("", "one\n") == "one\n" && printed("one\n", "two") == "one\ntwo" && printed("one\ntw", "o\n") == "one\ntwo\n"
+    // A line is redacted once it is whole, however its pieces came.
+    let whole = printed(printed("first\nAuthorization: Bea", "rer hunter2 and tok"), "en=hunter3 https://user:hunter4@h.invalid/x?key=hunter5\nlast")
+    assert whole == "first\nAuthorization: [REDACTED] [REDACTED] and token=[REDACTED] https://h.invalid/x\nlast"
+    assert printed(whole, "") == whole && excerpt(whole) == "first Authorization: [REDACTED] [REDACTED] and token=[REDACTED] https://h.invalid/x last"
+    // A cut that falls inside an old line cannot show the end of a secret whose name went with its start.
+    let secret = std.text.repeat("s", 1500)
+    let many = printed("", "begin token=$secret\n")
+    assert many == "begin token=[REDACTED]\n"
+    for _ in 0..60 { many = printed(many, "[1:1:ERROR:noise.cc(1)] padding padding padding\n") }
+    assert t3.wire.units(many) <= PRINTED && t3.wire.units(many) > PRINTED - 48 && many.starts_with("[1:1:ERROR:noise.cc(1)]") && many.ends_with("padding\n")
+    // One line longer than all that is kept: its start is redacted, the rest of it never kept, the next line is.
+    let long = std.text.repeat("s", 3000)
+    for label in ["token=", "Authorization: Bearer "] {
+        let cut = printed(printed("kept\n", "[1:1:ERROR:a.cc(2)] $label${long}"), "${long}\nthe next line\n")
+        assert !cut.contains("sss") && t3.wire.units(cut) < 100 && cut.starts_with("kept\n[1:1:ERROR:a.cc(2)]") && cut.ends_with("\nthe next line\n")
+        assert !excerpt(cut).contains("sss")
+        assert !unstarted("closed", "/p", printed("", "[1:1:ERROR:a.cc(2)] $label$long"), []).contains("sss")
+    }
+    assert printed("", long) == "…" && printed("…", "${long}\nnext") == "…\nnext"
+}
+
+test "a profile that another browser holds is told with the way to free it, within what an agent is told" {
+    for said in ["[1:1:ERROR:process_singleton_posix.cc(340)] Failed to create /p/SingletonLock: File exists (17)", "The profile appears to be in use by another Chromium process (7) on another computer (h)."] { assert locked(said) }
+    for said in ["", "[1:1:ERROR:gpu.cc(1)] GPU process exited unexpectedly", "Failed to create /p/SingletonLock: Permission denied (13)", "Failed to create a ProcessSingleton for your profile directory."] { assert !locked(said) }
     let what = "browserType.launchPersistentContext: Target page, context or browser has been closed"
-    let how = "The browser profile in /s/profiles/default is locked: another browser is using it, or one that ended left its lock behind. End that browser, or when none is running delete"
+    let how = "The browser profile in /s/profiles/default is locked by another browser, or by one that left its lock behind. End it, or when none is running delete"
     assert unstarted(what, "/s/profiles/default", "", []) == what
     assert unstarted(what, "/s/profiles/default", "boom token=hunter2\n", []) == "$what. Browser stderr: boom token=[REDACTED]"
-    assert unstarted(what, "/s/profiles/default", "", ["SingletonLock", "SingletonSocket"]) == "$what. $how SingletonLock, SingletonSocket from that folder, then try again"
-    assert unstarted(what, "/s/profiles/default", "Failed to create a ProcessSingleton for your profile directory.", []) == "$what. $how SingletonLock, SingletonSocket, SingletonCookie from that folder, then try again. Browser stderr: Failed to create a ProcessSingleton for your profile directory."
+    assert unstarted(what, "/s/profiles/default", "", ["SingletonLock", "SingletonSocket"]) == "$what. $how SingletonLock, SingletonSocket there, then try again"
+    assert unstarted(what, "/s/profiles/default", "Failed to create /s/profiles/default/SingletonLock: File exists (17)", []) == "$what. $how SingletonLock, SingletonSocket, SingletonCookie there, then try again. Browser stderr: Failed to create /s/profiles/default/SingletonLock: File exists (17)"
+    // A profile that cannot be written to is not another browser's: deleting its locks would not help.
+    for denied in ["Failed to create /s/profiles/default/SingletonLock: Permission denied (13)", "Failed to create /s/profiles/default/SingletonLock: Read-only file system (30)"] {
+        let said = "[1:1:ERROR:process_singleton_posix.cc(340)] $denied\n[1:1:ERROR:chrome_main_delegate.cc(634)] Failed to create a ProcessSingleton for your profile directory.\n"
+        let either: Vec<Vec<str>> = [[], ["SingletonLock"]]
+        for held in either {
+            let told = unstarted(what, "/s/profiles/default", said, held)
+            assert told.starts_with("$what. Browser stderr: ") && told.contains(denied) && !told.contains("delete") && !told.contains("locked")
+        }
+    }
+    // The end of what it printed is what an agent must not lose to the 500 units it is told.
+    let noise = std.text.repeat("[1:1:ERROR:noise.cc(1)] padding padding padding\n", 40)
+    let dir = "/${std.text.repeat("d", 120)}/profiles/default"
+    let long = unstarted(what, dir, "${noise}[1:1:ERROR:gpu.cc(9)] the last line says why\n", ["SingletonLock", "SingletonSocket", "SingletonCookie"])
+    assert t3.wire.units(long) == TOLD && t3.wire.head_units(long, 500) == long
+    assert long.contains(" delete SingletonLock, SingletonSocket, SingletonCookie there, then try again. Browser stderr: …") && long.ends_with("[1:1:ERROR:gpu.cc(9)] the last line says why")
 }

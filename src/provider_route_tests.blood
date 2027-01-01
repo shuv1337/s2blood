@@ -162,13 +162,47 @@ test "routing: a seat that failed to launch sits out a bounded cooldown while it
         e.cooling = cooling(e.providers, e.now)
         assert pick(e, selected(), true, 0) == "b"
 
-        // A seat that launches, or whose health check finds it well, is back at once. Another failure starts over.
+        // A seat that opens an agent is back at once. Another failure starts over.
         record_launch_failure("b", end)
         assert launch_cooldown_until("b", end) == end + LAUNCH_COOLDOWN_MS
         clear_launch_failure("b")
         assert launch_cooldown_until("b", end) == 0 && t3.memory.Memory.keys("providers:launch_cooldown:").len() == 0
         record_launch_failure("", end)
         assert t3.memory.Memory.keys("providers:launch_cooldown:").len() == 0
+    }
+}
+
+test "routing: a thread leaves a pool seat in its launch cooldown on its next turn" {
+    provide { std.sys.Random.Live, t3.memory.Memory.Live } {
+        let e = seats()
+        let seat = selected()
+        let c = t3.js("{}")
+        assert resolve(e, seat, false, "", mut c) is .None && !c.has("modelSelection")
+        e.cooling = ["a"]
+        assert resolve(e, seat, false, "", mut c) is .None && c.str("modelSelection.instanceId") == "b"
+        assert c.get("modelSelection.options").same(selected().get("options")) && !c.has("movedOffSpentInstanceId")
+        // A command that carries a peer's selection stays with the thread's seat, unless that seat is the one resting.
+        let on_b = selected()
+        on_b.sets("instanceId", "b")
+        for (cooling, to) in [("a", "b"), ("b", "a")] {
+            let peer = t3.js("{}")
+            peer.set("modelSelection", selected())
+            e.cooling = [cooling.clone()]
+            assert resolve(e, on_b, false, "", mut peer) is .None && peer.str("modelSelection.instanceId") == to
+        }
+        // Without a peer that can take it the thread keeps its seat: its session there may be running.
+        e.cooling = ["a", "b"]
+        let alone = t3.js("{}")
+        assert resolve(e, seat, false, "", mut alone) is .None && !alone.has("modelSelection")
+        // A seat that was picked on purpose is tried again, and so is one outside a pool.
+        e.cooling = ["a"]
+        let picked = t3.js("{}")
+        picked.set("modelSelection", selected())
+        picked.setb("modelSelectionExplicit", true)
+        assert resolve(e, seat, false, "", mut picked) is .None && picked.str("modelSelection.instanceId") == "a"
+        e.settings.set("providerInstances", t3.js(r#"{"a":{"driver":"codex","enabled":true},"b":{"driver":"codex","enabled":true}}"#))
+        let lone = t3.js("{}")
+        assert resolve(e, seat, false, "", mut lone) is .None && !lone.has("modelSelection")
     }
 }
 

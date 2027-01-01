@@ -20,8 +20,9 @@ priv fn inputs(s: t3.V, project: str, mode: str, cwd: str = "") -> Inputs needs 
 }
 
 /// How long a seat sits out after its agent failed to launch. One failure starts it. It ends when the
-/// time is up, so the next start is the one that tries the seat again, or sooner once the seat launches
-/// or its health check finds it well. It is kept in memory: a restarted server tries every seat again.
+/// time is up, so the next start is the one that tries the seat again, or sooner once the seat opens an
+/// agent. A health check does not end it: it cannot tell that a launch would work. It is kept in memory:
+/// a restarted server tries every seat again.
 pub const LAUNCH_COOLDOWN_MS: i64 = 300_000
 priv const COOLING: str = "providers:launch_cooldown:"
 
@@ -527,6 +528,14 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
     } else if first && driver.len > 0 && enabled(e, id) {
         to = pick(e, selection, true, next_rotation(driver))
         if to.len == 0 && alias.len == 0 { return .Some(unavailable(id, "has no eligible pool member for this model")) }
+    }
+    // A thread does not stay on a pool seat that just failed to launch while a peer can take its next turn. A named
+    // seat was decided above, and one picked on purpose is tried again. With no peer the thread keeps its seat: its
+    // session there may be running, and its turn is what tries the seat again.
+    let stay = if to.len > 0 { to.clone() } else { id.clone() }
+    if !first && !c.has("namedInstance") && !c.bool("modelSelectionExplicit") && e.cooling.contains(stay) && pool(e.settings, stay).len > 0 {
+        let peer = pick(e, selection, true, 0)
+        if peer.len > 0 { to = peer }
     }
     if to.len > 0 && (to != id || c.bool("namedInstance.allowPoolFailover")) {
         // Preflight already checked the parent's held mode on the validated seat.

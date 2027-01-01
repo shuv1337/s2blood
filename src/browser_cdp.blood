@@ -32,22 +32,20 @@ pub fn launch(exe: str, args: Vec<str>) -> str needs { t3.World } fails { Failed
     b
 }
 
-/// How much of what a browser printed is kept: its end.
-priv const PRINTED: u64 = 2048
-
-priv fn tail(printed: str, more: [u8]) -> str { t3.wire.tail_units("$printed${std.text.from_utf8_lossy(more)}", PRINTED).clone() }
-
-/// Keeps what a browser printed under `cdp-err:<browser>`, from `launch` until `stderr_of` takes it. Both hold a
-/// claim meanwhile, so that a late line cannot bring back what was taken.
-priv fn keep(b: str, printed: str) needs { t3.World } {
+/// Keeps what a browser printed under `cdp-err:<browser>`, from `launch` until `stderr_of` takes it: `false` once it
+/// was taken. Both hold a claim meanwhile, so that a late line cannot bring back what was taken.
+priv fn keep(b: str, printed: str) -> bool needs { t3.World } {
     let lock = "cdp-err-lock:$b"
     while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(1)) }
     defer { let _ = t3.memory.Memory.remove(lock) }
-    if t3.memory.Memory.get("cdp-err:$b") is .Some(_) { t3.memory.Memory.put("cdp-err:$b", std.bytes.of_str(printed)) }
+    if t3.memory.Memory.get("cdp-err:$b") is .None { return false }
+    t3.memory.Memory.put("cdp-err:$b", std.bytes.of_str(printed))
+    true
 }
 
-/// The end of what the browser printed on its standard error since `launch`, "" when nothing. Whoever started the
-/// browser asks once, when it knows how the start went: nothing is kept after that.
+/// The end of what the browser printed on its standard error since `launch`, without the secrets of its whole lines:
+/// `t3.browser_host.printed`. "" when nothing. Whoever started the browser asks once, when it knows how the start
+/// went: nothing is kept after that.
 pub fn stderr_of(b: str) -> str needs { t3.World } {
     let lock = "cdp-err-lock:$b"
     while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(1)) }
@@ -55,13 +53,21 @@ pub fn stderr_of(b: str) -> str needs { t3.World } {
     std.text.from_utf8_lossy((t3.memory.Memory.take("cdp-err:$b") ?? return "").view_of())
 }
 
-/// Takes what the browser printed since the last time; `false` once it closed its standard error.
-priv fn print(b: str, err: i32, mut printed: str) -> bool needs { t3.World } {
+/// Takes what the browser printed since the last time; `false` once it closed its standard error. While it is
+/// `wanted` it is kept; after that it is only read, so that the browser never waits for room in its pipe.
+priv fn print(b: str, err: i32, mut printed: str, mut wanted: bool) -> bool needs { t3.World } {
     let said = std.bytes.Bytes.new()
     if t3.child.read(err, mut said) == 0 { return false }
-    printed = tail(printed, said.view_of())
-    keep(b, printed)
+    if wanted {
+        printed = t3.browser_host.printed(printed, std.text.from_utf8_lossy(said.view_of()))
+        wanted = keep(b, printed)
+    }
     true
+}
+
+/// Whether a browser this server started is still read: the job that reads it tells every waiting call of its end.
+priv fn read_here(b: str) -> bool needs { t3.World } {
+    if t3.memory.Memory.get("cdp:$b") is .Some(v) { t3.js_bytes(v.view_of()).has("pid") } else { false }
 }
 
 pub fn alive(b: str) -> bool needs { t3.World } { t3.memory.Memory.get("cdp:$b") is .Some(_) }
@@ -92,7 +98,11 @@ pub fn call(b: str, session: str, method: str, params: str = "", ms: u64 = 30000
     let box = "cdp:$b:$session:$id"
     if !t3.jobs.Jobs.open(box) { fail Failed { tag: "", message: BUSY } }
     defer t3.jobs.Jobs.close(box)
-    if !send(b, session, id, method, params) { fail Failed { tag: "", message: CLOSED } }
+    if !send(b, session, id, method, params) {
+        // A browser that ended before it was written to is told of by its reader, once that has read its last words.
+        if read_here(b) { let _ = t3.jobs.Jobs.take_for(box, 1500) }
+        fail Failed { tag: "", message: CLOSED }
+    }
     let end = t3.core.now_ms() + ms.to_i64()
     let m: Option<std.bytes.Bytes> = .None
     if until == "" { m = t3.jobs.Jobs.take_for(box, ms) } else {
@@ -156,16 +166,16 @@ pub fn read(b: str) needs { t3.World } {
     // -1 once the browser closed it.
     let err = v.int("err").to_i32()
     let printed = ""
+    let wanted = true
     let buf = std.bytes.Bytes.new()
     loop {
+        // Looked at every time: a browser that keeps talking must not hold up the server's stop.
+        if t3.jobs.Jobs.stopped() { break }
         let p = std.os.poll_batch(out, std.os.POLLIN)
         if err >= 0 { p.items[1] = std.os.PollFd { fd: err, events: std.os.POLLIN, revents: 0 } }
-        if t3.child.ready(mut p, if err >= 0 { 2 } else { 1 }, 500) == 0 {
-            if t3.jobs.Jobs.stopped() { break }
-            continue
-        }
+        if t3.child.ready(mut p, if err >= 0 { 2 } else { 1 }, 500) == 0 { continue }
         // Read as it comes, so that a browser that prints much never waits for room in its pipe.
-        if err >= 0 && p.items[1].revents != 0 && !print(b, err, mut printed) { t3.child.close(err); err = -1 }
+        if err >= 0 && p.items[1].revents != 0 && !print(b, err, mut printed, mut wanted) { t3.child.close(err); err = -1 }
         if p.items[0].revents == 0 { continue }
         let seen = buf.len()
         if t3.child.read(out, mut buf) == 0 { break }
@@ -179,9 +189,9 @@ pub fn read(b: str) needs { t3.World } {
     }
     // Its last words are read before anyone hears of its end. Its helpers may hold the pipe open: they are not waited for.
     let until = t3.core.now_ms() + 1000
-    while err >= 0 && t3.core.now_ms() < until {
+    while err >= 0 && t3.core.now_ms() < until && !t3.jobs.Jobs.stopped() {
         let p = std.os.poll_batch(err, std.os.POLLIN)
-        if t3.child.ready(mut p, 1, 100) <= 0 || !print(b, err, mut printed) { break }
+        if t3.child.ready(mut p, 1, 100) <= 0 || !print(b, err, mut printed, mut wanted) { break }
     }
     if err >= 0 { t3.child.close(err) }
     let lock = "cdp-lock:$b"
@@ -218,10 +228,4 @@ test "a message's session is its last field, never one inside its parameters" {
     assert session_of(std.bytes.of_str("{\"id\":1,\"result\":{},\"sessionId\":\"$id\"}")) == id
     assert session_of(b"{\"method\":\"Page.x\",\"params\":{},\"sessionId\":\"t3-preview-page\"}") == "t3-preview-page"
     assert session_of(std.bytes.of_str("{\"id\":1,\"result\":{\"sessionId\":\"$id\"}}")) == "" && session_of(std.bytes.of_str("{\"method\":\"a\",\"params\":{\"sessionId\":\"$id\",\"targetId\":\"b\"}}")) == ""
-}
-
-test "only the end of what a browser printed is kept" {
-    assert tail("", b"one\n") == "one\n" && tail("one\n", b"two") == "one\ntwo"
-    let much = tail(std.text.repeat("a", 3000), b"\nthe last line")
-    assert t3.wire.units(much) == PRINTED && much.starts_with("a") && much.ends_with("a\nthe last line")
 }

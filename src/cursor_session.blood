@@ -174,14 +174,16 @@ priv fn cu_agent(mut s: Cu, native: str, home: str, thread: str, selection: str,
 
 priv fn cu_opened(mut s: Cu, fields: [(str, str)]) -> str needs { t3.World } fails { No } {
     let r: Result<str, No> = try cu_open(mut s, fields)
-    cu_seat(s, r is .Ok(_))
+    cu_seat(s, if r is .Err(e) { e.cause.clone() } else { "" })
     r?
 }
 
-/// What opening an agent says of its seat. One left without a worker, because none was found, none started, or
-/// it ended before it answered, sits out of its pool for a while: `t3.provider_route`. An agent that opens ends that.
-priv fn cu_seat(s: Cu, opened: bool) needs { t3.World } {
-    if opened { t3.provider_route.clear_launch_failure(s.w.instance) } else if s.pid == 0 { t3.provider_route.record_launch_failure(s.w.instance, t3.core.now_ms()) }
+/// What opening an agent says of its seat: `failed` is the error, "" when it opened. A seat left without a worker,
+/// because none was found, none started, or it ended before it answered, sits out of its pool for a while:
+/// `t3.provider_route`. Only an agent that opens ends that. A folder that cannot be worked in says nothing of the seat.
+priv fn cu_seat(s: Cu, failed: str) needs { t3.World } {
+    if failed.len == 0 { t3.provider_route.clear_launch_failure(s.w.instance) }
+    else if s.pid == 0 && peek(failed, "method") != "worker.cwd" { t3.provider_route.record_launch_failure(s.w.instance, t3.core.now_ms()) }
 }
 
 priv fn cu_open(mut s: Cu, fields: [(str, str)]) -> str needs { t3.World } fails { No } {

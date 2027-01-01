@@ -1,7 +1,7 @@
 namespace t3.browser
 
 /// A stand-in for Chromium: prints much, then what a held profile makes Chromium print, and ends before it answers.
-priv const FAKE_CHROMIUM: str = r#"#!/bin/sh
+priv const FAKE_HELD: str = r#"#!/bin/sh
 i=0
 while [ $i -lt 200 ]; do echo "[1:1:ERROR:noise.cc($i)] padding padding padding padding padding" >&2; i=$((i+1)); done
 echo "[1:1:ERROR:process_singleton_posix.cc(340)] Failed to create a ProcessSingleton for your profile directory. token=hunter2" >&2
@@ -18,7 +18,7 @@ test "a browser that ends as it starts is told with its profile's lock and the e
         defer conns.close()
         provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
             let exe = "$dir/chromium"
-            std.sys.Fs.write_atomic(exe, FAKE_CHROMIUM)?
+            std.sys.Fs.write_atomic(exe, FAKE_HELD)?
             assert t3.paths.run(["/bin/chmod", "755", exe.clone()], "/", 100, 5000).code == 0
             let profile = "$dir/profile"
             std.sys.Fs.make_dir_all(profile)?
@@ -34,17 +34,60 @@ test "a browser that ends as it starts is told with its profile's lock and the e
             // The job that reads the browser, run here: it ends when the browser does.
             t3.browser_cdp.read(b)
             assert !t3.browser_cdp.alive(b)
+            // Its end in whole lines, each without its secrets before anything was cut.
             let said = t3.browser_cdp.stderr_of(b)
-            assert t3.wire.units(said) == 2048 && said.ends_with("token=hunter2\n") && !said.contains("noise.cc(0)")
+            assert t3.wire.units(said) <= 2048 && t3.wire.units(said) > 1948 && said.starts_with("[1:1:ERROR:noise.cc(") && !said.contains("noise.cc(0)")
+            assert said.ends_with("Failed to create a ProcessSingleton for your profile directory. token=[REDACTED]\n") && !said.contains("hunter2")
             // It is told once and not kept.
             assert t3.browser_cdp.stderr_of(b) == "" && t3.memory.Memory.keys("cdp-err").len() == 0
 
-            let why = unstarted(exe, "default", profile, said, held)
-            assert why.starts_with("browserType.launchPersistentContext: ${t3.browser_cdp.CLOSED}. The browser profile in $profile is locked: ")
-            assert why.contains(" delete SingletonLock, SingletonCookie from that folder, then try again. Browser stderr: …")
-            assert why.ends_with("Failed to create a ProcessSingleton for your profile directory. token=[REDACTED]") && !why.contains("hunter2")
+            let why = unstarted(exe, "default", "/state/profiles/default", said, held)
+            assert why.starts_with("browserType.launchPersistentContext: ${t3.browser_cdp.CLOSED}. The browser profile in /state/profiles/default is locked by another browser, ")
+            assert why.contains(" delete SingletonLock, SingletonCookie there, then try again. Browser stderr: …")
+            // All of it is within the 500 units an agent is told, the last line whole.
+            assert t3.wire.units(why) == 500 && why.ends_with("[1:1:ERROR:process_singleton_posix.cc(340)] Failed to create a ProcessSingleton for your profile directory. token=[REDACTED]")
             // Without a lock, what it printed still goes with the closed browser.
             assert unstarted(exe, "", profile, "[1:1:ERROR:gpu.cc(1)] boom\n", []) == "browserType.launch: ${t3.browser_cdp.CLOSED}. Browser stderr: [1:1:ERROR:gpu.cc(1)] boom"
+        }
+    }
+}
+
+/// A stand-in for a Chromium that is gone before it is asked anything: it says why, leaves a mark in its profile and ends.
+priv const FAKE_GONE: str = r#"#!/bin/sh
+echo "[1:1:ERROR:ozone.cc(1)] cannot open display" >&2
+for a in "$@"; do case "$a" in --user-data-dir=*) : > "${a#--user-data-dir=}/ended" ;; esac; done
+exit 3
+"#
+
+test "a browser that is gone before it is asked is told with what it printed, though nobody has read it yet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-browser-${t3.core.uuid()}"
+        let cfg = t3.acp_registry.lab(dir)
+        std.sys.Fs.make_dir_all("$dir/profile")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all(cfg.home)?
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let exe = "$dir/chromium"
+            std.sys.Fs.write_atomic(exe, FAKE_GONE)?
+            assert t3.paths.run(["/bin/chmod", "755", exe.clone()], "/", 100, 5000).code == 0
+            let b = t3.browser_cdp.launch(exe, ["--user-data-dir=$dir/profile"])?
+            for _ in 0..1000 { if std.sys.Fs.exists("$dir/profile/ended") ?? false { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert t3.browser_cdp.alive(b)
+            let said = scope {
+                // The job that reads the browser gets to it late, as on a busy server: the call is refused first.
+                let reader = fork { std.sys.Clock.sleep(std.time.millis(300)); t3.browser_cdp.read(b) }
+                let r: Result<t3.V, t3.browser_cdp.Failed> = try t3.browser_cdp.call(b, "", "Browser.getVersion")
+                let said = t3.browser_cdp.stderr_of(b)
+                std.tasks.Task.join_ok(move reader)
+                assert r is .Err(e) && e.message == t3.browser_cdp.CLOSED
+                said
+            }
+            assert said == "[1:1:ERROR:ozone.cc(1)] cannot open display\n"
+            assert !t3.browser_cdp.alive(b) && t3.memory.Memory.keys("cdp-err").len() == 0
+            assert unstarted(exe, "", "$dir/profile", said, []) == "browserType.launch: ${t3.browser_cdp.CLOSED}. Browser stderr: [1:1:ERROR:ozone.cc(1)] cannot open display"
         }
     }
 }
