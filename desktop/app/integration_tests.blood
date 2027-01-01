@@ -128,6 +128,16 @@ test "maxItems caps new checks without replacing earlier picks or blocking desel
     assert s.pending[1] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":["B","C"],"none":[]}"#
 }
 
+test "an inverted selection range offers a reachable count" {
+    let s = live_fixture(.Dark, false)?
+    let data = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"type":"user_input_request","requestId":"r","questions":[{"id":"q","multiSelect":true,"question":"Pick","minSelections":3,"maxItems":1,"options":[{"label":"A"},{"label":"B"}]}]}]}}"#))?
+    s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+    assert s.timeline.entries[0].item is .Question { card } && card.prompt == "Pick (Select 1)"
+    s.timeline_action(false, .SelectAnswer { entry_index: 0, option_index: 0 })
+    s.timeline_action(false, .SubmitAnswer { entry_index: 0 })
+    assert s.pending[0] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":["A"]}"#
+}
+
 test "file previews accept only workspace paths without traversal or control characters" {
     let cwd = "/work/project"
     for path in ["", "/etc/passwd", "~/secret", "~", "../secret", "a/../b", "$cwd/../secret", "$cwd/",
@@ -1102,6 +1112,109 @@ priv fn wait_for(mut s: Live, out: std.sync.Channel<Notice>, ready: |Live| -> bo
         } else { std.sys.Clock.sleep(std.time.millis(2)) }
     }
     let _ = s.desk.sidebar.flush_reindex()
+}
+
+priv fn supervision_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"reader","orchestrationProtocolVersion":2,"capabilities":{"leadSupervision":true}}"#)?
+    let ws = mock_connect(listener, "reader")?
+    defer std.sys.Net.close_quiet(move ws)
+    assert frame_in(ws)? == (s2blood.net.request(5, "server.subscribeLeadSupervision", "{}") ?? "")
+    frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"bindings":null},{"bindings":[{"lead":{"homeEnvironmentId":"reader","leadId":"ops"},"target":{"environmentId":"reader","projectId":"p","threadId":"t"},"role":"lead","generation":2,"state":"active"}],"edges":[]}]}"#)?
+    assert frame_in(ws)? == s2blood.net.ack(5)
+    frame_out(ws, r#"{"_tag":"Exit","requestId":"5","exit":{"_tag":"Failure","cause":[]}}"#)?
+    frame_out(ws, r#"{"_tag":"Chunk","requestId":"4","values":[{"tasks":[]}]}"#)?
+    assert frame_in(ws)? == s2blood.net.ack(4)
+    let _ = frame_in(ws, true)?
+}
+
+test "lead supervision: optional stream acknowledges chunks and fails independently on a read-only socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        scope {
+            let server = fork { supervision_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: true, bearer: "reader" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].supervision is .Some(g) && !g.nodes.is_empty() })
+            s.select_thread(0)
+            assert s.inspector.supervision.badge == "Lead · gen 2"
+            wait_for(mut s, out, { x => x.servers[0].tasks_loaded })
+            assert s.inspector.supervision.failed && s.inspector.supervision.badge == "" && s.servers[0].view.link is .Online
+        }
+    }
+}
+
+test "lead supervision: active local bindings, worker navigation, live mode limits and reconnect" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, true)?
+        let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Test"}],"threads":[
+            {"id":"t","projectId":"p","title":"Release","runtimeMode":"full-access","interactionMode":"plan"},
+            {"id":"w","projectId":"p","title":"Build","runtimeMode":"auto","interactionMode":"default"}]}"#))?
+        s.receive(Notice { slot: 1, change: .Shell(move shell) })
+        let graph = supervision_snapshot(std.json.Cursor.new(r#"{"bindings":[
+            {"lead":{"homeEnvironmentId":"one","leadId":"ops"},"target":{"environmentId":"one","projectId":"p","threadId":"t"},"state":"active","role":"lead","generation":3},
+            {"lead":{"homeEnvironmentId":"one","leadId":"prior"},"target":{"environmentId":"one","projectId":"p","threadId":"w"},"state":"retired","role":"lead","generation":1},
+            {"lead":{"homeEnvironmentId":"one","leadId":"remote"},"target":{"environmentId":"two","projectId":"p","threadId":"t"},"state":"active","role":"pm","generation":1}
+        ],"edges":[
+            {"parent":{"homeEnvironmentId":"one","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"w"}},
+            {"parent":null,"previousParent":{"homeEnvironmentId":"one","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"t"}},
+            {"parent":{"homeEnvironmentId":"two","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"t"}}
+        ]}"#), "one", "auto-accept-edits")?
+        s.receive(Notice { slot: 1, change: .Supervision(move graph) })
+        assert s.inspector.supervision.rows.len() == 3 && s.inspector.supervision.rows[1].slot == 0
+        assert s.inspector.supervision.badge == "Lead · gen 3"
+        s.desk.inspector_open = true
+        assert lint_live(mut s, 1440.0, 900.0, "lead supervision") == 0
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let frame = ui.key("workbench").child("frame")
+        let group = frame.child("card").child("panel").child("inspector").child("body").child("supervision")
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert scene.rect_of(frame.child("main").child("header").child("supervision")) is .Some(_)
+        click_live(mut scene, mut s, group.child("member-2"))
+        assert s.opened.id == "w" && s.inspector.read_only && s.inspector.supervision.badge == "Supervised by ops"
+        assert s.inspector.supervision.ceiling == "Ceiling: Auto-accept edits · Plan"
+        let changed = shell_row(std.json.Cursor.new(r#"{"id":"t","projectId":"p","title":"Release","runtimeMode":"approval-required","interactionMode":"default"}"#))?
+        s.receive(Notice { slot: 1, change: .Row(move changed) })
+        assert s.inspector.supervision.ceiling == "Ceiling: Ask for approval"
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, group.child("member-0"))
+        assert s.opened.id == "t" && s.pending.len() == 2
+        for job in s.pending { assert job is .Open { slot: 1, .. } }
+        s.add(Connection { url: "http://localhost:81", label: "Peer", read_only: true })
+        let peer = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Peer"}],"threads":[{"id":"t","projectId":"p","title":"Mirror"}]}"#), "two")?
+        s.receive(Notice { slot: 2, change: .Shell(move peer) })
+        assert s.inspector.supervision.rows[1].slot == 0
+        s.receive(Notice { slot: 2, change: .Online })
+        assert s.inspector.supervision.rows[1].slot == 2
+        s.inspect_action(.Request(.OpenSupervisionThread { slot: 2, thread_id: "t" }))
+        assert s.opened.slot == 2 && s.inspector.read_only && !s.inspector.supervision.available
+        s.navigate(false)
+        assert s.opened.slot == 1 && s.inspector.supervision.badge == "Lead · gen 3"
+        s.receive(Notice { slot: 1, change: .Tasks { rows: [], failed: true } })
+        s.request(.Reconnect { environment: 0 })
+        assert !s.servers[0].tasks_loaded && !s.servers[0].tasks_failed && !s.inspector.supervision.available
+        s.receive(Notice { slot: 1, change: .Tasks { rows: [], failed: true } })
+        s.receive(Notice { slot: 1, change: .Online })
+        s.desk.open_settings(.ScheduledTasks)
+        s.sync_settings()
+        assert s.desk.settings.agents.task_notice.contains("Loading")
+    }
 }
 
 priv fn inspector_writes(mut s: Live, mut cmds: ui.Cmds<LiveMsg>) {
