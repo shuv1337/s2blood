@@ -209,13 +209,7 @@ priv fn store(session: str, v: t3.V) needs { t3.World } fails { t3.sqlite.SqlErr
             add(mut p, a, "subagent.updated", s, s.str("threadId"), s.str("runId"), s.str("id"))
             if s.str("origin") == "provider_native" && child.len > 0 { helper(mut p, a, s, t3.orch.thread(child)?) }
         }
-        "message.updated" => { let m = v.get("message"); add(mut p, a, "message.updated", m, m.str("threadId"), m.str("runId"), m.str("nodeId")) }
-        "turn_item.updated" => {
-            let i = v.get("turnItem")
-            i = t3.image_bytes.stripped(i)
-            if i.str("type") == "file_change" { for k in ["diffStr", "oldStr", "newStr"] { if i.has(k) { i.sets(k, bounded(i.str(k))) } } }
-            add(mut p, a, "turn-item.updated", i, i.str("threadId"), i.str("runId"), i.str("nodeId"))
-        }
+        "message.updated" | "turn_item.updated" => add_item(mut p, a, v)
         "runtime_request.updated" => { let r = v.get("runtimeRequest"); add(mut p, a, "runtime-request.updated", r, v.str("threadId"), "", r.str("nodeId")) }
         "plan.updated" => {
             let n = v.get("plan")
@@ -259,6 +253,17 @@ priv fn store(session: str, v: t3.V) needs { t3.World } fails { t3.sqlite.SqlErr
         _ => return,
     }
     p.settle()?
+}
+
+priv fn add_item(mut p: t3.orch.Plan, a: Place, v: t3.V) {
+    if v.str("type") == "message.updated" {
+        let m = v.get("message")
+        add(mut p, a, "message.updated", m, m.str("threadId"), m.str("runId"), m.str("nodeId"))
+        return
+    }
+    let i = t3.image_bytes.stripped(v.get("turnItem"))
+    if i.str("type") == "file_change" { for k in ["diffStr", "oldStr", "newStr"] { if i.has(k) { i.sets(k, bounded(i.str(k))) } } }
+    add(mut p, a, "turn-item.updated", i, i.str("threadId"), i.str("runId"), i.str("nodeId"))
 }
 
 /// Whether two entities say the same, whatever order their fields are in.
@@ -397,6 +402,9 @@ priv fn prior(s: t3.V, before: t3.V) -> t3.V {
 
 // Streamed text
 
+const FLUSH_EVENTS: u64 = 16
+const FLUSH_BYTES: u64 = 1_048_576
+
 /// What of an event to store now: all of it, its text up to the last finished paragraph, or nothing yet.
 priv fn shown(session: str, v: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
     let kind = v.str("type")
@@ -472,25 +480,88 @@ priv fn mode(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError }
 priv fn flush(session: str, over: bool) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
     let next: i64 = 0
     let now = t3.core.now_ms()
+    let batch: Vec<(str, t3.V)> = []
+    let bytes: u64 = 0
     for k in t3.memory.Memory.keys("stream:$session:") {
-        let b = t3.memory.Memory.get(k)
-        let t = if b is .Some(x) { t3.js_bytes(x.view_of()) } else { continue }
+        let b = t3.memory.Memory.get(k) ?? continue
+        let t = t3.js_bytes(b.view_of())
         if over { let _ = t3.memory.Memory.remove(k); if t.has("held.providerTurn") && t3.orch.unfinished(t3.orch.one("provider_turns", "provider_turn_id", t.str("held.providerTurn.id"))?.str("status")) { store(session, t.get("held"))? }; continue }
         if !t.has("held") { continue }
         if t.int("due") > now { let w = t.int("due") - now; if next == 0 || w < next { next = w }; continue }
-        let v = t.get("held")
-        // A forced stop or a deletion ended the run before its agent: nothing would end this text any more.
-        let m = v.get(if v.has("message") { "message" } else { "turnItem" })
-        if t3.orch.count("select (select count(*) from orchestration_v2_projection_runs where run_id = ?1 and thread_id = ?2 and status not in ('preparing','starting','running','waiting')) + (select count(*) from orchestration_v2_projection_threads where thread_id = ?2 and deleted_at is not null)", [.Text(m.str("runId")), .Text(m.str("threadId"))])? > 0 { let _ = t3.memory.Memory.remove(k); continue }
-        if v.has("providerTurn") { t.seti("next", now + 10_000) }
-        t.set("text", if v.has("message") { v.get("message.text") } else { v.get("turnItem.text") })
-        t.seti("at", now)
-        t.setn("held")
-        t3.memory.Memory.put(k, t.bytes().view_of())
-        store(session, v) catch { t3.sqlite.SqlError { code, message } => { std.sys.Stdio.eprintln("held text not stored: $message"); t3.runs_lost.begin(session, v, code) } }
+        let usage = t.has("held.providerTurn")
+        if usage || batch.len() == FLUSH_EVENTS || bytes + b.len() > FLUSH_BYTES {
+            flush_text(session, batch, now)?
+            batch = []
+            bytes = 0
+        }
+        // Usage checkpoints consult and change turn state. Large snapshots also keep their own commit.
+        if usage || b.len() > FLUSH_BYTES { flush_one(session, k, t, now)?; continue }
+        batch.push((k.clone(), t))
+        bytes += b.len()
     }
+    flush_text(session, batch, now)?
     next
 }
+
+priv fn text_live(v: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    // A forced stop or deletion ended the run before its agent: nothing would end this text.
+    let m = v.get(if v.has("message") { "message" } else { "turnItem" })
+    t3.orch.count("select exists(select 1 from orchestration_v2_projection_runs where run_id = ?1 and thread_id = ?2 and status not in ('preparing','starting','running','waiting')) or exists(select 1 from orchestration_v2_projection_threads where thread_id = ?2 and deleted_at is not null)", [.Text(m.str("runId")), .Text(m.str("threadId"))])? == 0
+}
+
+priv fn flushed(key: str, t: t3.V, now: i64, live: bool) needs { t3.World } {
+    if !live { let _ = t3.memory.Memory.remove(key); return }
+    let t = t.clone()
+    let v = t.get("held")
+    if v.has("providerTurn") { t.seti("next", now + 10_000) }
+    t.set("text", if v.has("message") { v.get("message.text") } else { v.get("turnItem.text") })
+    t.seti("at", now)
+    t.setn("held")
+    t3.memory.Memory.put(key, t.bytes().view_of())
+}
+
+priv fn flush_one(session: str, key: str, t: t3.V, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = t.get("held")
+    let live = text_live(v)?
+    flushed(key, t, now, live)
+    if live {
+        store(session, v) catch { t3.sqlite.SqlError { code, message } => { std.sys.Stdio.eprintln("held text not stored: $message"); t3.runs_lost.begin(session, v, code) } }
+    }
+}
+
+priv fn flush_text(session: str, batch: Vec<(str, t3.V)>, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if batch.len() > 1 && (try commit_text(session, batch, now)) is .Ok(_) { return }
+    // The failed transaction published nothing. Isolate a bad snapshot and keep the existing
+    // per-event recovery path; none of the held entries has been marked as sent yet.
+    for (key, t) in batch { flush_one(session, key, t, now)? }
+}
+
+priv fn commit_text(session: str, batch: Vec<(str, t3.V)>, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let places: Vec<Place> = []
+    let keys: Vec<str> = []
+    for (_, t) in batch {
+        let v = t.get("held")
+        let a = place(session, v)?
+        keys.push(a.thread.clone())
+        keys.push(v.str(if v.has("message") { "message.threadId" } else { "turnItem.threadId" }))
+        places.push(a)
+    }
+    let held = t3.orch.hold(keys)
+    defer t3.orch.release(held)
+    let p = t3.orch.system(places[0].thread)
+    let live: Vec<bool> = []
+    for i in 0..batch.len() {
+        let v = batch[i].1.get("held")
+        let keep = text_live(v)?
+        live.push(keep)
+        if keep { add_item(mut p, places[i], v) }
+    }
+    // Keep every event in flush order. The event log, projections and cursor advance in
+    // one transaction, and the normal commit path publishes them only after it succeeds.
+    p.settle()?
+    for i in 0..batch.len() { flushed(batch[i].0, batch[i].1, now, live[i]) }
+}
+
 /// Forgets what an ended session was still writing.
 pub fn over(session: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     let held = t3.orch.hold(["stream:$session"])
