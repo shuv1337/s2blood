@@ -8,6 +8,7 @@ struct Inputs {
     project: str,
     mode: str,
     now: i64,
+    can_narrow: bool = false,
 }
 
 priv fn inputs(s: t3.V, project: str, mode: str, cwd: str = "") -> Inputs needs { t3.World } {
@@ -138,7 +139,18 @@ priv fn unfit(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
     let why = member_issue(e, p, selection.str("instanceId"))
     if why.len > 0 { return why }
     if alias && p.str("status") != "ready" { return "is not ready" }
-    if e.mode.len > 0 && p.get("supportedRuntimeModes").len() > 0 && !p.get("supportedRuntimeModes").holds(e.mode) { return "does not offer this runtime mode" }
+    let modes = p.get("supportedRuntimeModes")
+    if e.mode.len > 0 && modes.len() > 0 && !modes.holds(e.mode) {
+        let fits = false
+        let ceiling = t3.mcp_http.rank(e.mode)
+        if e.can_narrow {
+            for i in 0..modes.len() {
+                let rank = t3.mcp_http.rank(modes.item(i).text())
+                if rank >= 0 && rank <= ceiling { fits = true; break }
+            }
+        }
+        if !fits { return "does not offer this runtime mode" }
+    }
     if !offers(p, selection.str("model"), alias) { return "does not offer this model" }
     ""
 }
@@ -160,12 +172,23 @@ priv fn alias_error(name: str, why: str) -> t3.orch.Refused {
     t3.orch.Refused { name: "ThreadManagementModelAliasUnavailableError", message: "Model alias \"$name\": $why" }
 }
 
+priv fn alias_candidates(settings: t3.V, name: str) -> Result<t3.V, t3.orch.Refused> {
+    if !settings.bool("modelAliasesEnabled") { return .Err(alias_error(name, "Model aliases are off in Labs.")) }
+    let defined = settings.get("modelAliases")
+    for i in 0..defined.len() { if defined.item(i).str("name") == name { return .Ok(defined.item(i).get("candidates")) } }
+    .Err(alias_error(name, "No alias with that name is configured."))
+}
+
+priv fn routing(name: str, why: str, now: i64) -> t3.V {
+    let out = t3.js("{}")
+    out.sets("alias", name)
+    out.sets("rationale", why)
+    out.sets("at", t3.core.iso(now))
+    out
+}
+
 priv fn select_alias(e: Inputs, name: str, seat: t3.V, first: bool, mut c: t3.V) -> Option<t3.orch.Refused> {
-    if !e.settings.bool("modelAliasesEnabled") { return .Some(alias_error(name, "Model aliases are off in Labs.")) }
-    let defined = e.settings.get("modelAliases")
-    let list = t3.js_null()
-    for i in 0..defined.len() { if defined.item(i).str("name") == name { list = defined.item(i).get("candidates"); break } }
-    if list.is_null() { return .Some(alias_error(name, "No alias with that name is configured.")) }
+    let list = match alias_candidates(e.settings, name) { .Ok(list) => list, .Err(error) => return .Some(error) }
     let choice = t3.js_null()
     let why = ""
     if !first && !seat.is_null() {
@@ -198,15 +221,108 @@ priv fn select_alias(e: Inputs, name: str, seat: t3.V, first: bool, mut c: t3.V)
         }
         if choice.is_null() { return .Some(alias_error(name, "No candidate can run now: ${std.text.join(skipped, "; ")}.")) }
     }
-    let routing = t3.js("{}")
-    routing.sets("alias", name)
-    routing.sets("rationale", why)
-    routing.sets("at", t3.core.iso(e.now))
     c.set("modelSelection", choice)
     c.setb("modelSelectionExplicit", true)
-    c.set("modelRouting", routing)
+    c.set("modelRouting", routing(name, why, e.now))
     c.del("deliveryIntent")
     .None
+}
+
+/// An MCP alias owns its options. Only candidates that pass the caller's mode
+/// ceiling and their own catalog checks can participate in quota ranking.
+priv fn mcp_alias(e: Inputs, name: str, caller: t3.mcp_access.Ground, place: bool = false) -> Result<t3.tool_models.Target, t3.orch.Refused> needs { t3.memory.Memory } {
+    let list = match alias_candidates(e.settings, name) { .Ok(list) => list, .Err(error) => return .Err(error) }
+    let eligible: Vec<t3.V> = []
+    let skipped: Vec<str> = []
+    let reason = ""
+    for i in 0..list.len() {
+        let selection = list.item(i)
+        let id = selection.str("instanceId")
+        let model = selection.str("model")
+        let p = t3.tool_models.provider_of(e.providers, id)
+        let problem = issue(e, p, selection, true)
+        if problem.len == 0 {
+            let d = t3.tool_models.descriptors(t3.tool_models.advertised(p, model))
+            let held = if caller.thread.str("modelSelection.instanceId") == id { caller.thread.get("modelSelection.options") } else { t3.js_null() }
+            match t3.tool_models.checked(p, model, selection.get("options"), d) {
+                .Ok(options) => {
+                    if t3.tool_models.own_mode(caller.runtime, options, d, held) is .Some(_) {
+                        problem = "sets an agent mode above the caller's ceiling"
+                    } else {
+                        if !options.is_null() { selection.set("options", options) }
+                        if eligible.len() == 0 { reason = if skipped.len() == 0 { "First choice." } else { "Skipped ${skipped[0]}." } }
+                        eligible.push(selection)
+                        continue
+                    }
+                }
+                .Err(_) => problem = "does not support the configured options"
+            }
+        }
+        skipped.push("${shorter(id, 40)} · ${shorter(model, 48)}: ${shorter(problem, 120)}")
+    }
+    if eligible.len() == 0 { return .Err(alias_error(name, "No candidate can run now: ${std.text.join(skipped, "; ")}.")) }
+    let chosen = eligible[0].clone()
+    let id = chosen.str("instanceId")
+    let driver = pool(e.settings, id)
+    if place && driver.len > 0 && eligible.len() > 1 {
+        let peers = e.clone()
+        let providers: Vec<t3.V> = []
+        let model = chosen.str("model")
+        for p in peers.providers {
+            if pool(e.settings, p.str("instanceId")) == driver && eligible.any({ s => s.str("instanceId") == p.str("instanceId") && s.str("model") == model }) { providers.push(p.clone()) }
+        }
+        peers.providers = providers
+        let best = if peers.providers.len() > 1 { pick(peers, chosen, true, next_rotation(driver)) } else { id.clone() }
+        if best.len > 0 && best != id {
+            for candidate in eligible {
+                if candidate.str("instanceId") == best && candidate.str("model") == model {
+                    chosen = candidate.clone()
+                    reason = "Usage pool selected an eligible alias candidate."
+                    break
+                }
+            }
+        }
+    }
+    let id = chosen.str("instanceId")
+    let p = t3.tool_models.provider_of(e.providers, id)
+    .Ok(t3.tool_models.Target { selection: chosen, modes: p.get("supportedRuntimeModes"), validated_instance: id, routing: routing(name, reason, e.now) })
+}
+
+pub fn alias_start(project: str, cwd: str, mode: str, pool_id: str, caller: t3.mcp_access.Ground, can_narrow: bool) -> Result<t3.tool_models.Target, t3.tools.Answer> needs { t3.World } {
+    let e = inputs(t3.V { raw: t3.settings.now() }, project, mode, cwd)
+    let name = pool_id[6..pool_id.len].clone()
+    let first = mcp_alias(e, name, caller, true)
+    let result = if first is .Err(_) && can_narrow { e.can_narrow = true; mcp_alias(e, name, caller, true) } else { first }
+    match result {
+        .Ok(to) => .Ok(to)
+        .Err(err) => .Err(t3.tools.failed("model_alias_unavailable", err.message))
+    }
+}
+
+pub fn alias_pools(settings: t3.V, move providers: Vec<t3.V>, caller: t3.mcp_access.Ground) -> Vec<t3.V> needs { std.sys.Clock, t3.memory.Memory } {
+    let out: Vec<t3.V> = []
+    if !settings.bool("modelAliasesEnabled") { return out }
+    let e = Inputs { settings: settings.clone(), providers, project: caller.thread.str("projectId"), mode: caller.runtime.clone(), now: t3.core.now_ms(), can_narrow: true }
+    let aliases = settings.get("modelAliases")
+    for i in 0..aliases.len() {
+        let a = aliases.item(i)
+        let name = a.str("name")
+        let description = a.str("description").trim()
+        let label = if description.len > 0 { "$name: $description" } else { name.clone() }
+        let row = t3.js(r#"{"models":[]}"#)
+        row.sets("pool", "alias:$name")
+        row.sets("driver", "alias:$name")
+        row.sets("label", if mcp_alias(e, name, caller) is .Ok(_) { label } else { "$label (unavailable: no eligible candidate)" })
+        let ids = t3.js("[]")
+        let list = a.get("candidates")
+        for k in 0..list.len() {
+            let id = list.item(k).str("instanceId")
+            if !ids.holds(id) { ids.push(t3.js_str(id)) }
+        }
+        row.set("memberInstanceIds", ids)
+        out.push(row)
+    }
+    out
 }
 
 /// Rank only exact model slugs in the selected driver's opted-in pool.
@@ -280,20 +396,19 @@ pub fn pools(settings: t3.V, move providers: Vec<t3.V>, project: str) -> Vec<Poo
     out
 }
 
-/// Both MCP entry points retry a missing model once against the pool's workspace catalogs.
-pub fn pool_start(project: str, cwd: str, mode: str, want: t3.V, inherited: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+/// Retry a missing model once against the pool's workspace catalogs.
+pub fn pool_start(project: str, cwd: str, mode: str, want: t3.V, inherited: t3.V, can_narrow: bool, rotate: bool = false) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
     let e = inputs(t3.V { raw: t3.settings.now() }, project, mode, cwd)
-    let r = start(mut e, want, inherited, can_narrow)
+    let r = start(mut e, want, inherited, can_narrow, rotate)
     if cwd.len > 0 && r is .Err(.Fail(b)) && t3.js_bytes(b.view_of()).str("code") == "model_unavailable" {
         for id in members(e, want.str("pool")).ids { t3.provider_store.refresh_directory(id, cwd, false) }
         e.providers = t3.tool_models.providers(cwd)
-        return start(mut e, want, inherited, can_narrow)
+        return start(mut e, want, inherited, can_narrow, rotate)
     }
     r
 }
 
-/// Only dispatch advances the rotation, after it has checked for a receipt.
-priv fn start(mut e: Inputs, want: t3.V, inherited: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> {
+priv fn start(mut e: Inputs, want: t3.V, inherited: t3.V, can_narrow: bool, rotate: bool = false) -> Result<t3.V, t3.tools.Answer> needs { t3.memory.Memory } {
     let driver = want.str("pool")
     let label = pool_label(driver)
     let count: u64 = 0
@@ -311,13 +426,16 @@ priv fn start(mut e: Inputs, want: t3.V, inherited: t3.V, can_narrow: bool) -> R
     let selection = t3.js("{}")
     selection.sets("instanceId", group.ids[0])
     selection.sets("model", model)
-    let id = pick(e, selection, true, 0)
+    let rotation = if rotate { next_rotation(driver) } else { 0 }
+    let id = pick(e, selection, true, rotation)
     // Only an inherited mode can narrow to what the selected provider offers.
-    if id.len == 0 && can_narrow { e.mode = ""; id = pick(e, selection, true, 0) }
+    if id.len == 0 && can_narrow { e.can_narrow = true; id = pick(e, selection, true, rotation) }
     if id.len == 0 { return .Err(none) }
     selection.sets("instanceId", id)
     .Ok(selection)
 }
+
+priv fn next_rotation(driver: str) -> u64 needs { t3.memory.Memory } { (t3.memory.Memory.add("providers:rotate:$driver", 1) - 1).to_u64() }
 
 priv fn unavailable(id: str, why: str) -> t3.orch.Refused {
     t3.orch.Refused { name: "ThreadManagementProviderInstanceUnavailableError", message: "Requested provider instance \"$id\" $why." }
@@ -342,14 +460,14 @@ priv fn named_seat(e: Inputs, selection: t3.V, allow: bool) -> Result<str, t3.or
 }
 
 /// Check the replacement's catalog and modes while keeping the original request for dispatch.
-pub fn failover(project: str, mode: str, all: Vec<t3.V>, selection: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+pub fn failover(project: str, mode: str, all: Vec<t3.V>, selection: t3.V, can_narrow: bool, allow: bool = true) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
     let p = t3.tool_models.provider_of(all, selection.str("instanceId"))
-    if !replaceable(p) {
+    if allow && !replaceable(p) {
         return .Err(t3.tools.failed("provider_unavailable", "Provider ${selection.str("instanceId")} is disabled or has no V2 adapter."))
     }
     let e = Inputs { settings: t3.V { raw: t3.settings.now() }, providers: all.clone(), project: project.clone(), mode: mode.clone(), now: t3.core.now_ms() }
-    let seat = named_seat(e, selection, true)
-    if seat is .Err(_) && can_narrow { e.mode = ""; seat = named_seat(e, selection, true) }
+    let seat = named_seat(e, selection, allow)
+    if seat is .Err(_) && can_narrow { e.can_narrow = true; seat = named_seat(e, selection, allow) }
     match seat {
         .Ok(id) => .Ok(t3.tool_models.provider_of(all, id))
         .Err(err) => .Err(t3.tools.failed("invalid_request", err.message))
@@ -374,8 +492,7 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
         to = pick(e, selection, false, 0)
         if to.len == 0 { return .Some(unavailable(id, "was turned off at its usage limit and has no eligible replacement")) }
     } else if first && driver.len > 0 && enabled(e, id) {
-        let rotation = t3.memory.Memory.add("providers:rotate:$driver", 1) - 1
-        to = pick(e, selection, true, rotation.to_u64())
+        to = pick(e, selection, true, next_rotation(driver))
         if to.len == 0 && alias.len == 0 { return .Some(unavailable(id, "has no eligible pool member for this model")) }
     }
     if to.len > 0 && (to != id || c.bool("namedInstance.allowPoolFailover")) {
@@ -407,7 +524,7 @@ pub fn prepare(mut c: t3.V, t: t3.V, launch: bool = false) -> Option<t3.orch.Ref
     let seat = t.get("modelSelection")
     let id = if c.has("modelSelection") { c.str("modelSelection.instanceId") } else { seat.str("instanceId") }
     let s = t3.V { raw: t3.settings.now() }
-    if alias.len == 0 && !c.has("namedInstance") && pool(s, id).len == 0 && !spent(s, id) { return .None }
+    if alias.len == 0 && !c.has("modelRouting.alias") && !c.has("namedInstance") && pool(s, id).len == 0 && !spent(s, id) { return .None }
     let first = launch || c.str("type") == "delegated_task.request" || t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ?", [.Text(t.str("id"))])? == 0
     let project = if launch { c.str("projectId") } else { t.str("projectId") }
     // Use the same workspace catalog that MCP checked before handing the start to dispatch.
@@ -417,6 +534,12 @@ pub fn prepare(mut c: t3.V, t: t3.V, launch: bool = false) -> Option<t3.orch.Ref
         else if c.str("type") == "delegated_task.request" { cwd = t3.tool_models.folder(t)? }
     }
     let e = inputs(s, project, if c.has("runtimeMode") { c.str("runtimeMode") } else { t.str("runtimeMode") }, cwd)
+    // This is a concrete, already validated MCP alias candidate. Do not rerank
+    // into an unlisted account or use another candidate's model options.
+    if c.has("modelRouting.alias") && c.str("creationSource") == "mcp" {
+        let why = issue(e, t3.tool_models.provider_of(e.providers, id), c.get("modelSelection"), true)
+        return if why.len > 0 { .Some(alias_error(c.str("modelRouting.alias"), why)) } else { .None }
+    }
     resolve(e, seat, first, alias, mut c)
 }
 
