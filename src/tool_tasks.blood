@@ -326,7 +326,17 @@ priv fn later(who: t3.tools.Caller, id: str, key: str) needs { t3.World } fails 
     if t3.commands.dispatch(c)? is .Err(e) { std.sys.Stdio.eprintln("a delegated task's wake was not raised: ${e.text()}") }
 }
 
-priv fn answer(r: Result<t3.V, t3.tools.Answer>) -> t3.tools.Answer { match r { .Ok(o) => .Ok(o.bytes()), .Err(a) => a.clone() } }
+priv fn answer(r: Result<t3.V, t3.tools.Answer>, pooled: bool = false) -> t3.tools.Answer {
+    match r {
+        .Ok(o) => {
+            if !pooled { return .Ok(o.bytes()) }
+            let result = o.clone()
+            result.set("resolvedInstanceId", o.get("providerInstanceId"))
+            .Ok(result.bytes())
+        }
+        .Err(a) => a.clone()
+    }
+}
 
 pub fn status(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } { answer(read(who, i.str("taskId"), false, true)?) }
 
@@ -335,10 +345,11 @@ pub fn commit(cwd: str, revision: str) -> str needs { t3.World } { (t3.projects.
 
 pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     let title = t3.tool_shared.one_line(i.str("title"))
+    let pooled = i.has("target.pool")
     let far = i.str("target.environmentId")
     if far.len > 0 && far != t3.core.Cfg.get().environment_id {
         let id = match t3.peers.delegate(who, i)? { .Ok(id) => id, .Err(a) => return a }
-        return answer(if i.str("mode") == "wait" { wait(who, id, id, i.get("timeoutMs"))? } else { read(who, id, false, true)? })
+        return answer(if i.str("mode") == "wait" { wait(who, id, id, i.get("timeoutMs"))? } else { read(who, id, false, true)? }, pooled)
     }
     let t = t3.orch.thread(who.thread)?
     if i.has("target.projectId") && i.str("target.projectId") != t.str("projectId") { return t3.tools.failed("invalid_request", "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.") }
@@ -349,7 +360,11 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wor
     let key = t3.tool_shared.key(i)
     let id = t3.tool_shared.command(who, "delegate-task", key)
     let again = t3.tool_shared.known(id)?
-    let to = match t3.tool_models.pick(t, i.get("target"), again)? { .Ok(x) => x, .Err(a) => return a }
+    let kid = "thread:delegated-task:${t3.ids.enc(id)}"
+    let to = if again && pooled {
+        let old = t3.orch.thread(kid)?
+        t3.tool_models.Target { selection: old.get("modelSelection"), modes: t3.js_null() }
+    } else { match t3.tool_models.pick(t, i.get("target"), again)? { .Ok(x) => x, .Err(a) => return a } }
     let runtime = match t3.tool_models.runtime(t.str("runtimeMode"), i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
     let (_, interaction) = match t3.mcp_access.modes(t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }, "", i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
     let c = t3.js(r#"{"type":"delegated_task.request","createdBy":"agent","creationSource":"mcp"}"#)
@@ -362,16 +377,18 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wor
     c.set("parentNodeId", run.get("rootNodeId"))
     c.sets("task", if !i.has("role") || i.str("role") == "general" { i.str("task") } else { "Act as the ${i.str("role")} sub-agent for this task.\n\n${i.str("task")}" })
     if title.len > 0 { c.sets("title", title) }
-    if i.has("target.providerInstanceId") { c.set("namedInstance", t3.js(r#"{"allowPoolFailover":false}"#)) }
+    if i.has("target.providerInstanceId") { c.set("namedInstance", t3.tool_models.named(i.get("target"))) }
     c.set("modelSelection", to.selection)
     c.sets("runtimeMode", runtime)
     c.sets("interactionMode", interaction)
     c.sets("completionWake", if i.str("mode") == "wait" { "settled_only" } else { "always" })
-    if t3.commands.dispatch(c)? is .Err(e) { return if e.name == "ThreadManagementProviderInstanceDisabledError" { t3.tools.failed("invalid_request", e.message) } else { t3.tools.failed("orchestration_error", "Unable to create delegated task: ${t3.tool_shared.why(e)}") } }
+    if t3.commands.dispatch(c)? is .Err(e) {
+        if e.name == "ThreadManagementProviderInstanceUnavailableError" { return t3.tools.failed("provider_unavailable", e.message) }
+        return if e.name == "ThreadManagementProviderInstanceDisabledError" { t3.tools.failed("invalid_request", e.message) } else { t3.tools.failed("orchestration_error", "Unable to create delegated task: ${t3.tool_shared.why(e)}") }
+    }
     let task = "node:delegated-task:${t3.ids.enc(id)}"
-    let kid = "thread:delegated-task:${t3.ids.enc(id)}"
     t3.launch.prepare_run(id, kid, t3.ids.run(kid, 1))?
-    answer(if i.str("mode") == "wait" { wait(who, task, key, i.get("timeoutMs"))? } else { read(who, task, false, true)? })
+    answer(if i.str("mode") == "wait" { wait(who, task, key, i.get("timeoutMs"))? } else { read(who, task, false, true)? }, pooled)
 }
 
 /// The worktree a child of `t` gets: at its parent's commit, on a branch of its own.

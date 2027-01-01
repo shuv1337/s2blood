@@ -92,11 +92,15 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails {
     let own = t.get("modelSelection")
     let own_instance = own.str("instanceId")
     let named = i.str("target.providerInstanceId")
+    let pooled = i.has("target.pool")
+    if pooled && (named.len > 0 || i.has("target.driverKind") || i.has("target.options")) {
+        fail no("invalid_request", "In a linked environment, target.pool takes only target.model; omit providerInstanceId, driverKind and options.")
+    }
     let instance = if i.has("target.driverKind") { instance_there(who, env, i.str("target.driverKind"), named, own_instance)? } else if named.len > 0 { named } else { own_instance.clone() }
-    let model = if i.has("target.model") { i.str("target.model") } else if instance == own_instance { own.str("model") } else { "" }
+    let model = if i.has("target.model") { i.str("target.model") } else if !pooled && instance == own_instance { own.str("model") } else { "" }
     if model.len == 0 { fail no("target_required", "Pass target.model from orchestrator_capabilities with this environmentId.") }
     let pick = t3.js("{\"instanceId\":${t3.q(instance)},\"model\":${t3.q(model)}}")
-    if i.has("target.options") { pick.set("options", i.get("target.options")) } else if own.has("options") && instance == own_instance && model == own.str("model") {
+    if i.has("target.options") { pick.set("options", i.get("target.options")) } else if !pooled && own.has("options") && instance == own_instance && model == own.str("model") {
         // Only full access may pick an agent's own mode there, and the other side cannot see that this thread already runs in one.
         let access = t3.peers_links.get(env) catch { t3.peers_links.Failed { .. } => t3.js_null() }
         pick.set("options", if t.str("runtimeMode") == "full-access" && access.str("access") == "full-access" { own.get("options") } else { tame(own.get("options"), instance) })
@@ -114,7 +118,14 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails {
     let task = if role.len == 0 || role == "general" { i.str("task") } else { "Act as the $role sub-agent for this task.\n\n${i.str("task")}" }
     let title = if i.has("title") { i.str("title") } else { t.str("title") }
     args.sets("title", title)
-    args.set("modelSelection", pick)
+    if pooled {
+        args.set("pool", i.get("target.pool"))
+        args.sets("model", model)
+    } else {
+        args.set("modelSelection", pick)
+        if named.len == 0 { args.setb("poolStart", true) }
+        else if i.bool("target.allowPoolFailover") { args.setb("allowPoolFailover", true) }
+    }
     if i.str("isolation") == "worktree" { args.set("workspaceStrategy", t3.js(r#"{"type":"worktree","startFromOrigin":true}"#)) }
     args.sets("message", task)
     args.sets("clientRequestId", "delegate:${who.thread}:$key")
@@ -141,9 +152,11 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails {
     c.sets("driver", "remote")
     c.set("modelSelection", made.get("modelSelection"))
     c.sets("completionWake", if i.str("mode") == "wait" { "settled_only" } else { "always" })
-    if !dispatch(c)? {
+    let unsupported = pooled && (!made.has("resolvedInstanceId") || made.str("modelSelection.model") != model)
+    if unsupported || !dispatch(c)? {
         // Nothing here follows a thread the task was never recorded for, so stop it there.
         stop_there(following(who.thread, who.instance), child, "stop", "") catch { t3.peers_client.Refused { message, .. } => std.sys.Stdio.eprintln("a thread in ${child.str("label")} may still run: $message"), _ => ? }
+        if unsupported { fail no("provider_unavailable", "That environment does not support target.pool yet. Pass target.providerInstanceId there instead.") }
         fail no("orchestration_error", "Unable to record the delegated task.")
     }
     started(who.thread, id)

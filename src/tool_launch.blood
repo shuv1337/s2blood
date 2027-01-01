@@ -7,6 +7,8 @@ priv fn bad(message: str) -> t3.tools.Answer { no("invalid_request", message) }
 pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
     let (runtime, interaction) = match t3.mcp_access.modes(g, i.str("runtimeMode"), i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
+    let named = i.has("modelSelection") && !i.bool("poolStart")
+    if (i.has("pool") && (i.has("modelSelection") || i.bool("poolStart"))) || (!i.has("pool") && i.has("model")) { return bad("Pass pool with model, or modelSelection, not both.") }
     let pull = t3.js_null()
     if i.defined("reviewPullRequest") {
         if !t3.tools.has(who.capabilities, "pull-requests") { return no("capability_denied", "A review thread requires pull request access.") }
@@ -54,8 +56,11 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         s.sets("baseRef", base)
     }
     let want = i.get("modelSelection")
-    if !want.is_null() && !again {
-        want = match model(g, want, if s.str("type") == "existing_worktree" { s.str("worktreePath") } else { root }) { .Ok(m) => m, .Err(a) => return a }
+    let cwd = if s.str("type") == "existing_worktree" { s.str("worktreePath") } else { root.clone() }
+    if !again && i.has("pool") {
+        want = match pooled(g, i, cwd, project) { .Ok(m) => m, .Err(a) => return a }
+    } else if !want.is_null() && !again {
+        want = match model(g, want, cwd) { .Ok(m) => m, .Err(a) => return a }
     }
     // An outside caller that names no workspace follows the new-threads-in-a-worktree default, as the composer does.
     if !again && s.is_null() && g.thread.is_null() && thread_mode(setting(project, "defaultThreadEnvMode").text(), root) == "worktree" {
@@ -84,13 +89,13 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
     c.sets("title", title)
     if i.defined("generateTitle") { c.setb("generateTitle", naming) }
     if !naming { c.setb("titleRenamed", true) }
-    if i.has("modelSelection") { c.set("namedInstance", t3.js(r#"{"allowPoolFailover":false}"#)) }
+    if named && !again { c.set("namedInstance", t3.tool_models.named(i)) }
     c.set("modelSelection", sel)
     c.sets("runtimeMode", runtime)
     c.sets("interactionMode", interaction)
     if g.thread.has("toolOverrides") { c.set("toolOverrides", g.thread.get("toolOverrides")) }
     c.set("workspaceStrategy", if s.is_null() { t3.js(r#"{"type":"root"}"#) } else { s })
-    if t3.tool_shared.off(project, id, c.str("modelSelection.instanceId"))? is .Some(a) { return a }
+    if !c.bool("namedInstance.allowPoolFailover") { if t3.tool_shared.off(project, id, c.str("modelSelection.instanceId"))? is .Some(a) { return a } }
     let claims: Vec<str> = []
     if !blank || files.len() > 0 {
         let m = t3.js("{}")
@@ -111,6 +116,7 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         .Ok(v) => v.bool("resumed")
         .Err(e) => {
             if !t3.tool_shared.known(id)? { t3.tool_files.release(claims) }
+            if e.name == "ThreadManagementProviderInstanceUnavailableError" { return no("provider_unavailable", e.message) }
             return if e.name == "OrchestratorDispatchError" { bad(e.message) } else if e.cause.contains("above the administrator's") { bad(e.cause) } else { t3.tool_shared.unavailable() }
         }
     }
@@ -132,6 +138,8 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
     o.sets("link", href)
     o.set("projectId", t.get("projectId"))
     o.set("modelSelection", t.get("modelSelection"))
+    if i.has("pool") { o.set("resolvedInstanceId", t.get("modelSelection.instanceId")) }
+    if i.bool("allowPoolFailover") && !named { o.sets("warning", "allowPoolFailover was ignored: it applies only to a named modelSelection.") }
     o.set("runId", r.get("id"))
     o.set("status", r.get("status"))
     .Ok(o.bytes())
@@ -195,6 +203,21 @@ priv fn unfit(p: t3.V, s: t3.V) -> Option<(str, str)> needs { t3.World } {
 }
 
 priv fn commit(cwd: str, r: str) -> bool needs { t3.World } { r.starts_with(":") || t3.git.holds(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${if r == "-" { "@{-1}" } else { r }}^{commit}"]) }
+
+/// A workspace can add models. Recheck every member before refusing a pooled launch.
+priv fn pooled(g: t3.mcp_access.Ground, i: t3.V, cwd: str, project: str) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+    let settings = t3.V { raw: t3.settings.now() }
+    let all = t3.tool_models.providers(cwd)
+    let inherited = g.thread.get("modelSelection")
+    let r = t3.provider_route.pool_start(settings, all, project, i, inherited)
+    if r is .Err(.Fail(b)) && t3.js_bytes(b.view_of()).str("code") == "model_unavailable" {
+        for p in all {
+            if p.str("driver") == i.str("pool") && p.bool("enabled") { t3.provider_store.refresh_directory(p.str("instanceId"), cwd, false) }
+        }
+        return t3.provider_route.pool_start(settings, t3.tool_models.providers(cwd), project, i, inherited)
+    }
+    r
+}
 
 /// The model asked for, checked against what its agent offers in the folder the thread will run in.
 priv fn model(g: t3.mcp_access.Ground, want: t3.V, cwd: str) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {

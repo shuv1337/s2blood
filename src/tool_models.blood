@@ -11,8 +11,8 @@ priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, m
 /// The agents as last checked, each listing the models its folder's own settings add.
 pub fn providers(cwd: str) -> Vec<t3.V> needs { t3.World } {
     let out: Vec<t3.V> = []
-    for p in t3.provider_store.all() {
-        let v = t3.V { raw: p.clone() }
+    for p in move t3.provider_store.all() {
+        let v = t3.V { raw: p }
         if cwd.len > 0 { let l = v.get("workspaceSnapshots"); for i in 0..l.len() { let w = l.item(i); if w.str("cwd") == cwd && w.has("models") { v.set("models", w.get("models")) } } }
         out.push(v)
     }
@@ -129,32 +129,71 @@ pub fn capabilities(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3
     out.sets("runtimeMode", g.runtime)
     out.sets("interactionMode", g.interaction)
     out.set("providers", list)
+    let settings = t3.V { raw: t3.settings.now() }
+    let pools = t3.js("[]")
+    for group in t3.provider_route.pools(settings, move all, project) { pools.push(shown_pool(group, settings, had, terms)) }
+    out.set("pools", pools)
     .Ok(out.bytes())
 }
 
-priv fn shown(p: t3.V, on: bool, had: t3.V, terms: Vec<str>) -> t3.V needs { t3.World } {
-    let id = p.str("instanceId")
-    let why = constraints(p, on && p.bool("enabled"))
-    let all = visible(p, preferences(id))
-    let starred = favorites(p)
-    let about = low("$id ${p.str("driver")} ${p.str("displayName")}")
+priv fn shown_pool(group: t3.provider_route.Pool, settings: t3.V, had: t3.V, terms: Vec<str>) -> t3.V {
+    let prefs = settings.get("providerModelPreferences")
+    let merged = t3.js("{}")
+    merged.set("modelOrder", prefs.get_key(group.catalog.str("instanceId")).get("modelOrder"))
+    let hidden = t3.js("[]")
+    for id in group.ids {
+        let list = prefs.get_key(id).get("hiddenModels")
+        for k in 0..list.len() { hidden.push(list.item(k)) }
+    }
+    merged.set("hiddenModels", hidden)
+    let pinned: Vec<str> = []
+    let stars = settings.get("favorites")
+    for i in 0..stars.len() { if group.ids.contains(stars.item(i).str("provider")) { pinned.push(stars.item(i).str("model")) } }
+    if group.ids.contains(had.str("instanceId")) { pinned.push(had.str("model")) }
+    let (listed, omitted) = catalog(group.catalog, merged, pinned, terms)
+    let models = t3.js("[]")
+    for m in listed { models.push(m.get("slug")) }
+    let o = t3.js("{}")
+    o.sets("pool", group.driver)
+    o.sets("driver", group.driver)
+    o.sets("label", t3.provider_route.pool_label(group.driver))
+    o.set("memberInstanceIds", t3.js(std.json.encode(group.ids)))
+    o.set("models", models)
+    if omitted > 0 { o.seti("omittedModels", omitted.to_i64()) }
+    o
+}
+
+priv fn catalog(p: t3.V, prefs: t3.V, pinned: Vec<str>, terms: Vec<str>) -> (Vec<t3.V>, u64) {
+    let all = visible(p, prefs)
+    let about = low("${p.str("instanceId")} ${p.str("driver")} ${p.str("displayName")}")
     let wanted: Vec<str> = []
     for w in terms { if !whole(about, w) && (!about.contains(w) || all.any({ m => said(m).contains(w) })) { wanted.push(w.clone()) } }
     let listed: Vec<t3.V> = []
     let most: u64 = 0
     if wanted.len() > 0 {
-        for m in all { if wanted.all({ w => said(m).contains(w) }) { most += 1; if listed.len() < LISTED { listed.push(m.clone()) } } }
+        for m in all { if wanted.contains(low(m.str("slug"))) || wanted.all({ w => said(m).contains(w) }) { most += 1; if listed.len() < LISTED { listed.push(m.clone()) } } }
     } else {
         most = all.len()
         let driver = p.str("driver")
-        let every = driver == "codex" || driver == "claudeAgent" || driver == "muse"
+        let every = driver is "codex" | "claudeAgent" | "muse" | "grok" | "antigravity"
         let current: u64 = 0
         for m in all {
             let show = false
             if !m.bool("isLegacy") { show = every || current < LISTED; current += 1 }
-            if show || m.bool("isCustom") || (had.str("instanceId") == id && had.str("model") == m.str("slug")) || starred.any({ s => s == m.str("slug") }) { listed.push(m.clone()) }
+            if show || m.bool("isCustom") || pinned.contains(m.str("slug")) { listed.push(m.clone()) }
         }
     }
+    let omitted = most - listed.len()
+    (listed, omitted)
+}
+
+priv fn shown(p: t3.V, on: bool, had: t3.V, terms: Vec<str>) -> t3.V needs { t3.World } {
+    let id = p.str("instanceId")
+    let why = constraints(p, on && p.bool("enabled"))
+    let starred = favorites(p)
+    let pinned = starred.clone()
+    if had.str("instanceId") == id { pinned.push(had.str("model")) }
+    let (listed, omitted) = catalog(p, preferences(id), pinned, terms)
     let list = t3.js("[]")
     for m in listed {
         let x = t3.js("{}")
@@ -186,7 +225,7 @@ priv fn shown(p: t3.V, on: bool, had: t3.V, terms: Vec<str>) -> t3.V needs { t3.
     o.set("driverKind", p.get("driver"))
     o.setq("displayName", p.str("displayName"))
     o.set("models", list)
-    if most > listed.len() { o.seti("omittedModels", (most - listed.len()).to_i64()) }
+    if omitted > 0 { o.seti("omittedModels", omitted.to_i64()) }
     if p.get("supportedRuntimeModes").len() > 0 { o.set("runtimeModes", p.get("supportedRuntimeModes")) }
     o.setb("canRunChildTask", why.len() == 0)
     o.setb("canRunCrossProviderChildTask", why.len() == 0)
@@ -315,12 +354,18 @@ pub fn own_mode(runtime: str, picked: t3.V, d: t3.V, held: t3.V) -> Option<t3.to
 
 // Picking
 
+pub fn named(want: t3.V) -> t3.V {
+    let o = t3.js("{}")
+    o.setb("allowPoolFailover", want.bool("allowPoolFailover"))
+    o
+}
+
 /// The agent, model and options for new work asked for with `want`, taken from the calling thread where left out.
 /// `again` repeats an accepted request, which nothing that changed since may refuse.
 pub fn pick(t: t3.V, want: t3.V, again: bool) -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
     let cwd = folder(t)?
     let r = resolve(t, want, providers(cwd), again)
-    let id = if want.has("providerInstanceId") { want.str("providerInstanceId") } else if want.has("driverKind") { "" } else { t.str("modelSelection.instanceId") }
+    let id = if want.has("providerInstanceId") { want.str("providerInstanceId") } else if want.has("driverKind") || want.has("pool") { "" } else { t.str("modelSelection.instanceId") }
     if id.len > 0 {
         if r is .Err(.Fail(b)) {
             let code = t3.js_bytes(b.view_of()).str("code")
@@ -339,6 +384,14 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Targ
     let had = t.get("modelSelection")
     let driver = want.str("driverKind")
     let id = want.str("providerInstanceId")
+    let asked = want.str("model")
+    if want.has("pool") {
+        if id.len > 0 || driver.len > 0 { return .Err(no("invalid_request", "Pass target.pool, or providerInstanceId or driverKind, not both.")) }
+        match t3.provider_route.pool_start(t3.V { raw: t3.settings.now() }, all, t.str("projectId"), want, had) {
+            .Err(a) => return .Err(a)
+            .Ok(selection) => { id = selection.str("instanceId"); asked = selection.str("model") }
+        }
+    }
     if id.len == 0 && driver.len > 0 {
         let some = false
         let healthy: Vec<str> = []
@@ -358,9 +411,9 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Targ
     if p.is_null() { return .Err(no("provider_unavailable", "Provider instance $id is not registered.")) }
     if driver.len > 0 && p.str("driver") != driver { return .Err(no("invalid_request", "Provider instance $id uses driver ${p.str("driver")}, not $driver.")) }
     let why = constraints(p, p.bool("enabled"))
-    if why.len() > 0 { return .Err(no("provider_unavailable", "Provider $id cannot run a child task: ${std.text.join(why, " ")}")) }
+    let replaceable = want.has("providerInstanceId") && want.bool("allowPoolFailover")
+    if why.len() > 0 && !replaceable { return .Err(no("provider_unavailable", "Provider $id cannot run a child task: ${std.text.join(why, " ")}")) }
     let same = id == had.str("instanceId")
-    let asked = want.str("model")
     let (family, thinking) = if asked.len > 0 { suffixed(p, asked) } else { ("", t3.js_null()) }
     let model = if family.len > 0 { family.clone() } else if asked.len > 0 { asked.clone() } else if same { had.str("model") } else if again { p.get("models").item(0).str("slug") } else { default_model(p) }
     if model.len == 0 { return .Err(no("model_unavailable", "Provider $id has no model available for inheritance.")) }
