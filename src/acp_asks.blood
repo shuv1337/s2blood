@@ -404,6 +404,21 @@ priv fn field_of(id: str, p: str) -> Option<(Field, Vec<(str, str, str)>)> {
     .Some((f, options))
 }
 
+/// One field as the question a client shows, with its options as label, description and value. `free` lets the user
+/// write an answer of their own. A choice of several says how many may be picked when the agent set a limit, so a
+/// client can stop there instead of sending an answer that `fitted` refuses.
+priv fn question_of(f: Field, options: Vec<(str, str, str)>, header: str, question: str, free: bool) -> str {
+    let list: Vec<str> = []
+    for (l, d, v) in options { list.push(t3.wire.ob([("label", t3.wire.q(l)), ("description", t3.wire.q(d)), ("value", t3.wire.q(v))])) }
+    let multi = f.kind == "multi"
+    t3.wire.ob([
+        ("id", t3.wire.q(f.id)), ("header", t3.wire.q(header)), ("question", t3.wire.q(question)),
+        ("options", t3.wire.list(list)), ("allowCustomAnswer", if free { "" } else { "false" }), ("multiSelect", if multi { "true" } else { "" }), ("minSelections", if multi && f.min > 1 { "${f.min}" } else { "" }),
+        ("maxItems", if multi && f.max > 0 { "${f.max}" } else { "" }),
+        ("required", if multi && f.min > 0 && f.required { "true" } else if !multi && !f.required { "false" } else { "" }),
+    ])
+}
+
 /// `elicitation/create`: a form the agent wants the user to fill in.
 priv fn elicitation(mut s: Session, rpc: str, params: str) needs { t3.World } {
     if s.on && s.t.interrupted { reply(mut s, rpc, "{\"action\":\"cancel\"}"); return }
@@ -448,19 +463,13 @@ priv fn elicitation(mut s: Session, rpc: str, params: str) needs { t3.World } {
     for i in 0..fields.len() {
         let f = fields[i].clone()
         if f.folded { continue }
-        let list: Vec<str> = []
-        for (l, d, v) in shown[i].1 { list.push(t3.wire.ob([("label", t3.wire.q(l)), ("description", t3.wire.q(d)), ("value", t3.wire.q(v))])) }
         let free = f.kind == "text" || f.kind == "number" || f.kind == "integer" || f.other.len > 0 || (other && f.kind == "choice")
-        let multi = f.kind == "multi"
         let nth = "Question ${questions.len() + 1}"
         // Antigravity puts the question in the field's title and only a count in the message.
         let titled = google(s) && peek(shown[i].0, "description").trim().len == 0 && peek(shown[i].0, "title").trim().len > 0
-        questions.push(t3.wire.ob([
-            ("id", t3.wire.q(f.id)), ("header", t3.wire.q(if titled { nth } else { either(solid(shown[i].0, "title"), nth) })),
-            ("question", t3.wire.q(if titled { peek(shown[i].0, "title").trim() } else { either(solid(shown[i].0, "description"), peek(params, "message")) })),
-            ("options", t3.wire.list(list)), ("allowCustomAnswer", if free { "" } else { "false" }), ("multiSelect", if multi { "true" } else { "" }), ("minSelections", if multi && f.min > 1 { "${f.min}" } else { "" }),
-            ("required", if multi && f.min > 0 && f.required { "true" } else if !multi && !f.required { "false" } else { "" }),
-        ]))
+        let header = if titled { nth } else { either(solid(shown[i].0, "title"), nth) }
+        let question = if titled { peek(shown[i].0, "title").trim().clone() } else { either(solid(shown[i].0, "description"), peek(params, "message")) }
+        questions.push(question_of(f, shown[i].1, header, question, free))
         if other && f.kind == "choice" { fields[i].empty = true }
     }
     ask_form(mut s, rpc, fields, .None, questions)

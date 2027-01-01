@@ -201,6 +201,29 @@ test "inspector: zero changes are muted and empty families have no disclosure co
     }
 }
 
+test "inspector: read-only supervision pages remain navigable as snapshots shrink" {
+    let s = Fixture { panel: Inspector { width: 240.0, read_only: true } }
+    s.panel.supervision.available = true
+    for i in 0..23 {
+        s.panel.supervision.rows.push(SupervisionRow { slot: 1, thread_id: "w$i", title: "Prepare deployment $i", role: "Supervised by operations" })
+    }
+    let scene = ui.Scene.open<Msg>(512, 240.0, 900.0)
+    defer scene.close()
+    let sh = ui.Window.headless(.Dark)
+    let group = ui.key("inspector").child("body").child("supervision")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+    audit(scene, .Dark, 240.0, 900.0)
+    assert scene.rect_of(group.child("member-4")) is .None
+    scene.input_with(mut s, .Activate { id: group.child("pages").child("next") }, render, handle)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+    scene.input_with(mut s, .Activate { id: group.child("member-4") }, render, handle)
+    assert s.last == Intent.OpenSupervisionThread { slot: 1, thread_id: "w4" }
+    s.panel.supervision.rows = [SupervisionRow { slot: 1, thread_id: "only", title: "Release", role: "Lead · gen 2" }]
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+    assert scene.rect_of(group.child("member-0")) is .Some(_) && scene.rect_of(group.child("pages")) is .None
+}
+
 test "inspector: quota meters contrast with track and text at each severity" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
         let t = s2blood.tokens.S2Tokens.of(theme)

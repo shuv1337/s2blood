@@ -1,0 +1,57 @@
+/// What a form's choice of several asks of a client, and which answers it takes.
+namespace t3.acp
+
+/// A field of three options with the agent's limits on how many are picked; `None` leaves a limit out.
+priv fn several(min: Option<i64>, max: Option<i64>) -> str {
+    t3.wire.ob([("type", "\"array\""), ("items", r#"{"type":"string","enum":["a","b","c"]}"#), ("minItems", if min is .Some(n) { "$n" } else { "" }), ("maxItems", if max is .Some(n) { "$n" } else { "" })])
+}
+
+/// The question a client gets for a field of `schema`; `None` when the form is declined.
+priv fn asked(schema: str, required: bool = false) -> Option<t3.V> {
+    let (f, options) = field_of("picks", schema) ?? return .None
+    f.required = required
+    .Some(t3.js(question_of(f, options, "Header", "Which?", false)))
+}
+
+test "a choice of several tells the client how many may be picked" {
+    let q = asked(several(.Some(2), .Some(2)), true) ?? return assert false
+    assert q.bool("multiSelect") && q.bool("required") && q.int("minSelections") == 2 && q.int("maxItems") == 2
+    assert q.str("id") == "picks" && q.str("header") == "Header" && q.str("question") == "Which?" && q.get("options").len() == 3
+    // A limit above what there is to pick goes on as the agent gave it.
+    let wide = asked(several(.None, .Some(5))) ?? return assert false
+    assert wide.int("maxItems") == 5 && !wide.has("minSelections") && !wide.has("required")
+    // Without a limit there is none to tell of.
+    let open = asked(several(.Some(1), .None)) ?? return assert false
+    assert open.bool("multiSelect") && !open.has("maxItems")
+    // Only a choice of several has one.
+    let one = t3.js(question_of(Field { id: "one", kind: "choice", max: 2 }, [("a", "a", "a")], "Header", "Which?", false))
+    assert !one.has("maxItems") && !one.has("multiSelect")
+}
+
+test "every limit a client is told of can be met" {
+    let least: Vec<i64> = [0, 1, 2, 3, 4]
+    let most: Vec<Option<i64>> = [.None, .Some(0), .Some(1), .Some(2), .Some(3), .Some(4)]
+    for min in least {
+        for max in most {
+            let q = asked(several(.Some(min), max))
+            // Of three options nobody can pick none at most, fewer than the least, or a least of four.
+            let meets = min <= 3 && (if max is .Some(n) { n > 0 && min <= n } else { true })
+            assert (q is .Some(_)) == meets
+            if q is .Some(v) {
+                assert v.has("minSelections") == (min > 1) && (min < 2 || v.int("minSelections") == min)
+                assert v.has("maxItems") == (max is .Some(_))
+                if max is .Some(n) { assert v.int("maxItems") == n && n > 0 && v.int("minSelections") <= n }
+            }
+        }
+    }
+    // A limit below none is no limit a client could show.
+    if asked(several(.None, .Some(-2))) is .Some(v) { assert !v.has("maxItems") }
+}
+
+test "an answer is held to the limits the client was told of" {
+    let (f, _) = field_of("picks", several(.Some(1), .Some(2))) ?? return assert false
+    assert fitted(f, r#"["a"]"#) == .Some(r#"["a"]"#) && fitted(f, r#"["a","b"]"#) == .Some(r#"["a","b"]"#)
+    assert fitted(f, r#"["a","b","c"]"#) is .None && fitted(f, "[]") is .None
+    // The same option twice is one pick.
+    assert fitted(f, r#"["a","a","b"]"#) == .Some(r#"["a","b"]"#)
+}
