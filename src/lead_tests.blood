@@ -1,0 +1,337 @@
+namespace t3.lead
+
+priv fn full() -> Modes { Modes { runtime: "full-access", interaction: "default" } }
+priv fn scratch_dir(name: str) -> str needs { std.sys.Host } {
+    "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-$name-${t3.core.uuid()}"
+}
+priv fn cli(line: str) -> t3.cli_parse.Args {
+    match t3.cli_parse.parse(t3.cli_parse.commands(), std.text.split("lead $line --json", " ")) {
+        .Run(a) => { assert a.on("json"); a }
+        _ => { assert false; t3.cli_parse.Args { command: "", values: [] } }
+    }
+}
+priv fn draft(line: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.cli.Mistake } {
+    t3.cli_lead.command(cli(line), snapshot(true)?, t3.core.uuid())?
+}
+priv fn run_cli(line: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.cli.Mistake, Denied } {
+    dispatch(draft(line)?, "test", full())?
+}
+priv fn refusal(c: t3.V, cap: Modes) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    try { let _ = dispatch(c, "test", cap)?; "" } catch {
+        Denied { reason, .. } => reason
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+priv fn create(id: str, runtime: str = "full-access", interaction: str = "default", source: str = "web") needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.js(r#"{"type":"thread.create","createdBy":"user","projectId":"p","title":"Lead test","modelSelection":{"instanceId":"a","model":"shared"},"branch":null,"worktreePath":null}"#)
+    c.sets("creationSource", source)
+    c.sets("commandId", "create:$id")
+    c.sets("threadId", id)
+    c.sets("runtimeMode", runtime)
+    c.sets("interactionMode", interaction)
+    assert t3.commands.dispatch(c)? is .Ok(_)
+}
+
+priv fn setup(dir: str) needs { t3.World } fails { t3.sqlite.SqlError, std.sys.IoError } {
+    std.sys.Fs.write_atomic(t3.settings.path(), r#"{"providerInstances":{"a":{"driver":"cursor","enabled":true}}}"#)?
+    assert t3.settings.reload()
+    t3.memory.Memory.put("providers:snap:a", r#"{"instanceId":"a","driver":"cursor","enabled":true,"installed":true,"status":"ready","models":[{"slug":"shared"}]}"#)
+    t3.store.tx { db => let _ = db.exec("insert into projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) values ('p','project',?,'[]','t','t')", [.Text(dir.clone())])? }?
+}
+
+priv fn undo(r: t3.V) needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let steps = undo_plan(r, snapshot()?)?
+    for i in 0..steps.len() { let _ = dispatch(steps.item(i), "test", full())? }
+}
+
+test "lead supervision: CLI CAS, receipts, Undo, mirrors, sticky system retirement and no fresh-thread cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-cas")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            create("thread:project-orchestrator:e", "full-access", "default", "server")?
+            let pm = ref_of("e", SYSTEM_ORCHESTRATOR_LEAD_ID)
+            assert binding(snapshot()?, pm).str("role") == "pm"
+            create("first")?
+            create("fresh")?
+            create("w")?
+            let lead = ref_of("e", "l")
+            let c = draft("bind --role lead --lead l --project p --thread first")?
+            assert c.defined("expectedGeneration") && !c.has("expectedGeneration")
+            let initial = dispatch(c, "test", full())?
+            assert initial.int("binding.generation") == 1
+            let replay = dispatch(c, "test", full())?
+            assert replay.bool("replayed")
+            assert refusal(c, Modes { runtime: "auto", interaction: "default" })? == "capability_denied"
+            assert refusal(c, Modes { runtime: "full-access", interaction: "plan" })? == "capability_denied"
+            let scoped_request = t3.rpc.Call { slot: 1, rid: "1", tag: "server.dispatchLeadSupervision", session: t3.rpc.Session { id: "operator", scopes: "[\"orchestration:operate\"]" } }
+            if rpc(scoped_request, c)? is .Fail(error) { assert t3.js_bytes(error.view_of()).str("reason") == "stale_binding" } else { assert false }
+            let snap = snapshot()?
+            assert (try undo_plan(replay, snap)) is .Err(_)
+            let other = c.clone()
+            other.sets("role", "pm")
+            assert refusal(other, full())? == "request_conflict"
+            assert refusal(draft("rotate --lead l --project p --thread fresh --expected-generation 2")?, full())? == "stale_binding"
+            assert live(t3.orch.thread("fresh")?) && live(t3.orch.thread("first")?)
+            let rotation = run_cli("rotate --lead l --project p --thread fresh")?
+            assert rotation.str("previousBinding.target.threadId") == "first"
+            undo(rotation)?
+            let back = binding(snapshot()?, lead)
+            assert back.int("generation") == 3 && back.str("target.threadId") == "first"
+            let a = run_cli("adopt --child-lead l --parent system:orchestrator")?
+            assert a.int("edge.revision") == 1
+            assert refusal(draft("adopt --child-lead l --parent l")?, full())? == "cycle"
+            let worker = run_cli("adopt --parent l --thread w --project p --ownership spawned")?
+            let stale = draft("detach --thread w --project p")?
+            let d = run_cli("detach --thread w --project p")?
+            undo(d)?
+            assert refusal(stale, full())? == "stale_edge"
+            let current = snapshot()?
+            assert (try undo_plan(worker, current)) is .Err(_)
+            let r = run_cli("retire --lead l")?
+            assert r.get("detachedChildren").len() == 1 && !r.get("detachedChildren").item(0).has("parent")
+            undo(r)?
+            let revived = snapshot()?
+            assert binding(revived, lead).int("generation") == 4
+            assert edge(revived, worker.get("edge.child")).str("parent.leadId") == "l"
+            let _ = run_cli("retire --lead system:orchestrator")?
+            ensure_system()
+            assert binding(snapshot()?, pm).str("state") == "retired"
+            let mirror = t3.js(r#"{"bindings":[{"state":"active","lead":{"homeEnvironmentId":"e","leadId":"pm"},"target":{"environmentId":"remote","threadId":"first"}}]}"#)
+            assert local_owner(mirror, "e", "first").is_null() && local_owner(mirror, "remote", "first").is_null()
+            let controller = t3.tools.Caller { client: "cli", access: "full-access", capabilities: ["orchestration"] }
+            for name in ["status", "list"] {
+                let a = cli(name)
+                assert !t3.cli_run.mutates(a)
+                let q = t3.js("{}")
+                if name == "status" { q.setb("status", true) }
+                if t3.mcp.run(controller, "t3_lead_supervision", q)? is .Done(.Ok(bytes)) {
+                    let v = t3.js_bytes(bytes.view_of())
+                    assert if name == "status" { v.has("status.deliveryCounts.byState") && v.str("status.environmentId") == "e" } else { v.has("snapshot.bindings") && !v.has("snapshot.deliveryCounts") }
+                } else { assert false }
+            }
+        }
+    }
+}
+
+test "lead supervision: effectiveModeCeiling invalid, narrowed, policy, child, rotation and mode drift fail closed" {
+    for r in ["approval-required","auto-accept-edits","auto","full-access"] {
+        for i in ["plan","default"] {
+            let a = Modes { runtime: r.clone(), interaction: i.clone() }
+            for b in [full(), Modes { runtime: "auto-accept-edits", interaction: "plan" }] {
+                let m = effectiveModeCeiling(a,b)?
+                assert t3.mcp_http.rank(m.runtime) <= t3.mcp_http.rank(r) && t3.mcp_http.rank(m.runtime) <= t3.mcp_http.rank(b.runtime)
+                assert (m.interaction == "plan") == (i == "plan" || b.interaction == "plan")
+            }
+        }
+    }
+    for invalid in [Modes { runtime: "", interaction: "default" }, Modes { runtime: "auto", interaction: "unknown" }] {
+        assert (try effectiveModeCeiling(full(), invalid)) is .Err(_)
+        assert (try effectiveModeCeiling(invalid, full())) is .Err(_)
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-mode")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            create("wide")?
+            create("top")?
+            create("narrow","auto","plan")?
+            create("write","approval-required","default")?
+            create("child","auto","plan")?
+            create("lower","approval-required","plan")?
+            let c = draft("bind --lead l --role lead --project p --thread wide")?
+            let q = t3.js("{}")
+            q.set("command", c)
+            let caller = t3.tools.Caller { client: "outside", access: "full-access", runtime: "auto", capabilities: ["orchestration"] }
+            assert t3.mcp.run(caller, "t3_lead_supervision", q)? is .Done(.Fail(_))
+            caller.runtime = "full-access"
+            caller.interaction = "plan"
+            assert t3.mcp.run(caller, "t3_lead_supervision", q)? is .Done(.Fail(_))
+            caller.thread = "wide"
+            assert t3.mcp.run(caller, "t3_lead_supervision", q)? is .Unknown
+            t3.memory.Memory.put("policy:doc", r#"{"limits":{"maxRuntimeMode":"auto"}}"#)
+            let ws = t3.rpc.Call { slot: 1, rid: "1", tag: "server.dispatchLeadSupervision", session: t3.rpc.Session { id: "ws", scopes: "[\"orchestration:operate\"]" } }
+            assert rpc(ws,c)? is .Fail(_)
+            assert refusal(c, full())? == "capability_denied"
+            let _ = t3.memory.Memory.remove("policy:doc")
+            let _ = run_cli("bind --lead l --role lead --project p --thread narrow")?
+            let _ = run_cli("bind --lead top --role pm --project p --thread top")?
+            let _ = run_cli("adopt --child-lead l --parent top")?
+            for id in ["wide","write"] {
+                assert refusal(draft("adopt --parent l --thread $id --project p")?, full())? == "capability_denied"
+                assert !spawned("narrow", t3.orch.thread(id)?, false)
+            }
+            assert spawned("narrow", t3.orch.thread("child")?, false)
+            assert refusal(draft("rotate --lead l --thread lower --project p")?, full())? == "capability_denied"
+            let change = t3.js(r#"{"type":"thread.runtime-mode.set","commandId":"escalate","threadId":"child","runtimeMode":"full-access"}"#)
+            assert t3.commands.dispatch(change)? is .Err(_)
+            assert t3.orch.thread("child")?.str("runtimeMode") == "auto"
+            let plan = t3.js(r#"{"type":"thread.interaction-mode.set","commandId":"escape-plan","threadId":"child","interactionMode":"default"}"#)
+            assert t3.commands.dispatch(plan)? is .Err(_)
+            assert t3.orch.thread("child")?.str("interactionMode") == "plan"
+            let detached = run_cli("detach --project p --thread child")?
+            assert !spawned("narrow", t3.orch.thread("child")?, true)
+            assert !edge(snapshot()?, detached.get("edge.child")).has("parent")
+        }
+    }
+}
+
+priv fn invoke(who: t3.tools.Caller, name: str, args: str) -> t3.V needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match t3.mcp.run(who, name, t3.js(args))? {
+        .Done(.Ok(b)) => t3.js_bytes(b.view_of())
+        .Done(.Fail(b)) => { std.sys.Stdio.eprintln("$name $args: ${std.text.from_utf8_lossy(b.view_of())}"); assert false; t3.js_null() }
+        _ => { assert false; t3.js_null() }
+    }
+}
+
+test "lead supervision: real launch and promptless create_threads register synchronously and omit duplicate launch notices" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-launch")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            let outside = t3.tools.Caller { session: "outside", access: "full-access", capabilities: ["orchestration"] }
+            let parent = invoke(outside, "t3_thread_launch", r#"{"title":"Parent","projectId":"p","runtimeMode":"approval-required","modelSelection":{"instanceId":"a","model":"shared"},"message":"Start","workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+            let who = t3.tools.Caller { thread: parent.str("threadId"), session: "agent", instance: "a", capabilities: ["orchestration"] }
+            let _ = run_cli("bind --lead l --role lead --project p --thread ${who.thread}")?
+            let q = r#"{"title":"Worker","clientRequestId":"one","notifyOnCompletion":true,"message":"Work"}"#
+            let id = invoke(who, "t3_thread_launch", q)?.str("threadId")
+            assert id.len > 0 && t3.memory.Memory.get("mcp-launched:$id").is_none()
+            let batch = invoke(who, "create_threads", r#"{"clientRequestId":"many","threads":[{"title":"Idle"},{"title":"Working","prompt":"Work"}]}"#)?.get("threads")
+            assert batch.len() == 2
+            for worker in [id.clone(), batch.item(0).str("threadId"), batch.item(1).str("threadId")] {
+                let e = edge(snapshot()?, t3.js("{\"kind\":\"worker\",\"environmentId\":\"e\",\"threadId\":${t3.q(worker)}}"))
+                assert e.str("ownership") == "spawned" && e.str("parent.leadId") == "l" && e.int("revision") == 1
+            }
+            let _ = run_cli("detach --thread $id --project p")?
+            assert invoke(who, "t3_thread_launch", q)?.str("threadId") == id
+            let e = edge(snapshot()?, t3.js("{\"kind\":\"worker\",\"environmentId\":\"e\",\"threadId\":${t3.q(id)}}"))
+            assert !e.has("parent") && e.int("revision") == 2
+        }
+    }
+}
+
+priv fn completed(id: str, run: str, status: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let p = t3.orch.system(id)
+    p.emit("run.updated", t3.js("{\"id\":${t3.q(run)},\"status\":${t3.q(status)}}"), run, "")
+    t3.store.tx({ db => guard(db, p)? })?
+}
+
+test "lead supervision: quiet lead, active run and pending delivery holds, rotation fence and exactly one recipient message" {
+    for kind in ["question","blocked"] { assert eligible("lead", kind, "pending") }
+    for status in ["failed","interrupted"] { assert eligible("lead", "completion", status) }
+    assert !eligible("lead", "pr-terminal", "merged") && eligible("worker", "pr-terminal", "closed")
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-wake")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            for id in ["parent","lead","replacement","worker"] { create(id)? }
+            let _ = run_cli("bind --lead pm --role pm --thread parent --project p")?
+            let _ = run_cli("bind --lead l --role lead --thread lead --project p")?
+            let _ = run_cli("adopt --parent pm --child-lead l")?
+            let _ = run_cli("adopt --parent l --thread worker --project p")?
+            completed("lead","quiet","completed")?
+            let delegated = t3.orch.system("worker")
+            delegated.emit("run.updated", t3.js(r#"{"id":"already-delivered","status":"completed","delegatedTaskId":"node"}"#))
+            delegated.emit("run.updated", t3.js(r#"{"id":"recursive","status":"failed","userMessageId":"message:supervisor-wake:earlier"}"#))
+            t3.store.tx({ db => guard(db, delegated)? })?
+            assert snapshot(true)?.int("deliveryCounts.total") == 0
+            t3.store.tx({ db =>
+                let _ = db.exec("insert into orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json) values('r','worker',1,'cursor','running','t','{}')", [])?
+                assert held(db,"worker")?
+            })?
+            completed("worker","one","completed")?
+            drain()
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages", [])? == 0
+            t3.store.tx({ db =>
+                let _ = db.exec("update orchestration_v2_projection_runs set status='completed' where run_id='r'", [])?
+                let _ = db.exec("insert into orchestration_v2_projection_subagents(subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json,completion_delivery_state) values('child','worker','node','cursor','app_owned','completed','t','{}','pending')", [])?
+                assert held(db,"worker")?
+                let _ = db.exec("update orchestration_v2_projection_subagents set completion_delivery_state='claimed'", [])?
+                assert held(db,"worker")?
+                let _ = db.exec("update orchestration_v2_projection_subagents set status='running',completion_delivery_state=null", [])?
+                assert held(db,"worker")?
+            })?
+            drain()
+            let stats = snapshot(true)?
+            assert stats.int("deliveryCounts.total") == 1 && !stats.json().contains("Supervised thread")
+            t3.store.tx({ db =>
+                let _ = db.exec("update orchestration_v2_projection_subagents set status='completed',completion_delivery_state='acknowledged'", [])?
+                assert !held(db,"worker")?
+                let _ = db.exec("insert into orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,provider,status,updated_at,payload_json) values('p','worker','cursor','idle','t',?)", [.Text(r#"{"pendingBackgroundTasks":[{"kind":"background_task","taskId":"job"}]}"#)])?
+                assert held(db,"worker")?
+                let _ = db.exec("update orchestration_v2_projection_provider_threads set payload_json='{}'", [])?
+            })?
+            let _ = run_cli("rotate --lead l --thread replacement --project p")?
+            t3.memory.Memory.put("policy:doc", r#"{"limits":{"maxRuntimeMode":"auto"}}"#)
+            drain()
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages", [])? == 0
+            let _ = t3.memory.Memory.remove("policy:doc")
+            completed("worker","one","completed")?
+            drain()
+            drain()
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='replacement' and message_id like 'message:supervisor-wake:%'", [])? == 1
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='lead'", [])? == 0
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='acknowledged' and claimed_generation=2", [])? == 1
+            completed("replacement","exception","failed")?
+            assert snapshot(true)?.int("deliveryCounts.total") == 2
+            let _ = run_cli("detach --child-lead l")?
+            drain()
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='cancelled'", [])? == 1
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='parent'", [])? == 0
+        }
+    }
+}
+
+test "lead supervision: mirrors require bilateral links, matching local authority and current generations" {
+    let local = t3.js(r#"{"bindings":[{"lead":{"homeEnvironmentId":"a","leadId":"mine"},"generation":1,"state":"active","target":{"environmentId":"a","threadId":"t","projectId":"p"}}]}"#)
+    let home = t3.js(r#"{"bindings":[{"lead":{"homeEnvironmentId":"b","leadId":"other"},"generation":1,"state":"active","target":{"environmentId":"a","threadId":"t","projectId":"p"}}]}"#)
+    let both = t3.js(r#"{"a":["b"],"b":["a"]}"#)
+    assert mirror_eligible(local, home, "a", "b", "t", both)
+    assert !mirror_eligible(local, home, "a", "b", "t", t3.js_null())
+    assert !mirror_eligible(local, home, "a", "b", "t", t3.js(r#"{"a":["b"]}"#))
+    assert !mirror_eligible(local, home, "a", "b", "t", t3.js(r#"{"b":["a"]}"#))
+    assert !mirror_eligible(home, home, "a", "b", "t", both)
+    let rows = home.get("bindings")
+    let newer = rows.item(0)
+    newer.seti("generation", 2)
+    newer.sets("state","retired")
+    rows.push(newer)
+    home.set("bindings", rows)
+    assert !mirror_eligible(local, home, "a", "b", "t", both)
+    newer.seti("generation", 3)
+    newer.sets("state","active")
+    newer.set("target", t3.js(r#"{"environmentId":"a","threadId":"t","projectId":"other"}"#))
+    rows.push(newer)
+    home.set("bindings", rows)
+    assert !mirror_eligible(local, home, "a", "b", "t", both)
+}
+
+test "lead supervision: reject stale Undo and excessive depth including moved descendants" {
+    let s = t3.js(r#"{"bindings":[{"lead":{"homeEnvironmentId":"e","leadId":"new"},"generation":1,"state":"active"}],"edges":[{"child":{"kind":"lead","lead":{"homeEnvironmentId":"e","leadId":"nested"}},"parent":{"homeEnvironmentId":"e","leadId":"new"}}]}"#)
+    let b = s.get("bindings").item(0)
+    let r = t3.js(r#"{"commandId":"cmd","replayed":false,"previousBinding":null}"#)
+    r.set("binding", b)
+    assert (try undo_plan(r,s)) is .Err(_)
+    check_depth(s,b.get("lead"),31)?
+    assert (try check_depth(s,b.get("lead"),32)) is .Err(_)
+    let bad = cli("adopt --child-lead nested --thread worker --parent new")
+    assert (try t3.cli_lead.command(bad,s,"cmd")) is .Err(_)
+    let invalid = cli("bind --lead l --project p --role other --thread t")
+    assert (try t3.cli_lead.command(invalid,s,"cmd")) is .Err(_)
+}
