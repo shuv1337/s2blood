@@ -53,6 +53,13 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     assert parent.str("resolvedInstanceId") == "b" && parent.str("modelSelection.instanceId") == "b"
     let who = t3.tools.Caller { session: "agent", thread: parent.str("threadId"), instance: "b", capabilities: ["orchestration"] }
     assert call(who, "orchestrator_capabilities", "{}")?.get("pools").item(0).get("models").json() == r#"["shared","local"]"#
+    let batch_request = r#"{"clientRequestId":"batch-pool","threads":[{"title":"Ready","target":{"pool":"cursor"}},{"prompt":"Start","target":{"pool":"cursor","model":"local"}}]}"#
+    let batch = call(who, "create_threads", batch_request)?.get("threads")
+    assert batch.len() == 2 && batch.item(0).str("status") == "idle"
+    assert batch.item(0).str("providerInstanceId") == "b" && batch.item(0).str("model") == "local"
+    assert batch.item(1).str("providerInstanceId") == "b" && batch.item(1).str("model") == "local" && batch.item(1).str("runId").len > 0
+    assert call(who, "create_threads", r#"{"threads":[{"title":"Mixed","target":{"pool":"cursor","driverKind":"cursor"}}]}"#)?.str("code") == "invalid_request"
+    assert t3.mcp.run(who, "create_threads", t3.js(r#"{"threads":[{"title":"Wrong type","target":{"providerInstanceId":"a","allowPoolFailover":"true"}}]}"#))? is .Wrong(_)
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"codex","model":"shared"}}"#)?.str("code") == "provider_unavailable"
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"codex"}}"#)?.str("code") == "target_required"
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","providerInstanceId":"a"}}"#)?.str("code") == "invalid_request"
@@ -62,6 +69,7 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     // Both stale workspace snapshots omit legacy. Refreshing them exposes the global catalogs.
     let refreshed = call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"legacy"}}"#)?
     assert refreshed.str("resolvedInstanceId") == "b" && refreshed.str("model") == "legacy"
+    assert call(who, "create_threads", r#"{"threads":[{"title":"Unshared","target":{"pool":"cursor","model":"only-a"}}]}"#)?.str("code") == "model_unavailable"
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"only-a"}}"#)?.str("code") == "model_unavailable"
     a.del("workspaceSnapshots")
     b.del("workspaceSnapshots")
@@ -72,6 +80,10 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     assert other.str("providerInstanceId") == "a" && other.str("model") == "only-a"
     let other_launch = call(outside, "t3_thread_launch", r#"{"title":"Peer model","projectId":"p","modelSelection":{"instanceId":"b","model":"only-a"},"allowPoolFailover":true,"workspaceStrategy":{"type":"root","branch":"main"}}"#)?
     assert other_launch.str("modelSelection.instanceId") == "a"
+    let batch_named = call(who, "create_threads", r#"{"threads":[{"title":"Replacement","target":{"providerInstanceId":"b","model":"only-a","allowPoolFailover":true}},{"prompt":"Start","target":{"providerInstanceId":"b","model":"only-a","allowPoolFailover":true}}]}"#)?.get("threads")
+    assert batch_named.len() == 2 && batch_named.item(0).str("providerInstanceId") == "a" && batch_named.item(1).str("providerInstanceId") == "a"
+    let pinned = call(who, "create_threads", r#"{"threads":[{"title":"Use the named seat","target":{"providerInstanceId":"a","model":"shared","allowPoolFailover":false}}]}"#)?.get("threads")
+    assert pinned.item(0).str("providerInstanceId") == "a"
 
     let full = outside.clone()
     full.access = "full-access"
@@ -86,6 +98,16 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     }
     let narrowed = call(caller, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"shared"}}"#)?
     assert t3.orch.thread(narrowed.str("childThreadId"))?.str("runtimeMode") == "approval-required"
+    let limited_caller = caller.clone()
+    limited_caller.runtime = "approval-required"
+    limited_caller.interaction = "plan"
+    let limited_batch = call(limited_caller, "create_threads", r#"{"threads":[{"title":"Narrow","target":{"pool":"cursor","model":"shared"}}]}"#)?.get("threads").item(0)
+    let limited_thread = t3.orch.thread(limited_batch.str("threadId"))?
+    assert limited_thread.str("runtimeMode") == "approval-required" && limited_thread.str("interactionMode") == "plan"
+    assert call(limited_caller, "create_threads", r#"{"threads":[{"title":"Wide","runtimeMode":"full-access","target":{"pool":"cursor","model":"shared"}}]}"#)?.str("code") == "runtime_mode_escalation_denied"
+    assert call(limited_caller, "create_threads", r#"{"threads":[{"title":"Default","interactionMode":"default","target":{"pool":"cursor","model":"shared"}}]}"#)?.str("code") == "interaction_mode_escalation_denied"
+    limited_caller.runtime = "unknown"
+    assert call(limited_caller, "create_threads", r#"{"threads":[{"title":"Unknown","target":{"pool":"cursor","model":"shared"}}]}"#)?.str("code") == "capability_denied"
     let inherited = call(caller, "t3_thread_launch", r#"{"title":"Inherit","modelSelection":{"instanceId":"b","model":"only-a"},"allowPoolFailover":true,"workspaceStrategy":{"type":"root","branch":"main"}}"#)?
     assert inherited.str("modelSelection.instanceId") == "a" && t3.orch.thread(inherited.str("threadId"))?.str("runtimeMode") == "approval-required"
     assert call(caller, "delegate_task", r#"{"task":"Check","runtimeMode":"full-access","target":{"pool":"cursor","model":"shared"}}"#)?.str("code") == "provider_unavailable"
@@ -137,6 +159,9 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     assert no_peer.str("code") == "invalid_request" && no_peer.str("message").ends_with(", and no other pool instance can take shared.")
     let again = call(who, "delegate_task", request)?
     assert again.str("childThreadId") == child.str("childThreadId") && again.str("resolvedInstanceId") == "b"
+    let batch_again = call(who, "create_threads", batch_request)?.get("threads")
+    assert batch_again.item(0).str("threadId") == batch.item(0).str("threadId") && batch_again.item(0).str("providerInstanceId") == "b"
+    assert batch_again.item(1).str("runId") == batch.item(1).str("runId")
 
     // A recorded delegation replays even when there is no reachable peer to query.
     let remote = t3.js(r#"{"type":"delegated_task.remote.request","driver":"remote","task":"Check","remoteChild":{"environmentId":"elsewhere","threadId":"there","label":"Peer"},"modelSelection":{"instanceId":"b","model":"shared"}}"#)
@@ -188,10 +213,143 @@ test "MCP pools: same-seat failover keeps a restricted parent's held agent mode"
             let task = call(who, "delegate_task", r#"{"task":"Check","target":{"providerInstanceId":"a","allowPoolFailover":true}}"#)?
             assert task.str("providerInstanceId") == "a"
             assert t3.orch.thread(task.str("childThreadId"))?.get("modelSelection.options").same(held.get("modelSelection.options"))
+            let launch = call(who, "t3_thread_launch", r#"{"title":"Keep held mode","modelSelection":{"instanceId":"a","model":"shared","options":{"control":true}},"allowPoolFailover":true}"#)?
+            assert launch.str("modelSelection.instanceId") == "a" && launch.get("modelSelection.options").same(held.get("modelSelection.options"))
+            let batch = call(who, "create_threads", r#"{"threads":[{"prompt":"Keep held mode","target":{"providerInstanceId":"a","options":{"control":true},"allowPoolFailover":true}}]}"#)?.get("threads").item(0)
+            assert batch.str("providerInstanceId") == "a" && batch.str("runId").len > 0
             // If preflight checked b and a recovered, a's mode still needs validation.
             let changed = t3.js(r#"{"type":"delegated_task.request","creationSource":"mcp","namedInstance":{"allowPoolFailover":true,"validatedInstanceId":"b"}}"#)
             changed.set("modelSelection", held.get("modelSelection"))
             assert t3.provider_route.prepare(mut changed, held)? is .Some(e) && e.name == "OrchestratorRuntimeModeAboveCeilingError"
+        }
+    }
+}
+
+priv fn alias_cases(dir: str) needs { t3.World } fails { std.sys.IoError, std.json.Bad, t3.sqlite.SqlError } {
+    let settings = t3.js("""
+        {
+          "providerInstances":{
+            "a":{"driver":"cursor","enabled":true,"disableOnUsageLimit":true},
+            "b":{"driver":"cursor","enabled":true,"disableOnUsageLimit":true},
+            "c":{"driver":"cursor","enabled":true,"disableOnUsageLimit":true}
+          },
+          "modelAliasesEnabled":true,
+          "modelAliases":[
+            {"name":"review","description":"Review work","candidates":[
+              {"instanceId":"a","model":"shared","options":[{"id":"deep","value":true}]},
+              {"instanceId":"b","model":"shared","options":[{"id":"deep","value":false}]},
+              {"instanceId":"b","model":"missing"}
+            ]},
+            {"name":"restricted","candidates":[{"instanceId":"a","model":"mode","options":[{"id":"control","value":true}]}]},
+            {"name":"stale","candidates":[{"instanceId":"a","model":"missing"}]}
+          ]
+        }
+        """)
+    std.sys.Fs.write_atomic(t3.settings.path(), settings.json())?
+    assert t3.settings.reload()
+    let a = t3.js(r#"{"instanceId":"a","driver":"cursor","enabled":true,"installed":true,"status":"ready","models":[{"slug":"shared","capabilities":{"optionDescriptors":[{"id":"deep","type":"boolean"}]}},{"slug":"mode","capabilities":{"optionDescriptors":[{"id":"control","type":"boolean","role":"mode"}]}}],"usageLimits":{"windows":[{"id":"totalPercentUsed","usedPercent":50}]}}"#)
+    let b = a.clone()
+    b.sets("instanceId", "b")
+    b.set("usageLimits", t3.js(r#"{"windows":[{"id":"totalPercentUsed","usedPercent":20}]}"#))
+    let c = a.clone()
+    c.sets("instanceId", "c")
+    c.set("usageLimits", t3.js(r#"{"windows":[{"id":"totalPercentUsed","usedPercent":5}]}"#))
+    for p in [a.clone(), b.clone(), c.clone()] { t3.memory.Memory.put("providers:snap:${p.str("instanceId")}", p.bytes().view_of()) }
+    t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p', 'project', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
+    let outside = t3.tools.Caller { session: "outside", access: "approval-required", capabilities: ["orchestration"] }
+    let start = call(outside, "t3_thread_launch", r#"{"title":"Parent","projectId":"p","modelSelection":{"instanceId":"a","model":"shared"},"message":"Start","workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+    let who = t3.tools.Caller { session: "agent", thread: start.str("threadId"), instance: "a", capabilities: ["orchestration"] }
+
+    assert call(outside, "orchestrator_capabilities", "{}")?.get("pools").len() == 1
+    let pools = call(who, "orchestrator_capabilities", r#"{"search":"review"}"#)?.get("pools")
+    assert pools.len() == 4
+    assert pools.item(1).same(t3.js(r#"{"pool":"alias:review","driver":"alias:review","label":"review: Review work","memberInstanceIds":["a","b"],"models":[]}"#))
+    assert pools.item(2).str("label") == "restricted (unavailable: no eligible candidate)"
+    assert pools.item(3).str("label") == "stale (unavailable: no eligible candidate)"
+
+    let request = r#"{"task":"Check","target":"{\"pool\":\"alias:review\"}","clientRequestId":"alias-task"}"#
+    let child = call(who, "delegate_task", request)?
+    assert child.str("resolvedInstanceId") == "b"
+    let chosen = t3.orch.thread(child.str("childThreadId"))?.get("modelSelection")
+    assert chosen.str("model") == "shared" && chosen.get("options").same(t3.js(r#"[{"id":"deep","value":false}]"#))
+    let launch_request = r#"{"title":"Alias launch","projectId":"p","pool":"alias:review","clientRequestId":"alias-launch","message":"Start"}"#
+    let launched = call(outside, "t3_thread_launch", launch_request)?
+    assert launched.str("resolvedInstanceId") == "b" && launched.get("modelSelection").same(chosen)
+    let launched_run = t3.orch.one("runs", "run_id", launched.str("runId"))?
+    assert launched_run.str("modelRouting.alias") == "review"
+    assert launched_run.str("modelRouting.rationale") == "Usage pool selected an eligible alias candidate."
+    let linked = outside.clone()
+    linked.linked = true
+    linked.access = "full-access"
+    assert call(linked, "t3_thread_launch", launch_request)?.str("code") == "invalid_request"
+    let batch_request = r#"{"clientRequestId":"alias-batch","threads":[{"title":"Idle","target":{"pool":"alias:review"}},{"prompt":"Start","target":{"pool":"alias:review"}}]}"#
+    let batch = call(who, "create_threads", batch_request)?.get("threads")
+    for n in 0..batch.len() {
+        let row = batch.item(n)
+        assert row.str("providerInstanceId") == "b" && row.str("resolvedInstanceId") == "b"
+        let thread = t3.orch.thread(row.str("threadId"))?
+        assert thread.get("modelSelection").same(chosen) && thread.str("modelRouting.alias") == "review"
+    }
+    assert batch.len() == 2 && batch.item(0).str("status") == "idle"
+    assert t3.orch.one("runs", "run_id", batch.item(1).str("runId"))?.str("modelRouting.alias") == "review"
+    // c has more quota but isn't a candidate. Sending the first prompt must keep b and its options.
+    let idle = batch.item(0).str("threadId")
+    let send = call(who, "t3_thread_send", "{\"threadId\":${t3.q(idle)},\"message\":\"Start the idle thread\"}")?
+    let first_run = t3.orch.one("runs", "run_id", send.str("runId"))?
+    assert first_run.get("modelSelection").same(chosen) && first_run.str("modelRouting.alias") == "review"
+    // The next batches rotate tied quota seats, even without an initial run.
+    b.set("usageLimits", c.get("usageLimits"))
+    t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
+    let rotate = call(who, "create_threads", r#"{"threads":[{"title":"First","target":{"pool":"cursor"}},{"title":"Second","target":{"pool":"cursor"}}]}"#)?.get("threads")
+    assert rotate.len() == 2 && rotate.item(0).str("providerInstanceId") != rotate.item(1).str("providerInstanceId")
+
+    for pool in ["alias:unknown", "alias:stale", "alias:restricted"] {
+        assert call(who, "delegate_task", "{\"task\":\"Check\",\"target\":{\"pool\":${t3.q(pool)}}}")?.str("code") == "model_alias_unavailable"
+    }
+    for fields in [r#""allowPoolFailover":false"#, r#""allowPoolFailover":true"#, r#""model":"shared""#, r#""options":[]"#, r#""providerInstanceId":"a""#] {
+        let target = "{\"pool\":\"alias:review\",$fields}"
+        assert call(who, "delegate_task", "{\"task\":\"Check\",\"target\":$target}")?.str("code") == "invalid_request"
+        assert call(who, "create_threads", "{\"threads\":[{\"title\":\"Mixed\",\"target\":$target}]}")?.str("code") == "invalid_request"
+    }
+    assert call(outside, "t3_thread_launch", r#"{"title":"Mixed","projectId":"p","pool":"alias:review","allowPoolFailover":false}"#)?.str("code") == "invalid_request"
+    assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"alias:Review"}}"#)?.str("code") == "invalid_request"
+    let count = t3.orch.count("select count(*) from orchestration_v2_projection_threads", [])?
+    assert call(who, "create_threads", r#"{"threads":[{"title":"Valid first item"},{"title":"Malformed","target":{"pool":"alias:"}}]}"#)?.str("code") == "invalid_request"
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_threads", [])? == count
+
+    b.set("usageLimits", t3.js(r#"{"windows":[{"id":"totalPercentUsed","usedPercent":100}]}"#))
+    t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
+    assert call(outside, "t3_thread_launch", r#"{"title":"Quota fallback","projectId":"p","pool":"alias:review"}"#)?.str("resolvedInstanceId") == "a"
+    b.set("usageLimits", c.get("usageLimits"))
+
+    // A lower-usage candidate with invalid options cannot win placement.
+    b.set("models", t3.js(r#"[{"slug":"shared","capabilities":{"optionDescriptors":[]}}]"#))
+    t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
+    let first = call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"alias:review"}}"#)?
+    assert first.str("resolvedInstanceId") == "a"
+    // A project override excludes an alias candidate as it excludes a quota seat.
+    settings.set("projectSettingsOverrides", t3.js(r#"{"p":{"providerInstances":{"a":{"enabled":false}}}}"#))
+    std.sys.Fs.write_atomic(t3.settings.path(), settings.json())?
+    assert t3.settings.reload()
+    assert call(who, "create_threads", r#"{"threads":[{"title":"Unavailable","target":{"pool":"alias:review"}}]}"#)?.str("code") == "model_alias_unavailable"
+    settings.setb("modelAliasesEnabled", false)
+    std.sys.Fs.write_atomic(t3.settings.path(), settings.json())?
+    assert t3.settings.reload()
+    assert call(who, "orchestrator_capabilities", "{}")?.get("pools").len() == 1
+    assert call(who, "delegate_task", request)?.str("taskId") == child.str("taskId")
+    assert call(outside, "t3_thread_launch", launch_request)?.str("runId") == launched.str("runId")
+    assert call(who, "create_threads", batch_request)?.get("threads").item(1).str("runId") == batch.item(1).str("runId")
+}
+
+test "MCP pools: alias advertisement, candidate validation, placement and retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-alias-pools-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            alias_cases(dir)?
         }
     }
 }
