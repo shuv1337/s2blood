@@ -8,12 +8,16 @@ WORK=$(mktemp -d "$TMPBASE/s2blood-verify-test.XXXXXX")
 
 safe_remove_tree() {
   local raw=${1:?}
+  [ ! -L "$raw" ] || {
+    echo "verify_test: refusing to delete symlink: $raw" >&2
+    return 1
+  }
   local root target
   root=$(realpath -m -- "${TMPBASE:?}") || return 1
   target=$(realpath -m -- "$raw") || return 1
   case "$target" in
     "$root"/s2blood-verify-test.*)
-      if [ -d "$target" ]; then
+      if [ ! -L "$target" ] && [ -d "$target" ]; then
         rm -rf -- "$target"
       fi
       ;;
@@ -50,10 +54,27 @@ namespace t3.clean
 pub fn note() -> str {
     "desktop/app/shell_tests.blood"
 }
+
+pub fn run_tests(failed_tests: i32) -> i32 {
+    failed_tests
+}
+
+pub fn label() -> str {
+    t3.acp_registry.label()
+}
 EOF
 
 cat > "$WORK/repo/src/allowed_tests.blood" <<'EOF'
 namespace t3.allowed
+
+fn uses_lab(dir: str) {
+    t3.acp_registry.lab(dir)
+}
+EOF
+
+mkdir -p "$WORK/repo/src/.blood"
+cat > "$WORK/repo/src/.blood/ignored.blood" <<'EOF'
+namespace t3.ignored
 
 fn uses_lab(dir: str) {
     t3.acp_registry.lab(dir)
@@ -104,7 +125,15 @@ fn uses_tests_module() {
 EOF
 expect_failure "tests module" "forbidden *_tests module reference"
 
-# A test file and a file-path string are allowed; the clean fast path must pass.
+cat > "$WORK/repo/src/violation.blood" <<'EOF'
+namespace t3.bad_tests
+
+pub fn ok() -> i32 {
+    1
+}
+EOF
+expect_failure "tests namespace" "forbidden non-test namespace *_tests declaration"
+
 cat > "$WORK/repo/src/violation.blood" <<'EOF'
 namespace t3.clean_again
 
@@ -112,6 +141,27 @@ pub fn note() -> str {
     "desktop/app/shell_tests.blood"
 }
 EOF
+
+cat > "$WORK/repo/desktop/violation.blood" <<'EOF'
+namespace s2blood.desktop.bad
+
+fn uses_lab(dir: str) {
+    t3.acp_registry.lab(dir)
+}
+EOF
+expect_failure "desktop acp_registry.lab" "forbidden reference to t3.acp_registry.lab"
+
+cat > "$WORK/repo/desktop/violation.blood" <<'EOF'
+namespace s2blood.desktop.clean
+
+pub fn ok() -> i32 {
+    1
+}
+EOF
+
+# Clean controls (run_tests/failed_tests/t3.acp_registry.label()), a test file,
+# a file-path string, the pruned src/.blood directory, and a clean desktop file
+# must all pass the fast path.
 if ! run_verify >/dev/null; then
   fail "clean temporary repo did not pass verify fast"
 fi

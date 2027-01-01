@@ -9,7 +9,7 @@ Verification harness for s2blood.
 
 Modes:
   fast   git diff --check, *_tests.blood leakage lint, Blood check --frozen,
-         and gitleaks on the change set.
+         and gitleaks on branch commits plus added lines in local changes.
   merge  All fast checks, plus:
          - Blood 0.0.28 check, smoke tests, and release build (0.0.26 fallback)
          - Blood 0.0.26 check and smoke tests when installed
@@ -21,8 +21,9 @@ Environment:
   BLOOD_026                  Override Blood 0.0.26 path ($HOME/.blood/toolchains/v0.0.26/blood)
   S2BLOOD_ALLOW_HEADLESS_STUB  Honored for desktop builds without WebGPU; enabled automatically if unset and SDK absent
   S2BLOOD_VERIFY_BASE        Override the git base ref used for diff/secret scans
-  TMPDIR                     Temp directory (defaults to /mnt/data/tmp when present, else /tmp)
-  XDG_CACHE_HOME             Cache directory (defaults to /mnt/data/cache/s2blood-wgpu when /mnt/data exists)
+  S2BLOOD_BUILD_LOCK         Lock file for heavy steps (default $TMPDIR/s2blood-build.lock)
+  TMPDIR                     Temp directory (defaults to /mnt/data/tmp when writable, else /tmp)
+  XDG_CACHE_HOME             Cache directory (defaults to /mnt/data/cache/s2blood-wgpu when writable)
   BLOOD_PKG_CACHE            Kept on $HOME/.cache/blood/v1/pkgs when present so --frozen finds receipts
 EOF
 }
@@ -64,23 +65,37 @@ ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git work tree: $ROOT"
 
-# Temp and cache defaults keep heavy Blood/WebGPU artifacts on the data disk.
+# Canonicalize TMPDIR and only prefer /mnt/data when it is known writable.
 if [ -z "${TMPDIR:-}" ]; then
-  if [ -d /mnt/data/tmp ]; then
+  if [ -d /mnt/data/tmp ] && [ -w /mnt/data/tmp ] && [ -x /mnt/data/tmp ]; then
+    TMPDIR=/mnt/data/tmp
+  elif [ -d /mnt/data ] && [ -w /mnt/data ] && [ -x /mnt/data ] &&
+    mkdir -p /mnt/data/tmp 2>/dev/null && [ -w /mnt/data/tmp ] && [ -x /mnt/data/tmp ]; then
     TMPDIR=/mnt/data/tmp
   else
     TMPDIR=/tmp
   fi
 fi
-export TMPDIR
 mkdir -p "$TMPDIR" || die "cannot create TMPDIR: $TMPDIR"
+TMPDIR=$(realpath -m -- "$TMPDIR") || die "cannot resolve TMPDIR: $TMPDIR"
+[ -d "$TMPDIR" ] && [ -w "$TMPDIR" ] && [ -x "$TMPDIR" ] || die "TMPDIR is not writable: $TMPDIR"
+export TMPDIR
+TMPDIR_REAL=$(realpath -m -- "${TMPDIR:?}") || die "cannot resolve TMPDIR: $TMPDIR"
 
+# Only default the cache to /mnt/data when that location is writable.
 if [ -z "${XDG_CACHE_HOME:-}" ] && [ -d /mnt/data ]; then
-  XDG_CACHE_HOME=/mnt/data/cache/s2blood-wgpu
+  cache_candidate=/mnt/data/cache/s2blood-wgpu
+  if [ -d "$cache_candidate" ] && [ -w "$cache_candidate" ] && [ -x "$cache_candidate" ]; then
+    XDG_CACHE_HOME=$cache_candidate
+  elif [ -d /mnt/data/cache ] && [ -w /mnt/data/cache ] &&
+    mkdir -p "$cache_candidate" 2>/dev/null && [ -w "$cache_candidate" ] && [ -x "$cache_candidate" ]; then
+    XDG_CACHE_HOME=$cache_candidate
+  fi
 fi
 if [ -n "${XDG_CACHE_HOME:-}" ]; then
-  export XDG_CACHE_HOME
   mkdir -p "$XDG_CACHE_HOME" || die "cannot create XDG_CACHE_HOME: $XDG_CACHE_HOME"
+  XDG_CACHE_HOME=$(realpath -m -- "$XDG_CACHE_HOME") || die "cannot resolve XDG_CACHE_HOME: $XDG_CACHE_HOME"
+  export XDG_CACHE_HOME
 fi
 
 # Overriding XDG_CACHE_HOME moves Blood's default package cache away from the
@@ -88,6 +103,8 @@ fi
 if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ -d "$HOME/.cache/blood/v1/pkgs" ]; then
   export BLOOD_PKG_CACHE="$HOME/.cache/blood/v1/pkgs"
 fi
+
+BUILD_LOCK="${S2BLOOD_BUILD_LOCK:-${TMPDIR:?}/s2blood-build.lock}"
 
 BLOOD_028_BIN=""
 if [ -n "${BLOOD_028:-}" ]; then
@@ -118,6 +135,15 @@ else
   echo "verify: Blood 0.0.28 not installed; using 0.0.26" >&2
 fi
 
+GITLEAKS_BIN=""
+if command -v gitleaks >/dev/null 2>&1; then
+  GITLEAKS_BIN=$(command -v gitleaks)
+elif [ -x "$HOME/.local/bin/gitleaks" ]; then
+  GITLEAKS_BIN="$HOME/.local/bin/gitleaks"
+else
+  die "gitleaks is not installed (not on PATH and not at \$HOME/.local/bin/gitleaks)"
+fi
+
 HAVE_FLOCK=0
 if command -v flock >/dev/null 2>&1; then
   HAVE_FLOCK=1
@@ -136,14 +162,14 @@ heavy() {
   local display="$*"
   if [ "$HAVE_FLOCK" = 1 ]; then
     if [ "$HAVE_IONICE" = 1 ] && [ "$HAVE_NICE" = 1 ]; then
-      step "[heavy] flock /tmp/s2blood-build.lock ionice -c3 nice -n 19 $display"
-      flock /tmp/s2blood-build.lock ionice -c3 nice -n 19 "$@"
+      step "[heavy] flock $BUILD_LOCK ionice -c3 nice -n 19 $display"
+      flock "$BUILD_LOCK" ionice -c3 nice -n 19 "$@"
     elif [ "$HAVE_NICE" = 1 ]; then
-      step "[heavy] flock /tmp/s2blood-build.lock nice -n 19 $display"
-      flock /tmp/s2blood-build.lock nice -n 19 "$@"
+      step "[heavy] flock $BUILD_LOCK nice -n 19 $display"
+      flock "$BUILD_LOCK" nice -n 19 "$@"
     else
-      step "[heavy] flock /tmp/s2blood-build.lock $display"
-      flock /tmp/s2blood-build.lock "$@"
+      step "[heavy] flock $BUILD_LOCK $display"
+      flock "$BUILD_LOCK" "$@"
     fi
   elif [ "$HAVE_IONICE" = 1 ] && [ "$HAVE_NICE" = 1 ]; then
     step "[heavy] ionice -c3 nice -n 19 $display"
@@ -159,8 +185,9 @@ heavy() {
 
 HEAD_SHA=$(git rev-parse --verify --quiet 'HEAD^{commit}' || true)
 
+DIFF_BASE=""
 find_diff_base() {
-  local ref=""
+  local ref="" base=""
   if [ -n "${S2BLOOD_VERIFY_BASE:-}" ]; then
     git rev-parse --verify --quiet "${S2BLOOD_VERIFY_BASE}^{commit}" >/dev/null ||
       die "S2BLOOD_VERIFY_BASE is not a commit: $S2BLOOD_VERIFY_BASE"
@@ -177,50 +204,38 @@ find_diff_base() {
         break
       fi
     done
+    if [ -z "$ref" ] && git rev-parse --verify --quiet '@{upstream}^{commit}' >/dev/null; then
+      ref='@{upstream}'
+    fi
   fi
   if [ -n "$ref" ]; then
-    git merge-base HEAD "$ref" 2>/dev/null && return 0
-  fi
-  if [ -n "$HEAD_SHA" ]; then
-    printf '%s\n' "$HEAD_SHA"
+    if ! base=$(git merge-base HEAD "$ref" 2>/dev/null); then
+      die "cannot compute merge-base between HEAD and $ref (merge-base mismatch)"
+    fi
+    DIFF_BASE=$base
     return 0
   fi
-  return 1
+  # No base ref or configured upstream: only local changes remain to scan.
+  if [ -n "$HEAD_SHA" ]; then
+    DIFF_BASE=$HEAD_SHA
+    return 0
+  fi
+  DIFF_BASE=""
+  return 0
 }
+find_diff_base
 
-DIFF_BASE=$(find_diff_base || true)
-
-# Guarded cleanup: only remove exact temp paths under TMPDIR.
-remove_guarded() {
-  local raw=${1:?}
-  local root target
-  [ -n "${TMPDIR:-}" ] || return 1
-  root=$(realpath -m -- "${TMPDIR:?}") || return 1
-  target=$(realpath -m -- "$raw") || return 1
-  case "$target" in
-    "$root"/*)
-      if [ -e "$target" ] || [ -L "$target" ]; then
-        rm -f -- "$target"
-      fi
-      ;;
-    *)
-      echo "verify: refusing to delete outside TMPDIR: $target" >&2
-      return 1
-      ;;
-  esac
-}
-
+OUT_DIR=""
 T3B_BIN=""
 DESKTOP_BIN=""
 
 cleanup() {
   local rc=$?
   trap - EXIT
-  if [ -n "$T3B_BIN" ] && [ -e "$T3B_BIN" ]; then
-    remove_guarded "$T3B_BIN" || true
-  fi
-  if [ -n "$DESKTOP_BIN" ] && [ -e "$DESKTOP_BIN" ]; then
-    remove_guarded "$DESKTOP_BIN" || true
+  if [ -n "${OUT_DIR:-}" ] && [ ! -L "$OUT_DIR" ]; then
+    if [[ "$(realpath -m -- "${OUT_DIR:?}")" == "${TMPDIR_REAL:?}"/s2blood-verify.* ]]; then
+      rm -rf -- "${OUT_DIR:?}"
+    fi
   fi
   exit "$rc"
 }
@@ -229,7 +244,10 @@ trap cleanup EXIT
 check_git_diff() {
   step "git diff --check"
   git diff --check
-  if [ -n "$DIFF_BASE" ] && [ "$DIFF_BASE" != "$HEAD_SHA" ]; then
+  if [ -n "$DIFF_BASE" ] && [ "$DIFF_BASE" = "$HEAD_SHA" ]; then
+    step "git diff --cached --check"
+    git diff --cached --check
+  elif [ -n "$DIFF_BASE" ]; then
     step "git diff --check $DIFF_BASE"
     git diff --check "$DIFF_BASE" -- .
   fi
@@ -238,34 +256,33 @@ check_git_diff() {
 leakage_lint() {
   step "leakage lint: non-test *.blood files must not reference t3.acp_registry.lab or *_tests modules"
   local count
-  count=$(find src desktop -type f -name '*.blood' ! -name '*_tests.blood' -print 2>/dev/null | wc -l)
+  count=$(find src desktop -path '*/.blood' -prune -o -type f -name '*.blood' ! -name '*_tests.blood' -print 2>/dev/null | wc -l || true)
   if [ "$count" -eq 0 ]; then
     echo "verify: warning: no non-test .blood files found under src/ or desktop/" >&2
     return 0
   fi
   # shellcheck disable=SC2016
-  if ! find src desktop -type f -name '*.blood' ! -name '*_tests.blood' -print0 | xargs -0 awk '
+  if ! find src desktop -path '*/.blood' -prune -o -type f -name '*.blood' ! -name '*_tests.blood' -print0 | xargs -0 awk '
     BEGIN { bad = 0 }
     {
       line = $0
-      if (index(line, "t3.acp_registry.lab") > 0) {
+      if (line ~ /(^|[^A-Za-z0-9_])t3\.acp_registry\.lab([^A-Za-z0-9_]|$)/) {
         printf "verify: %s:%d: forbidden reference to t3.acp_registry.lab: %s\n", FILENAME, FNR, line > "/dev/stderr"
         bad = 1
       }
+      if (line ~ /^[[:space:]]*namespace[[:space:]]+([A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*_tests([^A-Za-z0-9_]|$)/) {
+        printf "verify: %s:%d: forbidden non-test namespace *_tests declaration: %s\n", FILENAME, FNR, line > "/dev/stderr"
+        bad = 1
+      }
       rest = line
-      while (match(rest, /[A-Za-z_][A-Za-z0-9_]*_tests([^A-Za-z0-9_]|$)/)) {
-        matched = substr(rest, RSTART, RLENGTH)
-        toklen = length(matched)
-        if (substr(matched, toklen, 1) !~ /[A-Za-z0-9_]/) {
-          toklen = toklen - 1
-        }
-        tok = substr(matched, 1, toklen)
-        suffix = substr(rest, RSTART + toklen)
-        if (substr(suffix, 1, 6) != ".blood") {
+      while (match(rest, /[A-Za-z_][A-Za-z0-9_]*_tests\.[A-Za-z_][A-Za-z0-9_]*/)) {
+        tok = substr(rest, RSTART, RLENGTH)
+        after = substr(rest, RSTART + RLENGTH)
+        if (!(tok ~ /\.blood$/ && substr(after, 1, 1) !~ /[A-Za-z0-9_]/)) {
           printf "verify: %s:%d: forbidden *_tests module reference (%s): %s\n", FILENAME, FNR, tok, line > "/dev/stderr"
           bad = 1
         }
-        rest = substr(rest, RSTART + toklen)
+        rest = substr(rest, RSTART + RLENGTH)
       }
     }
     END { exit bad ? 1 : 0 }
@@ -275,32 +292,55 @@ leakage_lint() {
   echo "ok: leakage lint" >&2
 }
 
-run_gitleaks() {
-  if ! command -v gitleaks >/dev/null 2>&1; then
-    echo "==> gitleaks: not installed; skipping secret scan" >&2
-    return 0
+emit_local_added_lines() {
+  if [ -n "$HEAD_SHA" ]; then
+    git diff HEAD --no-ext-diff --no-color --unified=0 -- . || true
+  else
+    git diff --cached --no-ext-diff --no-color --unified=0 -- . || true
+    git diff --no-ext-diff --no-color --unified=0 -- . || true
   fi
-  step "gitleaks: scanning diff/staged/worktree/untracked for secrets"
-  local out status
+  while IFS= read -r -d '' path; do
+    [ -f "$path" ] || continue
+    git diff --no-index --no-ext-diff --no-color --unified=0 -- /dev/null "$path" 2>/dev/null || true
+  done < <(git ls-files --others --exclude-standard -z -- .)
+}
+
+filter_added_lines() {
+  awk '
+    BEGIN { in_hunk = 0 }
+    /^diff --git / { in_hunk = 0; next }
+    /^@@ / { in_hunk = 1; next }
+    in_hunk && /^\+/ { print substr($0, 2) }
+  '
+}
+
+run_gitleaks() {
+  local failed=0 out status
+  if [ -n "$DIFF_BASE" ] && [ -n "$HEAD_SHA" ] && [ "$DIFF_BASE" != "$HEAD_SHA" ]; then
+    step "gitleaks: scanning commits ${DIFF_BASE}..HEAD"
+    set +e
+    out=$("$GITLEAKS_BIN" git --no-banner --no-color --redact --verbose --log-opts="${DIFF_BASE}..HEAD" 2>&1)
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+      printf '%s\n' "$out" >&2
+      failed=1
+    fi
+  fi
+  step "gitleaks: scanning added lines in staged/unstaged/untracked changes"
   set +e
   out=$(
-    {
-      if [ -n "$DIFF_BASE" ]; then
-        git diff --no-ext-diff --no-color --unified=0 "$DIFF_BASE" -- .
-      else
-        git diff --cached --no-ext-diff --no-color --unified=0 -- . || true
-        git diff --no-ext-diff --no-color --unified=0 -- . || true
-      fi
-      while IFS= read -r -d '' path; do
-        [ -f "$path" ] || continue
-        git diff --no-index --no-ext-diff --no-color --unified=0 -- /dev/null "$path" 2>/dev/null || true
-      done < <(git ls-files --others --exclude-standard -z -- .)
-    } | gitleaks stdin --no-banner --no-color --redact --verbose 2>&1
+    emit_local_added_lines |
+      filter_added_lines |
+      "$GITLEAKS_BIN" stdin --no-banner --no-color --redact --verbose 2>&1
   )
   status=$?
   set -e
   if [ "$status" -ne 0 ]; then
     printf '%s\n' "$out" >&2
+    failed=1
+  fi
+  if [ "$failed" -ne 0 ]; then
     die "gitleaks reported leaks in the change set (expected 0)"
   fi
   echo "ok: gitleaks 0 leaks" >&2
@@ -314,6 +354,7 @@ blood_smoke_test() {
 }
 
 desktop_prepare() {
+  [ "$(uname -s)" = Linux ] || return 0
   if [ ! -x ./desktop/tools/wgpu-clang ]; then
     return 0
   fi
@@ -338,10 +379,10 @@ if [ "$MODE" = fast ]; then
 fi
 
 # --- merge checks ---
-T3B_BIN="$TMPDIR/t3b-verify-$$"
-DESKTOP_BIN="$TMPDIR/s2blood-desktop-verify-$$"
-remove_guarded "$T3B_BIN" || true
-remove_guarded "$DESKTOP_BIN" || true
+OUT_DIR=$(mktemp -d "${TMPDIR:?}/s2blood-verify.XXXXXX")
+chmod 700 "$OUT_DIR"
+T3B_BIN="$OUT_DIR/t3b"
+DESKTOP_BIN="$OUT_DIR/s2blood-desktop"
 
 step "Blood $PRIMARY_LABEL: check --frozen"
 heavy "$PRIMARY_BLOOD" check --frozen
@@ -363,14 +404,14 @@ fi
 desktop_prepare
 export BLOOD="$PRIMARY_BLOOD"
 
-step "Desktop: check"
-heavy ./desktop/build.sh check
+step "Desktop: check --frozen"
+heavy ./desktop/build.sh check --frozen
 
-step "Desktop: test"
-heavy ./desktop/build.sh test
+step "Desktop: test --frozen"
+heavy ./desktop/build.sh test --frozen
 
-step "Desktop: release build"
-heavy ./desktop/build.sh --release -o "$DESKTOP_BIN"
+step "Desktop: release build --frozen"
+heavy ./desktop/build.sh --frozen --release -o "$DESKTOP_BIN"
 [ -x "$DESKTOP_BIN" ] || die "desktop release build did not produce executable: $DESKTOP_BIN"
 echo "ok: desktop release binary built" >&2
 
