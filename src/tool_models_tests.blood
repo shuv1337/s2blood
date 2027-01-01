@@ -163,3 +163,35 @@ test "MCP pools: capabilities, quota placement, named failover and accepted retr
         }
     }
 }
+
+test "MCP pools: same-seat failover keeps a restricted parent's held agent mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-mode-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            std.sys.Fs.write_atomic(t3.settings.path(), r#"{"providerInstances":{"a":{"driver":"cursor","enabled":true,"disableOnUsageLimit":true},"b":{"driver":"cursor","enabled":true,"disableOnUsageLimit":true}}}"#)?
+            assert t3.settings.reload()
+            let p = t3.js(r#"{"driver":"cursor","enabled":true,"installed":true,"status":"ready","models":[{"slug":"shared","capabilities":{"optionDescriptors":[{"id":"control","type":"boolean","role":"mode"}]}}]}"#)
+            for id in ["a", "b"] {
+                p.sets("instanceId", id)
+                t3.memory.Memory.put("providers:snap:$id", p.bytes().view_of())
+            }
+            t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p', 'project', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
+            let outside = t3.tools.Caller { session: "outside", access: "full-access", capabilities: ["orchestration"] }
+            let parent = call(outside, "t3_thread_launch", r#"{"title":"Parent","projectId":"p","runtimeMode":"approval-required","modelSelection":{"instanceId":"a","model":"shared","options":{"control":true}},"message":"Start","workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+            let who = t3.tools.Caller { session: "agent", thread: parent.str("threadId"), instance: "a", capabilities: ["orchestration"] }
+            let held = t3.orch.thread(who.thread)?
+            assert held.str("runtimeMode") == "approval-required" && held.get("modelSelection.options").item(0).bool("value")
+            let task = call(who, "delegate_task", r#"{"task":"Check","target":{"providerInstanceId":"a","allowPoolFailover":true}}"#)?
+            assert task.str("providerInstanceId") == "a"
+            assert t3.orch.thread(task.str("childThreadId"))?.get("modelSelection.options").same(held.get("modelSelection.options"))
+            // If preflight checked b and a recovered, a's mode still needs validation.
+            let changed = t3.js(r#"{"type":"delegated_task.request","creationSource":"mcp","namedInstance":{"allowPoolFailover":true,"validatedInstanceId":"b"}}"#)
+            changed.set("modelSelection", held.get("modelSelection"))
+            assert t3.provider_route.prepare(mut changed, held)? is .Some(e) && e.name == "OrchestratorRuntimeModeAboveCeilingError"
+        }
+    }
+}
