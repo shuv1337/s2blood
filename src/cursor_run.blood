@@ -56,8 +56,10 @@ priv fn cu_live(s: Cu) -> bool { !s.turn.over }
 // ---- the worker
 
 /// `CursorAgentSdkRunnerError`. `cause` is the worker's `{name, message, code, status, cause}`.
-/// Its `message` is shown and stored by some callers: it says what the cause says only where T3 Code wrote the cause.
-priv fn cu_error(method: str, cause: str) -> str { ob([("_tag", "\"CursorAgentSdkRunnerError\""), ("method", q(method)), ("message", q(if method is "worker.launch" | "worker.spawn" | "worker.cwd" { cu_words_of(method, cause) } else { "Cursor Agent SDK $method failed." })), ("cause", cause.clone())]) }
+/// Its `message` is shown and stored by some callers, so it never says what a worker said, whatever method that names.
+priv fn cu_error(method: str, cause: str) -> str { ob([("_tag", "\"CursorAgentSdkRunnerError\""), ("method", q(method)), ("message", q("Cursor Agent SDK $method failed.")), ("cause", cause.clone())]) }
+/// The same error for a cause T3 Code wrote here, before any worker ran: `local`, and its `message` says the cause.
+priv fn cu_local_error(method: str, cause: str) -> str { with(cu_error(method, cause), [("message", q(cu_words_of(method, cause))), ("local", "true")]) }
 priv fn cu_plain_error(message: str) -> str { ob([("name", "\"Error\""), ("message", q(message))]) }
 
 /// `cursorSdkFailureMessage`.
@@ -88,17 +90,17 @@ priv fn cu_blocked(e: str) -> Vec<str> {
 
 priv fn cu_launch() -> (Vec<str>, Vec<str>) needs { t3.World } fails { No } {
     if t3.cursor.worker() is .Some(worker) { return worker }
-    fail No { cause: cu_error("worker.launch", cu_plain_error(t3.cursor.worker_missing())) }
+    fail No { cause: cu_local_error("worker.launch", cu_plain_error(t3.cursor.worker_missing())) }
 }
 
 /// The worker's program did not start: what the system said of it, by name where it has one.
 priv fn cu_unspawned(program: str, cwd: str, e: std.os.Errno) -> str {
     let name = e.name()
-    cu_error("worker.spawn", cu_plain_error("Could not start the Cursor SDK worker $program in $cwd: ${e.message()} (${if name.len > 0 { name } else { "errno ${e.code}" }})."))
+    cu_local_error("worker.spawn", cu_plain_error("Could not start the Cursor SDK worker $program in $cwd: ${e.message()} (${if name.len > 0 { name } else { "errno ${e.code}" }})."))
 }
 
 /// The session's folder cannot be worked in. That is its thread's trouble: `cu_seat` does not rest the seat for it.
-priv fn cu_no_folder(cwd: str) -> str { cu_error("worker.cwd", cu_plain_error("The folder this session works in, $cwd, is missing or cannot be opened. Restore it, or continue in a thread with another folder.")) }
+priv fn cu_no_folder(cwd: str) -> str { cu_local_error("worker.cwd", cu_plain_error("The folder this session works in, $cwd, is missing or cannot be opened. Restore it, or continue in a thread with another folder.")) }
 
 // ponytail: one worker per session; the original shares one between all of them. Share it when many Cursor threads run at once.
 priv fn cu_wake(mut s: Cu) needs { t3.World } fails { No } {

@@ -11,6 +11,8 @@ struct Inputs {
     can_narrow: bool = false,
     /// Seats that sit out after a failed launch: `cooling`.
     cooling: Vec<str> = [],
+    /// The thread has a turn in progress, whose session holds its seat.
+    active_run: bool = false,
 }
 
 priv fn inputs(s: t3.V, project: str, mode: str, cwd: str = "") -> Inputs needs { t3.World } {
@@ -533,8 +535,10 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
     // seat was decided above, and one picked on purpose is tried again. With no peer the thread keeps its seat: its
     // session there may be running, and its turn is what tries the seat again.
     let stay = if to.len > 0 { to.clone() } else { id.clone() }
-    // `/logout` signs out the seat the thread is on: it is never sent to another.
-    if !first && !c.has("namedInstance") && !c.bool("modelSelectionExplicit") && e.cooling.contains(stay) && pool(e.settings, stay).len > 0 && !t3.scopes.signs_out(c.raw, "text") {
+    // What belongs to the session the thread has stays on its seat: anything sent while a turn is in progress, a
+    // steer or restart, and a bare `/logout` or `/compact`.
+    let bound = e.active_run || (c.str("deliveryIntent") is "steer" | "restart") || (c.get("attachments").len() == 0 && (std.text.lower(c.str("text").trim()) is "/logout" | "/compact"))
+    if !first && !bound && !c.has("namedInstance") && !c.bool("modelSelectionExplicit") && e.cooling.contains(stay) && pool(e.settings, stay).len > 0 {
         let peer = pick(e, selection, true, 0)
         if peer.len > 0 { to = peer }
     }
@@ -584,6 +588,7 @@ pub fn prepare(mut c: t3.V, t: t3.V, launch: bool = false) -> Option<t3.orch.Ref
         else if c.str("type") == "delegated_task.request" { cwd = t3.tool_models.folder(t)? }
     }
     let e = inputs(s, project, if c.has("runtimeMode") { c.str("runtimeMode") } else { t.str("runtimeMode") }, cwd)
+    e.active_run = !first && t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status in ('preparing','starting','running','waiting')", [.Text(t.str("id"))])? > 0
     // Keep the validated alias candidate and its options on the first turn, even
     // when the thread was created without a prompt and the send carries no alias.
     if checked_alias || first_alias_send {

@@ -135,7 +135,7 @@ test "OpenCode 2 keeps un-restored MCP registrations across reconnect retries" {
 }
 
 test "Cursor worker: a failure says why in the message that callers show" {
-    let missing = cu_error("worker.launch", cu_plain_error("Set T3CODE_CURSOR_WORKER."))
+    let missing = cu_local_error("worker.launch", cu_plain_error("Set T3CODE_CURSOR_WORKER."))
     assert peek(missing, "_tag") == "CursorAgentSdkRunnerError" && peek(missing, "method") == "worker.launch"
     assert peek(missing, "message") == "Cursor Agent SDK worker.launch failed: Set T3CODE_CURSOR_WORKER."
     assert raw(missing, "cause") == cu_plain_error("Set T3CODE_CURSOR_WORKER.")
@@ -153,11 +153,14 @@ test "Cursor worker: a failure says why in the message that callers show" {
     assert cu_words_of("agent.create", gone) == "Cursor Agent SDK agent.create failed: Cursor SDK worker exited unexpectedly (code 1)." && peek(cu_error("agent.create", gone), "message") == "Cursor Agent SDK agent.create failed."
     assert dig(cu_error("agent.create", gone), "cause.cause.message") == "stderr of the worker"
     // The message is shown and stored, so it loses its secrets and is bounded. The cause keeps what it was given.
-    let leaky = cu_error("worker.spawn", cu_plain_error("GET https://user:hunter2@api.example.invalid/v1/agents?key=hunter3 failed (ECONNRESET) with token=hunter4 and Authorization: Bearer hunter5"))
+    let leaky = cu_local_error("worker.spawn", cu_plain_error("GET https://user:hunter2@api.example.invalid/v1/agents?key=hunter3 failed (ECONNRESET) with token=hunter4 and Authorization: Bearer hunter5"))
     for secret in ["hunter2", "hunter3", "hunter4", "hunter5"] { assert !peek(leaky, "message").contains(secret) }
     assert peek(leaky, "message").starts_with("Cursor Agent SDK worker.spawn failed: GET https://api.example.invalid/v1/agents failed (ECONNRESET) with token=[REDACTED] and ") && !cu_words_of("run.wait", raw(leaky, "cause")).contains("hunter")
     assert dig(leaky, "cause.message").contains("hunter5")
-    assert t3.wire.units(peek(cu_error("worker.launch", cu_plain_error(std.text.repeat("long ", 2000))), "message")) == 4096
+    assert t3.wire.units(peek(cu_local_error("worker.launch", cu_plain_error(std.text.repeat("long ", 2000))), "message")) == 4096
+    // A worker cannot have its own words shown by naming such a method.
+    let forged = cu_error("worker.launch", cu_plain_error("secret"))
+    assert peek(forged, "message") == "Cursor Agent SDK worker.launch failed." && t3.failures.known(t3.js(forged)) == "" && flag(missing, "local") && !present(forged, "local")
     // A person is shown why the worker did not start, not only that the turn did not. What the SDK said stays out.
     for e in [missing, unspawned, cu_no_folder("/work/gone")] {
         let turn = wrapped(Who { session: "s1", driver: "cursor", instance: "seat" }, "turn", "{}", e)
