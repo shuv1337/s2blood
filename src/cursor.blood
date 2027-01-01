@@ -214,8 +214,9 @@ priv fn worker_at(entry: str, original: Vec<str>) -> Option<(Vec<str>, Vec<str>)
     if !t3.paths.is_file(real) { return .None }
     let env = original.clone()
     let node = t3.instances.which("node", env) ?? return .None
+    let executable = std.sys.Fs.resolve(node) ?? return .None
     t3.instances.put(mut env, "ELECTRON_RUN_AS_NODE", "1")
-    .Some(([node, real, "__cursor-sdk-worker"], env))
+    .Some(([executable, real, "__cursor-sdk-worker"], env))
 }
 
 /// An explicit worker wins. Only absolute clients identify an install: never search a project
@@ -265,9 +266,9 @@ test "Cursor worker: scripts need Node, standalone installs beside linked client
             assert worker_at("$up$dir/runtime/t3", cfg.env) is .Some(rel) && rel.0[0] == shell
             assert worker() is .Some(w) && w.0 == [shell.clone(), "__cursor-sdk-worker"] && w.1 == cfg.env
             std.sys.Fs.write_atomic("$dir/runtime/bin.mjs", "")?
-            assert worker_at("$up$dir/runtime/bin.mjs", ["PATH=$dir"]) is .Some(script) && script.0[1] == "$dir/runtime/bin.mjs"
+            assert worker_at("$up$dir/runtime/bin.mjs", ["PATH=$up$dir"]) is .Some(script) && script.0[0] == shell && script.0[1] == "$dir/runtime/bin.mjs"
             t3.core.Cfg.set_env(["PATH=$dir"])
-            assert worker() is .Some(js) && js.0 == ["$dir/node", "$dir/runtime/bin.mjs", "__cursor-sdk-worker"] && js.1.contains("ELECTRON_RUN_AS_NODE=1")
+            assert worker() is .Some(js) && js.0 == [shell.clone(), "$dir/runtime/bin.mjs", "__cursor-sdk-worker"] && js.1.contains("ELECTRON_RUN_AS_NODE=1")
             std.sys.Fs.write_atomic("$dir/bin.mjs", "")?
             assert worker() is .Some(local) && local.0[1] == "$dir/bin.mjs"
             t3.core.Cfg.set_env(["T3CODE_CURSOR_WORKER=$dir/runtime/t3"])
