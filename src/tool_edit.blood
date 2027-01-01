@@ -95,23 +95,38 @@ pub fn transfer(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wor
     match t3.tool_shared.dispatch(who, c)? { .Ok(d) => .Ok(t3.json.bytes("{\"sequence\":${d.sequence},\"targetThreadId\":${t3.q(to)}}")), .Err(e) => t3.tool_shared.refused(e) }
 }
 
+priv fn configured(t: t3.V) -> t3.V {
+    let o = t3.js("{}")
+    o.set("threadId", t.get("id"))
+    for k in ["modelSelection", "runtimeMode", "interactionMode"] { o.set(k, t.get(k)) }
+    if t.has("autoSettleDisabledAt") { o.set("autoSettle", t3.js_bool(false)) } else { o.setn("autoSettle") }
+    o
+}
+
 pub fn configure(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     let t = match thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let id = t.str("id")
     let to = i.get("modelSelection")
-    if to.is_null() {
-        let o = t3.js("{}")
-        o.set("threadId", t.get("id"))
-        for k in ["modelSelection", "runtimeMode", "interactionMode"] { o.set(k, t.get(k)) }
-        return .Ok(o.bytes())
+    let auto = i.defined("autoSettle")
+    if to.is_null() && !auto { return .Ok(configured(t).bytes()) }
+    if auto && t.has("archivedAt") { return no("invalid_request", "Cannot configure auto-settle on an archived thread. Unarchive it first.") }
+    if !to.is_null() {
+        let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
+        let offered = t3.js("[]")
+        let models = t3.tool_models.provider_of(t3.tool_models.providers(""), to.str("instanceId")).get("models")
+        for n in 0..models.len() { let d = t3.tool_models.descriptors(models.item(n)); for k in 0..d.len() { offered.push(d.item(k)) } }
+        if t3.tool_models.own_mode(g.runtime, to.get("options"), offered, if t.str("modelSelection.instanceId") == to.str("instanceId") { t.get("modelSelection.options") } else { t3.js_null() }) is .Some(a) { return a }
+        let c = made(if t.str("providerInstanceId") == to.str("instanceId") { "thread.model-selection.set" } else { "provider.switch" }, id)
+        c.set("modelSelection", to)
+        match t3.tool_shared.dispatch(who, c)? { .Ok(_) => {}, .Err(e) => return t3.tool_shared.refused(e) }
     }
-    let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
-    let offered = t3.js("[]")
-    let models = t3.tool_models.provider_of(t3.tool_models.providers(""), to.str("instanceId")).get("models")
-    for n in 0..models.len() { let d = t3.tool_models.descriptors(models.item(n)); for k in 0..d.len() { offered.push(d.item(k)) } }
-    if t3.tool_models.own_mode(g.runtime, to.get("options"), offered, if t.str("modelSelection.instanceId") == to.str("instanceId") { t.get("modelSelection.options") } else { t3.js_null() }) is .Some(a) { return a }
-    let c = made(if t.str("providerInstanceId") == to.str("instanceId") { "thread.model-selection.set" } else { "provider.switch" }, t.str("id"))
-    c.set("modelSelection", to)
-    send(who, c)?
+    if auto {
+        let c = made("thread.auto-settle.set", id)
+        c.setb("enabled", i.get("autoSettle").is_null())
+        match t3.tool_shared.dispatch(who, c)? { .Ok(_) => {}, .Err(e) => return t3.tool_shared.refused(e) }
+    }
+    let fresh = t3.orch.thread(id)?
+    .Ok(configured(fresh).bytes())
 }
 
 pub fn organize(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
