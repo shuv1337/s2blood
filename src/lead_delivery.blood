@@ -15,6 +15,18 @@ fn supervised(ctx: Context, id: str) -> t3.V {
 
 fn validate_change(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.core.Cfg, t3.memory.Memory, std.sys.Clock } fails { t3.sqlite.SqlError, Denied } {
     let ctx = local_context(db)?
+    let ceiling = t3.store.text(db, "select json_object('runtime',max_runtime_mode,'interaction',max_interaction_mode) from shuv_supervisor_deliveries where admission_origin='inbound' and claimed_target_environment_id=? and claimed_target_thread_id=? and state in ('pending','dispatched','superseding','cancelling') and max_runtime_mode is not null order by rowid limit 1", [.Text(ctx.here.clone()), .Text(p.thread.clone())])?
+    if ceiling is .Some(text) {
+        let cap = t3.js(text)
+        for ev in p.events {
+            if ev.kind != "thread.runtime-mode-updated" && ev.kind != "thread.interaction-mode-updated" { continue }
+            let asked = modes(t3.js_bytes(ev.payload.view_of()))
+            if t3.mcp_http.rank(asked.runtime) > t3.mcp_http.rank(cap.str("runtime")) ||
+                (asked.interaction == "default" && cap.str("interaction") == "plan") {
+                fail denied("An inbound supervisor wake is queued under a narrower mode ceiling.")
+            }
+        }
+    }
     let b = local_owner(ctx.graph, ctx.here, p.thread)
     let e = supervised(ctx, p.thread)
     if b.is_null() && !e.has("parent") { return }
@@ -294,7 +306,7 @@ fn row_json(db: t3.sqlite.Db, key: str) -> t3.V needs { t3.sqlite.Lib } fails { 
 
 fn opt_val(v: t3.V, path: str) -> t3.sqlite.Val {
     let x = v.get(path)
-    if x.is_null() { .Null } else if x.raw is .Str { .. } { .Text(x.text()) } else if x.raw is .Number { .. } { .Int(x.int(path)) } else { .Text(x.json()) }
+    if x.is_null() { .Null } else if x.raw is .Str { .. } { .Text(x.text()) } else if x.raw is .Number { .. } { .Int(v.int(path)) } else { .Text(x.json()) }
 }
 
 fn restore_old_row(db: t3.sqlite.Db, key: str, old: t3.V) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
@@ -418,7 +430,7 @@ fn authenticated_peer(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { D
             fail denied("This peer session is no longer active.")
         }
         s.str("label")
-    } else { who.label.clone() }
+    } else { fail denied("This inbound peer session is not authenticated.") }
     let label = if raw_label.starts_with(t3.peers_links.PREFIX) { raw_label[t3.cut.at(raw_label, t3.peers_links.PREFIX.len)..raw_label.len].clone() } else { raw_label }
     if label.len == 0 { fail denied("The inbound peer session has no linked environment identity.") }
     let rows = t3.orch.rows("select json_object('environmentId',environment_id,'label',label,'access',access,'linkedAt',linked_at,'secretName',secret_name,'expiresAt',iif(fenced=1,expires_at,linked_at)) from peer_environment_links", [])? catch {
@@ -434,9 +446,6 @@ fn authenticated_peer(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { D
     if link.is_null() { fail denied("A live bilateral environment link is required.") }
     if server_session {
         let s = t3.js(session ?? "{}")
-        let issued = t3.core.parse_iso(s.str("issuedAt"))
-        let epoch = t3.core.parse_iso(link.str("linkedAt"))
-        if issued < epoch { fail denied("This inbound peer session belongs to an older link pairing.") }
         let link_epoch = "${link.str("linkedAt")}:${link.str("secretName")}"
         let bind_key = "lead:peer-session:${who.client}"
         let bound = t3.memory.Memory.get(bind_key)
@@ -550,6 +559,9 @@ fn inbound_deliver(who: t3.tools.Caller, args: t3.V) -> t3.V needs { t3.World } 
         let claimed_gen = if row.is_null() { 0 } else { row.int("claimedGeneration") }
         let intent_old = parse_intent(row)
         let pending_gen = if intent_old.is_null() { 0 } else { intent_old.int("generation") }
+        if !row.is_null() && row.str("state") == "cancelling" && !intent_old.is_null() && generation >= intent_old.int("generation") {
+            fail no("persistence_error", "Prior inbound wake withdrawal is unconfirmed.")
+        }
         if !row.is_null() && row.str("state") == "acknowledged" {
             return t3.js("{\"done\":true,\"reply\":${wake_reply("observed", claimed_gen, row.str("deliveryReceipt")).json()}}")
         }
@@ -660,17 +672,26 @@ fn inbound_deliver(who: t3.tools.Caller, args: t3.V) -> t3.V needs { t3.World } 
                 .Text(wake.json()), .Text(now.clone()), .Text(mut_required.runtime.clone()), .Text(mut_required.interaction.clone()),
                 .Text(mut_max.runtime.clone()), .Text(mut_max.interaction.clone()), .Text(peer_session.clone()), .Text(intent.json()), .Int(attempt)])?
         } else {
+            let defer_int = if mut_old_run.len > 0 { 1 } else { 0 }
             let _ = db.exec("""
-                update shuv_supervisor_deliveries set state='pending', payload_fingerprint=?, payload_json=?,
-                  required_runtime_mode=?, required_interaction_mode=?, max_runtime_mode=?, max_interaction_mode=?,
-                  pending_retarget_json=?, attempt_count=?, claimed_generation=null, claimed_target_environment_id=null,
-                  claimed_target_project_id=null, claimed_target_thread_id=null, delivery_receipt_id=null,
-                  cancellation_kind=null, cancel_requested_at=null, cancel_requested_generation=null,
-                  uncertain_replacement_generation=null, next_retry_at=null, last_error=null, updated_at=?
-                where event_key=?
+                update shuv_supervisor_deliveries set
+                  state=case when ?11=1 then 'cancelling' else 'pending' end,
+                  payload_fingerprint=?1, payload_json=?2, required_runtime_mode=?3, required_interaction_mode=?4,
+                  max_runtime_mode=?5, max_interaction_mode=?6, pending_retarget_json=?7, attempt_count=?8,
+                  claimed_generation=case when ?11=1 then claimed_generation else null end,
+                  claimed_target_environment_id=case when ?11=1 then claimed_target_environment_id else null end,
+                  claimed_target_project_id=case when ?11=1 then claimed_target_project_id else null end,
+                  claimed_target_thread_id=case when ?11=1 then claimed_target_thread_id else null end,
+                  delivery_receipt_id=case when ?11=1 then delivery_receipt_id else null end,
+                  cancellation_kind=case when ?11=1 then 'transfer' else null end,
+                  cancel_requested_at=case when ?11=1 then coalesce(cancel_requested_at,?9) else null end,
+                  cancel_requested_generation=case when ?11=1 then cancel_requested_generation else null end,
+                  uncertain_replacement_generation=case when ?11=1 then uncertain_replacement_generation else null end,
+                  next_retry_at=null, last_error=null, updated_at=?9
+                where event_key=?10
                 """, [.Text(fingerprint.clone()), .Text(wake.json()), .Text(mut_required.runtime.clone()), .Text(mut_required.interaction.clone()),
                 .Text(mut_max.runtime.clone()), .Text(mut_max.interaction.clone()), .Text(intent.json()), .Int(attempt),
-                .Text(now), .Text(key.clone())])?
+                .Text(now), .Text(key.clone()), .Int(defer_int)])?
         }
         let out = t3.js("{}")
         out.setb("done", false)
@@ -715,6 +736,15 @@ fn inbound_deliver(who: t3.tools.Caller, args: t3.V) -> t3.V needs { t3.World } 
             })?
             return wake_reply("blocked", 0, "", "Prior wake withdrawal is unconfirmed.")
         }
+        t3.store.tx({ db =>
+            let _ = db.exec("""
+                update shuv_supervisor_deliveries set state='pending', claimed_generation=null,
+                  claimed_target_environment_id=null, claimed_target_project_id=null, claimed_target_thread_id=null,
+                  delivery_receipt_id=null, cancellation_kind=null, cancel_requested_at=null,
+                  cancel_requested_generation=null, uncertain_replacement_generation=null, next_retry_at=null,
+                  last_error=null, updated_at=? where event_key=? and state='cancelling' and pending_retarget_json is not null
+                """, [.Text(t3.core.now_iso()), .Text(outcome.str("key"))])?
+        })?
     }
     let c = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"explicitQueue":true,"createdBy":"agent","creationSource":"mcp"}"#)
     c.sets("commandId", outcome.str("command"))
@@ -1178,8 +1208,8 @@ fn remote_cancel(event: str, row: t3.V, info: t3.V) needs { t3.World } fails { t
     t3.store.tx({ db =>
         let _ = db.exec("""
             update shuv_supervisor_deliveries set
-              state=case when ?2 = 'final' then 'cancelling' when state = 'cancelling' then 'cancelling' else 'superseding' end,
-              cancellation_kind=?, cancel_requested_generation=?, cancel_requested_at=coalesce(cancel_requested_at,?), updated_at=?
+              state=case when cancellation_kind='final' or ?2 = 'final' then 'cancelling' when state = 'cancelling' then 'cancelling' else 'superseding' end,
+              cancellation_kind=case when cancellation_kind='final' then 'final' else ?3 end, cancel_requested_generation=?, cancel_requested_at=coalesce(cancel_requested_at,?), updated_at=?
             where event_key=? and admission_origin='local' and state in ('dispatched','superseding','cancelling')
             """, [.Text(t3.core.now_iso()), .Text(kind.clone()), .Text(kind.clone()), .Int(expected), .Text(t3.core.now_iso()), .Text(t3.core.now_iso()), .Text(event.clone())])?
     })?

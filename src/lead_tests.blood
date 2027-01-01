@@ -678,10 +678,12 @@ test "lead supervision: cross-host inbound wake admission, fences, ceilings and 
             let fenced = creation("fenced", "full-access", "default", "web")
             fenced.set("linkOrigin", t3.js(r#"{"sessionId":"other-link","label":"Other","access":"auto"}"#))
             assert t3.commands.dispatch(fenced)? is .Ok(_)
+            put_peer_session("session-a", "Peer A")?
+            put_peer_session("someone-else", "Someone Else")?
             let caller = peer_caller("session-a", "Peer A")
             let plain = t3.tools.Caller { client: "session-a", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
             let read_only = peer_caller("session-a", "Peer A", "read-only", "read-only", "default")
-            let wrong_label = peer_caller("session-a", "Someone Else")
+            let wrong_label = peer_caller("someone-else", "Someone Else")
             let w1 = wake_of("peer-a", "worker-1", "completion", "run-1", "terminal", "Peer A finished")
             let w2 = wake_of("peer-a", "worker-1", "completion", "run-2", "terminal", "Peer A second task")
             let w3 = wake_of("peer-a", "worker-1", "completion", "run-3", "terminal", "Peer A third task")
@@ -931,10 +933,10 @@ test "lead supervision: peer session identity cannot be forged or reused across 
         provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
             setup(dir)?
             for id in ["target","unowned"] { create(id)? }
+            put_peer_session("sess-b", "Peer B")?
             put_link("peer-b", "Peer B", "full-access")?
             put_link("peer-c", "Peer C", "full-access")?
             put_link("peer-auto", "Peer Auto", "auto")?
-            put_peer_session("sess-b", "Peer B")?
             put_peer_session("sess-c", "Peer C")?
             put_peer_session("sess-auto", "Peer Auto")?
             let w = wake_of("peer-b", "worker-b", "completion", "run-b", "terminal", "Peer B completed")
@@ -957,6 +959,15 @@ test "lead supervision: peer session identity cannot be forged or reused across 
             assert denied_deliver.bool("ok") == false && err_code(denied_deliver) == "capability_denied"
             let denied_cancel = wake_outcome(auto, "t3_lead_wake_cancel", cancel_args(aw.str("eventKey"), "unowned", 1, "final"))?
             assert denied_cancel.bool("ok") == false && err_code(denied_cancel) == "capability_denied"
+            let ghost = t3.tools.Caller { client: "missing-session", linked: true, label: "${t3.peers_links.PREFIX}Peer B", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            assert err_code(wake_outcome(ghost, "t3_lead_wake_deliver", deliver_args(w, "target", 1))?) == "capability_denied"
+            // Raising a target thread above an admitted queued wake ceiling is refused.
+            create("ceiling", "auto", "default")?
+            let narrow = t3.tools.Caller { client: "sess-c", linked: true, label: "${t3.peers_links.PREFIX}Peer C", access: "full-access", runtime: "auto", interaction: "default", capabilities: ["orchestration"], links: true }
+            let ceiling_wake = wake_outcome(narrow, "t3_lead_wake_deliver", deliver_args(wake_of("peer-c", "worker-ceil", "completion", "run-ceil", "terminal", "Ceil"), "ceiling", 1, "auto", "default"))?
+            assert ceiling_wake.bool("ok") && ceiling_wake.str("value.status") == "queued"
+            assert t3.commands.dispatch(t3.js(r#"{"type":"thread.runtime-mode.set","commandId":"raise-ceiling","threadId":"ceiling","runtimeMode":"full-access"}"#))? is .Err(_)
+            assert t3.orch.thread("ceiling")?.str("runtimeMode") == "auto"
         }
     }
 }
