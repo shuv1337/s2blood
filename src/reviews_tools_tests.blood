@@ -1,0 +1,21 @@
+namespace t3.reviews_tools
+
+test "pull_request_read points a remote-less project to the full URL in repository" {
+    let home = t3.reviews_target.Home { project: "p", root: "/r" }
+    let named = t3.js(r#"{"repository":"owner/repo","number":123}"#)
+    let missing: Result<t3.reviews_target.Target, t3.reviews_target.Bad> = try resolve_read_target(named, home)
+    assert missing is .Err(_)
+    if missing is .Err(e) {
+        assert e.tag == "PullRequestHostRequiredError"
+        assert e.message == "This thread's project has no recognised remote. Pass the full PR URL in repository (for example, https://github.com/owner/repo/pull/123)."
+    }
+    let linked: Result<t3.reviews_target.Target, t3.reviews_target.Bad> = try t3.reviews_target.resolve(named, .Some(home.clone()))
+    assert linked is .Err(_)
+    if linked is .Err(e) { assert e.message == "This thread's project has no recognised remote. Pass host or url." }
+
+    let target = read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/pull/123"}"#), home)?
+    assert target is .Some(_)
+    if target is .Some(t) { assert t.host == "github.com" && t.repository == "owner/repo" && t.number == 123 }
+    assert ((try read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/issues/123"}"#), home)) is .Err(_))
+    assert ((try read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/pull/123","number":124}"#), home)) is .Err(_))
+}

@@ -163,7 +163,7 @@ priv fn publish(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer need
 
 /// `[[width, height], ..]` when the browser is here and in time, "" otherwise: the page is published either way.
 priv fn measured(html: str) -> str needs { t3.World } {
-    let executable = t3.preview.installed_browser() ?? return ""
+    let executable = installed_browser() ?? return ""
     let widths: Vec<u64> = []
     for w in WIDTHS { widths.push(w) }
     let shot = t3.chrome.draw(t3.chrome.Ask {
@@ -177,6 +177,27 @@ priv fn measured(html: str) -> str needs { t3.World } {
 
 // ---- html_preview
 
+priv fn linux_x64() -> bool { std.os.linux() && std.os.host_cpu() is .X86_64 }
+
+priv fn executable_file(path: str) -> bool needs { t3.World } {
+    let s: Option<std.sys.Stat> = try t3.paths.stat(path)
+    if s is .Some(st) { st.kind is .File && (st.mode & 73u16) != 0u16 } else { false }
+}
+
+/// On Linux x86-64, look for the native pin; the shared installer only downloads ARM64 on Linux.
+priv fn installed_browser() -> Option<str> needs { t3.World } {
+    if !linux_x64() { return t3.preview.installed_browser() }
+    let pinned = "${t3.core.Cfg.get().base}/tools/chrome-headless-shell/linux64/${t3.browser_install.VERSION}/chrome-headless-shell"
+    if executable_file(pinned) { .Some(pinned) } else { .None }
+}
+
+priv fn browser() -> str needs { t3.World } fails { t3.preview.NoBrowser } {
+    if !linux_x64() { return t3.preview.browser()? }
+    if installed_browser() is .Some(path) { return path }
+    for path in ["/usr/bin/chromium", "/usr/bin/google-chrome"] { if executable_file(path) { return path.clone() } }
+    fail t3.preview.NoBrowser { message: "No x86-64 Chrome was found. Install Chromium or Google Chrome on the server, then try again." }
+}
+
 priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError, Refused, regex.Refused } {
     let input = source(who, i)?
     let width = std.num.max(240, std.num.min(1600, number(i, "width") ?? COLUMN)).to_u64()
@@ -185,7 +206,7 @@ priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer need
     let asked = t3.dom.opt(i, "appearance") ?? ""
     let appearance = if asked != "" { asked } else if seen != "" { seen.clone() } else { "dark" }
     let page = finished(read(input)?, input.images)?
-    let executable = t3.preview.browser() catch { t3.preview.NoBrowser { message } => fail Refused { code: "orchestration_error", message } }
+    let executable = browser() catch { t3.preview.NoBrowser { message } => fail Refused { code: "orchestration_error", message } }
     let theme = t3.dom.parse(if appearance == "light" { t3.html_assets.LIGHT } else { t3.html_assets.DARK })
     if viewer is .Some(v) {
         if seen == appearance {

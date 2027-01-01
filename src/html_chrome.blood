@@ -117,10 +117,14 @@ priv fn launch(executable: str, profile: str, port: u16) -> Browser needs { t3.W
         // Loopback would otherwise skip the proxy, and WebRTC would send UDP around it.
         "--proxy-server=socks5://127.0.0.1:$port", "--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]
+    // Match the upstream Linux launcher: a WebAssembly trap can otherwise kill the headless shell.
+    if std.os.linux() { argv.push("--disable-features=WebAssemblyTrapHandler") }
     if free { argv.push("--no-sandbox") }
     argv.push("--user-data-dir=$profile")
     argv.push("about:blank")
-    let c = t3.child.spawn_debugged(t3.agent_scopes.raised(argv), t3.child.environment([]))?
+    // Keep Chrome's private SingletonSocket under a short path even when the profile lives in a deep TMPDIR.
+    let extra: Vec<(str, str)> = if std.os.linux() { [("TMPDIR", "/tmp")] } else { [] }
+    let c = t3.child.spawn_debugged(t3.agent_scopes.raised(argv), t3.child.environment(extra[0..extra.len()]))?
     Browser { pid: c.pid, to: c.stdin, from: c.stdout, err: c.stderr, sending: std.bytes.Bytes.new(), coming: std.bytes.Bytes.new() }
 }
 
