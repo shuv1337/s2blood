@@ -114,6 +114,30 @@ test "optional multi-select accepts an empty array and submits exact values when
     assert s.pending[1] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":["One"," 2 "]}"#
 }
 
+test "maxItems caps new checks without replacing earlier picks or blocking deselection" {
+    let s = live_fixture(.Dark, false)?
+    let data = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"type":"user_input_request","requestId":"r","questions":[{"id":"q","multiSelect":true,"question":"Pick","maxItems":2,"options":[{"label":"A"},{"label":"B"},{"label":"C"}]},{"id":"none","isMultiSelect":true,"maxItems":0,"options":[{"label":"X"}]}]}]}}"#))?
+    s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+    for k in [2u64, 0u64, 1u64] { s.timeline_action(false, .SelectAnswer { entry_index: 0, option_index: k }) }
+    s.timeline_action(false, .SelectAnswer { entry_index: 1, option_index: 0 })
+    assert s.timeline.entries[0].item is .Question { card } && card.prompt.contains("up to 2") && card.options[1].label == "B"
+    s.timeline_action(false, .SubmitAnswer { entry_index: 1 })
+    assert s.pending[0] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":["A","C"],"none":[]}"#
+    for k in [0u64, 1u64] { s.timeline_action(false, .SelectAnswer { entry_index: 0, option_index: k }) }
+    s.timeline_action(false, .SubmitAnswer { entry_index: 0 })
+    assert s.pending[1] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":["B","C"],"none":[]}"#
+}
+
+test "an inverted selection range offers a reachable count" {
+    let s = live_fixture(.Dark, false)?
+    let data = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"type":"user_input_request","requestId":"r","questions":[{"id":"q","multiSelect":true,"question":"Pick","minSelections":3,"maxItems":1,"options":[{"label":"A"},{"label":"B"}]}]}]}}"#))?
+    s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+    assert s.timeline.entries[0].item is .Question { card } && card.prompt == "Pick (Select 1)"
+    s.timeline_action(false, .SelectAnswer { entry_index: 0, option_index: 0 })
+    s.timeline_action(false, .SubmitAnswer { entry_index: 0 })
+    assert s.pending[0] is .Write { mutation: .Respond { response: .Answers(a), .. }, .. } && a.encode() == r#"{"q":["A"]}"#
+}
+
 test "file previews accept only workspace paths without traversal or control characters" {
     let cwd = "/work/project"
     for path in ["", "/etc/passwd", "~/secret", "~", "../secret", "a/../b", "$cwd/../secret", "$cwd/",
@@ -164,6 +188,7 @@ test "side tabs fence delayed data, keep drafts and promote only the selected th
     assert s.side.active_tab() is .Some(.SideChat { title: "Review", .. })
     let first = s.binding.generation
     s.side_composer.set_text("Saved")
+    s.side_composer.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "saved.txt", id: "pending-saved" })
     update_live(mut s, side_composer_msg(.Attach), mut cmds)
     update_live(mut s, .FilePath("file.txt "), mut cmds)
     update_live(mut s, .UploadFile, mut cmds)
@@ -173,9 +198,14 @@ test "side tabs fence delayed data, keep drafts and promote only the selected th
     assert s.picker is .None && !s.side_composer.busy && s.pending[2] is .CancelUpload { slot: 1, serial: cancelled } && cancelled == serial
     s.receive(Notice { slot: 1, change: .Uploaded { serial, result: .Err("Late") } })
     assert s.picker is .None
-    assert s.side.active_tab() is .Some(.Subagent { .. }) && s.side_composer.text() == ""
+    assert s.side.active_tab() is .Some(.Subagent { .. }) && s.side_composer.text() == "" && s.side_composer.attachments().is_empty()
+    s.side_composer.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "other.txt", id: "pending-other" })
     update_live(mut s, side_msg(.SelectTab { index: 0 }), mut cmds)
     assert s.binding.generation > first && s.side_composer.text() == "Saved"
+    assert s.side_composer.attachments().len == 1 && s.side_composer.attachments()[0].id == "pending-saved"
+    update_live(mut s, side_msg(.SelectTab { index: 1 }), mut cmds)
+    assert s.side_composer.attachments().len == 1 && s.side_composer.attachments()[0].id == "pending-other"
+    update_live(mut s, side_msg(.SelectTab { index: 0 }), mut cmds)
     s.receive(Notice { slot: 1, thread: "chat", side_gen: first, change: .Entry(s2blood.render.TimelineEntry { id: "late", item: .UserMessage { text: "Late" } }) })
     assert s.side_timeline.entries.is_empty() && !s.side_allowed("agent")
     s.pending.clear()
@@ -212,7 +242,7 @@ test "headless capture waits for Inspector snapshots and the selected side strea
     let s = live_fixture(.Light, true)?
     s.resize(1440.0, 900.0)
     assert !s.prepare_shot()
-    s.receive(Notice { slot: 1, change: .Tasks([]) })
+    s.receive(Notice { slot: 1, change: .Tasks { rows: [] } })
     s.receive(Notice { slot: 1, change: .Quotas { host: "Example", providers: [] } })
     assert !s.prepare_shot()
     s.receive(Notice { slot: 1, thread: "t", change: .Family { lineage: [], chats: [] } })
@@ -949,6 +979,8 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"2\",\"values\":[{\"kind\":\"thread.removed\",\"threadId\":\"$child\"}]}")?
         assert frame_in(ws)? == s2blood.net.ack(2)
         assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(child_id) ?? 0)
+        let stale = frame_in(ws)?
+        assert stale.contains("projects.readFile") && stale.contains("\"relativePath\":\"guide.md\"")
         mock_refs(ws, false)?
         let switch = frame_in(ws)?
         assert switch.contains("vcs.switchRef") && switch.contains("\"refName\":\"feature\"") && switch.contains("\"cwd\":\"workspace\"")
@@ -956,6 +988,10 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         let change = frame_in(ws)?
         assert change.contains("thread.metadata.update") && change.contains("\"branch\":\"feature\"") && change.contains("\"worktreePath\":null")
         mock_reply(ws, change, "{}")?
+        assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(string_at(std.json.Cursor.new(stale), "id")) ?? 0)
+        let branch_file = frame_in(ws)?
+        assert branch_file.contains("projects.readFile") && branch_file.contains("\"cwd\":\"workspace\"")
+        mock_reply(ws, branch_file, r#"{"contents":"Feature"}"#)?
         mock_refs(ws)?
         let move_tree = frame_in(ws)?
         assert move_tree.contains("thread.metadata.update") && move_tree.contains("\"worktreePath\":\"trees/review\"") && move_tree.contains("\"expectedWorktreePath\":null")
@@ -964,6 +1000,9 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         let subscription = frame_in(ws)?
         assert subscription.contains("subscribeVcsStatus") && subscription.contains("\"cwd\":\"trees/review\"")
         let tree_id = std.num.parse_u64(string_at(std.json.Cursor.new(subscription), "id")) ?? 0
+        let tree_file = frame_in(ws)?
+        assert tree_file.contains("projects.readFile") && tree_file.contains("\"cwd\":\"trees/review\"") && tree_file.contains("\"relativePath\":\"guide.md\"")
+        mock_reply(ws, tree_file, r#"{"contents":"Review"}"#)?
         let abandoned = frame_in(ws)?
         assert abandoned.contains("attachments.createUploadUrl")
         assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(string_at(std.json.Cursor.new(abandoned), "id")) ?? 0)
@@ -1075,6 +1114,109 @@ priv fn wait_for(mut s: Live, out: std.sync.Channel<Notice>, ready: |Live| -> bo
     let _ = s.desk.sidebar.flush_reindex()
 }
 
+priv fn supervision_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"reader","orchestrationProtocolVersion":2,"capabilities":{"leadSupervision":true}}"#)?
+    let ws = mock_connect(listener, "reader")?
+    defer std.sys.Net.close_quiet(move ws)
+    assert frame_in(ws)? == (s2blood.net.request(5, "server.subscribeLeadSupervision", "{}") ?? "")
+    frame_out(ws, r#"{"_tag":"Chunk","requestId":"5","values":[{"bindings":null},{"bindings":[{"lead":{"homeEnvironmentId":"reader","leadId":"ops"},"target":{"environmentId":"reader","projectId":"p","threadId":"t"},"role":"lead","generation":2,"state":"active"}],"edges":[]}]}"#)?
+    assert frame_in(ws)? == s2blood.net.ack(5)
+    frame_out(ws, r#"{"_tag":"Exit","requestId":"5","exit":{"_tag":"Failure","cause":[]}}"#)?
+    frame_out(ws, r#"{"_tag":"Chunk","requestId":"4","values":[{"tasks":[]}]}"#)?
+    assert frame_in(ws)? == s2blood.net.ack(4)
+    let _ = frame_in(ws, true)?
+}
+
+test "lead supervision: optional stream acknowledges chunks and fails independently on a read-only socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        scope {
+            let server = fork { supervision_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: true, bearer: "reader" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].supervision is .Some(g) && !g.nodes.is_empty() })
+            s.select_thread(0)
+            assert s.inspector.supervision.badge == "Lead · gen 2"
+            wait_for(mut s, out, { x => x.servers[0].tasks_loaded })
+            assert s.inspector.supervision.failed && s.inspector.supervision.badge == "" && s.servers[0].view.link is .Online
+        }
+    }
+}
+
+test "lead supervision: active local bindings, worker navigation, live mode limits and reconnect" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, true)?
+        let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Test"}],"threads":[
+            {"id":"t","projectId":"p","title":"Release","runtimeMode":"full-access","interactionMode":"plan"},
+            {"id":"w","projectId":"p","title":"Build","runtimeMode":"auto","interactionMode":"default"}]}"#))?
+        s.receive(Notice { slot: 1, change: .Shell(move shell) })
+        let graph = supervision_snapshot(std.json.Cursor.new(r#"{"bindings":[
+            {"lead":{"homeEnvironmentId":"one","leadId":"ops"},"target":{"environmentId":"one","projectId":"p","threadId":"t"},"state":"active","role":"lead","generation":3},
+            {"lead":{"homeEnvironmentId":"one","leadId":"prior"},"target":{"environmentId":"one","projectId":"p","threadId":"w"},"state":"retired","role":"lead","generation":1},
+            {"lead":{"homeEnvironmentId":"one","leadId":"remote"},"target":{"environmentId":"two","projectId":"p","threadId":"t"},"state":"active","role":"pm","generation":1}
+        ],"edges":[
+            {"parent":{"homeEnvironmentId":"one","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"w"}},
+            {"parent":null,"previousParent":{"homeEnvironmentId":"one","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"t"}},
+            {"parent":{"homeEnvironmentId":"two","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"t"}}
+        ]}"#), "one", "auto-accept-edits")?
+        s.receive(Notice { slot: 1, change: .Supervision(move graph) })
+        assert s.inspector.supervision.rows.len() == 3 && s.inspector.supervision.rows[1].slot == 0
+        assert s.inspector.supervision.badge == "Lead · gen 3"
+        s.desk.inspector_open = true
+        assert lint_live(mut s, 1440.0, 900.0, "lead supervision") == 0
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let frame = ui.key("workbench").child("frame")
+        let group = frame.child("card").child("panel").child("inspector").child("body").child("supervision")
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert scene.rect_of(frame.child("main").child("header").child("supervision")) is .Some(_)
+        click_live(mut scene, mut s, group.child("member-2"))
+        assert s.opened.id == "w" && s.inspector.read_only && s.inspector.supervision.badge == "Supervised by ops"
+        assert s.inspector.supervision.ceiling == "Ceiling: Auto-accept edits · Plan"
+        let changed = shell_row(std.json.Cursor.new(r#"{"id":"t","projectId":"p","title":"Release","runtimeMode":"approval-required","interactionMode":"default"}"#))?
+        s.receive(Notice { slot: 1, change: .Row(move changed) })
+        assert s.inspector.supervision.ceiling == "Ceiling: Ask for approval"
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, group.child("member-0"))
+        assert s.opened.id == "t" && s.pending.len() == 2
+        for job in s.pending { assert job is .Open { slot: 1, .. } }
+        s.add(Connection { url: "http://localhost:81", label: "Peer", read_only: true })
+        let peer = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Peer"}],"threads":[{"id":"t","projectId":"p","title":"Mirror"}]}"#), "two")?
+        s.receive(Notice { slot: 2, change: .Shell(move peer) })
+        assert s.inspector.supervision.rows[1].slot == 0
+        s.receive(Notice { slot: 2, change: .Online })
+        assert s.inspector.supervision.rows[1].slot == 2
+        s.inspect_action(.Request(.OpenSupervisionThread { slot: 2, thread_id: "t" }))
+        assert s.opened.slot == 2 && s.inspector.read_only && !s.inspector.supervision.available
+        s.navigate(false)
+        assert s.opened.slot == 1 && s.inspector.supervision.badge == "Lead · gen 3"
+        s.receive(Notice { slot: 1, change: .Tasks { rows: [], failed: true } })
+        s.request(.Reconnect { environment: 0 })
+        assert !s.servers[0].tasks_loaded && !s.servers[0].tasks_failed && !s.inspector.supervision.available
+        s.receive(Notice { slot: 1, change: .Tasks { rows: [], failed: true } })
+        s.receive(Notice { slot: 1, change: .Online })
+        s.desk.open_settings(.ScheduledTasks)
+        s.sync_settings()
+        assert s.desk.settings.agents.task_notice.contains("Loading")
+    }
+}
+
 priv fn inspector_writes(mut s: Live, mut cmds: ui.Cmds<LiveMsg>) {
     update_live(mut s, inspector_msg(.Request(.SetAutomationEnabled { id: "daily", enabled: false })), mut cmds)
     update_live(mut s, inspector_msg(.Request(.RunAutomation { id: "daily" })), mut cmds)
@@ -1082,10 +1224,43 @@ priv fn inspector_writes(mut s: Live, mut cmds: ui.Cmds<LiveMsg>) {
     update_live(mut s, inspector_msg(.Request(.RefreshProvider { instance_id: "local" })), mut cmds)
 }
 
+test "scheduled task details open from the inspector and enforce read-only actions" {
+    provide { ui.WindowHost } {
+        for ro in [false, true] {
+            let s = live_fixture(.Light, ro)?
+            let cmds = ui.Cmds.new<LiveMsg>()
+            update_live(mut s, inspector_msg(.Request(.OpenScheduledTasks)), mut cmds)
+            assert s.desk.page is .Settings && s.desk.settings.section is .ScheduledTasks && s.settings_slot == 1
+            assert s.desk.settings.agents.task_notice.contains("Loading")
+            s.receive(Notice { slot: 1, change: .Tasks { rows: [], failed: true } })
+            assert s.desk.settings.agents.task_notice.contains("unavailable")
+            s.receive(Notice { slot: 1, change: .Tasks { rows: [
+                s2blood.views.inspector.Automation { id: "a", title: "Nightly", enabled: true, schedule: "Daily at 8:00 PM PT", prompt: "Check the build.\nReport failures." },
+                s2blood.views.inspector.Automation { id: "b", title: "On delivery", enabled: false, is_webhook: true, schedule: "Webhook" }
+            ] } })
+            s.pending.clear()
+            update_live(mut s, settings_msg(.Agents(.InspectTask { id: "a" })), mut cmds)
+            assert s.desk.settings.agents.inspected_task == "a" && s.desk.settings.agents.task_notice == ""
+            assert lint_live(mut s, 960.0, 640.0, "scheduled tasks") == 0
+            update_live(mut s, settings_msg(.Agents(.RunTaskNow { id: "b" })), mut cmds)
+            assert s.pending.is_empty()
+            for id in ["a", "b"] { update_live(mut s, settings_msg(.Agents(.ToggleTaskEnabled { id: id.clone() })), mut cmds) }
+            update_live(mut s, settings_msg(.Agents(.RunTaskNow { id: "a" })), mut cmds)
+            update_live(mut s, settings_msg(.Agents(.DeleteTask { id: "a" })), mut cmds)
+            assert s.pending.len() == (if ro { 0u64 } else { 3u64 })
+            update_live(mut s, settings_msg(.Agents(.DeleteTask { id: "a" })), mut cmds)
+            assert s.pending.len() == (if ro { 0u64 } else { 4u64 })
+            assert s.desk.settings.agents.scheduled_tasks.len() == 2 && s.desk.settings.agents.scheduled_tasks[0].enabled
+        }
+    }
+}
+
 priv fn settings_server(listener: std.os.Fd, ro: bool) needs { s2blood.net.Transport } fails { std.sys.IoError } {
     mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"sample","orchestrationProtocolVersion":2}"#)?
     let ws = mock_connect(listener, "sample")?
     defer std.sys.Net.close_quiet(move ws)
+    frame_out(ws, r#"{"_tag":"Chunk","requestId":"4","values":[{"tasks":[{"id":"task","title":"Check","prompt":"Read the changes","enabled":true,"schedule":{"type":"interval","everyMs":60000},"lastRunStatus":"failed","lastRunAt":"2026-07-15T20:30:00Z","nextRunAt":"2026-07-15T20:31:00Z"},{"id":"paused","title":"Paused","enabled":false,"schedule":{"type":"interval","everyMs":120000}}]}]}"#)?
+    assert frame_in(ws)? == s2blood.net.ack(4)
     if ro {
         mock_http(listener, "GET /api/connect/link-state", "sample", r#"{"_tag":"EnvironmentScopeRequiredError","requiredPermission":"relay:read"}"#, 403)?
     } else {
@@ -1123,6 +1298,16 @@ priv fn settings_server(listener: std.os.Fd, ro: bool) needs { s2blood.net.Trans
         assert frame_in(ws)? == s2blood.net.interrupt(id)
     }
     if !ro {
+        for (tag, task) in [("setEnabled", "task"), ("setEnabled", "paused"), ("runNow", "task"), ("delete", "task")] {
+            let request = frame_in(ws)?
+            let doc = std.json.Cursor.new(request)
+            let payload = doc.field("payload") ?? fail std.sys.io(.Invalid, "missing task payload")
+            assert string_at(doc, "tag") == "scheduledTasks.$tag" && string_at(payload, "id") == task
+            if tag == "setEnabled" { assert (payload.bool_or("enabled", task != "paused") ?? false) == (task == "paused") }
+            mock_reply(ws, request, "{}")?
+        }
+        frame_out(ws, r#"{"_tag":"Chunk","requestId":"4","values":[{"tasks":[]}]}"#)?
+        assert frame_in(ws)? == s2blood.net.ack(4)
         let req = frame_in(ws)?
         assert req.contains("server.updateSettings") && req.contains("\"enableDeviceSupport\":false")
         let latest = std.json.Cursor.new(frame_in(ws)?)
@@ -1146,6 +1331,10 @@ priv fn settings_server(listener: std.os.Fd, ro: bool) needs { s2blood.net.Trans
 
 test "settings: live loopback hydrates the dialog and sends zero mutating frames to read-only routes" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let temp = std.r#test.TempDir.with_prefix("desktop-settings")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let token = temp.join("fixture.token")?
+        profile_fixture_file(token, "sample")?
         for ro in [true, false] {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
             defer std.sys.Net.close_quiet(move listener)
@@ -1163,9 +1352,13 @@ test "settings: live loopback hydrates the dialog and sends zero mutating frames
                     std.tasks.Task.join_ok(move worker)
                     assert std.tasks.Task.join(move server) is .Ok(_)
                 }
-                s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: ro, bearer: "sample" })
+                let .Ok(opts) = parse_cli_args([
+                    if ro { "--ro-env" } else { "--env" }, "http://localhost:${std.sys.Net.local_port(listener)?}",
+                    if ro { "--ro-token-file" } else { "--token-file" }, token.clone()
+                ]) else { assert false; return }
+                for spec in move connections(opts, DesktopProfile {}, "")? { s.add(move spec) }
                 flush_jobs(mut s, jobs)
-                wait_for(mut s, out, { x => x.servers[0].view.link is .Online })
+                wait_for(mut s, out, { x => x.servers[0].view.link is .Online && x.servers[0].tasks_loaded })
                 update_live(mut s, command_msg(.Settings), mut cmds)
                 flush_jobs(mut s, jobs)
                 wait_for(mut s, out, { x => x.settings_waiting == 0 })
@@ -1176,6 +1369,22 @@ test "settings: live loopback hydrates the dialog and sends zero mutating frames
                 assert s.desk.settings.connections.target_provider_id() == "vault"
                 assert s.desk.settings.more.storage is .Some(report) && report.database_bytes == 2048
                 assert s.desk.settings.more.resources is .Some(data) && data.traces == 7
+                update_live(mut s, settings_msg(.Navigate { section: .ScheduledTasks }), mut cmds)
+                assert s.desk.settings.agents.scheduled_tasks.len() == 2
+                let task = s.desk.settings.agents.scheduled_tasks[0].clone()
+                assert task.prompt == "Read the changes" && task.schedule == "Every 1 min" && task.last_status == "failed"
+                assert task.last_run == "Jul 15, 2026, 1:30 PM PDT" && task.next_run == "Jul 15, 2026, 1:31 PM PDT"
+                update_live(mut s, settings_msg(.Agents(.ToggleTaskEnabled { id: "task" })), mut cmds)
+                update_live(mut s, settings_msg(.Agents(.ToggleTaskEnabled { id: "paused" })), mut cmds)
+                update_live(mut s, settings_msg(.Agents(.RunTaskNow { id: "task" })), mut cmds)
+                update_live(mut s, settings_msg(.Agents(.InspectTask { id: "task" })), mut cmds)
+                for _ in 0..2 { update_live(mut s, settings_msg(.Agents(.DeleteTask { id: "task" })), mut cmds) }
+                if ro { assert s.pending.is_empty() }
+                else {
+                    flush_jobs(mut s, jobs)
+                    wait_for(mut s, out, { x => x.desk.settings.agents.scheduled_tasks.is_empty() })
+                    assert s.desk.settings.agents.inspected_task == "" && s.pending.is_empty()
+                }
                 update_live(mut s, settings_msg(.Agents(.ToggleDevicesEnabled)), mut cmds)
                 assert s.desk.settings.agents.mcp_servers.len() == 1 && s.desk.settings.agents.mcp_servers[0].configured
                 update_live(mut s, settings_msg(.Agents(.ToggleMcpServer { index: 0 })), mut cmds)
@@ -1187,7 +1396,10 @@ test "settings: live loopback hydrates the dialog and sends zero mutating frames
                         .Prefs(.SetFlag { flag: .Suggestions, enabled: true }),
                         .More(.RunStorageCleanup), .More(.ReclaimDatabaseSpace),
                         .Agents(.SetDevicesEnabled { enabled: false }),
+                        .Agents(.SetScheduledTaskEnabled { id: "task", enabled: false }),
+                        .Agents(.SetScheduledTaskEnabled { id: "paused", enabled: true }),
                         .Agents(.RunScheduledTaskNow { id: "task" }),
+                        .Agents(.DeleteScheduledTask { id: "task" }),
                         .Agents(.SetProviderEnabled { instance_id: "a", enabled: false }),
                         .Agents(.SetConfiguredMcpServerEnabled { name: "broken", enabled: false }),
                         .Agents(.SetMcpServerEnabled { name: "discovered", enabled: false }),
@@ -1445,6 +1657,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, side_msg(.DeleteActive), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => !x.binding.is_active() })
+            update_live(mut s, timeline_msg(.OpenFileChip { path: "workspace/guide.md", line: 2 }), mut cmds)
             update_live(mut s, composer_msg(.Branch), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.refs.refs.len() == 3 })
@@ -1453,6 +1666,9 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, .PickRef(1), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.desk.composer.workspace.branch == "feature" })
+            assert s.preview.len() == 1 && s.preview[0] == "Loading…"
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.preview.len() == 1 && x.preview[0] == "Feature" })
             update_live(mut s, .ListRefs(0), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.refs.refs.len() == 3 })
@@ -1460,6 +1676,10 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.desk.composer.workspace.worktree == "trees/review" })
             assert s.inspector.worktree && s.inspector.changes is .None
+            assert s.preview.len() == 1 && s.preview[0] == "Loading…"
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.preview.len() == 1 && x.preview[0] == "Review" })
+            update_live(mut s, side_msg(.CloseTab { index: 0 }), mut cmds)
             s.desk.composer.set_text("Hello")
             update_live(mut s, composer_msg(.Attach), mut cmds)
             update_live(mut s, .FilePath(note.clone()), mut cmds)
@@ -1606,6 +1826,10 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             assert out.recv()?.change is .Error
             let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Inspector(.RunAutomation { id: "daily" }) })
             assert out.recv()?.change is .Error
+            for enabled in [false, true] {
+                let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Inspector(.SetAutomationEnabled { id: "daily", enabled }) })
+                assert out.recv()?.change is .Error
+            }
             update_live(mut s, settings_msg(.Remove { environment: 0 }), mut cmds)
             flush_jobs(mut s, jobs)
             assert s.desk.sidebar.selected() == .Some(0) && s.desk.composer.is_read_only()

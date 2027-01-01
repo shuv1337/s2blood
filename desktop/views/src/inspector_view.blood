@@ -14,6 +14,10 @@ pub struct Automation {
     pub title: str
     pub enabled: bool
     pub schedule: str
+    pub prompt: str = ""
+    pub last_status: str = "never"
+    pub last_run: str = ""
+    pub next_run: str = ""
     pub is_webhook: bool = false
     pub running: bool = false
     pub failed: bool = false
@@ -39,6 +43,17 @@ pub struct Provider {
 
 pub struct Script { pub id: str, pub title: str }
 
+pub struct SupervisionRow { pub slot: u64, pub thread_id: str, pub title: str, pub role: str, pub current: bool = false }
+
+pub struct SupervisionView {
+    pub available: bool = false
+    pub loading: bool = false
+    pub failed: bool = false
+    pub rows: Vec<SupervisionRow> = []
+    pub badge: str = ""
+    pub ceiling: str = ""
+}
+
 pub struct Inspector {
     pub thread_id: str = ""
     pub theme: ui.tokens.Theme = .Dark
@@ -50,6 +65,9 @@ pub struct Inspector {
     pub scripts: Vec<Script> = []
     pub changes: Option<Changes> = .None
     pub automations: Vec<Automation> = []
+    pub supervision: SupervisionView = SupervisionView {}
+    pub supervision_open: bool = true
+    pub supervision_page: u64 = 0
     pub task_rows: u64 = TASK_LIMIT
     pub task_scroll: f32 = 0.0
     pub editing: str = ""
@@ -71,6 +89,8 @@ pub enum Intent {
     AddProjectScript
     RunProjectScript { id: str }
     OpenDiffTab
+    OpenScheduledTasks
+    OpenSupervisionThread { slot: u64, thread_id: str }
     RunAutomation { id: str }
     SetAutomationEnabled { id: str, enabled: bool }
     OpenSideThread { thread_id: str }
@@ -80,6 +100,8 @@ pub enum Intent {
 pub enum Msg {
     Request(Intent)
     ToggleLineage
+    ToggleSupervision
+    SupervisionPage(u64)
     ToggleChats
     ToggleProviders
     EditAutomation { id: str }
@@ -91,6 +113,8 @@ pub enum Msg {
 pub fn update(mut m: Inspector, move msg: Msg) -> Intent {
     match move msg {
         .ToggleLineage => m.lineage_open = !m.lineage_open
+        .ToggleSupervision => m.supervision_open = !m.supervision_open
+        .SupervisionPage(page) => m.supervision_page = page
         .ToggleChats => m.chats_open = !m.chats_open
         .ToggleProviders => m.picking = !m.picking
         .EditAutomation { id } => { if !m.read_only { m.editing = move id } }
@@ -100,7 +124,7 @@ pub fn update(mut m: Inspector, move msg: Msg) -> Intent {
         }
         .Choose { id } => { m.selected_provider = id; m.picking = false }
         .Request(action) => {
-            if m.read_only && !(action is .OpenSideThread { .. }) { return .None }
+            if m.read_only && !(action is .OpenSideThread { .. } | .OpenScheduledTasks | .OpenSupervisionThread { .. }) { return .None }
             if action is .SetAutomationEnabled { .. } { m.editing = "" }
             return action
         }
@@ -220,15 +244,15 @@ priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Token
     let first = std.num.min((m.task_scroll / TASK_ROW + 0.5).to_u64(), m.automations.len() - count)
     let at_end = first + count == m.automations.len()
     v.row("tasks", ui.Box { h: .Fixed(TASK_HEADER), align: .Center }) { mut v =>
-        label(mut v, "heading", "Automations", width - 72.0, t.text_muted, true)
+        label(mut v, "heading", "Scheduled tasks", width - 84.0, t.text_muted, true)
         v.describe_heading()
         if count < m.automations.len() {
             icon_action(mut v, "previous", "Previous automation", .ChevronUp, first > 0, t, .ScrollTasks { dy: -TASK_ROW }, 13.0)
             icon_action(mut v, "next", "Next automation", .ChevronDown, !at_end, t, .ScrollTasks { dy: TASK_ROW }, 13.0)
         }
-        symbol(mut v, .Sliders, t.text_muted)
+        icon_action(mut v, "manage", "Open scheduled tasks", .Sliders, true, t, .Request(.OpenScheduledTasks))
     }
-    if m.automations.is_empty() { label(mut v, "empty", "No automations", width, t.text_muted); return }
+    if m.automations.is_empty() { label(mut v, "empty", "No scheduled tasks", width, t.text_muted); return }
     v.col("automations-scroll", ui.Box { h: .Fixed(TASK_ROW * count.to_f32()) }) { mut v =>
         for i in first..first + count {
             let a = m.automations[i]
@@ -277,8 +301,7 @@ priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Token
     }
 }
 
-priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, title: str, open: bool, threads: Vec<Thread>, move toggle: Msg) {
-    let expandable = !threads.is_empty()
+priv fn disclosure(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, title: str, open: bool, expandable: bool, move toggle: Msg) {
     let b = row(mut v, "heading", t, expandable)
     v.row("heading", b) { mut v =>
         if expandable {
@@ -289,6 +312,53 @@ priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, titl
         if expandable { symbol(mut v, if open { .ChevronDown } else { .ChevronRight }, t.text_muted) }
         if toggle is .ToggleLineage { s2blood.views.draw_icon(mut v, "more", .MoreDots, 16.0, rgb(t.text_muted)) }
     }
+}
+
+priv const SUPERVISION_PAGE: u64 = 4
+
+priv fn supervision(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32) {
+    let panel: view SupervisionView = m.supervision
+    disclosure(mut v, t, width, "Lead supervision", m.supervision_open, !panel.rows.is_empty(), .ToggleSupervision)
+    if panel.rows.is_empty() {
+        let hint = if panel.failed { "Supervision unavailable. Reconnect to retry." }
+            else if panel.loading { "Loading supervision…" } else { "No active leads or supervised workers." }
+        v.text_box("empty", hint, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, rgb(t.text_muted)))
+        return
+    }
+    if panel.badge != "" {
+        v.text_box("role", panel.badge, .Fill, .Hug, s2blood.views.ink(mut v, 12.5, ui.FACE_MEDIUM, rgb(t.text_primary)))
+        label(mut v, "ceiling", panel.ceiling, width, t.text_muted, true)
+    }
+    if !m.supervision_open { return }
+    let last = (panel.rows.len() - 1) / SUPERVISION_PAGE
+    let page = std.num.min(last, m.supervision_page)
+    let first = page * SUPERVISION_PAGE
+    let end = std.num.min(panel.rows.len(), first + SUPERVISION_PAGE)
+    for i in first..end {
+        let entry = panel.rows[i]
+        let enabled = entry.slot != 0 && !entry.current
+        let key = "member-$i"
+        let b = row(mut v, key, t, enabled)
+        v.row(key, ui.Box { h: .Fixed(42.0), ..b }) { mut v =>
+            action(mut v, enabled, "${entry.title}, ${entry.role}", .Request(.OpenSupervisionThread { slot: entry.slot, thread_id: entry.thread_id.clone() }))
+            v.col("details", ui.Box { w: .Fill }) { mut v =>
+                label(mut v, "title", entry.title, width - 24.0, if enabled { t.text_primary } else { t.text_muted })
+                label(mut v, "role", entry.role, width - 24.0, t.text_muted, true)
+            }
+            if enabled { symbol(mut v, .ChevronRight, t.text_muted) }
+        }
+    }
+    if last > 0 {
+        v.row("pages", ui.Box { align: .Center }) { mut v =>
+            label(mut v, "range", "${first + 1}–$end of ${panel.rows.len()}", width - 56.0, t.text_muted, true)
+            icon_action(mut v, "previous", "Previous threads", .ArrowLeft, page > 0, t, .SupervisionPage(if page > 0 { page - 1 } else { 0 }))
+            icon_action(mut v, "next", "Next threads", .ArrowRight, page < last, t, .SupervisionPage(page + 1))
+        }
+    }
+}
+
+priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, title: str, open: bool, threads: Vec<Thread>, move toggle: Msg) {
+    disclosure(mut v, t, width, title, open, !threads.is_empty(), move toggle)
     if !open { return }
     for thread in threads {
         let key = "thread-${thread.thread_id}"
@@ -430,6 +500,9 @@ pub fn draw(m: Inspector, mut v: ui.View<Msg>) {
     v.col("inspector", ui.Box { style: card, w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
         v.scroll("body", ui.Box { h: .Fill, gap: if m.compact { 6.0 } else { 10.0 } }) { mut v =>
             v.col("workspace", ui.Box {}) { mut v => workspace(m, mut v, t, width) }
+            if m.supervision.available {
+                v.col("supervision", ui.Box { gap: 2.0 }) { mut v => supervision(m, mut v, t, width) }
+            }
             v.col("automations", ui.Box {}) { mut v => automations(m, mut v, t, width) }
             v.col("lineage", ui.Box {}) { mut v => family(mut v, t, width, "Lineage", m.lineage_open, m.lineage, .ToggleLineage) }
             v.col("chats", ui.Box {}) { mut v => family(mut v, t, width, "Side chats", m.chats_open, m.side_chats, .ToggleChats) }

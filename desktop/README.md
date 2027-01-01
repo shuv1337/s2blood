@@ -93,10 +93,27 @@ not load or update the desktop profile.
 - Enter sends or queues, Shift+Enter adds a line, and Ctrl/Cmd+Enter interrupts
   an active run before sending. Choose runtime and interaction modes when
   creating a thread. Existing threads display their server modes.
+- Attach a local file from the main or side composer. Enter its path and choose
+  **Upload** (10 MiB for images, 50 MiB for other files). Switching side tabs
+  keeps the text and completed uploads with each chat while the parent thread
+  stays open. Switching away cancels an unfinished upload.
+- Respond to approvals and answer single-choice, multi-select or free-text
+  questions. Multi-select cards show selection limits. At the maximum
+  (`maxItems`), deselect an option before choosing another.
+- Use the branch control in the header to **Switch here** to a local branch or
+  **Use worktree** for an existing checkout. Switching worktrees requires a
+  project at the repository root. Switch before creating a thread or while
+  the open thread is idle. The active file preview reloads in the new checkout.
 - Back and Forward follow thread visits across environments. Ctrl/Cmd+I
   toggles the inspector, which opens by default at 1360 points or wider.
   Select **Changes** for the latest turn diff, or open a related conversation
   alongside the main timeline. File links preview up to 160 lines near the target.
+- On servers that advertise **Lead supervision**, the inspector lists active leads
+  and supervised workers. Select a thread to open it. The header shows its
+  role, and the inspector shows the mode ceiling from the thread, its supervisors
+  and server policy. Remote bindings open only on an existing connection, and
+  a read-only connection can only link to another read-only connection.
+  Supervision itself is read-only, including on writable connections.
 - **Fork** starts a side chat from the latest stable point. **Add to chat**
   inserts a conversation link into the main draft. Read-only connections skip
   VCS and diff requests and disable composers, runtime responses and mutations.
@@ -107,20 +124,30 @@ not load or update the desktop profile.
 - Add `--settings <section>` to a live or demo capture to open a specific
   Settings panel. For example, `--demo --settings providers --headless-shot providers.png`
   shows the offline provider panel. Use `connections` for Environments,
-  `snap-shot` for SnapShots, and `archived` for Archive.
+  `snap-shot` for SnapShots, `scheduled-tasks` for Scheduled tasks, and
+  `archived` for Archive.
 
 Settings uses the selected environment, falling back to the open thread or
 current project. Switch environments from the scope bar. Read-only connections
 use the server configuration for provider status and MCP startup failures.
 They skip active discovery and reject writes, including secret reference checks.
 On writable connections, save credentials in the secret provider and use
-Settings to verify the reference. The desktop can run, enable, disable and
-delete scheduled tasks; creating or editing one requires execution details
-that the task summary does not include.
+Settings to verify the reference.
 
-The client supports text submissions, approvals, single-choice questions and
-free-text answers. Uploads, branch changes and multi-select answers are
-unavailable.
+### Scheduled tasks
+
+Open **Settings → Scheduled tasks** or use the sliders beside **Scheduled
+tasks** in the inspector. The list follows the selected environment and shows
+each task's schedule, enabled state and last run. **Details** shows the full
+prompt and next run when available. Run timestamps use Pacific time; recurring
+wall-clock schedules show the server's time zone.
+
+On writable connections, choose **Pause**, **Resume** or **Run now**.
+Already-running tasks and webhooks cannot be triggered manually. To remove
+a task, expand **Details**, select **Delete** and confirm **Delete permanently**.
+The list updates from the server subscription. `--ro-env` allows inspection
+and blocks all task mutations in both the UI and network worker. Creating
+tasks and editing their schedules or prompts are unavailable in the desktop.
 
 ## Implementation and tests
 

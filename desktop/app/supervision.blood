@@ -1,0 +1,155 @@
+/// The stream supplies a replacement graph (latest generation only). Resolve
+/// logical lead IDs on the network worker, before joining to live shell rows.
+namespace s2blood.desktop
+
+struct SupervisionNode {
+    thread: str
+    project: str
+    remote: str = ""
+    role: str = ""
+    lead: str = ""
+    parent: Option<u64> = .None
+    pending: bool = false
+}
+
+struct Supervision {
+    nodes: Vec<SupervisionNode> = []
+    max_runtime: str = ""
+    loading: bool = false
+    failed: bool = false
+}
+
+fn supervision_snapshot(value: std.json.Cursor, home: str, cap: str) -> Supervision fails { std.json.Bad } {
+    let graph = Supervision { max_runtime: cap.clone() }
+    let leads = Map.new<str, u64>()
+    let bindings = value.field("bindings")?
+    while bindings.next_elem()? is .Some(b) {
+        if string_at(b, "state") != "active" { continue }
+        let lead = b.field("lead")?
+        let id = string_at(lead, "leadId")
+        if id == "" || string_at(lead, "homeEnvironmentId") != home { continue }
+        let target = b.field("target")?
+        let env = string_at(target, "environmentId")
+        let role = match string_at(b, "role") { "pm" => "PM", "lead" => "Lead", _ => continue }
+        let generation = number_at(b, "generation")
+        if env == "" || generation == 0 { continue }
+        leads.insert(id.clone(), graph.nodes.len())
+        graph.nodes.push(SupervisionNode {
+            thread: string_at(target, "threadId"), project: string_at(target, "projectId"),
+            remote: if env == home { "" } else { env }, lead: id, role: "$role · gen $generation"
+        })
+    }
+    let edges = value.field("edges")?
+    while edges.next_elem()? is .Some(edge) {
+        let parent = edge.field("parent")?
+        // A null parent detaches the child. previousParent is history only.
+        if string_at(parent, "homeEnvironmentId") != home { continue }
+        let index = leads.lookup(string_at(parent, "leadId")) ?? continue
+        let pending = edge.bool_or("revalidationPending", false) ?? false
+        let child = edge.field("child")?
+        match string_at(child, "kind") {
+            "lead" => {
+                let ref = child.field("lead")?
+                if string_at(ref, "homeEnvironmentId") != home { continue }
+                let j = leads.lookup(string_at(ref, "leadId")) ?? continue
+                graph.nodes[j].parent = .Some(index)
+                graph.nodes[j].pending = pending
+            }
+            "worker" => {
+                if string_at(child, "environmentId") != home { continue }
+                graph.nodes.push(SupervisionNode {
+                    thread: string_at(child, "threadId"), project: string_at(child, "projectId"),
+                    parent: .Some(index), pending
+                })
+            }
+            _ => {}
+        }
+    }
+    graph
+}
+
+priv fn mode_rank(runtime: str) -> u64 {
+    match runtime {
+        "approval-required" => 1
+        "auto-accept-edits" => 2
+        "auto" => 3
+        "full-access" => 4
+        _ => 0
+    }
+}
+
+priv fn local_row(node: SupervisionNode, shell: LiveShell, rows: Map<str, u64>) -> Option<u64> {
+    if node.remote != "" || node.thread == "" || node.project == "" { return .None }
+    let j = rows.lookup(node.thread) ?? return .None
+    if shell.rows[j].project != node.project || shell.rows[j].view.archived { return .None }
+    .Some(j)
+}
+
+/// Display only. Match t3.lead's runtime ordering, plan restriction and
+/// ancestry bound. Never infer a mode for an unavailable or mirrored lead.
+priv fn mode_ceiling(graph: Supervision, start: u64, shell: LiveShell, rows: Map<str, u64>) -> str {
+    let rank = if graph.max_runtime == "" { 4u64 } else { mode_rank(graph.max_runtime) }
+    let plan = false
+    let index = start
+    for _ in 0..33 {
+        let node = graph.nodes[index]
+        if node.pending { return "Revalidation pending" }
+        let j = local_row(node, shell, rows) ?? return "Ceiling unavailable"
+        let row: view LiveRow = shell.rows[j]
+        rank = std.num.min(rank, mode_rank(row.runtime))
+        if rank == 0 || !(row.interaction is "default" | "plan") { return "Ceiling unavailable" }
+        if row.interaction == "plan" { plan = true }
+        if node.parent is .Some(parent) { index = parent; continue }
+        let runtime = match rank { 1 => "Ask for approval", 2 => "Auto-accept edits", 3 => "Auto", _ => "Full access" }
+        return if plan { "Ceiling: $runtime · Plan" } else { "Ceiling: $runtime" }
+    }
+    "Ceiling unavailable"
+}
+
+// A mirror is a navigation target only. Never borrow its modes or attach its
+// role to a same-ID local thread, or leave a read-only scope for a writable one.
+priv fn mirror_slot(servers: Vec<Server>, node: SupervisionNode, read_only: bool) -> u64 {
+    for server in servers {
+        if server.shell.environment != node.remote || !(server.view.link is .Online) { continue }
+        if read_only && !server.view.read_only { continue }
+        for row in server.shell.rows {
+            if row.id == node.thread && row.project == node.project && !row.view.archived { return server.slot }
+        }
+    }
+    0
+}
+
+fn Live.refresh_supervision(mut s: Live) {
+    s.inspector.supervision = s2blood.views.inspector.SupervisionView {}
+    let i = s.index(s.opened.slot) ?? return
+    let server: view Server = s.servers[i]
+    let .Some(graph) = server.supervision else { return }
+    let panel = s2blood.views.inspector.SupervisionView { available: true, loading: graph.loading, failed: graph.failed }
+    let rows = Map.new<str, u64>()
+    if !graph.nodes.is_empty() {
+        for j in 0..server.shell.rows.len() { rows.insert(server.shell.rows[j].id.clone(), j) }
+    }
+    for j in 0..graph.nodes.len() {
+        let node = graph.nodes[j]
+        let local = local_row(node, server.shell, rows)
+        let title = if local is .Some(k) { server.shell.rows[k].view.title.clone() }
+            else if node.remote != "" { "${node.remote} / ${node.thread}" } else { "${node.thread} (unavailable)" }
+        let role = node.role.clone()
+        if node.parent is .Some(parent) {
+            let by = "Supervised by ${graph.nodes[parent].lead}"
+            role = if role == "" { by } else { "$role · $by" }
+        }
+        let current = local.is_some() && node.thread == s.opened.id
+        if current {
+            panel.badge = role.clone()
+            panel.ceiling = mode_ceiling(graph, j, server.shell, rows)
+        }
+        if node.lead != "" { role = "${node.lead} · $role" }
+        let slot = if local.is_some() { server.slot }
+            else if node.remote != "" { mirror_slot(s.servers, node, server.view.read_only) } else { 0u64 }
+        panel.rows.push(s2blood.views.inspector.SupervisionRow {
+            slot, thread_id: node.thread.clone(), title, role, current
+        })
+    }
+    s.inspector.supervision = move panel
+}

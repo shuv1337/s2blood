@@ -303,6 +303,7 @@ fn format_projected_timestamp(raw_iso: str, now_s: u64 = 0u64) -> str {
 @derive(std.Json)
 struct MultiChoice {
     minimum: u64
+    maximum: u64
     indices: Vec<u64>
 }
 
@@ -321,6 +322,7 @@ fn toggle_choice(mut t: s2blood.render.TimelineState, index: u64, option: u64) -
         }
         if label.starts_with(mark) { next.options[option].label = label[mark.len..label.len].clone() }
     } else {
+        if picks.indices.len() >= picks.maximum { return true }
         picks.indices.push(option)
         next.options[option].label = "$mark$label"
     }
@@ -348,10 +350,16 @@ fn question_records(c: std.json.Cursor, now_s: u64 = 0u64) -> Vec<s2blood.render
         let card = s2blood.render.QuestionCard { request_id: request.clone(), question_id: id.clone(),
             prompt: string_at(question, "question"), options, submitted: done }
         if !card.options.is_empty() && ((question.bool_or("multiSelect", false) ?? false) || (question.bool_or("isMultiSelect", false) ?? false)) {
-            let minimum = std.num.max<u64>(number_at(question, "minSelections"), if question.bool_or("required", false) ?? false { 1 } else { 0 })
-            let hint = if minimum == 0 { "Select any" } else { "Select at least $minimum" }
+            let requested = std.num.max<u64>(number_at(question, "minSelections"), if question.bool_or("required", false) ?? false { 1 } else { 0 })
+            let count = card.options.len()
+            let maximum = std.num.min(count, question.u64_or("maxItems", count) ?? count)
+            let minimum = std.num.min(requested, maximum)
+            let hint = if maximum == minimum { "Select $maximum" }
+                else if maximum < count && minimum > 0 { "Select $minimum–$maximum" }
+                else if maximum < count { "Select up to $maximum" }
+                else if minimum == 0 { "Select any" } else { "Select at least $minimum" }
             card.prompt = "${card.prompt} ($hint)"
-            card.answer = std.json.encode(MultiChoice { minimum, indices: [] })
+            card.answer = std.json.encode(MultiChoice { minimum, maximum, indices: [] })
         }
         rows.push(s2blood.render.TimelineEntry { id: "question:${request.len}:$request:$id", timestamp: ts.clone(), item: .Question { card } })
     }

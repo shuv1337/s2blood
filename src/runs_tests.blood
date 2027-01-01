@@ -82,6 +82,18 @@ priv fn say(thread: str, text: str) needs { t3.World } fails { t3.sqlite.SqlErro
     assert send("message.dispatch", thread, m.json())?.starts_with("cmd-")
 }
 
+/// Stores `m` as a message that was sent into the turn of `run`. Only such a message is sent again: `message.dispatch`
+/// drops a follow-up for a message its source turn does not have.
+priv fn sent_into(m: t3.V, thread: str, run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let row = m.clone()
+    row.sets("threadId", thread)
+    row.sets("runId", run)
+    row.sets("role", "user")
+    t3.store.tx { db =>
+        let _ = db.exec("insert into orchestration_v2_projection_messages (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json) values (?1, ?2, ?3, 'user', 0, 't', 't', ?4)", [.Text(m.str("id")), .Text(thread.clone()), .Text(run.clone()), .Text(row.json())])?
+    }?
+}
+
 /// Exercise the public MCP decoder and the answer RPC with synthetic values only.
 priv fn ask_secret(who: t3.tools.Caller, input: t3.V) -> t3.V needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
     match t3.mcp.run(who, "request_secret", input)? {
@@ -483,10 +495,12 @@ priv fn story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
     assert send("run.interrupt", "thread-4", "{\"runId\":${t3.q(stopped)}}")?.starts_with("cmd-")
     assert wait("select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'interrupted'", stopped)?
     let news = t3.js(r#"{"id":"news","text":"It ended.","createdBy":"agent","creationSource":"server","notification":{"source":{"kind":"system","launchedThreadId":"thread-3"},"outcome":"completed","summary":"Launched thread completed"}}"#)
+    sent_into(news, "thread-4", stopped)?
     assert t3.commands.dispatch(t3.effects.follow_up(news, stopped, "thread-4", "news-again", 1, t3.js_null()))? is .Ok(_)
     assert t3.orch.count("select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'queued' and json_extract(payload_json,'$.queueHeld') = 1", [.Text(t3.ids.run("thread-4", 2))])? == 1
     news.sets("id", "other")
     news.set("notification", t3.js(r#"{"source":{"kind":"command"},"outcome":"completed","summary":"Done"}"#))
+    sent_into(news, "thread-4", stopped)?
     assert t3.commands.dispatch(t3.effects.follow_up(news, stopped, "thread-4", "other-again", 1, t3.js_null()))? is .Ok(_)
     assert t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = 'thread-4'", [])? == 2
 
