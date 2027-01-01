@@ -28,9 +28,48 @@ test "only images a browser would load are taken from this machine" {
     }
 }
 
+test "Chrome for Testing pins use the platform's native directory" {
+    let cases: Vec<(std.os.Os, std.os.CpuArch, str)> = [
+        (.Linux, .X86_64, "linux64"), (.Linux, .Aarch64, "linux-arm64"),
+        (.MacOs, .Aarch64, "mac-arm64"), (.MacOs, .X86_64, "mac-x64"),
+    ]
+    for (os, arch, expected) in cases {
+        let pin = t3.browser_install.archive_for(os, arch)
+        assert pin is .Some(_)
+        if pin is .Some(archive) { assert archive.platform == expected }
+    }
+    assert t3.browser_install.archive_for(.Windows, .X86_64) is .None
+}
+
+test "HTML browser discovery falls back to installed Linux packages when the native pin is absent" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = "$tmp/t3b-html-fallback-${t3.core.uuid()}"
+        let bin = "$dir/bin"
+        std.sys.Fs.make_dir_all(bin)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let missing = t3.browser_install.installed_at(dir)
+        assert missing is .None
+        assert available_browser(missing, bin) is .None
+        for name in ["google-chrome-stable", "google-chrome", "chromium-browser", "chromium"] {
+            let path = "$bin/$name"
+            std.sys.Fs.symlink("/bin/sh", path)?
+            assert available_browser(missing, bin) == .Some(path.clone())
+        }
+        let native = t3.browser_install.archive_for(.Linux, std.os.host_cpu())
+        assert native is .Some(_)
+        let pin = native ?? return
+        let native_dir = "$dir/tools/chrome-headless-shell/${pin.platform}/${t3.browser_install.VERSION}"
+        std.sys.Fs.make_dir_all(native_dir)?
+        std.sys.Fs.symlink("/bin/sh", "$native_dir/chrome-headless-shell")?
+        assert available_browser(t3.browser_install.installed_at(dir), bin) == .Some("$native_dir/chrome-headless-shell")
+    }
+}
+
 // Set T3B_TEST_CHROME to an absolute path to Chrome or Chromium to run this integration test.
 test "html_preview captures a PNG with real headless Chrome on Linux x86-64" {
-    if !linux_x64() { return }
+    if !std.os.linux() || !(std.os.host_cpu() is .X86_64) { return }
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let executable = std.sys.Env.var("T3B_TEST_CHROME") ?? return
         let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"

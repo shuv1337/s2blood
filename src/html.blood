@@ -177,25 +177,24 @@ priv fn measured(html: str) -> str needs { t3.World } {
 
 // ---- html_preview
 
-priv fn linux_x64() -> bool { std.os.linux() && std.os.host_cpu() is .X86_64 }
-
-priv fn executable_file(path: str) -> bool needs { t3.World } {
-    let s: Option<std.sys.Stat> = try t3.paths.stat(path)
-    if s is .Some(st) { st.kind is .File && (st.mode & 73u16) != 0u16 } else { false }
+/// Prefer the native pin, then the system browsers available for HTML on Linux.
+priv fn available_browser(pinned: Option<str>, bin: str) -> Option<str> needs { std.sys.Fs } {
+    if pinned is .Some(path) { return .Some(path.clone()) }
+    if !std.os.linux() { return .None }
+    for name in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"] {
+        let path = "$bin/$name"
+        if t3.browser_install.is_executable(path) { return .Some(path) }
+    }
+    .None
 }
 
-/// On Linux x86-64, look for the native pin; the shared installer only downloads ARM64 on Linux.
 priv fn installed_browser() -> Option<str> needs { t3.World } {
-    if !linux_x64() { return t3.preview.installed_browser() }
-    let pinned = "${t3.core.Cfg.get().base}/tools/chrome-headless-shell/linux64/${t3.browser_install.VERSION}/chrome-headless-shell"
-    if executable_file(pinned) { .Some(pinned) } else { .None }
+    available_browser(t3.preview.installed_browser(), "/usr/bin")
 }
 
 priv fn browser() -> str needs { t3.World } fails { t3.preview.NoBrowser } {
-    if !linux_x64() { return t3.preview.browser()? }
     if installed_browser() is .Some(path) { return path }
-    for path in ["/usr/bin/chromium", "/usr/bin/google-chrome"] { if executable_file(path) { return path.clone() } }
-    fail t3.preview.NoBrowser { message: "No x86-64 Chrome was found. Install Chromium or Google Chrome on the server, then try again." }
+    t3.preview.browser()?
 }
 
 priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError, Refused, regex.Refused } {

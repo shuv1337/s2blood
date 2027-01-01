@@ -9,6 +9,19 @@ test "pull_request_read points a remote-less project to the full URL in reposito
         assert e.tag == "PullRequestHostRequiredError"
         assert e.message == "This thread's project has no recognised remote. Pass the full PR URL in repository (for example, https://github.com/owner/repo/pull/123)."
     }
+    let incomplete: Result<t3.reviews_target.Target, t3.reviews_target.Bad> = try resolve_read_target(t3.js(r#"{"repository":"owner/repo"}"#), home)
+    assert incomplete is .Err(_)
+    if incomplete is .Err(e) {
+        assert e.tag == "PullRequestTargetIncompleteError"
+        assert e.message == "Pass repository and number (default: this project's), or the full PR URL in repository."
+    }
+    let unknown = t3.reviews_target.Home { project: "p", root: "/r", host: "forge.example", kind: "unknown" }
+    let unavailable: Result<t3.reviews_target.Target, t3.reviews_target.Bad> = try resolve_read_target(named, unknown)
+    assert unavailable is .Err(_)
+    if unavailable is .Err(e) {
+        assert e.tag == "PullRequestUrlUnavailableError"
+        assert e.message == "This thread's project is on a host with no known pull request URL shape. Pass the full PR URL in repository (for example, https://github.com/owner/repo/pull/123)."
+    }
     let linked: Result<t3.reviews_target.Target, t3.reviews_target.Bad> = try t3.reviews_target.resolve(named, .Some(home.clone()))
     assert linked is .Err(_)
     if linked is .Err(e) { assert e.message == "This thread's project has no recognised remote. Pass host or url." }
@@ -16,6 +29,16 @@ test "pull_request_read points a remote-less project to the full URL in reposito
     let target = read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/pull/123"}"#), home)?
     assert target is .Some(_)
     if target is .Some(t) { assert t.host == "github.com" && t.repository == "owner/repo" && t.number == 123 }
-    assert ((try read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/issues/123"}"#), home)) is .Err(_))
-    assert ((try read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/pull/123","number":124}"#), home)) is .Err(_))
+    let invalid: Result<Option<t3.reviews_target.Target>, t3.reviews_target.Bad> = try read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/issues/123"}"#), home)
+    assert invalid is .Err(_)
+    if invalid is .Err(e) {
+        assert e.tag == "PullRequestUrlInvalidError"
+        assert e.message == "This is not a recognised pull request URL. Pass the full PR URL in repository (for example, https://github.com/owner/repo/pull/123), or pass repository and number."
+    }
+    let mismatch: Result<Option<t3.reviews_target.Target>, t3.reviews_target.Bad> = try read_url(t3.js(r#"{"repository":"https://github.com/owner/repo/pull/123","number":124}"#), home)
+    assert mismatch is .Err(_)
+    if mismatch is .Err(e) {
+        assert e.tag == "OrchestratorMcpFailure"
+        assert e.message == "repository is the URL of PR #123, but number is 124. Pass repository (\"owner/name\") and number instead of a URL."
+    }
 }

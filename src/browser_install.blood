@@ -3,10 +3,23 @@
 namespace t3.browser_install
 
 pub const VERSION: str = "158.0.8127.88"
-pub const PLATFORM: str = if std.os.linux() { "linux-arm64" } else { "mac-arm64" }
 priv const NAME: str = "chrome-headless-shell"
-priv const BYTES: u64 = if std.os.linux() { 129_942_265 } else { 105_060_087 }
-priv const SHA256: str = if std.os.linux() { "9f89b7ef6574e4bbf6ddda9f17f1fab5626e93d6f7d852653232d0d3554df975" } else { "69320f6869c4defbbdac8b8fa83aef65dc63975e83bbd06899b75dbea5c464b3" }
+
+pub struct Archive { platform: str, bytes: u64, sha256: str }
+
+/// The platform directory, size and digest of each supported Chrome for Testing archive for VERSION.
+pub fn archive_for(os: std.os.Os, arch: std.os.CpuArch) -> Option<Archive> {
+    match (os, arch) {
+        (.Linux, .X86_64) => .Some(Archive { platform: "linux64", bytes: 132_091_593, sha256: "63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b" }),
+        (.Linux, .Aarch64) => .Some(Archive { platform: "linux-arm64", bytes: 129_942_265, sha256: "9f89b7ef6574e4bbf6ddda9f17f1fab5626e93d6f7d852653232d0d3554df975" }),
+        (.MacOs, .Aarch64) => .Some(Archive { platform: "mac-arm64", bytes: 105_060_087, sha256: "69320f6869c4defbbdac8b8fa83aef65dc63975e83bbd06899b75dbea5c464b3" }),
+        (.MacOs, .X86_64) => .Some(Archive { platform: "mac-x64", bytes: 112_314_759, sha256: "dc1ac31965cb2ec7794aed8c66127aceea304ae15353cd56fc4b8bde44091548" }),
+        _ => .None,
+    }
+}
+
+priv fn host_archive() -> Option<Archive> { archive_for(std.os.target(), std.os.host_cpu()) }
+
 /// Agents' tool calls end after about a minute.
 priv const WAIT_MS: i64 = 45_000
 priv const DOWNLOAD_SECONDS: u64 = 900
@@ -22,13 +35,18 @@ const UNREACHED: str = "The download from storage.googleapis.com failed. Check t
 const UNPACKED: str = "Could not unpack the browser. Check free disk space in T3's home directory."
 const UNSAVED: str = "Could not save the browser in T3's home directory."
 
-// ponytail: 64-bit ARM only; other machines need their archive's size and checksum above.
-priv fn root() -> str needs { t3.World } { "${t3.core.Cfg.get().base}/tools/$NAME/$PLATFORM" }
+priv fn platform_root(base: str, archive: Archive) -> str { "$base/tools/$NAME/${archive.platform}" }
 
-priv fn installed() -> Option<str> needs { t3.World } {
-    let path = "${root()}/$VERSION/$NAME"
-    let st = (try std.sys.Fs.stat(path)).ok() ?? return .None
-    if st.kind is .File && (st.mode & 73u16) != 0u16 { .Some(path) } else { .None }
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if s is .Some(st) { st.kind is .File && (st.mode & 73u16) != 0u16 } else { false }
+}
+
+/// The native pin in this base directory, if installed and executable.
+pub fn installed_at(base: str) -> Option<str> needs { std.sys.Fs } {
+    let archive = host_archive() ?? return .None
+    let path = "${platform_root(base, archive)}/$VERSION/$NAME"
+    if is_executable(path) { .Some(path) } else { .None }
 }
 
 priv fn failure(detail: str) -> t3.browser_cdp.Failed { t3.browser_cdp.Failed { tag: "", message: "T3 could not install its headless browser: $detail Try again." } }
@@ -50,7 +68,9 @@ priv fn heard(n: i64) -> Option<str> needs { t3.World } {
 
 /// Where the browser is. Installs it when it is missing, and answers how far that is after 45 seconds.
 pub fn executable() -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
-    if installed() is .Some(path) { return path }
+    let archive = host_archive() ?? fail failure("No Chrome for Testing archive is pinned for this platform.")
+    let base = t3.core.Cfg.get().base
+    if installed_at(base) is .Some(path) { return path }
     let n = std.text.parse_i64(told(GOING)) ?? 0
     if n == 0 {
         if heard(0) is .Some(detail) { fail failure(detail) }
@@ -61,44 +81,48 @@ pub fn executable() -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
     while told(GOING) == "$n" {
         if t3.core.now_ms() >= end || t3.jobs.Jobs.stopped() {
             let part = told(PART)
-            fail t3.browser_cdp.Failed { tag: "", message: "T3 is installing its headless browser (${progress(if part == "" { .None } else { .Some(size(part)) })}). Try again in a minute." }
+            fail t3.browser_cdp.Failed { tag: "", message: "T3 is installing its headless browser (${progress(if part == "" { .None } else { .Some(size(part)) }, archive.bytes)}). Try again in a minute." }
         }
         std.sys.Clock.sleep(std.time.millis(50))
     }
-    if installed() is .Some(path) { return path }
+    if installed_at(base) is .Some(path) { return path }
     fail failure(heard(n) ?? "The install stopped.")
 }
 
 priv fn size(path: str) -> u64 needs { t3.World } { if (try std.sys.Fs.stat(path)) is .Ok(st) { st.len } else { 0 } }
-priv fn progress(have: Option<u64>) -> str { if have is .Some(n) { "${(n + 500_000) / 1_000_000} of ${(BYTES + 500_000) / 1_000_000} MB downloaded" } else { "unpacking" } }
+priv fn progress(have: Option<u64>, bytes: u64) -> str { if have is .Some(n) { "${(n + 500_000) / 1_000_000} of ${(bytes + 500_000) / 1_000_000} MB downloaded" } else { "unpacking" } }
 
 /// Carries out installation `n`.
 pub fn run(n: str) needs { t3.World } {
-    let stage = "${root()}/.install-${t3.core.uuid()}"
-    t3.memory.Memory.put(PART, std.bytes.of_str("$stage/download.zip"))
-    let bad = install(stage)
-    let _ = try std.sys.Fs.remove_tree(stage)
-    if bad == "" { tidy() } else { t3.memory.Memory.put(FAILED, std.bytes.of_str("$n $bad")) }
+    if host_archive() is .Some(archive) {
+        let root = platform_root(t3.core.Cfg.get().base, archive)
+        let stage = "$root/.install-${t3.core.uuid()}"
+        t3.memory.Memory.put(PART, std.bytes.of_str("$stage/download.zip"))
+        let bad = install(root, stage, archive)
+        let _ = try std.sys.Fs.remove_tree(stage)
+        if bad == "" { tidy(root) } else { t3.memory.Memory.put(FAILED, std.bytes.of_str("$n $bad")) }
+    }
     let _ = t3.memory.Memory.remove(GOING)
 }
 
 /// What went wrong, "" when it is installed.
-priv fn install(stage: str) -> str needs { t3.World } {
+priv fn install(root: str, stage: str, archive: Archive) -> str needs { t3.World } {
     let zip = "$stage/download.zip"
     if (try std.sys.Fs.make_dir_all(stage)) is .Err(_) { return UNSAVED }
-    let bad = download(zip)
+    let bad = download(zip, archive)
     if bad != "" { return bad }
     t3.memory.Memory.put(PART, [])
-    let bad = unpack(zip, "$stage/browser")
+    let bad = unpack(zip, "$stage/browser", archive.platform)
     if bad != "" { return bad }
-    let to = "${root()}/$VERSION"
+    let to = "$root/$VERSION"
     let _ = try std.sys.Fs.remove_tree(to)
-    if (try std.sys.Fs.rename("$stage/browser/$NAME-$PLATFORM", to)) is .Err(_) { UNSAVED } else { "" }
+    if (try std.sys.Fs.rename("$stage/browser/$NAME-${archive.platform}", to)) is .Err(_) { UNSAVED } else { "" }
 }
 
-priv fn download(zip: str) -> str needs { t3.World } {
-    let (url, host) = t3.web.route("https://storage.googleapis.com/chrome-for-testing-public/$VERSION/$PLATFORM/$NAME-$PLATFORM.zip")
-    let argv: Vec<str> = ["/usr/bin/curl", "-q", "-s", "--proto", "=http,https", "--noproxy", "*", "--connect-timeout", "30", "--max-time", "$DOWNLOAD_SECONDS", "--max-filesize", "$BYTES", "-w", "%{http_code} %{size_download} %header{content-length}", "-o", zip.clone()]
+priv fn download(zip: str, archive: Archive) -> str needs { t3.World } {
+    let platform = archive.platform.clone()
+    let (url, host) = t3.web.route("https://storage.googleapis.com/chrome-for-testing-public/$VERSION/$platform/$NAME-$platform.zip")
+    let argv: Vec<str> = ["/usr/bin/curl", "-q", "-s", "--proto", "=http,https", "--noproxy", "*", "--connect-timeout", "30", "--max-time", "$DOWNLOAD_SECONDS", "--max-filesize", "${archive.bytes}", "-w", "%{http_code} %{size_download} %header{content-length}", "-o", zip.clone()]
     if host != "" { argv.push("-H"); argv.push("x-lab-host: $host") }
     argv.push(url)
     let c = t3.child.spawn(argv, "", t3.trust.curl(t3.child.environment([]))) catch { std.os.Errno { .. } => return UNREACHED }
@@ -111,50 +135,50 @@ priv fn download(zip: str) -> str needs { t3.World } {
         if t3.child.read(c.stdout, mut out) == 0 { break }
     }
     t3.child.close(c.stdout)
-    let bad = refused(t3.child.wait(c.pid), std.text.from_utf8_lossy(out.view_of()))
+    let bad = refused(t3.child.wait(c.pid), std.text.from_utf8_lossy(out.view_of()), archive.bytes)
     if bad != "" { return bad }
     // ponytail: the whole archive is in memory while its checksum is taken; hash it in pieces if that ever hurts.
-    let b = (try std.sys.Fs.read_regular_bounded(zip, BYTES)).ok() ?? return UNREACHED
-    if b.len() != BYTES || std.enc.hex_str(std.crypto.sha256(b.view_of())) != SHA256 { "The download failed its size or SHA-256 check. Nothing was installed." } else { "" }
+    let b = (try std.sys.Fs.read_regular_bounded(zip, archive.bytes)).ok() ?? return UNREACHED
+    if b.len() != archive.bytes || std.enc.hex_str(std.crypto.sha256(b.view_of())) != archive.sha256 { "The download failed its size or SHA-256 check. Nothing was installed." } else { "" }
 }
 
 /// What a download that ended with `code` failed at, by the status, the size and the length `curl` wrote; "" for nothing.
-priv fn refused(code: i32, wrote: str) -> str {
+priv fn refused(code: i32, wrote: str, bytes: u64) -> str {
     let w: Vec<str> = []
     for x in wrote.trim().split(" ") { w.push(x.clone()) }
     if w.len() < 2 || w[0] < "200" || w[0] > "299" { return UNREACHED }
-    if w.len() > 2 && w[2] != "$BYTES" { return "The download size did not match the pinned release." }
+    if w.len() > 2 && w[2] != "$bytes" { return "The download size did not match the pinned release." }
     // 63: more came than `--max-filesize` allows.
     if code == 63 { "The download was larger than the pinned release." } else if code != 0 { UNREACHED } else { "" }
 }
 
 /// Unpacks an archive whose checksum was right. `unzip` keeps the programs executable.
-priv fn unpack(zip: str, to: str) -> str needs { t3.World } {
+priv fn unpack(zip: str, to: str, platform: str) -> str needs { t3.World } {
     let env = t3.child.environment([])
     let names = match t3.instances.run(["/usr/bin/unzip", "-Z1", zip.clone()], "/", env, 60) { .Done { code: 0, out, .. } => out.clone(), _ => return UNPACKED }
-    if !safe(names) { return "The archive contains an unexpected or unsafe entry." }
+    if !safe(names, platform) { return "The archive contains an unexpected or unsafe entry." }
     if !(t3.instances.run(["/usr/bin/unzip", "-q", zip.clone(), "-d", to.clone()], "/", env, 600) is .Done { code: 0, .. }) { return UNPACKED }
-    if std.sys.Fs.exists("$to/$NAME-$PLATFORM/$NAME") ?? false { "" } else { "The archive does not contain $NAME." }
+    if std.sys.Fs.exists("$to/$NAME-$platform/$NAME") ?? false { "" } else { "The archive does not contain $NAME." }
 }
 
 /// Whether every entry stays in the archive's one folder.
-priv fn safe(names: str) -> bool {
+priv fn safe(names: str, platform: str) -> bool {
     for n in std.text.split(names, "\n") {
         if n == "" { continue }
-        if !n.starts_with("$NAME-$PLATFORM/") { return false }
+        if !n.starts_with("$NAME-$platform/") { return false }
         for p in n.split("/") { if p == ".." { return false } }
     }
     names != ""
 }
 
 /// Removes older versions but the newest, which another server may still run, and what broken installations left.
-priv fn tidy() needs { t3.World } {
-    let all = (try std.sys.Fs.list(root())).ok() ?? []
+priv fn tidy(root: str) needs { t3.World } {
+    let all = (try std.sys.Fs.list(root)).ok() ?? []
     let last = ""
     for e in all { if e.name != VERSION && !e.name.starts_with(".") && (last == "" || newer(e.name, last)) { last = e.name.clone() } }
     for e in all {
         if e.name == VERSION || e.name == last { continue }
-        let at = "${root()}/${e.name}"
+        let at = "$root/${e.name}"
         if e.name.starts_with(".install-") { if (try std.sys.Fs.stat(at)) is .Ok(st) { if t3.core.now_ms() - st.modified.ns / 1_000_000 < STALE_MS { continue } } }
         let _ = try std.sys.Fs.remove_tree(at)
     }
@@ -174,12 +198,17 @@ priv fn newer(a: str, b: str) -> bool {
 }
 
 test "a download says what is wrong with it, and only a clean one is unpacked" {
-    assert refused(0, "200 $BYTES $BYTES") == "" && refused(0, "200 $BYTES ") == ""
-    assert refused(0, "404 9 9") == UNREACHED && refused(7, "000 0 ") == UNREACHED && refused(28, "200 5 $BYTES") == UNREACHED && refused(1, "") == UNREACHED && refused(0, "302 0 0") == UNREACHED
-    assert refused(0, "200 9 9").contains("did not match") && refused(63, "200 0 999999999").contains("did not match") && refused(63, "200 ${BYTES + 1} ").contains("larger")
-    let r = "$NAME-$PLATFORM"
-    assert safe("$r/\n$r/$NAME\n$r/a/b..c\n") && !safe("") && !safe("$r/../x\n") && !safe("$r/a\n/etc/x\n") && !safe("other/x\n")
+    let pin = archive_for(.Linux, .X86_64)
+    assert pin is .Some(_)
+    let archive = pin ?? return
+    let bytes = archive.bytes
+    let platform = archive.platform.clone()
+    assert refused(0, "200 $bytes $bytes", bytes) == "" && refused(0, "200 $bytes ", bytes) == ""
+    assert refused(0, "404 9 9", bytes) == UNREACHED && refused(7, "000 0 ", bytes) == UNREACHED && refused(28, "200 5 $bytes", bytes) == UNREACHED && refused(1, "", bytes) == UNREACHED && refused(0, "302 0 0", bytes) == UNREACHED
+    assert refused(0, "200 9 9", bytes).contains("did not match") && refused(63, "200 0 999999999", bytes).contains("did not match") && refused(63, "200 ${bytes + 1} ", bytes).contains("larger")
+    let r = "$NAME-$platform"
+    assert safe("$r/\n$r/$NAME\n$r/a/b..c\n", platform) && !safe("", platform) && !safe("$r/../x\n", platform) && !safe("$r/a\n/etc/x\n", platform) && !safe("other/x\n", platform)
     assert newer("158.0.10.1", "158.0.9.9") && !newer("157.9", "158") && newer("158.0", "158") && !newer("158", "158")
-    assert progress(.Some(52_600_000)) == "53 of ${(BYTES + 500_000) / 1_000_000} MB downloaded" && progress(.None) == "unpacking"
+    assert progress(.Some(52_600_000), bytes) == "53 of 132 MB downloaded" && progress(.None, bytes) == "unpacking"
     assert missing(failure(UNSAVED).message) && !missing("T3")
 }
