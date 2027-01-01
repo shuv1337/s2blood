@@ -1,0 +1,136 @@
+/// The command-output tail and the expanded SHELL card that shows it.
+namespace s2blood.render
+
+priv fn numbered(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("line-$i\n") }
+    out
+}
+
+priv fn shell_card(stdout: str, truncated: bool) -> TimelineState {
+    let entries: Vec<TimelineEntry> = [TimelineEntry {
+        id: "cmd"
+        item: .ToolCall { call: ToolCallCard {
+            title: "Build", status: .Running, expanded: true
+            kind: .CommandExecution { command: "make", cwd: "", exit_code: .None, stdout: stdout.clone(), stderr: "", truncated }
+        } }
+    }]
+    TimelineState.from_entries(move entries, .Dark, 640.0)
+}
+
+priv fn card_body() -> ui.Id {
+    ui.key("timeline-root").child("entries").child("entry-cmd").child("tool").child("body")
+}
+
+test "output tail folds replace and append frames into plain lines" {
+    let t = OutputTail.new()
+    assert t.is_empty() && t.text() == "" && t.line_count() == 0
+    t.replace("one\ntwo", false)
+    assert t.text() == "one\ntwo" && t.line_count() == 2 && !t.truncated
+    t.append("\nthree\n", false)
+    assert t.text() == "one\ntwo\nthree\n" && t.line_count() == 3
+    // A replace starts over, and carries the server's own cut.
+    t.replace("fresh\n", true)
+    assert t.text() == "fresh\n" && t.truncated
+    t.replace("again", false)
+    assert t.text() == "again" && !t.truncated
+    t.append("", true)
+    assert t.truncated
+}
+
+test "output tail drops escapes, redraws a returned line and keeps characters whole" {
+    let t = OutputTail.new()
+    t.replace("\u{1b}[1;32mok\u{1b}[0m done\r\n", false)
+    assert t.text() == "ok done\n"
+    // A progress line redrawn with carriage returns shows only its last state.
+    t.append("10%\r50%\r100%\n", false)
+    assert t.text() == "ok done\n100%\n"
+    t.append("stale\u{1b}[2Kkept\n", false)
+    assert t.text() == "ok done\n100%\nkept\n"
+    // A window title, a tab, a bell and a backspace.
+    t.append("\u{1b}]0;title\u{07}a\tb\u{07}\u{08}\n", false)
+    assert t.text() == "ok done\n100%\nkept\na    b\n"
+    // A sequence split across frames waits for its end. Nothing of it is shown.
+    t.append("red \u{1b}[3", false)
+    assert t.text().ends_with("red ")
+    t.append("1mtext\u{1b}", false)
+    t.append("[0m é→😀\n", false)
+    assert t.text().ends_with("red text é→😀\n")
+    // A cleared screen takes the blank rows that scrolled the old one away.
+    t.replace("kept\n\n\n\n\u{1b}[2Jlive", false)
+    assert t.text() == "kept\nlive"
+    // An escape before a longer character never cuts it in two.
+    t.replace("\u{1b}é\u{1b}(é\u{1b}(B!", false)
+    assert t.text() == "éé!"
+}
+
+test "output tail keeps the last 400 lines and says that it cut" {
+    let t = OutputTail.new()
+    t.replace(numbered(399), false)
+    assert !t.truncated && t.line_count() == 399
+    t.append("line-399", false)
+    assert !t.truncated && t.line_count() == OUTPUT_TAIL_LINES
+    t.append("\nline-400", false)
+    assert t.truncated && t.line_count() == OUTPUT_TAIL_LINES
+    assert t.text().starts_with("line-1\n") && t.text().ends_with("\nline-400")
+    // One frame far past the cap, then a stream of small ones.
+    t.replace(numbered(5000), false)
+    assert t.truncated && t.line_count() == OUTPUT_TAIL_LINES - 1 && t.text().starts_with("line-4601\n")
+    for i in 0..1200 { t.append("more-$i\n", false) }
+    assert t.line_count() == OUTPUT_TAIL_LINES - 1 && t.text().starts_with("more-801\n") && t.text().ends_with("more-1199\n")
+    // A line that never ends keeps its end only.
+    let long = OutputTail.new()
+    for _ in 0..40 { long.append(std.text.repeat("é", 512), false) }
+    assert long.truncated && long.line_count() == 1 && long.text().len <= 16384 && long.text().ends_with("é")
+}
+
+test "tail_start finds where the last lines begin" {
+    assert tail_start("", 3) == 0 && tail_start("a", 3) == 0 && tail_start("a\nb\nc", 3) == 0
+    assert tail_start("a\nb\nc", 2) == 2 && tail_start("a\nb\nc\n", 2) == 2 && tail_start("a\nb\nc\n", 1) == 4
+    let text = numbered(1000)
+    let from = tail_start(text, OUTPUT_TAIL_LINES)
+    assert text[from..text.len].starts_with("line-600\n") && std.text.lines(text[from..text.len]).len() == OUTPUT_TAIL_LINES
+}
+
+test "expanded command card draws at most 400 output lines, notes the cut and copies" {
+    let state = shell_card(numbered(1000), false)
+    let scene = ui.Scene.open<TimelineAction>(4096u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    let _ = state.reconcile_measured(scene)
+    state.scroll_to_bottom()
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    // A thousand stored lines once meant a thousand nodes. Now the scene has room to spare.
+    assert scene.node_count() < 1024
+    let body = card_body()
+    assert scene.rect_of(body.child("stdout").child("o-399")) is .Some(_)
+    assert scene.rect_of(body.child("stdout").child("o-400")) is .None
+    let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+    assert shown.contains("line-999") && shown.contains("line-600") && !shown.contains("line-599")
+    assert shown.contains("Output truncated")
+    let copy = body.child("out-bar").child("copy")
+    assert scene.rect_of(copy) is .Some(r) && r.y < 640.0
+    scene.input_with(mut state, .Activate { id: copy }, draw_timeline, timeline_on)
+    assert state.copied_key == "cmd:output" && state.last_copied_code.starts_with("line-0\n") && state.last_copied_code.ends_with("line-999\n")
+    scene.invalidate()
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("Copied")
+}
+
+test "command card notes a server cut, and says nothing for a short whole output" {
+    for (truncated, stdout) in [(true, "tail\n"), (false, "whole\n"), (false, "")] {
+        let state = shell_card(stdout, truncated)
+        let scene = ui.Scene.open<TimelineAction>(1024u64, 960.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+        let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert shown.contains("Output truncated") == truncated
+        // No output, no bar and nothing to copy.
+        assert (scene.rect_of(card_body().child("out-bar").child("copy")) is .Some(_)) == (stdout != "")
+    }
+}

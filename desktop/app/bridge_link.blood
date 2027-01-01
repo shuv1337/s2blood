@@ -1,0 +1,198 @@
+/// What the worker does when a link stops: notice the silence, say why, and hand
+/// back the messages that were on their way. It never sends one of them again.
+namespace s2blood.desktop
+
+/// How often the worker pings, and how long a link may say nothing at all. The
+/// server sends a heartbeat after 15 quiet seconds and answers every ping, so
+/// 45 seconds of silence is three heartbeats and two pongs that never came.
+@derive(Copy)
+struct Liveness {
+    ping_ns: u64 = 20_000_000_000
+    silence_ns: u64 = 45_000_000_000
+}
+
+/// A message on its way: where it goes and what it holds.
+struct Outbound {
+    /// Empty while the thread itself is being created in `project`.
+    thread: str
+    project: str = ""
+    /// The open thread, when `thread` is one of its side chats.
+    parent: str = ""
+    side_gen: u64 = 0
+    queue: bool = false
+    submission: s2blood.views.composer.Submission
+}
+
+enum SendStage {
+    /// `thread.create` for this new ID. The message follows its success.
+    Create(str)
+    /// `run.interrupt`. The message follows its success.
+    Interrupt
+    /// `message.dispatch` carrying this message ID.
+    Dispatch(str)
+}
+
+/// A request the server has not answered. It is kept to give the draft back and
+/// for nothing else: no part of it is written to a socket a second time.
+struct PendingSend {
+    key: s2blood.net.Key
+    stage: SendStage
+    send: Outbound
+}
+
+/// Unanswered sends kept per connection. Beyond it the oldest dispatch is forgotten.
+priv const MAX_PENDING_SENDS: u64 = 16
+
+fn send_failed(out: std.sync.Channel<Notice>, slot: u64, move send: Outbound, uncertain: bool) {
+    let _ = out.send(Notice { slot, change: .SendFailed { send: move send, uncertain } })
+}
+
+/// Makes room for one more. False when every place holds a create or an
+/// interrupt whose message is still to follow.
+priv fn Route.admit_send(mut r: Route) -> bool {
+    if r.sends.len() < MAX_PENDING_SENDS { return true }
+    for i in 0..r.sends.len() {
+        if r.sends[i].stage is .Dispatch(_) {
+            let _ = try r.sends.remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn dispatch_send(mut c: s2blood.net.Client, mut r: Route, move send: Outbound) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if !r.admit_send() { fail .Limit }
+    let message = receipt()?
+    let key = send_text(mut c, send.thread, message, send.submission, send.queue)?
+    r.sends.push(PendingSend { key, stage: .Dispatch(message), send: move send })
+}
+
+/// Starts a send: the thread first when there is none, the interrupt first when
+/// one was asked for, otherwise the message itself.
+fn begin_send(mut c: s2blood.net.Client, mut r: Route, command: str, move send: Outbound, interrupt: str) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if send.thread != "" && interrupt == "" {
+        dispatch_send(mut c, mut r, move send)?
+        return
+    }
+    if !r.admit_send() { fail .Limit }
+    if send.thread != "" {
+        let key = c.interrupt_run(command, send.thread, interrupt)?
+        r.sends.push(PendingSend { key, stage: .Interrupt, send: move send })
+        return
+    }
+    let created = receipt()?
+    let key = c.create_at(command, created, send.project, send.submission.provider, send.submission.model,
+        send.submission.runtime.id(), send.submission.interaction.id(), send.submission.branch, send.submission.worktree)?
+    r.sends.push(PendingSend { key, stage: .Create(created), send: move send })
+}
+
+/// Sends the message a finished create or interrupt was holding. If that fails
+/// the draft goes back, and a broken socket also ends this poll turn.
+priv fn follow_send(mut c: s2blood.net.Client, mut r: Route, move send: Outbound, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    let draft = send.clone()
+    if (try dispatch_send(mut c, mut r, move send)) is .Err(e) {
+        let lost = !(c.state() is .Online)
+        send_failed(out, r.slot, move draft, lost)
+        if lost { fail e }
+    }
+}
+
+/// The answer to a pending send. A finished stage starts the next one, and the
+/// last confirms the message. A refusal gives the draft back.
+fn send_event(mut c: s2blood.net.Client, mut r: Route, move pending: PendingSend, e: s2blood.net.Event, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    let PendingSend { stage, send, .. } = move pending
+    if !(e.kind is .Success) || r.read_only {
+        send_failed(out, r.slot, move send, false)
+        return
+    }
+    match move stage {
+        .Dispatch(_) => {}
+        .Create(thread) => {
+            send.thread = thread
+            let _ = out.send(Notice { slot: r.slot, thread: send.thread.clone(), change: .Created })
+            follow_send(mut c, mut r, move send, out)?
+        }
+        .Interrupt => {
+            // The side tab changed while the run was stopping: nothing may be sent there now.
+            if send.side_gen != 0 && !r.side.accepts_notice(r.slot, send.thread, send.side_gen) {
+                send_failed(out, r.slot, move send, false)
+                return
+            }
+            follow_send(mut c, mut r, move send, out)?
+        }
+    }
+}
+
+/// The server showed this message, so its draft is no longer needed.
+fn Route.confirm_send(mut r: Route, message: str) {
+    for i in 0..r.sends.len() {
+        if r.sends[i].stage is .Dispatch(id) && id == message {
+            let _ = try r.sends.remove(i)
+            return
+        }
+    }
+}
+
+/// The socket went while these were unanswered. Any of them may have arrived.
+fn Route.fail_sends(mut r: Route, out: std.sync.Channel<Notice>) {
+    let sends = std.mem.take(mut r.sends)
+    for pending in move sends {
+        let PendingSend { send, .. } = move pending
+        send_failed(out, r.slot, move send, true)
+    }
+}
+
+/// Closes a route's connection, tells the window why, then gives back what was
+/// on its way. Both worker loops end a link here and nowhere else.
+fn drop_route(mut c: s2blood.net.Client, mut r: Route, reason: s2blood.net.Disconnect, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } {
+    c.disconnect()
+    r.upload = .None
+    r.checkout = .None
+    r.output = OutputStream {}
+    r.side_output = OutputStream {}
+    let _ = r.side.on_slot_offline(r.slot)
+    r.lost = reason
+    notify(out, r, .Offline(reason))
+    r.fail_sends(out)
+}
+
+/// One turn for a connected route: a ping when due, then every waiting event.
+priv fn pump(mut c: s2blood.net.Client, mut r: Route, ping: bool, out: std.sync.Channel<Notice>) -> bool needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    if ping { c.heartbeat()? }
+    let batch = c.poll()?
+    let busy = !batch.is_empty()
+    try {
+        for e in batch { route_event(mut c, mut r, e, out)? }
+    } catch { std.json.Bad { .. } => fail s2blood.net.Error.Protocol, _ => ? }
+    busy
+}
+
+/// Polls each connected route once. One that failed, or that has read nothing
+/// for `pace.silence_ns`, goes offline. True when any event arrived.
+fn poll_routes(mut m: s2blood.net.Manager, mut routes: Vec<Route>, pace: Liveness, mut pinged: u64, out: std.sync.Channel<Notice>) -> bool needs { s2blood.net.Wire } {
+    let started = std.sys.Clock.now()
+    let ping = started - pinged > pace.ping_ns
+    if ping { pinged = started }
+    let busy = false
+    for i in 0..routes.len() {
+        let ix = m.lookup(routes[i].env) ?? continue
+        if m.clients[ix].state() is .Offline { continue }
+        match try pump(mut m.clients[ix], mut routes[i], ping, out) {
+            .Ok(events) => {
+                if events { busy = true }
+                // Read the clock after the poll, not before. A job that held this worker
+                // up must not count against a server whose frames were waiting all along.
+                let now = std.sys.Clock.now()
+                let received = m.clients[ix].received()
+                if received != routes[i].received {
+                    routes[i].received = received
+                    routes[i].heard = now
+                } else if now - routes[i].heard > pace.silence_ns {
+                    drop_route(mut m.clients[ix], mut routes[i], .Network, out)
+                }
+            }
+            .Err(e) => drop_route(mut m.clients[ix], mut routes[i], e.reason(), out)
+        }
+    }
+    busy
+}

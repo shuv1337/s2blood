@@ -19,6 +19,7 @@ struct Server {
     supervision: Option<Supervision> = .None
     settings_attention: bool = false
     drafts: Map<str, SavedDraft> = Map.new<str, SavedDraft>()
+    retry: Retry = Retry {}
 }
 
 @derive(Eq)
@@ -26,6 +27,8 @@ struct Target { slot: u64 = 0, id: str = "" }
 
 struct Live {
     now_s: u64 = 0
+    /// The monotonic clock at the last turn of the window loop, in milliseconds.
+    mono_ms: u64 = 0
     desk: s2blood.views.workbench.Workbench
     history: NavHistory = NavHistory {}
     width: f32 = DEFAULT_WINDOW_WIDTH
@@ -42,6 +45,8 @@ struct Live {
     side_composer: s2blood.views.composer.Composer
     side_run: str = ""
     side_drafts: Map<str, SavedDraft> = Map.new<str, SavedDraft>()
+    output: OutputView = OutputView {}
+    side_output: OutputView = OutputView {}
     file_lines: Map<str, u64> = Map.new<str, u64>()
     preview: Vec<str> = []
     artifacts: Map<str, s2blood.render.ArtifactCard> = Map.new<str, s2blood.render.ArtifactCard>()
@@ -99,6 +104,8 @@ enum LiveMsg {
     ListRefs(u64)
     PickRef(u64)
     CloseRefs
+    /// Settings at Environments, where a refused session is paired again.
+    OpenConnections
 }
 
 fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
@@ -281,6 +288,7 @@ fn Live.reset_thread(mut s: Live) {
     s.side_open = false
     s.side = s2blood.views.side_chat.SideChatPane {}
     let _ = s.binding.clear()
+    s.forget_outputs()
     s.side_drafts.clear()
     s.file_lines.clear()
     s.artifacts.clear()
@@ -413,7 +421,7 @@ fn Live.add(mut s: Live, move spec: Connection) {
     let slot = s.next
     s.next += 1
     let env = s2blood.views.Environment { name: spec.label.clone(), url: spec.url.clone(), link: .Reconnecting, read_only: spec.read_only }
-    s.servers.push(Server { slot, view: env.clone() })
+    s.servers.push(Server { slot, view: env.clone(), retry: Retry { busy: true } })
     s.desk.added(move env)
     s.pending.push(.Add { slot, spec: move spec })
     s.status = "Connecting…"
@@ -464,6 +472,10 @@ fn put_entry(mut timeline: s2blood.render.TimelineState, move e: s2blood.render.
     for j in 0..timeline.entries.len() {
         if timeline.entries[j].id != e.id { continue }
         if merge_report(timeline.entries[j], e) is .Some(item) { e.item = move item }
+        // An update to a running tool must not close the card the user opened.
+        if timeline.entries[j].item is .ToolCall { call: old } && old.expanded && e.item is .ToolCall { call } {
+            e.item = .ToolCall { call: s2blood.render.ToolCallCard { expanded: true, ..call.clone() } }
+        }
         if e.source_item_id != "" { timeline.entries[j].source_item_id = move e.source_item_id }
         let _ = timeline.set_item(j, move e.item)
         return
@@ -518,6 +530,11 @@ fn Live.clear_subscriptions(mut s: Live, i: u64) {
 
 fn Live.receive(mut s: Live, move n: Notice) {
     let i = s.index(n.slot) ?? return
+    // A draft goes back wherever its thread is now, open or not.
+    if n.change is .SendFailed { send, uncertain } {
+        s.send_failed(i, send.clone(), uncertain)
+        return
+    }
     if n.side_gen != 0 {
         if s.binding.accepts_notice(n.slot, n.thread, n.side_gen) { s.receive_side(i, move n.change) }
         return
@@ -525,6 +542,9 @@ fn Live.receive(mut s: Live, move n: Notice) {
     if n.change is .Created {
         if s.creating == n.slot {
             s.opened = Target { slot: n.slot, id: n.thread.clone() }
+            // What the composer holds from here on belongs to the new thread,
+            // not to the project's next one.
+            s.draft = Target { slot: n.slot, id: "thread:${n.thread}" }
             s.reindex()
         }
         return
@@ -537,6 +557,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             }
         }
         .Online => {
+            s.servers[i].retry = Retry {}
             s.servers[i].view.link = .Online
             s.desk.set_link(i, .Online)
             s.refresh_supervision()
@@ -544,7 +565,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             if s.project.slot == 0 { s.choose_project(0) }
             if s.opened.slot == n.slot && s.desk.sidebar.selected() is .Some(j) { s.open_subscription(j) }
         }
-        .Offline => {
+        .Offline(reason) => {
             if s.destination() == n.slot { s.close_picker(); s.close_refs() }
             s.servers[i].view.link = .Offline
             s.clear_subscriptions(i)
@@ -554,10 +575,11 @@ fn Live.receive(mut s: Live, move n: Notice) {
                 s.desk.settings.connections.forget_secrets()
             }
             let _ = s.binding.on_slot_offline(n.slot)
+            if s.opened.slot == n.slot { s.forget_outputs() }
             s.sync_access()
             s.sync_settings()
-            s.status = "Disconnected. Reconnect in Settings."
             if s.creating == n.slot { s.creating = 0 }
+            s.link_lost(i, reason)
         }
         .Failed => {
             s.forget(i)
@@ -727,12 +749,19 @@ fn Live.receive(mut s: Live, move n: Notice) {
             }
             s.desk.composer.workspace = move data.workspace
             s.set_run(if data.active != "" { .Running } else { .Idle }, data.active)
+            s.refresh_output(false, "")
         }
-        .Entry(entry) => put_entry(mut s.timeline, move entry)
+        .Entry(entry) => {
+            let id = entry.id.clone()
+            put_entry(mut s.timeline, move entry)
+            s.refresh_output(false, id)
+        }
         .Delta { id, offset, chunk, done } => put_delta(mut s.timeline, id, offset, chunk, done)
         .Run { id, status } => s.set_run(status, id)
         .Diff(doc) => { s.diff = move doc; s.collapsed.clear() }
-        .Created => {}
+        .Output { item, frame } => s.receive_output(false, item, frame)
+        .OutputFailed(item) => s.output_failed(false, item)
+        .SendFailed { .. } | .Created => {}
     }
 }
 
@@ -744,8 +773,7 @@ fn Live.write(mut s: Live, target: Target, move mutation: Mutation) {
 fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.composer.Submission, queue: bool, interrupt: bool) {
     let target = if thread is .Some(t) { s.threads[t].clone() } else { Target { slot: s.project.slot } }
     if !s.writable(target.slot) || s.creating != 0 || (interrupt && s.active == "") {
-        s.desk.composer.set_text(submission.text)
-        s.desk.composer.restore_attachments(move submission.attachments)
+        s.desk.restore(move submission, queue)
         s.status = "Choose a connected project or wait for the current request."
         return
     }
@@ -775,17 +803,7 @@ fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
             s.pending.push(.Remove(s.servers[environment].slot))
             s.forget(environment)
         }
-        .Reconnect { environment } => {
-            if s.destination() == s.servers[environment].slot { s.close_picker(); s.close_refs() }
-            if s.servers[environment].slot == s.settings_slot {
-                s.invalidate_pairing_requests()
-            }
-            s.servers[environment].view.link = .Reconnecting
-            s.clear_subscriptions(environment)
-            s.sync_access()
-            s.sync_settings()
-            s.pending.push(.Reconnect(s.servers[environment].slot))
-        }
+        .Reconnect { environment } => s.reconnect(environment, true)
         .Send { thread, submission } => s.submit(thread, move submission, false, false)
         .Queue { thread, submission } => s.submit(thread, move submission, true, false)
         .Interrupt { thread, submission } => s.submit(thread, move submission, false, true)
@@ -885,6 +903,13 @@ fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.Timeline
     }
     if a is .CopyCode { code, .. } { s.copy = code.clone() }
     if a is .CopyTurnText { text, .. } { s.copy = text.clone() }
+    if a is .CopyOutput { entry_index } {
+        let t: view s2blood.render.TimelineState = if side { s.side_timeline } else { s.timeline }
+        if entry_index < t.entries.len() && t.entries[entry_index].item is .ToolCall { call } && call.kind is .CommandExecution { stdout, .. } {
+            s.copy = stdout.clone()
+        }
+    }
+    let toggled: Option<u64> = if a is .ToggleEntry { index } { .Some(index) } else { .None }
     if a is .ForkFromTurn { .. } {
         if side { s.write_side(.Fork) } else { s.fork_chat() }
     }
@@ -902,6 +927,7 @@ fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.Timeline
     }
     if side { s2blood.render.timeline_update(mut s.side_timeline, move a) }
     else { s2blood.render.timeline_update(mut s.timeline, move a) }
+    if toggled is .Some(index) { s.entry_toggled(side, index) }
 }
 
 fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
@@ -928,6 +954,10 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
         .ListRefs(cursor) => s.list_refs(cursor)
         .PickRef(i) => s.pick_ref(i)
         .CloseRefs => { if !s.changing_ref { s.close_refs() } }
+        .OpenConnections => {
+            s.desk.open_settings(.Environments)
+            s.sync_settings()
+        }
         .View(m) => {
             s.sync_settings()
             let was_access = s.desk.page is .Settings && s.desk.settings.section is .Access
@@ -1024,6 +1054,7 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
         }
     }
     if s.show_refs && s.writable(s.destination()) { draw_refs(s, mut v, p, width) }
+    if s.link_banner() is .Some(banner) { draw_link_banner(banner, mut v, p, width) }
     if s.status != "" { v.text_box("status", s.status, .Fill, .Fixed(22.0), quiet) }
     v.scope("timeline", timeline_msg) { mut v => s2blood.render.draw_timeline(s.timeline, mut v) }
     v.row("dock", ui.Box { pad: ui.Insets.xy(16.0, 12.0), justify: .Center }) { mut v =>
@@ -1195,10 +1226,11 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
     for spec in move all { s.add(move spec) }
     flush_jobs(mut s, jobs)
     while runner.next(mut s, live_shell, live_draw, update_live) {
-        let dirty = false
+        // The same turn that drains notices also starts reconnects that have come due.
+        let dirty = s.tick(std.sys.Clock.now() / 1_000_000)
         if runner.find_slot(ui.app.MAIN) is .Some(ix) {
             if move runner.take_slot(ix) is .Some(win) {
-                dirty = measure_live(mut s, win.session.scene)
+                if measure_live(mut s, win.session.scene) { dirty = true }
                 if reveal_settings(mut s, mut win.session.scene) { dirty = true }
                 if s.copy != "" { let _ = win.sh.clipboard_write(s.copy); s.copy = "" }
                 runner.restore_slot(ix, move win)

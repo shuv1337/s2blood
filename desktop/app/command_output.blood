@@ -1,0 +1,97 @@
+/// An expanded SHELL card shows what its command printed: live while it runs,
+/// stored once it has ended. Each pane follows one card at a time.
+namespace s2blood.desktop
+
+/// The card a pane follows and the end of its output.
+struct OutputView {
+    /// The card's timeline entry, which is the command's turn item. Empty for none.
+    item: str = ""
+    tail: s2blood.render.OutputTail = s2blood.render.OutputTail.new()
+    /// A frame has arrived: the tail, not the stored row, is what the card shows.
+    fed: bool = false
+}
+
+/// Whether `entry` is a command card, and if so whether it is open.
+priv fn command_card(entry: s2blood.render.TimelineEntry) -> Option<bool> {
+    if entry.item is .ToolCall { call } && call.kind is .CommandExecution { .. } { .Some(call.expanded) } else { .None }
+}
+
+/// Writes the followed tail into its card and keeps the card open. Anything
+/// that rebuilds the card from a stored row calls this afterwards. False when
+/// the timeline has no such command card.
+priv fn show_output(view: OutputView, mut timeline: s2blood.render.TimelineState) -> bool {
+    if view.item == "" { return false }
+    for j in 0..timeline.entries.len() {
+        if timeline.entries[j].id != view.item { continue }
+        let .ToolCall { call } = timeline.entries[j].item else { return false }
+        let .CommandExecution { command, cwd, exit_code, stdout, stderr, truncated } = call.kind else { return false }
+        let kind: s2blood.render.ToolCallKind = .CommandExecution {
+            command: command.clone(), cwd: cwd.clone(), exit_code, stderr: stderr.clone(),
+            stdout: if view.fed { view.tail.text() } else { stdout.clone() },
+            truncated: if view.fed { view.tail.truncated } else { truncated }
+        }
+        let _ = timeline.set_item(j, .ToolCall { call: s2blood.render.ToolCallCard { expanded: true, kind, ..call.clone() } })
+        return true
+    }
+    false
+}
+
+/// Folds a frame into the followed card. One for a card no longer followed is dropped.
+priv fn feed_output(mut view: OutputView, mut timeline: s2blood.render.TimelineState, item: str, frame: OutputFrame) {
+    if item == "" || view.item != item { return }
+    if frame.replace { view.tail.replace(frame.text, frame.truncated) } else { view.tail.append(frame.text, frame.truncated) }
+    view.fed = true
+    let _ = show_output(view, mut timeline)
+}
+
+/// Points a pane's stream at `item`, or stops it when `item` is empty. It reads
+/// only, so a read-only connection follows output like any other.
+fn Live.follow_output(mut s: Live, side: bool, item: str) {
+    let slot = s.opened.slot
+    let i = s.index(slot) ?? return
+    let thread = if side { s.binding.thread_id.clone() } else { s.opened.id.clone() }
+    let online = s.servers[i].view.link is .Online && thread != "" && (!side || s.binding.is_active())
+    let next = OutputView { item: if online { item.clone() } else { "" } }
+    let was = if side { std.mem.replace(mut s.side_output, move next) } else { std.mem.replace(mut s.output, move next) }
+    if !online || (item == "" && was.item == "") { return }
+    s.pending.push(.Output { slot, thread, item: item.clone(), side_gen: if side { s.binding.generation } else { 0 } })
+}
+
+/// A card was opened or closed. An open command card becomes the one its pane
+/// follows, and closing the followed one ends its stream.
+fn Live.entry_toggled(mut s: Live, side: bool, index: u64) {
+    let timeline: view s2blood.render.TimelineState = if side { s.side_timeline } else { s.timeline }
+    if index >= timeline.entries.len() { return }
+    let open = command_card(timeline.entries[index]) ?? return
+    let id = timeline.entries[index].id.clone()
+    let followed = if side { s.side_output.item.clone() } else { s.output.item.clone() }
+    if open { s.follow_output(side, id) } else if followed == id { s.follow_output(side, "") }
+}
+
+/// The streams ended with their thread or socket. The worker has dropped them already.
+fn Live.forget_outputs(mut s: Live) {
+    s.output = OutputView {}
+    s.side_output = OutputView {}
+}
+
+fn Live.receive_output(mut s: Live, side: bool, item: str, frame: OutputFrame) {
+    if side { feed_output(mut s.side_output, mut s.side_timeline, item, frame) }
+    else { feed_output(mut s.output, mut s.timeline, item, frame) }
+}
+
+/// The server would not stream this card. It keeps the output stored with its row.
+fn Live.output_failed(mut s: Live, side: bool, item: str) {
+    let followed = if side { s.side_output.item.clone() } else { s.output.item.clone() }
+    if followed != item { return }
+    if side { s.side_output = OutputView {} } else { s.output = OutputView {} }
+    s.status = "Live command output is unavailable."
+}
+
+/// A pane's timeline changed under its followed card: one entry, or `""` for
+/// all of them. The card is drawn again from the tail. If it is gone, the stream stops.
+fn Live.refresh_output(mut s: Live, side: bool, changed: str) {
+    let followed = if side { s.side_output.item.clone() } else { s.output.item.clone() }
+    if followed == "" || (changed != "" && changed != followed) { return }
+    let shown = if side { show_output(s.side_output, mut s.side_timeline) } else { show_output(s.output, mut s.timeline) }
+    if !shown { s.follow_output(side, "") }
+}

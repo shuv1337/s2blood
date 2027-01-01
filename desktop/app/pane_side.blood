@@ -23,6 +23,8 @@ fn Live.bind_side(mut s: Live, reconnect: bool = false) {
         let _ = s.binding.open(slot, thread)
         s.side_loaded = false
         s.side_run = ""
+        // The worker ends the old tab's output stream when it switches.
+        s.side_output = OutputView {}
         s.side_timeline = s2blood.render.TimelineState.new(s.desk.theme(), s.height)
         s.side_composer = s2blood.views.composer.Composer.new(s.servers[i].providers.clone())
         if s.side_drafts.remove(thread) is .Some(saved) {
@@ -87,14 +89,21 @@ fn Live.receive_side(mut s: Live, i: u64, move change: Change) {
             s.side_loaded = true
             let locked = !s.writable(s.servers[i].slot)
             set_snapshot(mut s.side_timeline, move data.entries, locked)
+            s.refresh_output(true, "")
             s.side_composer.set_read_only(locked)
             s.side_composer.choose(data.choice.provider, data.choice.model, data.choice.effort)
             s.side_composer.workspace = move data.workspace
             s.side_run = move data.active
             s.side_composer.turn = if s.side_run == "" { .Idle } else { .Running }
         }
-        .Entry(entry) => put_entry(mut s.side_timeline, move entry)
+        .Entry(entry) => {
+            let id = entry.id.clone()
+            put_entry(mut s.side_timeline, move entry)
+            s.refresh_output(true, id)
+        }
         .Delta { id, offset, chunk, done } => put_delta(mut s.side_timeline, id, offset, chunk, done)
+        .Output { item, frame } => s.receive_output(true, item, frame)
+        .OutputFailed(item) => s.output_failed(true, item)
         .Run { id, status } => {
             let running = status is .Running | .Waiting
             s.side_run = if running { id } else { "" }
@@ -130,7 +139,10 @@ fn Live.compose_side(mut s: Live, move msg: s2blood.views.composer.Msg) {
     let interrupt = intent is .Interrupt { .. }
     match move intent {
         .Send { submission } | .Queue { submission } | .Interrupt { submission } => {
-            if interrupt && s.side_run == "" { s.side_composer.set_text(submission.text); return }
+            if interrupt && s.side_run == "" {
+                s.side_composer.recover(submission.text, move submission.attachments)
+                return
+            }
             if queue { s.side_composer.queued += 1 }
             s.write_side(.Send { submission: move submission, project: "", queue, interrupt: if interrupt { s.side_run.clone() } else { "" } })
         }

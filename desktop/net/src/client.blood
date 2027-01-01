@@ -14,6 +14,27 @@ namespace s2blood.net
 
 pub enum State { Offline, Connecting, Online, Lost }
 
+/// Why a link is down, as the desktop words it. Reading a failure this way
+/// changes nothing: the bearer stays where it is and no request is repeated.
+@derive(Copy, Eq, Show)
+pub enum Disconnect {
+    /// The server could not be reached or stopped answering.
+    Network
+    /// The server refused this session's credential.
+    Unauthorized
+    /// The server answered with something this client cannot use.
+    Protocol
+}
+
+pub fn Error.reason(e: Error) -> Disconnect {
+    match e {
+        .Http(status) => if status is 401 | 403 { .Unauthorized } else { .Protocol }
+        .Auth => .Unauthorized
+        .Io(_) | .Disconnected | .Stale | .Random => .Network
+        .Protocol | .Limit | .Environment => .Protocol
+    }
+}
+
 pub linear struct Manager { clients: Vec<Client> }
 pub linear struct Client {
     priv at: Endpoint,
@@ -111,6 +132,12 @@ pub fn Client.current(c: Client, key: Key, event: Event) -> bool {
 
 pub fn Client.pending(c: Client, key: Key) -> bool {
     c.state is .Online && c.router.find(key) is .Some(_)
+}
+
+/// Bytes read on the current socket, of every kind: events, pongs, control
+/// frames and frames not yet whole. Zero without a socket.
+pub fn Client.received(c: Client) -> u64 {
+    if c.socket.len_linear() == 0 { 0 } else { c.socket[0].received() }
 }
 
 /// Any transport failure invalidates all outstanding IDs. Even a partially
