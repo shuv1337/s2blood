@@ -173,11 +173,17 @@ priv fn once(r: t3.peers_links.Resolved, id: str, body: str, session: str, more:
 
 /// Calls `tool` in the linked environment `id` for `a`, and keeps beside the link how it went.
 /// `questions` is the digest of the questions already known there, "" to send none.
-pub fn call(id: str, tool: str, args: t3.V, a: Asker, questions: str = "") -> t3.V needs { t3.World } fails { Refused } {
+/// `expected` is an optional link epoch identity that the resolved link must still have.
+pub fn call(id: str, tool: str, args: t3.V, a: Asker, questions: str = "", expected: str = "") -> t3.V needs { t3.World } fails { Refused } {
     let r = t3.peers_links.resolve(id) catch { t3.peers_links.Failed { reason, message, answered_as } => {
         if reason != "unreachable" { t3.peers_links.outcome(id, message) }
         fail of_link(t3.peers_links.Failed { reason, message, answered_as })
     } }
+    if expected.len > 0 && "${id}:${r.link.str("linkedAt")}" != expected {
+        let why = "The peer was paired again before the call could run there. The previous call's outcome is unknown."
+        t3.peers_links.outcome(id, why)
+        fail broken(why)
+    }
     let limit = "${a.runtime}/${a.interaction}"
     let more: Vec<(str, str)> = [("t3-mode-limit", limit.clone()), ("t3-link-label", t3.ids.enc("${t3.peers_links.PREFIX}${t3.environment.label()}"))]
     if !a.thread.is_null() { more.push(("t3-sender-thread", "${t3.ids.enc(t3.core.Cfg.get().environment_id)}/${t3.ids.enc(a.thread.str("id"))}/${t3.ids.enc(t3.peers_pairing.cut(a.thread.str("title"), 200))}")) }

@@ -440,8 +440,8 @@ test "lead supervision: offline mirror cleanup, narrowed replay and fenced inspe
             let retired = run_cli("retire --lead other")?
             assert retired.str("binding.state") == "retired"
             let peer = t3.tools.Caller { client: "link", linked: true, access: "auto", capabilities: ["orchestration"] }
-            let a = tool(peer, t3.js(r#"{"threadId":"first"}"#))?
-            let b = tool(peer, t3.js(r#"{"threadId":"missing"}"#))?
+            let a = tool(peer, "t3_lead_target_inspect", t3.js(r#"{"threadId":"first"}"#))?
+            let b = tool(peer, "t3_lead_target_inspect", t3.js(r#"{"threadId":"missing"}"#))?
             if a is .Fail(x) && b is .Fail(y) { assert std.text.from_utf8_lossy(x.view_of()) == std.text.from_utf8_lossy(y.view_of()) } else { assert false }
         }
     }
@@ -483,4 +483,692 @@ test "lead supervision: reject stale Undo and excessive depth including moved de
     assert (try t3.cli_lead.command(bad,s,"cmd")) is .Err(_)
     let invalid = cli("bind --lead l --project p --role other --thread t")
     assert (try t3.cli_lead.command(invalid,s,"cmd")) is .Err(_)
+}
+
+// ---- Wave-2 Track A2 helpers ----
+
+priv fn put_link(env: str, label: str, access: str, url: str = "http://127.0.0.1:1", secret: str = "") needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ms = t3.core.now_ms()
+    let at = t3.core.iso(ms)
+    let until = t3.core.iso(ms + 3_600_000)
+    let name = if secret.len > 0 { secret } else { "peer-link-$env" }
+    let urls = "[\"$url\"]"
+    t3.store.tx({ db =>
+        let _ = db.exec("""
+            insert into peer_environment_links(environment_id,secret_name,label,urls_json,access,linked_at,expires_at,last_reached_at,last_error,fenced)
+            values(?,?,?,?,?,?,?,?,null,1) on conflict(environment_id) do update set
+              secret_name=excluded.secret_name,label=excluded.label,urls_json=excluded.urls_json,access=excluded.access,
+              linked_at=excluded.linked_at,expires_at=excluded.expires_at,last_reached_at=excluded.last_reached_at,last_error=null,fenced=1
+            """, [.Text(env.clone()), .Text(name.clone()), .Text(label.clone()), .Text(urls.clone()), .Text(access.clone()), .Text(at.clone()), .Text(until.clone()), .Text(at.clone())])?
+    })?
+}
+
+priv fn put_peer_session(session: str, label: str, access: str = "full-access") needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_ms()
+    let at = t3.core.iso(now + 100)
+    let until = t3.core.iso(now + 3_600_000)
+    let scopes = "\"[\\\"orchestration:read\\\",\\\"orchestration:operate\\\"]\""
+    t3.store.tx { db =>
+        let _ = db.exec("insert into auth_sessions(session_id,subject,scopes,method,client_label,client_device_type,issued_at,expires_at) values(?,'mcp-client',?, 'bearer-access-token',?,'bot',?,?) on conflict(session_id) do update set client_label=excluded.client_label,issued_at=excluded.issued_at,expires_at=excluded.expires_at,revoked_at=null", [
+            .Text(session.clone()), .Text(scopes.clone()), .Text("${t3.peers_links.PREFIX}$label"), .Text(at.clone()), .Text(until.clone())])?
+    }?
+}
+
+priv fn reap_link(env: str, at_ms: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let at = t3.core.iso(at_ms)
+    t3.store.tx { db =>
+        let _ = db.exec("update peer_environment_links set linked_at=?, last_reached_at=? where environment_id=?", [.Text(at.clone()), .Text(at.clone()), .Text(env.clone())])?
+    }?
+}
+
+priv fn peer_caller(client: str, label: str, access: str = "full-access", runtime: str = "full-access", interaction: str = "default") -> t3.tools.Caller {
+    t3.tools.Caller { client: client.clone(), linked: true, label: "${t3.peers_links.PREFIX}$label",
+        access: access.clone(), runtime: runtime.clone(), interaction: interaction.clone(),
+        capabilities: ["orchestration"], links: true }
+}
+
+priv fn wake_of(source_env: str, source_thread: str, kind: str, subject: str, occurrence: str, text: str) -> t3.V needs { t3.World } {
+    let key = "[\"supervisor-wake\",${t3.q(source_env)},${t3.q(source_thread)},${t3.q(kind)},${t3.q(subject)},${t3.q(occurrence)}]"
+    let w = t3.js("{}")
+    w.sets("eventKey", key)
+    w.set("recipient", t3.js("{\"homeEnvironmentId\":${t3.q(source_env)},\"leadId\":\"lead-home\"}"))
+    w.set("source", t3.js("{\"environmentId\":${t3.q(source_env)},\"threadId\":${t3.q(source_thread)}}"))
+    w.sets("kind", kind)
+    if kind == "completion" { w.sets("runId", subject) }
+    if kind is "question" | "blocked" { w.sets("requestId", subject) }
+    w.sets("terminalOccurrence", occurrence)
+    w.sets("summary", "Supervised thread $source_thread: $kind")
+    w.sets("text", text)
+    w.sets("createdAt", t3.core.now_iso())
+    w
+}
+
+priv fn deliver_args(wake: t3.V, target_thread: str, generation: i64, req_r: str = "full-access", req_i: str = "default", project: str = "p") -> t3.V needs { t3.World } {
+    let here = t3.core.Cfg.get().environment_id
+    let args = t3.js("{}")
+    args.set("wake", wake)
+    args.set("target", t3.js("{\"environmentId\":${t3.q(here)},\"projectId\":${t3.q(project)},\"threadId\":${t3.q(target_thread)}}"))
+    args.seti("generation", generation)
+    args.sets("requiredRuntimeMode", req_r)
+    args.sets("requiredInteractionMode", req_i)
+    args
+}
+
+priv fn cancel_args(event_key: str, target_thread: str, expected: i64, reason: str = "final", project: str = "p") -> t3.V needs { t3.World } {
+    let here = t3.core.Cfg.get().environment_id
+    let args = t3.js("{}")
+    args.sets("eventKey", event_key)
+    args.seti("expectedGeneration", expected)
+    args.set("target", t3.js("{\"environmentId\":${t3.q(here)},\"projectId\":${t3.q(project)},\"threadId\":${t3.q(target_thread)}}"))
+    args.sets("reason", reason)
+    args
+}
+
+priv fn wake_outcome(who: t3.tools.Caller, name: str, args: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, std.json.Bad } {
+    let out = t3.js("{\"unknown\":true}")
+    match t3.mcp.run(who, name, args)? {
+        .Done(.Ok(b)) => { let v = t3.js("{}"); v.setb("ok", true); v.set("value", t3.js_bytes(b.view_of())); out = v }
+        .Done(.Fail(b)) => { let v = t3.js("{}"); v.setb("ok", false); v.set("error", t3.js_bytes(b.view_of())); out = v }
+        .Unknown => out = t3.js("{\"unknown\":true}")
+        _ => out = t3.js("{\"wrong\":true}")
+    }
+    out
+}
+
+priv fn err_code(out: t3.V) -> str { out.get("error.code").text() }
+
+priv fn add_project(id: str, root: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.tx { db =>
+        let _ = db.exec("insert or ignore into projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) values (?,'$id',?,'[]','t','t')", [.Text(id.clone()), .Text(root.clone())])?
+    }?
+}
+
+priv fn fake_http(fd: std.os.Fd, status: str, extra: str, body: str) needs { t3.World } {
+    let resp = "HTTP/1.1 $status\r\ncontent-type: application/json\r\ncontent-length: ${body.len}\r\nconnection: close\r\n$extra\r\n$body"
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(resp))
+}
+
+priv fn fake_peer(fd: std.os.Fd) needs { t3.World } {
+    let rx = std.bytes.Bytes.new()
+    let head: Option<http.RequestHead> = .None
+    let at: u64 = 0
+    loop {
+        let scan: u64 = 0
+        match http.next_head(rx.view_of(), mut scan, http.ConnLimits { max_head: 65536, max_headers: 100 }) {
+            .Whole { head: h, end: e } => { head = .Some(h); at = e; break }
+            .Refused { .. } => { return }
+            .More => {
+                let n = std.sys.Net.recv_upto(fd, mut rx, 65536) catch { _ => return }
+                if n == 0 { return }
+            }
+        }
+    }
+    let h = head ?? return
+    let total = at + h.content_length
+    while rx.len() < total {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536) catch { _ => return }
+        if n == 0 { return }
+    }
+    let body = std.text.from_utf8_lossy(rx.view_of()[at..total])
+    if http.method_name(h.method) == "GET" {
+        fake_http(fd, "200 OK", "", "{\"environmentId\":\"remote-b\",\"label\":\"Remote B\",\"capabilities\":{\"mcpModeLimitHeader\":true,\"linkFence\":true}}")
+        return
+    }
+    let m = t3.js(body)
+    let method = m.str("method")
+    if method == "initialize" {
+        let id = m.get_key("id").json()
+        let r = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"serverInfo\":{\"name\":\"Fake\",\"version\":\"1\"}}}"
+        fake_http(fd, "200 OK", "mcp-session-id: fake-session-1\r\n", r)
+        return
+    }
+    if method != "tools/call" {
+        fake_http(fd, "202 Accepted", "", "")
+        return
+    }
+    let id = m.get_key("id").json()
+    let tool = m.str("params.name")
+    let args = m.get("params.arguments")
+    let calls_raw = t3.memory.Memory.get("test:peer-calls") ?? std.bytes.Bytes.from_vec(std.bytes.of_str("[]"))
+    let calls = t3.js_bytes(calls_raw.view_of())
+    if !calls.raw.is_array() { calls = t3.js("[]") }
+    let rec = t3.js("{}")
+    rec.sets("tool", tool)
+    rec.set("arguments", args)
+    calls.push(rec)
+    t3.memory.Memory.put("test:peer-calls", calls.bytes().view_of())
+    if tool == "t3_lead_wake_deliver" && t3.memory.Memory.get("test:drop-deliver") is .Some(_) { return }
+    let text = "{}"
+    if tool == "t3_lead_target_inspect" {
+        text = "{\"linkAccess\":\"full-access\",\"exists\":true,\"active\":true,\"projectId\":\"p-remote\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\"}"
+    } else if tool == "t3_lead_wake_deliver" {
+        let gen = args.int("generation")
+        text = "{\"status\":\"queued\",\"deliveryReceiptId\":\"msg:remote:g$gen\",\"claimedGeneration\":$gen}"
+    } else if tool == "t3_lead_wake_cancel" {
+        let exp = args.int("expectedGeneration")
+        text = "{\"status\":\"cancelled\",\"claimedGeneration\":$exp,\"fenced\":true}"
+    }
+    let r = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${t3.q(text)}}]}}"
+    fake_http(fd, "200 OK", "", r)
+}
+
+priv fn fake_peer_server(listener: std.os.Fd, stop: Atomic<u64>) needs { t3.World } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    loop {
+        if stop.load(.Acquire) == 1 { break }
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match accepted {
+            .Ok(fd) => { fake_peer(fd); std.sys.Net.close_quiet(move fd) }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}
+
+test "lead supervision: cross-host inbound wake admission, fences, ceilings and bilateral links" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-inbound")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            create("target")?
+            create("weak", "auto", "default")?
+            let fenced = creation("fenced", "full-access", "default", "web")
+            fenced.set("linkOrigin", t3.js(r#"{"sessionId":"other-link","label":"Other","access":"auto"}"#))
+            assert t3.commands.dispatch(fenced)? is .Ok(_)
+            put_peer_session("session-a", "Peer A")?
+            put_peer_session("someone-else", "Someone Else")?
+            let caller = peer_caller("session-a", "Peer A")
+            let plain = t3.tools.Caller { client: "session-a", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            let read_only = peer_caller("session-a", "Peer A", "read-only", "read-only", "default")
+            let wrong_label = peer_caller("someone-else", "Someone Else")
+            let w1 = wake_of("peer-a", "worker-1", "completion", "run-1", "terminal", "Peer A finished")
+            let w2 = wake_of("peer-a", "worker-1", "completion", "run-2", "terminal", "Peer A second task")
+            let w3 = wake_of("peer-a", "worker-1", "completion", "run-3", "terminal", "Peer A third task")
+            let w4 = wake_of("peer-a", "worker-1", "completion", "run-4", "terminal", "Peer A fenced event")
+            // Strictly linked-only and bilateral link checks fail closed.
+            assert t3.mcp.run(plain, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))? is .Unknown
+            let scoped = caller.clone()
+            scoped.thread = "target"
+            assert t3.mcp.run(scoped, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))? is .Unknown
+            assert err_code(wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?) == "capability_denied"
+            assert err_code(wake_outcome(read_only, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?) == "capability_denied"
+            assert err_code(wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(wake_of("peer-x", "worker-1", "completion", "run-x", "terminal", "No link"), "target", 1))?) == "capability_denied"
+            put_link("peer-a", "Peer A", "full-access")?
+            assert err_code(wake_outcome(wrong_label, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?) == "capability_denied"
+            let forged = w1.clone()
+            forged.sets("eventKey", "forged-not-canonical")
+            assert err_code(wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(forged, "target", 1))?) == "invalid_request"
+            assert err_code(wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1, "full-access", "default", "other"))?) == "thread_not_sendable"
+            assert err_code(wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "fenced", 1))?) == "capability_denied"
+            // Mode ceiling: caller header, target floor, and interaction ceiling.
+            let narrow_caller = peer_caller("session-a", "Peer A", "full-access", "auto", "default")
+            assert err_code(wake_outcome(narrow_caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?) == "runtime_mode_escalation_denied"
+            assert err_code(wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "weak", 1))?) == "runtime_mode_escalation_denied"
+            let plan_caller = peer_caller("session-a", "Peer A", "full-access", "full-access", "plan")
+            assert err_code(wake_outcome(plan_caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?) == "interaction_mode_escalation_denied"
+            // Valid admission is idempotent and dispatches exactly one recipient message.
+            let delivered = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?
+            assert delivered.bool("ok") && delivered.str("value.status") == "queued" && delivered.int("value.claimedGeneration") == 1
+            let receipt = delivered.str("value.deliveryReceiptId")
+            assert receipt.starts_with("message:supervisor-wake:")
+            let key1 = inbound_row_key("session-a", w1.str("eventKey"))
+            let row = t3.orch.row("select json_object('origin',admission_origin,'peer',inbound_peer_session_id,'state',state,'maxR',max_runtime_mode,'maxI',max_interaction_mode,'gen',claimed_generation,'target',claimed_target_thread_id,'receipt',delivery_receipt_id,'retarget',pending_retarget_json,'requiredR',required_runtime_mode) from shuv_supervisor_deliveries where event_key=?", [.Text(key1.clone())])?
+            assert row.str("origin") == "inbound" && row.str("peer") == "session-a" && row.str("state") == "dispatched"
+            assert row.str("maxR") == "full-access" && row.str("maxI") == "default" && row.str("requiredR") == "full-access"
+            assert row.int("gen") == 1 && row.str("target") == "target" && row.str("receipt") == receipt && !row.has("retarget")
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='target' and message_id=?", [.Text(receipt.clone())])? == 1
+            let again = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?
+            assert again.bool("ok") && again.str("value.status") == "queued" && again.str("value.deliveryReceiptId") == receipt
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='target' and message_id=?", [.Text(receipt.clone())])? == 1
+            // Run observation acknowledges the inbound wake.
+            let p = t3.orch.system("target")
+            p.emit("run.updated", t3.js("{\"id\":\"run:inbound:1\",\"status\":\"running\",\"userMessageId\":${t3.q(receipt)}}"), "run:inbound:1", "")
+            t3.store.tx({ db => guard(db, p)? })?
+            assert t3.orch.row("select json_object('state',state) from shuv_supervisor_deliveries where event_key=?", [.Text(key1.clone())])?.str("state") == "acknowledged"
+            let observed = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?
+            assert observed.bool("ok") && observed.str("value.status") == "observed" && observed.int("value.claimedGeneration") == 1
+            // Cancel writes a fence and refuses older generations; a missing row is still fenced.
+            let cancel_ack = wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w1.str("eventKey"), "target", 1, "transfer"))?
+            assert cancel_ack.bool("ok") && cancel_ack.str("value.status") == "observed"
+            let fence = t3.orch.row("select json_object('reason',reason,'gen',fenced_generation) from shuv_supervisor_inbound_fences where inbound_peer_session_id='session-a' and event_key=?", [.Text(w1.str("eventKey"))])?
+            assert fence.str("reason") == "transfer" && fence.int("gen") == 1
+            assert wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "target", 1))?.str("value.status") == "cancelled"
+            // Final transfer cancellation of a queued wake.
+            let d2 = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w2, "target", 1))?
+            assert d2.bool("ok") && d2.str("value.status") == "queued"
+            let c2 = wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w2.str("eventKey"), "target", 1, "final"))?
+            assert c2.bool("ok") && c2.str("value.status") == "cancelled"
+            let key2 = inbound_row_key("session-a", w2.str("eventKey"))
+            assert t3.orch.row("select json_object('state',state,'kind',cancellation_kind) from shuv_supervisor_deliveries where event_key=?", [.Text(key2.clone())])?.str("state") == "cancelled"
+            assert wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w2, "target", 2))?.str("value.status") == "cancelled"
+            // A transfer fence allows a new generation and rejects cancelling an older one.
+            let d3 = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w3, "target", 1))?
+            assert d3.bool("ok") && d3.str("value.status") == "queued"
+            assert wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w3.str("eventKey"), "target", 1, "transfer"))?.str("value.status") == "cancelled"
+            let d3b = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w3, "target", 2))?
+            assert d3b.bool("ok") && d3b.str("value.status") == "queued" && d3b.int("value.claimedGeneration") == 2
+            let stale = wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w3.str("eventKey"), "target", 1, "transfer"))?
+            assert stale.str("value.status") == "superseded" && stale.int("value.claimedGeneration") == 2
+            assert wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w3.str("eventKey"), "target", 2, "final"))?.str("value.status") == "cancelled"
+            assert wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w3, "target", 3))?.str("value.status") == "cancelled"
+            // Cancel for a missing row records a fence and returns not_found.
+            let missing = wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w4.str("eventKey"), "target", 1, "final"))?
+            assert missing.bool("ok") && missing.str("value.status") == "not_found" && missing.bool("value.fenced")
+            assert wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w4, "target", 1))?.str("value.status") == "cancelled"
+        }
+    }
+}
+
+priv fn peer_calls() -> t3.V needs { t3.memory.Memory } {
+    let raw = t3.memory.Memory.get("test:peer-calls") ?? std.bytes.Bytes.from_vec(std.bytes.of_str("[]"))
+    t3.js_bytes(raw.view_of())
+}
+
+test "lead supervision: cross-host outbound delivery and cancellation through linked loopback peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-outbound")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata/secrets")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let stop: Atomic<u64> = Atomic.new<u64>(0)
+            let jobs_end: Atomic<u64> = Atomic.new<u64>(0)
+            scope {
+                let server = fork { fake_peer_server(listener, stop) }
+                let worker = fork {
+                    while jobs_end.load(.Acquire) == 0 {
+                        match t3.jobs.Jobs.next() {
+                            .Some(j) => t3.app.background(j.kind, j.arg)
+                            .None => break
+                        }
+                    }
+                }
+                defer {
+                    jobs_end.store(1, .Release)
+                    t3.jobs.Jobs.stop()
+                    stop.store(1, .Release)
+                    let _ = std.tasks.Task.join_ok(move worker)
+                    let _ = std.tasks.Task.join_ok(move server)
+                }
+                t3.settings.write_secret("peer-link-test", .Some("fake-token"))?
+                put_link("remote-b", "Remote B", "full-access", "http://127.0.0.1:$port", "peer-link-test")?
+                create("lead-local")?
+                create("worker")?
+                create("worker2")?
+                let _ = run_cli("bind --lead l --role lead --environment remote-b --thread remote-lead --project p-remote")?
+                let _ = run_cli("adopt --parent l --thread worker --project p")?
+                completed("worker", "run-1", "completed")?
+                let event1 = "[\"supervisor-wake\",\"e\",\"worker\",\"completion\",\"run-1\",\"terminal\"]"
+                drain()
+                let row = t3.orch.row("select json_object('state',state,'gen',claimed_generation,'env',claimed_target_environment_id,'project',claimed_target_project_id,'thread',claimed_target_thread_id,'receipt',delivery_receipt_id,'peer',claimed_peer_link_id,'attempts',attempt_count,'link',claimed_peer_link_id) from shuv_supervisor_deliveries where event_key=?", [.Text(event1.clone())])?
+                assert row.str("state") == "dispatched" && row.int("gen") == 1 && row.str("env") == "remote-b"
+                assert row.str("project") == "p-remote" && row.str("thread") == "remote-lead" && row.str("receipt") == "msg:remote:g1"
+                assert row.int("attempts") == 1 && row.str("peer") == "remote-b:${t3.orch.row("select json_object('at',linked_at) from peer_environment_links where environment_id='remote-b'", [])?.str("at")}"
+                let calls = peer_calls()
+                let last = calls.item(calls.len() - 1)
+                assert last.str("tool") == "t3_lead_wake_deliver" && last.int("arguments.generation") == 1
+                assert last.str("arguments.target.environmentId") == "remote-b" && last.str("arguments.target.threadId") == "remote-lead"
+                assert last.str("arguments.requiredRuntimeMode") == "full-access" && last.str("arguments.requiredInteractionMode") == "default"
+                assert last.str("arguments.wake.eventKey") == event1
+                // Rotation cancels the remote old generation, then delivers the same wake locally.
+                let _ = run_cli("rotate --lead l --thread lead-local --project p")?
+                assert t3.orch.row("select json_object('state',state,'kind',cancellation_kind,'cancelGen',cancel_requested_generation) from shuv_supervisor_deliveries where event_key=?", [.Text(event1.clone())])?.str("state") == "superseding"
+                drain()
+                let moved = t3.orch.row("select json_object('state',state,'gen',claimed_generation,'env',claimed_target_environment_id,'thread',claimed_target_thread_id) from shuv_supervisor_deliveries where event_key=?", [.Text(event1.clone())])?
+                assert moved.str("state") == "acknowledged" && moved.int("gen") == 2 && moved.str("env") == "e" && moved.str("thread") == "lead-local"
+                let calls2 = peer_calls()
+                let cancel_call = calls2.item(calls2.len() - 1)
+                assert cancel_call.str("tool") == "t3_lead_wake_cancel" && cancel_call.str("arguments.reason") == "transfer"
+                assert cancel_call.int("arguments.expectedGeneration") == 1 && cancel_call.str("arguments.target.environmentId") == "remote-b"
+                assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='lead-local' and json_extract(payload_json,'$.text') like 'Supervised thread worker%'", [])? == 1
+                assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='remote-lead'", [])? == 0
+                // A final cancellation fences the current remote generation and marks it cancelled.
+                let _ = run_cli("rotate --lead l --environment remote-b --thread remote-lead-2 --project p-remote")?
+                let _ = run_cli("adopt --parent l --thread worker2 --project p")?
+                completed("worker2", "run-2", "completed")?
+                let event2 = "[\"supervisor-wake\",\"e\",\"worker2\",\"completion\",\"run-2\",\"terminal\"]"
+                drain()
+                assert t3.orch.row("select json_object('state',state,'gen',claimed_generation,'receipt',delivery_receipt_id) from shuv_supervisor_deliveries where event_key=?", [.Text(event2.clone())])?.str("receipt") == "msg:remote:g3"
+                let _ = run_cli("retire --lead l")?
+                assert t3.orch.row("select json_object('state',state,'kind',cancellation_kind,'gen',cancel_requested_generation) from shuv_supervisor_deliveries where event_key=?", [.Text(event2.clone())])?.str("state") == "cancelling"
+                drain()
+                let gone = t3.orch.row("select json_object('state',state,'kind',cancellation_kind) from shuv_supervisor_deliveries where event_key=?", [.Text(event2.clone())])?
+                assert gone.str("state") == "cancelled" && gone.str("kind") == "final"
+                let calls3 = peer_calls()
+                let last_call = calls3.item(calls3.len() - 1)
+                assert last_call.str("tool") == "t3_lead_wake_cancel" && last_call.str("arguments.reason") == "final"
+                assert last_call.int("arguments.expectedGeneration") == 3
+            }
+        }
+    }
+}
+
+test "lead supervision: project moves sync the graph, child-lead rotation cancels outgoing wakes and continuation rollback cancels only that occurrence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-moves")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let p2root = "$dir/p2"
+        let p3root = "$dir/p3"
+        std.sys.Fs.make_dir_all(p2root)?
+        std.sys.Fs.make_dir_all(p3root)?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            add_project("p2", p2root)?
+            add_project("p3", p3root)?
+            for id in ["leadT", "workerT", "pmT", "childLeadOld", "childLeadNew", "childWorker", "rWorker"] { create(id)? }
+            let _ = run_cli("bind --lead l --role lead --project p --thread leadT")?
+            let _ = run_cli("adopt --parent l --thread workerT --project p")?
+            // thread.workspace.move keeps active bindings and worker edges in the new project.
+            let mv1 = t3.js(r#"{"type":"thread.workspace.move","commandId":"mv1","threadId":"leadT","projectId":"p2","expectedProjectId":"p"}"#)
+            mv1.setn("worktreePath")
+            mv1.setn("expectedWorktreePath")
+            assert t3.commands.dispatch(mv1)? is .Ok(_)
+            assert binding(snapshot()?, ref_of("e", "l")).str("target.projectId") == "p2"
+            let mv2 = t3.js(r#"{"type":"thread.workspace.move","commandId":"mv2","threadId":"workerT","projectId":"p2","expectedProjectId":"p"}"#)
+            mv2.setn("worktreePath")
+            mv2.setn("expectedWorktreePath")
+            assert t3.commands.dispatch(mv2)? is .Ok(_)
+            assert edge(snapshot()?, t3.js(r#"{"kind":"worker","environmentId":"e","threadId":"workerT"}"#)).str("child.projectId") == "p2"
+            // thread.project.adopt-folder keeps the supervised worker edge in the adopted project.
+            let adopt_create = creation("adopted", "full-access", "default", "web")
+            adopt_create.sets("worktreePath", p3root)
+            assert t3.commands.dispatch(adopt_create)? is .Ok(_)
+            let _ = run_cli("adopt --parent l --thread adopted --project p")?
+            let af = t3.js(r#"{"type":"thread.project.adopt-folder","commandId":"af1","threadId":"adopted","projectId":"p3"}"#)
+            assert t3.commands.dispatch(af)? is .Ok(_)
+            assert edge(snapshot()?, t3.js(r#"{"kind":"worker","environmentId":"e","threadId":"adopted"}"#)).str("child.projectId") == "p3"
+            // Rotating a supervised child lead cancels wakes emitted from its old target thread.
+            let _ = run_cli("bind --lead pm --role pm --project p --thread pmT")?
+            let _ = run_cli("bind --lead cl --role lead --project p --thread childLeadOld")?
+            let _ = run_cli("adopt --parent pm --child-lead cl")?
+            let _ = run_cli("adopt --parent cl --thread childWorker --project p")?
+            completed("childLeadOld", "cl-run", "failed")?
+            completed("childWorker", "cw-run", "completed")?
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where source_thread_id='childLeadOld' and state='pending'", [])? == 1
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where source_thread_id='childWorker' and state='pending'", [])? == 1
+            let _ = run_cli("rotate --lead cl --thread childLeadNew --project p")?
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where source_thread_id='childLeadOld' and state='cancelled'", [])? == 1
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where source_thread_id='childWorker' and state='pending'", [])? == 1
+            // Rolling back a continuation cancels its own wake, not the root run's failure wake.
+            let _ = run_cli("adopt --parent cl --thread rWorker --project p")?
+            t3.store.tx { db =>
+                let _ = db.exec("insert into orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json) values('rootRun','rWorker',1,'cursor','failed','t','{\"id\":\"rootRun\",\"status\":\"failed\"}')", [])?
+                let _ = db.exec("insert into orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json) values('contRun','rWorker',2,'cursor','completed','t','{\"id\":\"contRun\",\"status\":\"completed\",\"restartContinuationOfRunId\":\"rootRun\"}')", [])?
+            }?
+            let root = t3.orch.system("rWorker")
+            root.emit("run.updated", t3.js(r#"{"id":"rootRun","status":"failed"}"#), "rootRun", "")
+            t3.store.tx({ db => guard(db, root)? })?
+            let cont = t3.orch.system("rWorker")
+            cont.emit("run.updated", t3.js(r#"{"id":"contRun","status":"completed","restartContinuationOfRunId":"rootRun"}"#), "contRun", "")
+            t3.store.tx({ db => guard(db, cont)? })?
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where source_thread_id='rWorker' and state='pending'", [])? == 2
+            let back = t3.orch.system("rWorker")
+            back.emit("run.updated", t3.js(r#"{"id":"contRun","status":"rolled_back"}"#), "contRun", "")
+            t3.store.tx({ db => guard(db, back)? })?
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where source_thread_id='rWorker' and state='pending' and json_extract(payload_json,'$.terminalOccurrence')='terminal'", [])? == 1
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where source_thread_id='rWorker' and state='cancelled' and json_extract(payload_json,'$.terminalOccurrence')='completed:contRun'", [])? == 1
+        }
+    }
+}
+
+
+test "lead supervision: peer session identity cannot be forged or reused across re-pairing and restricted peers stay inside their link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-peer-auth")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            for id in ["target","unowned"] { create(id)? }
+            put_peer_session("sess-b", "Peer B")?
+            put_link("peer-b", "Peer B", "full-access")?
+            put_link("peer-c", "Peer C", "full-access")?
+            put_link("peer-auto", "Peer Auto", "auto")?
+            put_peer_session("sess-c", "Peer C")?
+            put_peer_session("sess-auto", "Peer Auto")?
+            let w = wake_of("peer-b", "worker-b", "completion", "run-b", "terminal", "Peer B completed")
+            let c_wake = wake_of("peer-c", "worker-c", "completion", "run-c", "terminal", "Peer C completed")
+            // A session authenticated as Peer B cannot wear Peer C's header label.
+            let forged = t3.tools.Caller { client: "sess-b", linked: true, label: "${t3.peers_links.PREFIX}Peer C", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            assert err_code(wake_outcome(forged, "t3_lead_wake_deliver", deliver_args(c_wake, "target", 1))?) == "capability_denied"
+            // The real session binds to Peer B's active link epoch, then a replacement fences it.
+            let real = t3.tools.Caller { client: "sess-b", linked: true, label: "${t3.peers_links.PREFIX}Peer B", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            let first = wake_outcome(real, "t3_lead_wake_deliver", deliver_args(w, "target", 1))?
+            assert first.bool("ok") && first.str("value.status") == "queued"
+            let epoch2 = t3.core.now_ms() + 5000
+            reap_link("peer-b", epoch2)?
+            let stale = wake_outcome(real, "t3_lead_wake_deliver", deliver_args(wake_of("peer-b", "worker-b", "completion", "run-b2", "terminal", "stale"), "target", 1))?
+            assert stale.bool("ok") == false && err_code(stale) == "capability_denied"
+            // A restricted peer cannot inject into or cancel work on an ordinary local thread without linkOrigin.
+            let auto = t3.tools.Caller { client: "sess-auto", linked: true, label: "${t3.peers_links.PREFIX}Peer Auto", access: "auto", runtime: "auto", interaction: "default", capabilities: ["orchestration"], links: true }
+            let aw = wake_of("peer-auto", "worker-a", "completion", "run-a", "terminal", "Auto completed")
+            let denied_deliver = wake_outcome(auto, "t3_lead_wake_deliver", deliver_args(aw, "unowned", 1, "auto", "default"))?
+            assert denied_deliver.bool("ok") == false && err_code(denied_deliver) == "capability_denied"
+            let denied_cancel = wake_outcome(auto, "t3_lead_wake_cancel", cancel_args(aw.str("eventKey"), "unowned", 1, "final"))?
+            assert denied_cancel.bool("ok") == false && err_code(denied_cancel) == "capability_denied"
+            let ghost = t3.tools.Caller { client: "missing-session", linked: true, label: "${t3.peers_links.PREFIX}Peer B", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            assert err_code(wake_outcome(ghost, "t3_lead_wake_deliver", deliver_args(w, "target", 1))?) == "capability_denied"
+            // Two queued wakes: A broad, B narrow; every wake's ceiling gates both mode raises.
+            create("ceiling", "auto", "plan")?
+            let broad = t3.tools.Caller { client: "sess-c", linked: true, label: "${t3.peers_links.PREFIX}Peer C", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            let narrow = t3.tools.Caller { client: "sess-c", linked: true, label: "${t3.peers_links.PREFIX}Peer C", access: "full-access", runtime: "auto", interaction: "plan", capabilities: ["orchestration"], links: true }
+            assert wake_outcome(broad, "t3_lead_wake_deliver", deliver_args(wake_of("peer-c", "worker-a", "completion", "run-ceil-a", "terminal", "A"), "ceiling", 1, "auto", "plan"))?.str("value.status") == "queued"
+            assert wake_outcome(narrow, "t3_lead_wake_deliver", deliver_args(wake_of("peer-c", "worker-b", "completion", "run-ceil-b", "terminal", "B"), "ceiling", 1, "auto", "plan"))?.str("value.status") == "queued"
+            assert t3.commands.dispatch(t3.js(r#"{"type":"thread.runtime-mode.set","commandId":"raise-runtime","threadId":"ceiling","runtimeMode":"full-access"}"#))? is .Err(_)
+            assert t3.commands.dispatch(t3.js(r#"{"type":"thread.interaction-mode.set","commandId":"raise-interaction","threadId":"ceiling","interactionMode":"default"}"#))? is .Err(_)
+            let cthread = t3.orch.thread("ceiling")?
+            assert cthread.str("runtimeMode") == "auto" && cthread.str("interactionMode") == "plan"
+        }
+    }
+}
+
+test "lead supervision: retained inbound cancellation reconciles on retry and higher generation withdraws the prior target" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-cancel-retry")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            for id in ["a","b"] { create(id)? }
+            put_link("peer-b", "Peer B", "full-access")?
+            put_peer_session("sess-b", "Peer B")?
+            let caller = t3.tools.Caller { client: "sess-b", linked: true, label: "${t3.peers_links.PREFIX}Peer B", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            let w1 = wake_of("peer-b", "worker-1", "completion", "run-retry", "terminal", "Retry me")
+            let d1 = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w1, "a", 1))?
+            assert d1.bool("ok") && d1.str("value.status") == "queued"
+            let key1 = inbound_row_key("sess-b", w1.str("eventKey"))
+            let receipt1 = d1.str("value.deliveryReceiptId")
+            let run1 = t3.orch.row("select json_object('id',run_id) from orchestration_v2_projection_runs where thread_id='a' and json_extract(payload_json,'$.userMessageId')=? order by ordinal desc limit 1", [.Text(receipt1.clone())])?
+            assert !run1.is_null()
+            let rid1 = run1.str("id")
+            t3.store.tx { db =>
+                let _ = db.exec("update orchestration_v2_projection_runs set status='preparing', payload_json=json_set(payload_json,'$.status','preparing') where run_id=?", [.Text(rid1.clone())])?
+            }?
+            let held = wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w1.str("eventKey"), "a", 1, "transfer"))?
+            assert held.bool("ok") && held.str("value.status") == "retained"
+            assert t3.orch.row("select json_object('state',state) from shuv_supervisor_deliveries where event_key=?", [.Text(key1.clone())])?.str("state") == "cancelling"
+            t3.store.tx { db =>
+                let _ = db.exec("update orchestration_v2_projection_runs set status='queued', payload_json=json_set(payload_json,'$.status','queued') where run_id=?", [.Text(rid1.clone())])?
+            }?
+            let retried = wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w1.str("eventKey"), "a", 1, "transfer"))?
+            assert retried.bool("ok") && retried.str("value.status") == "cancelled"
+            assert t3.orch.row("select json_object('state',state) from shuv_supervisor_deliveries where event_key=?", [.Text(key1.clone())])?.str("state") == "cancelled"
+            assert t3.orch.row("select json_object('status',status) from orchestration_v2_projection_runs where run_id=?", [.Text(rid1.clone())])?.str("status") == "cancelled"
+            // Higher generation retarget from thread a to b withdraws the queued run on the stored prior target a.
+            let w2 = wake_of("peer-b", "worker-2", "completion", "run-retarget", "terminal", "Retarget me")
+            let g1 = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w2, "a", 1))?
+            assert g1.bool("ok") && g1.str("value.status") == "queued"
+            let key2 = inbound_row_key("sess-b", w2.str("eventKey"))
+            let r_old = t3.orch.row("select json_object('id',run_id) from orchestration_v2_projection_runs where thread_id='a' and json_extract(payload_json,'$.userMessageId')=? order by ordinal desc limit 1", [.Text(g1.str("value.deliveryReceiptId"))])?
+            assert !r_old.is_null()
+            let rid2 = r_old.str("id")
+            t3.store.tx { db =>
+                let _ = db.exec("update orchestration_v2_projection_runs set status='queued', payload_json=json_set(payload_json,'$.status','queued') where run_id=?", [.Text(rid2.clone())])?
+            }?
+            let g2 = wake_outcome(caller, "t3_lead_wake_deliver", deliver_args(w2, "b", 2))?
+            assert g2.bool("ok") && g2.str("value.status") == "queued"
+            assert t3.orch.row("select json_object('status',status) from orchestration_v2_projection_runs where run_id=?", [.Text(rid2.clone())])?.str("status") == "cancelled"
+            let row2 = t3.orch.row("select json_object('gen',claimed_generation,'target',claimed_target_thread_id,'receipt',delivery_receipt_id) from shuv_supervisor_deliveries where event_key=?", [.Text(key2.clone())])?
+            assert row2.int("gen") == 2 && row2.str("target") == "b" && row2.str("receipt") != g1.str("value.deliveryReceiptId")
+        }
+    }
+}
+
+test "lead supervision: inbound dispatch guard aborts fenced wakes atomically" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-dispatch-fence")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            for id in ["ok-target","fenced-target"] { create(id)? }
+            put_link("peer-b", "Peer B", "full-access")?
+            put_peer_session("sess-b", "Peer B")?
+            let caller = t3.tools.Caller { client: "sess-b", linked: true, label: "${t3.peers_links.PREFIX}Peer B", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            let w = wake_of("peer-b", "worker-f", "completion", "run-fence", "terminal", "Fence me")
+            let key = inbound_row_key("sess-b", w.str("eventKey"))
+            let intent = t3.js("{}")
+            let target = t3.js(r#"{"environmentId":"e","projectId":"p","threadId":"fenced-target"}"#)
+            intent.set("target", target)
+            intent.seti("generation", 1)
+            intent.sets("maxRuntimeMode", "full-access")
+            intent.sets("maxInteractionMode", "default")
+            intent.sets("requiredRuntimeMode", "full-access")
+            intent.sets("requiredInteractionMode", "default")
+            let receipt = wake_message_id(key, 1, 1)
+            let command = wake_command_id(key, 1, 1)
+            intent.sets("receipt", receipt)
+            intent.seti("attempt", 1)
+            t3.store.tx { db =>
+                let _ = db.exec("""
+                    insert into shuv_supervisor_deliveries(event_key,recipient_home_environment_id,recipient_lead_id,
+                      source_environment_id,source_thread_id,event_kind,payload_fingerprint,payload_json,state,
+                      created_at,updated_at,required_runtime_mode,required_interaction_mode,max_runtime_mode,
+                      max_interaction_mode,admission_origin,inbound_peer_session_id,pending_retarget_json,attempt_count)
+                    values(?1,'peer-b','lead-home','peer-b','worker-f','completion',?2,?3,'pending','t','t','full-access','default','full-access','default','inbound','sess-b',?4,1)
+                    """, [.Text(key.clone()), .Text(wake_fingerprint(w)), .Text(w.json()), .Text(intent.json())])?
+            }?
+            let cancel = wake_outcome(caller, "t3_lead_wake_cancel", cancel_args(w.str("eventKey"), "fenced-target", 1, "final"))?
+            assert cancel.bool("ok") && cancel.str("value.status") == "cancelled"
+            let c = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"explicitQueue":true,"createdBy":"agent","creationSource":"mcp"}"#)
+            c.sets("commandId", command)
+            c.sets("messageId", receipt)
+            c.sets("threadId", "fenced-target")
+            c.sets("text", w.str("text"))
+            let limit = t3.js(r#"{"runtimeMode":"full-access","interactionMode":"default","call":""}"#)
+            c.set("modeLimit", limit)
+            c.sets("supervisorInboundKey", key)
+            c.sets("supervisorInboundReceipt", receipt)
+            c.seti("supervisorInboundGeneration", 1)
+            c.seti("supervisorInboundAttempt", 1)
+            let blocked = try { let _ = t3.commands.dispatch(c)?; false } catch { t3.sqlite.SqlError { .. } => true }
+            assert blocked
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='fenced-target' and message_id=?", [.Text(receipt.clone())])? == 0
+        }
+    }
+}
+
+test "lead supervision: lost remote response keeps the claim and 33+ remote rows reconcile without starvation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-remote-cursor")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata/secrets")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let stop: Atomic<u64> = Atomic.new<u64>(0)
+            let jobs_end: Atomic<u64> = Atomic.new<u64>(0)
+            scope {
+                let server = fork { fake_peer_server(listener, stop) }
+                let worker = fork {
+                    while jobs_end.load(.Acquire) == 0 {
+                        match t3.jobs.Jobs.next() {
+                            .Some(j) => t3.app.background(j.kind, j.arg)
+                            .None => break
+                        }
+                    }
+                }
+                defer {
+                    jobs_end.store(1, .Release)
+                    t3.jobs.Jobs.stop()
+                    stop.store(1, .Release)
+                    let _ = std.tasks.Task.join_ok(move worker)
+                    let _ = std.tasks.Task.join_ok(move server)
+                }
+                t3.settings.write_secret("peer-link-test", .Some("fake-token"))?
+                put_link("remote-b", "Remote B", "full-access", "http://127.0.0.1:$port", "peer-link-test")?
+                create("lead-local")?
+                create("worker")?
+                let _ = run_cli("bind --lead l --role lead --environment remote-b --thread remote-lead --project p-remote")?
+                let _ = run_cli("adopt --parent l --thread worker --project p")?
+                t3.memory.Memory.put("test:drop-deliver", "1")
+                completed("worker", "run-drop", "completed")?
+                let event_drop = "[\"supervisor-wake\",\"e\",\"worker\",\"completion\",\"run-drop\",\"terminal\"]"
+                drain()
+                let claimed = t3.orch.row("select json_object('state',state,'gen',claimed_generation,'env',claimed_target_environment_id,'project',claimed_target_project_id,'thread',claimed_target_thread_id,'receipt',delivery_receipt_id,'peer',claimed_peer_link_id,'error',last_error) from shuv_supervisor_deliveries where event_key=?", [.Text(event_drop.clone())])?
+                assert claimed.str("state") == "dispatched" && claimed.int("gen") == 1 && claimed.str("env") == "remote-b"
+                assert claimed.str("project") == "p-remote" && claimed.str("thread") == "remote-lead" && !claimed.has("receipt")
+                assert claimed.str("peer").len > 0 && claimed.str("error").contains("unknown")
+                let _ = t3.memory.Memory.remove("test:drop-deliver")
+                drain()
+                let recovered = t3.orch.row("select json_object('state',state,'gen',claimed_generation,'receipt',delivery_receipt_id) from shuv_supervisor_deliveries where event_key=?", [.Text(event_drop.clone())])?
+                assert recovered.str("state") == "dispatched" && recovered.int("gen") == 1 && recovered.str("receipt") == "msg:remote:g1"
+                // Seed 33 persistent reconciliation rows; the one after the first 32 must still reconcile.
+                let link_row = t3.orch.row("select json_object('linkedAt',linked_at) from peer_environment_links where environment_id='remote-b'", [])?
+                let identity = "remote-b:${link_row.str("linkedAt")}"
+                t3.store.tx { db =>
+                    for i in 1..34 {
+                        let key = "[\"supervisor-wake\",\"e\",\"seed\",\"completion\",\"seed-$i\",\"terminal\"]"
+                        let wake = wake_of("e", "seed", "completion", "seed-$i", "terminal", "Seed $i")
+                        let state = if i == 33 { "cancelling" } else { "dispatched" }
+                        let env = if i == 33 { "remote-b" } else { "offline-remote" }
+                        let peer = if i == 33 { identity.clone() } else { "" }
+                        let gen = if i == 33 { "1" } else { "1" }
+                        let ck: t3.sqlite.Val = if i == 33 { .Text("final") } else { .Null }
+                        let cat: t3.sqlite.Val = if i == 33 { .Text("t") } else { .Null }
+                        let _ = db.exec("""
+                            insert into shuv_supervisor_deliveries(event_key,recipient_home_environment_id,recipient_lead_id,
+                              source_environment_id,source_thread_id,event_kind,payload_fingerprint,payload_json,state,
+                              created_at,updated_at,required_runtime_mode,required_interaction_mode,max_runtime_mode,
+                              max_interaction_mode,admission_origin,claimed_generation,claimed_target_environment_id,
+                              claimed_target_project_id,claimed_target_thread_id,delivery_receipt_id,claimed_peer_link_id,
+                              attempt_count,cancellation_kind,cancel_requested_at,cancel_requested_generation)
+                            values(?1,'e','l','e','seed','completion',?2,?3,?4,'t','t','full-access','default','full-access','default','local',
+                              ?5,?6,'p-remote','remote-lead',?7,?8,1,?9,?10,?11)
+                            """, [.Text(key), .Text(wake_fingerprint(wake)), .Text(wake.json()), .Text(state.clone()),
+                            .Text(gen), .Text(env.clone()), .Text(if i == 33 { "msg:remote:g1" } else { "" }),
+                            .Text(peer.clone()), ck, cat, if i == 33 { .Int(1) } else { .Null }])?
+                    }
+                }?
+                drain()
+                let after1 = t3.orch.row("select json_object('state',state) from shuv_supervisor_deliveries where event_key='[\"supervisor-wake\",\"e\",\"seed\",\"completion\",\"seed-33\",\"terminal\"]'", [])?
+                assert after1.str("state") == "cancelling"
+                assert t3.memory.Memory.get("lead:remote-cursor") is .Some(_)
+                drain()
+                let after2 = t3.orch.row("select json_object('state',state) from shuv_supervisor_deliveries where event_key='[\"supervisor-wake\",\"e\",\"seed\",\"completion\",\"seed-33\",\"terminal\"]'", [])?
+                assert after2.str("state") == "cancelled"
+            }
+        }
+    }
 }
