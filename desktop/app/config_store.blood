@@ -1,0 +1,404 @@
+/// The desktop profile stores metadata separately from credentials. Only an
+/// explicit Settings add may create a managed token; launch options are overlays.
+namespace s2blood.desktop
+
+enum ProfileError { Unsafe, Invalid, Storage, Duplicate }
+
+@derive(Eq)
+struct DesktopPreferences {
+    theme: ThemeMode = .Dark
+    inspector: Option<bool> = .None
+    active_label: str = ""
+}
+
+@derive(Eq)
+struct SavedEnvironment {
+    url: str
+    label: str
+    read_only: bool
+    token_file: str = ""
+    managed_token: str = ""
+}
+
+struct DesktopProfile {
+    prefs: DesktopPreferences = DesktopPreferences {}
+    environments: Vec<SavedEnvironment> = []
+}
+
+@derive(Default)
+struct PreferenceChange {
+    theme: Option<ThemeMode> = .None
+    inspector: Option<bool> = .None
+    active_label: Option<str> = .None
+}
+
+priv const PROFILE_LIMIT: u64 = 1_048_576
+priv const TOKEN_LIMIT: u64 = 65_536
+
+fn profile_directory(opts: CliOptions) -> str needs { std.sys.Env } {
+    if opts.demo || opts.config != "" { return "" }
+    let override = std.sys.Env.var("S2BLOOD_DESKTOP_CONFIG_DIR") ?? ""
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    desktop_config_directory(opts.state_dir, override, xdg, home)
+}
+
+fn desktop_config_directory(flag: str, override: str, xdg: str, home: str) -> str {
+    if flag != "" { return std.path.normalize(flag) }
+    if override != "" { return std.path.normalize(override) }
+    if xdg.starts_with("/") { return std.path.join(xdg, "s2blood-desktop") }
+    if home.starts_with("/") { return std.path.join(home, ".config/s2blood-desktop") }
+    ""
+}
+
+priv fn private_regular(st: std.sys.Stat) -> bool {
+    st.kind is .File && (st.mode & 0o7777 is 0o400 | 0o600) && st.nlink == 1
+}
+
+priv fn profile_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ProfileError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail ProfileError.Storage
+        }
+    }
+    .Some(st)
+}
+
+// Check the descriptor actually read, not just the path. Nonblocking open keeps
+// a replaced FIFO from blocking startup. None means the entry is absent.
+fn private_text(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } fails { ProfileError } {
+    let st = profile_stat(path)? ?? return .None
+    if !private_regular(st) { fail .Unsafe }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail ProfileError.Unsafe }
+    defer std.sys.Fs.close_quiet(move fd)
+    let actual = std.sys.Fs.stat_fd(fd) catch { _ => fail ProfileError.Storage }
+    if !private_regular(actual) { fail .Unsafe }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch { _ => fail ProfileError.Storage }
+    let text = std.bytes.Bytes.into_str(move bytes) catch { _ => fail ProfileError.Invalid }
+    .Some(move text)
+}
+
+fn private_token(path: str) -> str needs { std.sys.Fs } fails { ProfileError } {
+    let text = private_text(path, TOKEN_LIMIT)? ?? fail ProfileError.Invalid
+    let token = text.trim()
+    if token == "" || token.contains("\r") || token.contains("\n") || token.contains("\0") { fail .Invalid }
+    token.clone()
+}
+
+priv fn profile_exists(dir: str) -> bool needs { std.sys.Fs } fails { ProfileError } {
+    if dir == "" || dir == "." || dir == "/" || dir.contains("\0") { fail .Unsafe }
+    let st = profile_stat(dir)? ?? return false
+    if !(st.kind is .Dir) || st.mode & 0o7777 != 0o700 { fail .Unsafe }
+    true
+}
+
+priv fn make_profile_directory(dir: str) needs { std.sys.Fs } fails { ProfileError } {
+    if profile_exists(dir)? { return }
+    let parent = (try std.path.parent_in(.Posix, dir)).ok() ?? "."
+    std.sys.Fs.make_dir_all(parent) catch { _ => fail ProfileError.Storage }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        std.sys.IoError { kind, .. } => { if !(kind is .Exists) { fail ProfileError.Storage } }
+    }
+    if !profile_exists(dir)? { fail .Storage }
+}
+
+priv fn private_replace(path: str, text: str) needs { std.sys.Fs } fails { ProfileError } {
+    if profile_stat(path)? is .Some(st) && !private_regular(st) { fail .Unsafe }
+    let staged = std.sys.AtomicFile.create(path, 0o600) catch { _ => fail ProfileError.Storage }
+    staged.write_all(text) catch { _ => {
+        std.sys.AtomicFile.abort(move staged)
+        fail ProfileError.Storage
+    } }
+    std.sys.AtomicFile.commit(move staged) catch { _ => fail ProfileError.Storage }
+}
+
+// State updates are read/modify/write across separate app windows. Hold the
+// same lock through token publication/removal and the metadata rename.
+priv fn lock_profile(dir: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { ProfileError } {
+    make_profile_directory(dir)?
+    let path = "$dir/settings.lock"
+    if profile_stat(path)? is .None {
+        match move try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) {
+            .Ok(created) => std.sys.Fs.close_quiet(move created)
+            .Err(std.sys.IoError { kind, .. }) => { if !(kind is .Exists) { fail ProfileError.Storage } }
+        }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail ProfileError.Unsafe }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail ProfileError.Storage }
+    if !private_regular(st) { fail .Unsafe }
+    std.sys.Fs.lock(fd, .Exclusive) catch { _ => fail ProfileError.Storage }
+    move fd
+}
+
+priv fn managed_token_name(name: str) -> bool {
+    if !name.starts_with("environment-") || !name.ends_with(".token") || name.len != 54 { return false }
+    (try std.Uuid.parse(name[12..48])) is .Ok(_)
+}
+
+fn SavedEnvironment.token_path(row: SavedEnvironment, dir: str) -> str {
+    if row.managed_token != "" { "$dir/${row.managed_token}" } else { row.token_file.clone() }
+}
+
+priv fn validate_saved_environment(row: SavedEnvironment) fails { ProfileError } {
+    if row.label.trim() == "" || !credential_origin(row.url) { fail .Invalid }
+    if row.managed_token != "" {
+        if row.token_file != "" || !managed_token_name(row.managed_token) { fail .Invalid }
+    } else if !row.token_file.starts_with("/") || row.token_file.contains("\0") {
+        fail .Invalid
+    }
+}
+
+priv fn decode_profile(text: str) -> DesktopProfile fails { std.json.Bad, ProfileError } {
+    let doc = std.json.Cursor.new(text)
+    if doc.field("version")?.as_u64()? != 1 { fail ProfileError.Invalid }
+    let p = doc.field("preferences")?
+    let theme = match p.field("theme")?.as_str()? {
+        "light" => ThemeMode.Light
+        "dark" => ThemeMode.Dark
+        _ => fail ProfileError.Invalid
+    }
+    let profile = DesktopProfile {
+        prefs: DesktopPreferences { theme, inspector: p.opt_bool("inspectorVisible")?, active_label: p.str_or("activeEnvironment", "")? }
+    }
+    let rows = doc.field("environments")?
+    if !(rows.kind()? is .Array) { fail ProfileError.Invalid }
+    while rows.next_elem()? is .Some(item) {
+        let row = SavedEnvironment {
+            url: item.field("url")?.as_str()?, label: item.field("label")?.as_str()?, read_only: item.field("readOnly")?.as_bool()?,
+            token_file: item.opt_str("tokenFile")? ?? "", managed_token: item.opt_str("managedToken")? ?? ""
+        }
+        validate_saved_environment(row)?
+        for old in profile.environments {
+            if old.label == row.label || same_environment_origin(old.url, row.url)
+                || (row.managed_token != "" && old.managed_token == row.managed_token) { fail ProfileError.Duplicate }
+        }
+        profile.environments.push(move row)
+    }
+    profile
+}
+
+fn load_desktop_profile(dir: str) -> DesktopProfile needs { std.sys.Fs } fails { ProfileError } {
+    if dir == "" || !profile_exists(dir)? { return DesktopProfile {} }
+    let text = private_text("$dir/settings.json", PROFILE_LIMIT)? ?? return DesktopProfile {}
+    let profile = decode_profile(text) catch { _ => fail ProfileError.Invalid }
+    check_profile_tokens(dir, profile)?
+    profile
+}
+
+priv fn check_profile_tokens(dir: str, profile: DesktopProfile) needs { std.sys.Fs } fails { ProfileError } {
+    for row in profile.environments {
+        if profile_stat(row.token_path(dir))? is .Some(st) && !private_regular(st) { fail .Unsafe }
+    }
+}
+
+priv fn write_profile(dir: str, profile: DesktopProfile) needs { std.sys.Fs } fails { ProfileError } {
+    check_profile_tokens(dir, profile)?
+    let rows: Vec<str> = []
+    for row in profile.environments {
+        let obj = std.json.object()
+        obj.push("url", .Str(row.url.clone()))
+        obj.push("label", .Str(row.label.clone()))
+        obj.push("readOnly", .Bool(row.read_only))
+        if row.managed_token != "" { obj.push("managedToken", .Str(row.managed_token.clone())) }
+        else { obj.push("tokenFile", .Str(row.token_file.clone())) }
+        rows.push(obj.finish().encode())
+    }
+    let prefs = std.json.object()
+    prefs.push("theme", .Str(if profile.prefs.theme == .Light { "light" } else { "dark" }))
+    if profile.prefs.inspector is .Some(visible) { prefs.push("inspectorVisible", .Bool(visible)) }
+    prefs.push("activeEnvironment", .Str(profile.prefs.active_label.clone()))
+    let text = "{\"version\":1,\"preferences\":${prefs.finish().encode()},\"environments\":[${std.text.join(rows, ",")}]}\n"
+    if text.len > PROFILE_LIMIT { fail .Invalid }
+    private_replace("$dir/settings.json", text)?
+}
+
+fn save_profile_preferences(dir: str, change: PreferenceChange) needs { std.sys.Fs } fails { ProfileError } {
+    let lock = lock_profile(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let profile = load_desktop_profile(dir)?
+    if change.theme is .Some(theme) { profile.prefs.theme = theme }
+    if change.inspector is .Some(visible) { profile.prefs.inspector = .Some(visible) }
+    if change.active_label is .Some(label) {
+        if label == "" { profile.prefs.active_label = "" }
+        else {
+            for row in profile.environments {
+                if row.label == label { profile.prefs.active_label = label.clone(); break }
+            }
+        }
+    }
+    write_profile(dir, profile)?
+}
+
+fn remember_environment(dir: str, url: str, label: str, ro: bool, token: str, file: str = "") -> SavedEnvironment
+    needs { std.sys.Fs, std.sys.Random } fails { ProfileError } {
+    let managed = if file == "" {
+        let id = std.Uuid.v4() catch { _ => fail ProfileError.Storage }
+        "environment-${id.text()}.token"
+    } else { "" }
+    let row = SavedEnvironment { url: url.clone(), label: label.clone(), read_only: ro, token_file: file.clone(), managed_token: managed }
+    validate_saved_environment(row)?
+    let lock = lock_profile(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let profile = load_desktop_profile(dir)?
+    for old in profile.environments {
+        if old.label == label || same_environment_origin(old.url, url) { fail .Duplicate }
+    }
+    let path = row.token_path(dir)
+    if file != "" {
+        let _ = private_token(path)?
+    } else {
+        if token.len == 0 || token.len > TOKEN_LIMIT || token.contains("\r") || token.contains("\n") || token.contains("\0") {
+            fail .Invalid
+        }
+        if profile_stat(path)? is .Some(_) { fail .Duplicate }
+        private_replace(path, token)?
+    }
+    profile.environments.push(row.clone())
+    write_profile(dir, profile) catch { e => {
+        if file == "" { let _ = try std.sys.Fs.remove(path) }
+        fail e
+    } }
+    row
+}
+
+fn forget_saved_environment(dir: str, row: SavedEnvironment) needs { std.sys.Fs } fails { ProfileError } {
+    let lock = lock_profile(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let profile = load_desktop_profile(dir)?
+    for i in 0..profile.environments.len() {
+        if profile.environments[i] != row { continue }
+        let path = row.token_path(dir)
+        if row.managed_token != "" {
+            if profile_stat(path)? is .Some(st) && !private_regular(st) { fail .Unsafe }
+        }
+        let _ = try profile.environments.remove(i)
+        if profile.prefs.active_label == row.label { profile.prefs.active_label = "" }
+        write_profile(dir, profile)?
+        if row.managed_token != "" {
+            std.sys.Fs.remove(path) catch {
+                std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { fail ProfileError.Storage } }
+            }
+        }
+        return
+    }
+}
+
+// Capture preference changes at the shell boundary so window resizing, the
+// initial theme flag, and automatic thread opening don't become saved choices.
+struct ConfiguredLive {
+    live: Live
+    inspector: Option<bool>
+    changes: PreferenceChange = PreferenceChange {}
+    active_slot: Option<u64> = .None
+}
+
+priv fn active_environment_slot(s: Live) -> u64 {
+    if s.desk.sidebar.environment() is .Some(i) && i < s.servers.len() { return s.servers[i].slot }
+    s.opened.slot
+}
+
+fn update_configured_live(mut s: ConfiguredLive, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
+    let before_theme = s.live.desk.theme()
+    let before_inspector = s.live.desk.inspector_open
+    let before_slot = active_environment_slot(s.live)
+    let viewport = msg is .Resize { .. }
+    update_live(mut s.live, move msg, mut cmds)
+    if viewport {
+        if s.inspector is .Some(visible) {
+            s.live.desk.inspector_open = visible
+            s.live.layout()
+        }
+        return
+    }
+    if !ui.app.theme_eq(before_theme, s.live.desk.theme()) {
+        s.changes.theme = .Some(if ui.app.theme_eq(s.live.desk.theme(), .Light) { .Light } else { .Dark })
+    }
+    if before_inspector != s.live.desk.inspector_open {
+        s.inspector = .Some(s.live.desk.inspector_open)
+        s.changes.inspector = s.inspector
+    }
+    let slot = active_environment_slot(s.live)
+    if slot != before_slot { s.active_slot = .Some(slot) }
+}
+
+priv fn configured_shell(s: ConfiguredLive, mut sh: ui.app.Shell<ui.app.Main, LiveMsg>) { live_shell(s.live, mut sh) }
+
+priv fn configured_draw(id: ui.app.Main, s: ConfiguredLive, mut v: ui.View<LiveMsg>) { live_draw(id, s.live, mut v) }
+
+priv fn flush_configured_jobs(mut s: ConfiguredLive, jobs: std.sync.Channel<ConfiguredJob>) {
+    s.live.sync_settings()
+    let queue = std.mem.take(mut s.live.pending)
+    for job in move queue { let _ = jobs.send(.Wire(move job)) }
+    if s.changes.theme is .Some(_) || s.changes.inspector is .Some(_) || s.active_slot is .Some(_) {
+        let change = std.mem.take(mut s.changes)
+        let _ = jobs.send(.Preferences { change, active_slot: s.active_slot })
+        s.active_slot = .None
+    }
+}
+
+priv fn open_configured_thread(mut s: Live) -> bool {
+    let filter = s.desk.sidebar.environment() ?? return s.open_first()
+    if s.opened.slot != 0 || s.desk.page is .Settings || s.desk.composer.text() != "" { return true }
+    if filter >= s.servers.len() || !(s.servers[filter].view.link is .Online) { return false }
+    let slot = s.servers[filter].slot
+    for j in 0..s.threads.len() {
+        if s.threads[j].slot != slot { continue }
+        let row = s.desk.sidebar.threads()[j]
+        if row.archived || row.is_side_chat { continue }
+        s.desk.sidebar.reveal(j)
+        s.select_thread(j)
+        return true
+    }
+    false
+}
+
+priv fn configured_window(
+    move all: Vec<Connection>, theme: ui.tokens.Theme, prefs: DesktopPreferences,
+    jobs: std.sync.Channel<ConfiguredJob>, out: std.sync.Channel<Notice>,
+) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+    let runner = ui.app.Runner.open<ui.app.Main, LiveMsg>()
+    defer runner.close()
+    runner.set_idle_wait_ms(24)
+    let live = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    live.desk.inspector_open = prefs.inspector ?? live.desk.inspector_open
+    let opening = all.len() != 0
+    if !opening { live.desk.open_settings(.Environments) }
+    for spec in move all {
+        let select = spec.saved is .Some(row) && row.label == prefs.active_label
+        let i = live.servers.len()
+        live.add(move spec)
+        if select {
+            let _ = s2blood.views.sidebar.update(mut live.desk.sidebar, .PickEnvironment { environment: i })
+        }
+    }
+    live.layout()
+    let s = ConfiguredLive { live: move live, inspector: prefs.inspector }
+    flush_configured_jobs(mut s, jobs)
+    while runner.next(mut s, configured_shell, configured_draw, update_configured_live) {
+        let dirty = false
+        if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+            if move runner.take_slot(ix) is .Some(win) {
+                dirty = measure_live(mut s.live, win.session.scene)
+                if reveal_settings(mut s.live, mut win.session.scene) { dirty = true }
+                if s.live.copy != "" { let _ = win.sh.clipboard_write(s.live.copy); s.live.copy = "" }
+                runner.restore_slot(ix, move win)
+            }
+        }
+        for _ in 0..64 {
+            let .Ok(n) = out.try_recv() else { break }
+            if n.change is .Settings { result: .LocalProfileError(message), .. } && n.slot == 0 {
+                s.live.status = message.clone()
+                s.live.desk.settings.notice = message.clone()
+            } else { s.live.receive(move n) }
+            dirty = true
+        }
+        let _ = s.live.desk.sidebar.flush_reindex()
+        if opening && dirty { opening = !open_configured_thread(mut s.live) }
+        flush_configured_jobs(mut s, jobs)
+        if dirty { runner.invalidate_all(); runner.wake_now() }
+    }
+    flush_configured_jobs(mut s, jobs)
+    if runner.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
+}

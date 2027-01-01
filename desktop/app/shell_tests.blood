@@ -445,6 +445,123 @@ test "Audit 17 P2: --pair-code CLI argv flag is removed and never echoes pairing
     }
 }
 
+test "desktop profile CLI isolation and read-only launch overlays never copy credentials" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("desktop-profile-cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let state = temp.join("profile")?
+        let reader = temp.join("reader.token")?
+        let writer = temp.join("writer.token")?
+        let explicit = temp.join("environments.json")?
+        profile_fixture_file(reader, "reader-fixture")?
+        profile_fixture_file(writer, "writer-fixture")?
+        profile_fixture_file(explicit, "[{\"label\":\"Explicit\",\"url\":\"https://explicit.example.test\",\"readOnly\":true,\"tokenFile\":${std.json.encode(reader)}}]")?
+        let stored = remember_environment(state, "https://saved.example.test", "Saved", false, "stored-fixture")?
+        save_profile_preferences(state, PreferenceChange { theme: .Some(.Light), active_label: .Some("Saved") })?
+        let baseline = std.sys.Fs.read_text("$state/settings.json")?
+        let .Ok(demo) = parse_cli_args(["--demo", "--state-dir", state.clone()]) else { assert false; return }
+        let .Ok(config) = parse_cli_args(["--config", explicit.clone(), "--state-dir=$state"]) else { assert false; return }
+        assert demo.state_dir == state && config.state_dir == state
+        assert profile_directory(demo) == "" && profile_directory(config) == ""
+        assert connections(demo, DesktopProfile {}, "")?.len() == 0
+        let isolated = connections(config, DesktopProfile {}, "")?
+        assert isolated.len() == 1 && isolated[0].label == "Explicit" && isolated[0].launch_only && isolated[0].read_only
+        assert isolated[0].saved is .None && isolated[0].bearer == "reader-fixture"
+
+        let .Ok(overlay) = parse_cli_args([
+            "--state-dir", state.clone(), "--env", "https://writer.example.test", "--token-file", writer.clone(),
+            "--ro-env", "https://SAVED.example.test:443/", "--ro-token-file", reader.clone(),
+        ]) else { assert false; return }
+        let root = profile_directory(overlay)
+        assert root == state
+        let all = connections(overlay, load_desktop_profile(root)?, root)?
+        assert all.len() == 2 && all[0].read_only && !all[1].read_only
+        assert all[0].launch_only && all[1].launch_only && all[0].saved is .None && all[1].saved is .None
+        assert !settings_connection_allowed(Connection {
+            url: "https://saved.example.test", label: "Alias", read_only: false, code: "fixture"
+        }, overlay.ro_env_url, true)
+        assert !settings_connection_allowed(Connection {
+            url: "https://saved.example.test", label: "Alias", read_only: false, code: "fixture"
+        }, overlay.ro_env_url, false)
+        assert !can_dispatch_write(all[0].read_only, .MutateAccess)
+        assert load_desktop_profile(root)?.environments[0] == stored
+        assert std.sys.Fs.read_text("$state/settings.json")? == baseline
+        assert std.sys.Fs.list(state)?.len() == 3
+    }
+}
+
+test "desktop profile preferences come from live shell actions and survive viewport changes" {
+    let live = Live.new(.Dark, 0)
+    live.add(Connection { label: "Writer", url: "https://writer.example.test", read_only: false })
+    live.add(Connection { label: "Reader", url: "https://reader.example.test", read_only: true })
+    let s = ConfiguredLive { live: move live, inspector: .None }
+    let cmds = ui.Cmds.new<LiveMsg>()
+    update_configured_live(mut s, command_msg(.ToggleTheme), mut cmds)
+    update_configured_live(mut s, command_msg(.ToggleInspector), mut cmds)
+    update_configured_live(mut s, command_msg(.SwitchEnvironment), mut cmds)
+    update_configured_live(mut s, command_msg(.SwitchEnvironment), mut cmds)
+    assert s.changes.theme is .Some(.Light)
+    assert s.changes.inspector is .Some(false)
+    assert s.active_slot == .Some(s.live.servers[1].slot)
+    update_configured_live(mut s, .Resize { w: 1440.0, h: 900.0 }, mut cmds)
+    assert !s.live.desk.inspector_open
+    assert s.live.servers[1].view.read_only
+}
+
+test "desktop profile worker saves the exchanged bearer, reloads it, and forgets it on remove" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("desktop-profile-worker")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("profile")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://localhost:${std.sys.Net.local_port(listener)?}"
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let descriptor = r#"{"environmentId":"profile-fixture","orchestrationProtocolVersion":2}"#
+        scope {
+            let server = fork {
+                mock_http(listener, "GET /.well-known/t3/environment", "", descriptor)?
+                mock_http(listener, "POST /oauth/token", "", r#"{"access_token":"paired-fixture","token_type":"Bearer"}"#)?
+                let first = mock_connect(listener, "paired-fixture")?
+                std.sys.Net.close_quiet(move first)
+                mock_http(listener, "GET /.well-known/t3/environment", "", descriptor)?
+                let again = mock_connect(listener, "paired-fixture")?
+                std.sys.Net.close_quiet(move again)
+            }
+            defer { assert std.tasks.Task.join(move server) is .Ok(_) }
+            let locked = ""
+            let manager = s2blood.net.Manager.new()
+            let routes: Vec<Route> = []
+            let saved = Map.new<u64, SavedEnvironment>()
+            configured_job(mut manager, mut routes, mut saved, .Wire(.Add {
+                slot: 1, spec: Connection { label: "Paired", url: url.clone(), read_only: false, code: "sample-code" }
+            }), out, dir, "", mut locked)
+            manager.close()
+
+            let profile = load_desktop_profile(dir)?
+            assert profile.environments.len() == 1
+            let row = profile.environments[0].clone()
+            assert private_token(row.token_path(dir))? == "paired-fixture"
+            let config = std.sys.Fs.read_text("$dir/settings.json")?
+            assert !config.contains("sample-code") && !config.contains("paired-fixture")
+
+            let next = s2blood.net.Manager.new()
+            defer next.close()
+            let routes: Vec<Route> = []
+            let saved = Map.new<u64, SavedEnvironment>()
+            let input = connections(CliOptions {}, profile, dir)?
+            assert input.len() == 1 && input[0].bearer == "" && input[0].code == ""
+            configured_job(mut next, mut routes, mut saved, .Wire(.Add { slot: 1, spec: input[0].clone() }), out, dir, "", mut locked)
+            assert routes.len() == 1 && !routes[0].read_only
+            configured_job(mut next, mut routes, mut saved, .Wire(.Remove(1)), out, dir, "", mut locked)
+            assert routes.is_empty()
+            assert load_desktop_profile(dir)?.environments.is_empty()
+            assert !std.sys.Fs.exists(row.token_path(dir))?
+        }
+    }
+}
+
 test "parse_env_origin and endpoint support HTTP (80) and HTTPS (443) while rejecting userinfo and paths" {
     let .Some(https_def) = parse_env_origin("https://connect.example.test/") else { assert false; return }
     assert https_def.tls && https_def.host == "connect.example.test" && https_def.port == 443 && !https_def.bracketed_ipv6

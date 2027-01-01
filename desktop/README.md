@@ -35,14 +35,26 @@ do not render. To verify the real renderer, run:
 
 ## Connect
 
-Launching without arguments opens Settings. Add a pairing code for write
-access or a read-only bearer token for browsing. Both fields mask credentials
-while typing. Settings changes last for this session. Reconnect fetches a new
-ticket, reloads the shell and reopens the selected thread without replaying
-writes. Remove closes that connection.
+On first launch, Settings opens to **Environments**. Add a pairing code for
+write access or a read-only bearer token for browsing. Both inputs are masked.
+Pairing exchanges the one-use code for a bearer; the code is not saved. Reconnect
+fetches a new ticket, reloads the shell and reopens the selected thread without
+replaying writes. Remove closes and forgets the environment, deleting its managed
+token file. An externally supplied token file is left where it is.
 
-The transport uses plaintext HTTP and WebSocket. Use loopback or a protected
-tunnel. Supply the server origin without a path, credentials or query string.
+Saved environments, light/dark theme, inspector visibility and the selected
+environment survive restarts. The desktop stores metadata in `settings.json`
+and managed bearers in separate per-environment files. It creates the profile
+directory with mode `0700` and its files atomically with mode `0600`. It refuses
+symlinked or group/world-accessible profile and credential files. The profile
+lives under `$XDG_CONFIG_HOME/s2blood-desktop/`, falling back to
+`$HOME/.config/s2blood-desktop/`. Use `--state-dir <directory>` or
+`S2BLOOD_DESKTOP_CONFIG_DIR` to use a different profile; the flag takes precedence.
+
+Use an `https://` origin for remote servers. HTTPS uses TLS 1.3 and upgrades to
+secure WebSocket (`wss://`). Saved environments and pairing permit plaintext only
+on loopback (`localhost`, `127.0.0.1`, `[::1]`). Supply the origin without a path,
+userinfo, query string or fragment.
 
 ```sh
 ./s2blood-desktop --env http://127.0.0.1:3773 --token-file writer.token \
@@ -52,9 +64,11 @@ tunnel. Supply the server origin without a path, credentials or query string.
 
 For `--env`, omitting `--token-file` uses `S2BLOOD_TOKEN`. For `--ro-env`,
 omitting `--ro-token-file` uses `S2BLOOD_RO_TOKEN`. A token file holds the
-raw token without the `Bearer` prefix. `--pair-code` exchanges a code for a
-session token and exposes the code in process arguments. Use a private
-configuration file to keep codes off the command line.
+raw token without the `Bearer` prefix. CLI environments are session overrides:
+their credentials are not saved to the desktop profile. `--ro-env` locks its
+server to read-only for the launch; Settings cannot turn it into a writable
+connection. Enter pairing codes in Settings or in an explicit private `--config`
+file to keep them off the command line.
 
 ```json
 [
@@ -66,7 +80,9 @@ configuration file to keep codes off the command line.
 Each entry requires `label`, `url`, `readOnly` and `tokenFile` or, for a
 writable server, `pairCode` in place of `tokenFile`. Relative file paths
 resolve from the launch directory. Configuration entries never inherit
-environment tokens. Keep credential files private and out of version control.
+environment tokens. Use mode `0600` for the file passed to `--config` and for
+token files, and keep them out of version control. `--config` and `--demo` do
+not load or update the desktop profile.
 
 ## Use the workbench
 
