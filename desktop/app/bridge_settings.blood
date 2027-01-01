@@ -927,19 +927,29 @@ enum ConfiguredJob {
     Preferences { change: PreferenceChange, active_slot: Option<u64> }
 }
 
+struct ConfiguredConnections {
+    saved: Map<u64, SavedEnvironment> = Map.new<u64, SavedEnvironment>()
+    retry: Map<u64, Connection> = Map.new<u64, Connection>()
+    read_only_url: str = ""
+    read_only_id: str = ""
+}
+
 priv fn profile_error(out: std.sync.Channel<Notice>, message: str) {
     let _ = out.send(Notice { slot: 0, change: .Settings { epoch: 0, result: .LocalProfileError(message.clone()) } })
 }
 
 priv fn add_profile_connection(
-    mut manager: s2blood.net.Manager, mut saved: Map<u64, SavedEnvironment>, slot: u64, spec: Connection,
-    out: std.sync.Channel<Notice>, dir: str, cli_read_only_url: str, mut locked_environment: str,
+    mut manager: s2blood.net.Manager, mut state: ConfiguredConnections, slot: u64, spec: Connection,
+    out: std.sync.Channel<Notice>, dir: str,
 ) -> Route needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs, std.sys.Random } fails { s2blood.net.Error } {
     let i = manager.add(endpoint(spec.url)?)?
     let env = manager.clients[i].environment()
     errdefer manager.remove(env)
-    if spec.read_only && spec.launch_only && same_environment_origin(cli_read_only_url, spec.url) { locked_environment = env.clone() }
-    if !spec.read_only && env == locked_environment { fail .Auth }
+    if spec.read_only && spec.launch_only && same_environment_origin(state.read_only_url, spec.url) {
+        if state.read_only_id != "" && state.read_only_id != env { fail .Auth }
+        state.read_only_id = env.clone()
+    }
+    if !spec.read_only && env == state.read_only_id { fail .Auth }
     let bearer = if spec.saved is .Some(row) {
         private_token(row.token_path(dir)) catch { _ => fail s2blood.net.Error.Auth }
     } else if spec.code != "" {
@@ -951,28 +961,58 @@ priv fn add_profile_connection(
     connect(mut manager.clients[i], mut route, out)?
     if dir != "" && !spec.launch_only && spec.saved is .None {
         match move try remember_environment(dir, spec.url, spec.label, spec.read_only, bearer) {
-            .Ok(row) => saved.insert(slot, move row)
+            .Ok(row) => state.saved.insert(slot, move row)
             .Err(_) => profile_error(out, "Connected for this session. Could not save the environment to the desktop profile.")
         }
     }
     route
 }
 
-fn settings_connection_allowed(spec: Connection, cli_read_only_url: str, persistent: bool) -> bool {
-    (spec.read_only || !same_environment_origin(cli_read_only_url, spec.url))
-        && (!persistent || credential_origin(spec.url))
+fn ConfiguredConnections.denial(s: ConfiguredConnections, spec: Connection) -> str {
+    if !spec.launch_only && !credential_origin(spec.url) {
+        return "Use HTTPS or a loopback HTTP origin to add an environment."
+    }
+    if spec.read_only || s.read_only_url == "" { return "" }
+    if same_environment_origin(s.read_only_url, spec.url) { return "This server is locked to read-only by --ro-env." }
+    if s.read_only_id == "" { return "Reconnect the --ro-env server before opening a writable connection." }
+    ""
+}
+
+priv fn configured_add(
+    mut manager: s2blood.net.Manager, mut routes: Vec<Route>, mut state: ConfiguredConnections,
+    slot: u64, spec: Connection, out: std.sync.Channel<Notice>, dir: str,
+) needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs, std.sys.Random } {
+    if spec.saved is .Some(row) { state.saved.insert(slot, row.clone()) }
+    let ro_launch = spec.read_only && spec.launch_only && same_environment_origin(state.read_only_url, spec.url)
+    let reason = state.denial(spec)
+    if reason != "" {
+        // Keep startup rows available to retry after the read-only identity can
+        // be discovered. A rejected Settings submission retains no credential.
+        if spec.launch_only { state.retry.insert(slot, spec.clone()) }
+        let _ = out.send(Notice { slot, change: if spec.launch_only || spec.saved is .Some(_) { .Offline } else { .Failed } })
+        profile_error(out, reason)
+        return
+    }
+    let _ = state.retry.remove(slot)
+    match move try add_profile_connection(mut manager, mut state, slot, spec, out, dir) {
+        .Ok(route) => routes.push(move route)
+        .Err(_) => {
+            if ro_launch { state.retry.insert(slot, spec.clone()) }
+            let _ = out.send(Notice { slot, change: if ro_launch || spec.saved is .Some(_) { .Offline } else { .Failed } })
+        }
+    }
 }
 
 priv fn configured_job(
-    mut manager: s2blood.net.Manager, mut routes: Vec<Route>, mut saved: Map<u64, SavedEnvironment>,
-    move job: ConfiguredJob, out: std.sync.Channel<Notice>, dir: str, cli_read_only_url: str, mut locked_environment: str,
+    mut manager: s2blood.net.Manager, mut routes: Vec<Route>, mut state: ConfiguredConnections,
+    move job: ConfiguredJob, out: std.sync.Channel<Notice>, dir: str,
 ) needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs, std.sys.Random } {
     match move job {
         .Preferences { change, active_slot } => {
             if dir == "" { return }
             if active_slot is .Some(slot) {
                 if slot == 0 { change.active_label = .Some("") }
-                else if saved.lookup(slot) is .Some(row) { change.active_label = .Some(row.label.clone()) }
+                else if state.saved.lookup(slot) is .Some(row) { change.active_label = .Some(row.label.clone()) }
             }
             if change.theme is .None && change.inspector is .None && change.active_label is .None { return }
             if (try save_profile_preferences(dir, change)) is .Err(_) {
@@ -981,36 +1021,26 @@ priv fn configured_job(
         }
         .Wire(wire) => {
             if wire is .Add { slot, spec } {
-                let persistent = dir != "" && !spec.launch_only
-                if spec.saved is .Some(row) { saved.insert(slot, row.clone()) }
-                if !settings_connection_allowed(spec, cli_read_only_url, persistent) {
-                    let _ = out.send(Notice { slot, change: .Failed })
-                    let message = if same_environment_origin(cli_read_only_url, spec.url) {
-                        "This server is locked to read-only by --ro-env."
-                    } else { "Use HTTPS or a loopback HTTP origin for saved environments." }
-                    profile_error(out, message)
-                    return
-                }
-                match move try add_profile_connection(mut manager, mut saved, slot, spec, out, dir, cli_read_only_url, mut locked_environment) {
-                    .Ok(route) => routes.push(move route)
-                    .Err(_) => { let _ = out.send(Notice { slot, change: if spec.saved is .Some(_) { .Offline } else { .Failed } }) }
-                }
+                configured_add(mut manager, mut routes, mut state, slot, spec, out, dir)
                 return
             }
-            if wire is .Remove(slot) && saved.lookup(slot) is .Some(row) {
-                if (try forget_saved_environment(dir, row)) is .Err(_) {
-                    profile_error(out, "Could not remove the saved environment from the desktop profile.")
+            if wire is .Remove(slot) {
+                let _ = state.retry.remove(slot)
+                if state.saved.lookup(slot) is .Some(row) {
+                    if (try forget_saved_environment(dir, row)) is .Err(_) {
+                        profile_error(out, "Could not forget the saved environment. Reopen the app to retry.")
+                    } else { let _ = state.saved.remove(slot) }
                 }
-                let _ = saved.remove(slot)
             }
-            if wire is .Reconnect(slot) && saved.lookup(slot) is .Some(row) {
+            if wire is .Reconnect(slot) {
                 let registered = false
                 for route in routes { if route.slot == slot { registered = true; break } }
                 if !registered {
-                    let spec = Connection { label: row.label.clone(), url: row.url.clone(), read_only: row.read_only, saved: .Some(row.clone()) }
-                    match move try add_profile_connection(mut manager, mut saved, slot, spec, out, dir, cli_read_only_url, mut locked_environment) {
-                        .Ok(route) => routes.push(move route)
-                        .Err(_) => { let _ = out.send(Notice { slot, change: .Offline }) }
+                    if state.retry.lookup(slot) is .Some(spec) {
+                        configured_add(mut manager, mut routes, mut state, slot, spec, out, dir)
+                    } else if state.saved.lookup(slot) is .Some(row) {
+                        let spec = Connection { label: row.label.clone(), url: row.url.clone(), read_only: row.read_only, saved: .Some(row.clone()) }
+                        configured_add(mut manager, mut routes, mut state, slot, spec, out, dir)
                     }
                     return
                 }
@@ -1026,13 +1056,12 @@ priv fn configured_network(
     let manager = s2blood.net.Manager.new()
     defer manager.close()
     let routes: Vec<Route> = []
-    let saved = Map.new<u64, SavedEnvironment>()
-    let locked_environment = ""
+    let state = ConfiguredConnections { read_only_url: cli_read_only_url.clone() }
     let last = std.sys.Clock.now()
     loop {
         if jobs.try_recv() is .Ok(job) {
             if job is .Wire(.Quit) { return }
-            configured_job(mut manager, mut routes, mut saved, move job, out, dir, cli_read_only_url, mut locked_environment)
+            configured_job(mut manager, mut routes, mut state, move job, out, dir)
         }
         let heartbeat = std.sys.Clock.now() - last > 20_000_000_000
         if heartbeat { last = std.sys.Clock.now() }

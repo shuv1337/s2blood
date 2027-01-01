@@ -121,6 +121,68 @@ test "desktop profile refuses symlinked and public token files on save and load"
     }
 }
 
+test "desktop profile rejects a symlinked intermediate directory for config and credential files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("desktop-profile-parent")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let real = temp.join("real")?
+        let alias = temp.join("alias")?
+        let dir = "$real/nested/profile"
+        let row = remember_environment(dir, "https://saved.example.test", "Saved", true, "stored-fixture")?
+        std.sys.Fs.symlink(real, alias)?
+        let through_link = "$alias/nested/profile"
+        let token = row.token_path(through_link)
+        assert (try load_desktop_profile(through_link)) is .Err(.Unsafe)
+        assert (try private_text("$through_link/settings.json", 16_384)) is .Err(.Unsafe)
+        assert (try private_token(token)) is .Err(.Unsafe)
+        assert (try private_token("$alias/../real/nested/profile/${row.managed_token}")) is .Err(.Unsafe)
+        assert (try save_profile_preferences(through_link, PreferenceChange { theme: .Some(.Light) })) is .Err(.Unsafe)
+        assert (try save_profile_preferences("$alias/missing/profile", PreferenceChange {})) is .Err(.Unsafe)
+        assert !std.sys.Fs.exists("$real/missing")?
+        assert load_desktop_profile(dir)?.prefs.theme == .Dark
+        assert private_token(row.token_path(dir))? == "stored-fixture"
+    }
+}
+
+priv layer DenyProfileUnlink(token: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path == token { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "desktop profile retries forgetting an environment after managed token unlink fails" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("desktop-profile-forget")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("profile")?
+        let row = remember_environment(dir, "https://saved.example.test", "Saved", true, "stored-fixture")?
+        save_profile_preferences(dir, PreferenceChange { active_label: .Some("Saved") })?
+        let token = row.token_path(dir)
+        let baseline = std.sys.Fs.read_text("$dir/settings.json")?
+        let manager = s2blood.net.Manager.new()
+        defer manager.close()
+        let routes: Vec<Route> = []
+        let state = ConfiguredConnections {}
+        state.saved.insert(1, row.clone())
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        provide { DenyProfileUnlink(token) } {
+            configured_job(mut manager, mut routes, mut state, .Wire(.Remove(1)), out, dir)
+        }
+        assert out.try_recv() is .Ok(n) && n.change is .Settings { result: .LocalProfileError(_), .. }
+        assert state.saved.lookup(1) == .Some(row.clone())
+        assert std.sys.Fs.read_text("$dir/settings.json")? == baseline
+        assert private_token(token)? == "stored-fixture"
+        configured_job(mut manager, mut routes, mut state, .Wire(.Remove(1)), out, dir)
+        assert state.saved.lookup(1) is .None
+        let profile = load_desktop_profile(dir)?
+        assert profile.environments.is_empty() && profile.prefs.active_label == ""
+        assert !std.sys.Fs.exists(token)?
+    }
+}
+
 test "desktop profile refuses remote cleartext origins and URL userinfo on save and load" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("desktop-profile-origins")?

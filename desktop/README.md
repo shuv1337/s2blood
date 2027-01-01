@@ -46,8 +46,9 @@ Saved environments, light/dark theme, inspector visibility and the selected
 environment survive restarts. The desktop stores metadata in `settings.json`
 and managed bearers in separate per-environment files. It creates the profile
 directory with mode `0700` and its files atomically with mode `0600`. It refuses
-symlinked or group/world-accessible profile and credential files. The profile
-lives under `$XDG_CONFIG_HOME/s2blood-desktop/`, falling back to
+symlinked paths (including their parent directories) and group/world-accessible
+profile and credential files. The profile lives under
+`$XDG_CONFIG_HOME/s2blood-desktop/`, falling back to
 `$HOME/.config/s2blood-desktop/`. Use `--state-dir <directory>` or
 `S2BLOOD_DESKTOP_CONFIG_DIR` to use a different profile; the flag takes precedence.
 
@@ -66,9 +67,9 @@ For `--env`, omitting `--token-file` uses `S2BLOOD_TOKEN`. For `--ro-env`,
 omitting `--ro-token-file` uses `S2BLOOD_RO_TOKEN`. A token file holds the
 raw token without the `Bearer` prefix. CLI environments are session overrides:
 their credentials are not saved to the desktop profile. `--ro-env` locks its
-server to read-only for the launch; Settings cannot turn it into a writable
-connection. Enter pairing codes in Settings or in an explicit private `--config`
-file to keep them off the command line.
+server to read-only for the launch. If discovery fails, reconnect the read-only
+server before opening writable connections. Enter pairing codes in Settings or
+in an explicit private `--config` file to keep them off the command line.
 
 ```json
 [
@@ -102,6 +103,7 @@ not load or update the desktop profile.
 - `--light` and `--dark` select the initial theme. `--demo` opens the offline
   sample. With live endpoints, `--headless-shot` opens the first non-archived
   main thread and, on wide screens, its first available side chat. Captures include live data.
+  With `--env` or `--ro-env`, a headless capture skips the saved desktop profile.
 - Add `--settings <section>` to a live or demo capture to open a specific
   Settings panel. For example, `--demo --settings providers --headless-shot providers.png`
   shows the offline provider panel. Use `connections` for Environments,

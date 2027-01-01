@@ -203,6 +203,11 @@ fn parse_config(text: str) -> Vec<Connection> needs { std.sys.Fs } fails { std.j
     all
 }
 
+fn CliOptions.uses_desktop_profile(opts: CliOptions) -> bool {
+    let explicit_capture = opts.headless_shot != "" && (opts.env_url != "" || opts.ro_env_url != "")
+    !opts.demo && opts.config == "" && !explicit_capture
+}
+
 fn connections(opts: CliOptions, profile: DesktopProfile, dir: str) -> Vec<Connection>
     needs { std.sys.Fs, std.sys.Env } fails { std.json.Bad, ProfileError, s2blood.net.Error } {
     if opts.demo { return [] }
@@ -217,7 +222,7 @@ fn connections(opts: CliOptions, profile: DesktopProfile, dir: str) -> Vec<Conne
     if opts.env_url != "" && !same_environment_origin(opts.ro_env_url, opts.env_url) {
         all.push(credentials(opts.env_url, opts.env_url, false, opts.token_file, "", std.sys.Env.var("S2BLOOD_TOKEN"))?)
     }
-    if opts.config == "" {
+    if opts.uses_desktop_profile() {
         for row in profile.environments {
             if same_environment_origin(opts.ro_env_url, row.url) || same_environment_origin(opts.env_url, row.url) { continue }
             let spec = Connection { label: row.label.clone(), url: row.url.clone(), read_only: row.read_only, saved: .Some(row.clone()) }
@@ -336,7 +341,6 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         return rc
                     }
-                    if dir == "" && opts.ro_env_url == "" { return run_live(move all, theme.to_ui_theme()) }
                     return run_configured_live(move all, theme.to_ui_theme(), profile.prefs, dir, opts.ro_env_url)
                 }
                 let state = demo_state()

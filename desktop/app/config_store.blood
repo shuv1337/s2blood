@@ -36,7 +36,7 @@ priv const PROFILE_LIMIT: u64 = 1_048_576
 priv const TOKEN_LIMIT: u64 = 65_536
 
 fn profile_directory(opts: CliOptions) -> str needs { std.sys.Env } {
-    if opts.demo || opts.config != "" { return "" }
+    if !opts.uses_desktop_profile() { return "" }
     let override = std.sys.Env.var("S2BLOOD_DESKTOP_CONFIG_DIR") ?? ""
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     let home = std.sys.Env.var("HOME") ?? ""
@@ -44,8 +44,8 @@ fn profile_directory(opts: CliOptions) -> str needs { std.sys.Env } {
 }
 
 fn desktop_config_directory(flag: str, override: str, xdg: str, home: str) -> str {
-    if flag != "" { return std.path.normalize(flag) }
-    if override != "" { return std.path.normalize(override) }
+    if flag != "" { return flag.clone() }
+    if override != "" { return override.clone() }
     if xdg.starts_with("/") { return std.path.join(xdg, "s2blood-desktop") }
     if home.starts_with("/") { return std.path.join(home, ".config/s2blood-desktop") }
     ""
@@ -55,7 +55,7 @@ priv fn private_regular(st: std.sys.Stat) -> bool {
     st.kind is .File && (st.mode & 0o7777 is 0o400 | 0o600) && st.nlink == 1
 }
 
-priv fn profile_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ProfileError } {
+priv fn entry_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ProfileError } {
     let st = std.sys.Fs.lstat(path) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { return .None }
@@ -63,6 +63,31 @@ priv fn profile_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fai
         }
     }
     .Some(st)
+}
+
+// lstat alone only checks the last component. Walk root to leaf so an
+// intermediate symlink (even immediately before "..") is never traversed.
+priv fn profile_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ProfileError } {
+    if path == "" || path.contains("\0") { fail .Unsafe }
+    let end = path.len
+    while end > 1 && path.byte(end - 1) == 47u8 { end -= 1 }
+    let leaf_path = path[0..end].clone()
+    let parts = std.text.split(leaf_path, "/")
+    let parent = if path.starts_with("/") { "/" } else { "." }
+    for i in 0..parts.len() - 1 {
+        if parts[i] == "" || parts[i] == "." { continue }
+        parent = std.path.join(parent, parts[i])
+        let st = entry_stat(parent)? ?? {
+            // Creating this prefix must not make a later ".." expose a
+            // different, previously unchecked branch to make_dir_all.
+            for j in i + 1..parts.len() {
+                if parts[j] == ".." { fail ProfileError.Unsafe }
+            }
+            return .None
+        }
+        if !(st.kind is .Dir) { fail .Unsafe }
+    }
+    entry_stat(leaf_path)?
 }
 
 // Check the descriptor actually read, not just the path. Nonblocking open keeps
@@ -269,18 +294,18 @@ fn forget_saved_environment(dir: str, row: SavedEnvironment) needs { std.sys.Fs 
     let profile = load_desktop_profile(dir)?
     for i in 0..profile.environments.len() {
         if profile.environments[i] != row { continue }
-        let path = row.token_path(dir)
         if row.managed_token != "" {
+            let path = row.token_path(dir)
             if profile_stat(path)? is .Some(st) && !private_regular(st) { fail .Unsafe }
-        }
-        let _ = try profile.environments.remove(i)
-        if profile.prefs.active_label == row.label { profile.prefs.active_label = "" }
-        write_profile(dir, profile)?
-        if row.managed_token != "" {
+            // Keep the row if unlink fails. If publishing metadata fails after
+            // unlink, retry can finish with an already absent token.
             std.sys.Fs.remove(path) catch {
                 std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { fail ProfileError.Storage } }
             }
         }
+        let _ = try profile.environments.remove(i)
+        if profile.prefs.active_label == row.label { profile.prefs.active_label = "" }
+        write_profile(dir, profile)?
         return
     }
 }
