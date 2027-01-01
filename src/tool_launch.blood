@@ -7,6 +7,7 @@ priv fn bad(message: str) -> t3.tools.Answer { no("invalid_request", message) }
 pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
     let (runtime, interaction) = match t3.mcp_access.modes(g, i.str("runtimeMode"), i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
+    let spawn = t3.lead.spawn_context(who, g.thread)?
     let named = i.has("modelSelection") && !i.bool("poolStart")
     if (i.has("pool") && (i.has("modelSelection") || i.bool("poolStart"))) || (!i.has("pool") && i.has("model")) { return bad("Pass pool with model, or modelSelection, not both.") }
     let pull = t3.js_null()
@@ -86,6 +87,7 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         runtime = match t3.tool_models.runtime(runtime, i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
     }
     let c = t3.js(r#"{"createdBy":"agent","creationSource":"mcp"}"#)
+    if !spawn.is_null() { c.set("supervisorSpawn", spawn) }
     c.sets("commandId", id)
     c.sets("threadId", id)
     c.sets("projectId", project)
@@ -121,17 +123,17 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         .Ok(v) => v.bool("resumed")
         .Err(e) => {
             if !t3.tool_shared.known(id)? { t3.tool_files.release(claims) }
+            if e.cause == t3.lead.SPAWN_REFUSED { return no("capability_denied", e.cause) }
             if e.name == "ThreadManagementProviderInstanceUnavailableError" { return bad(e.message) }
             if e.name == "OrchestratorRuntimeModeAboveCeilingError" { return no("runtime_mode_escalation_denied", e.message) }
             return if e.name == "OrchestratorDispatchError" { bad(e.message) } else if e.cause.contains("above the administrator's") { bad(e.cause) } else { t3.tool_shared.unavailable() }
         }
     }
     let t = t3.orch.thread(id)?
-    let supervised = t3.lead.spawned(who.thread, t, again || resumed)
     let r = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and json_extract(payload_json,'$.userMessageId') = ?", [.Text(id.clone()), .Text(id.clone())])?
     if who.thread.len > 0 && !again && !resumed { t3.tool_shared.join_group(who, who.thread, id)? }
     let href = t3.tool_shared.link_for(who, id, t.str("title"))
-    if !supervised && i.bool("notifyOnCompletion") && who.thread.len > 0 && !r.is_null() {
+    if i.bool("notifyOnCompletion") && who.thread.len > 0 && !r.is_null() && !t3.lead.has_supervisor(id)? {
         let n = t3.js("{}")
         n.sets("caller", who.thread)
         n.sets("thread", id)

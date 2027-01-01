@@ -157,11 +157,26 @@ fn inspect_remote(target: t3.V, limit: Modes) -> t3.V needs { t3.World } fails {
     r
 }
 
-fn remote_checks(c: t3.V, here: str, limit: Modes) -> t3.V needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+// Match the local owner rule even under a managed runtime ceiling.
+fn operator(limit: Modes) -> bool needs { t3.memory.Memory } {
+    limit.interaction == "default" && limit.runtime == t3.policy.clamp("full-access")
+}
+
+fn remote_checks(c: t3.V, here: str, limit: Modes, space: str) -> t3.V needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
     let s = snapshot()?
-    let targets: Vec<t3.V> = [c.get("target"), binding(s, c.get("lead")).get("target"), binding(s, c.get("expectedParent")).get("target"),
-        binding(s, c.get("child.lead")).get("target"), binding(s, edge(s, c.get("child")).get("parent")).get("target")]
-    let parent = if c.has("lead") { edge(s, subject(c.get("lead"))).get("parent") } else { c.get("parent") }
+    let targets: Vec<t3.V> = [c.get("target")]
+    let parent = if c.str("type") == "lead.bind" { edge(s, subject(c.get("lead"))).get("parent") } else { c.get("parent") }
+    // A local operator can remove a stale mirror without the departed peer.
+    // Narrow callers and receipt replays still need evidence of their access.
+    let receipt = "ns:${t3.ids.enc(space)}:${c.str("commandId")}"
+    let prior = t3.store.read_text("select result_json from shuv_lead_supervision_receipts where command_id=?", [.Text(receipt)])?
+    if prior.is_some() || !operator(limit) {
+        targets.push(binding(s, c.get("lead")).get("target"))
+        targets.push(binding(s, c.get("expectedParent")).get("target"))
+        targets.push(binding(s, c.get("child.lead")).get("target"))
+        targets.push(binding(s, edge(s, c.get("child")).get("parent")).get("target"))
+        if prior is .Some(text) { targets.push(t3.js(text).get("previousBinding.target")) }
+    }
     for _ in 0..32 {
         if parent.is_null() { break }
         targets.push(binding(s, parent).get("target"))
@@ -176,7 +191,12 @@ fn remote_checks(c: t3.V, here: str, limit: Modes) -> t3.V needs { t3.World } fa
     checked
 }
 
-struct Context { here: str, limit: Modes, remote: t3.V, graph: t3.V, now: str, automatic: bool = false }
+struct Context { here: str, limit: Modes, remote: t3.V, graph: t3.V, now: str, automatic: bool = false, local_operator: bool = false }
+
+fn departing(db: t3.sqlite.Db, ctx: Context, target: t3.V) needs { t3.sqlite.Lib } fails { Denied, t3.sqlite.SqlError } {
+    if !target.is_null() && target.str("environmentId") != ctx.here && ctx.local_operator { return }
+    let _ = access(db, ctx, target, true)?
+}
 
 fn access(db: t3.sqlite.Db, ctx: Context, target: t3.V, cleanup: bool = false) -> Modes needs { t3.sqlite.Lib } fails { Denied, t3.sqlite.SqlError } {
     if target.is_null() { fail unavailable() }
@@ -215,14 +235,15 @@ fn path(db: t3.sqlite.Db, ctx: Context, child: t3.V, m: Modes, parent: t3.V) -> 
         if same(next, child.get("lead")) { fail no("cycle", "A lead cannot supervise itself or its ancestor.") }
         let b = binding(ctx.graph, next)
         if b.str("state") != "active" { fail unavailable() }
-        let upper = access(db, ctx, b.get("target"))?
-        covers(upper, lower)?
-        lower = upper
+        // Only the immediate lead authorizes its own spawn. Still check the
+        // structure of the entire chain without contacting a remote ancestor.
+        if !ctx.automatic || depth == 0 {
+            let upper = access(db, ctx, b.get("target"))?
+            covers(upper, lower)?
+            lower = upper
+        }
         let e = edge(ctx.graph, subject(next))
         if e.bool("revalidationPending") { fail denied("Supervisor modes are awaiting revalidation.") }
-        // The launching thread authorizes only its new worker. No ancestor is
-        // being changed, and a more privileged PM cannot lend its modes here.
-        if ctx.automatic { return 1 }
         next = e.get("parent")
     }
     if !next.is_null() { fail no("cycle", "Supervision hierarchy exceeds 32 levels.") }
@@ -276,10 +297,13 @@ fn reparent(db: t3.sqlite.Db, ctx: Context, c: t3.V, mut result: t3.V) needs { t
     if old.int("revision") != c.int("expectedRevision") || !same(old.get("parent"), c.get("expectedParent")) || (parent.is_null() && !old.has("parent")) {
         fail no("stale_edge", "Expected parent or revision no longer matches the supervision edge.")
     }
-    if old.has("parent") { let _ = access(db, ctx, binding(ctx.graph, old.get("parent")).get("target"), true)? }
+    if old.has("parent") { departing(db, ctx, binding(ctx.graph, old.get("parent")).get("target"))? }
     let target = if parent.is_null() && child.str("kind") == "lead" { binding(ctx.graph, child.get("lead")).get("target") } else { target_of(ctx.graph, child) }
-    if target.str("environmentId") != ctx.here { fail unavailable() }
-    let m = access(db, ctx, target, parent.is_null())?
+    let m = ctx.limit.clone()
+    if parent.is_null() { departing(db, ctx, target)? } else {
+        if target.str("environmentId") != ctx.here { fail unavailable() }
+        m = access(db, ctx, target)?
+    }
     if child.str("kind") == "worker" {
         if old.has("child") && old.str("child.projectId") != child.str("projectId") { fail unavailable() }
         if !local_owner(ctx.graph, ctx.here, child.str("threadId")).is_null() { fail no("invalid_role", "Adopt a bound thread as a lead.") }
@@ -305,7 +329,7 @@ fn bind(db: t3.sqlite.Db, ctx: Context, c: t3.V, mut result: t3.V) needs { t3.sq
         fail no("stale_binding", "Expected generation or thread no longer matches the lead binding.")
     }
     if !old.is_null() {
-        let _ = access(db, ctx, old.get("target"), true)?
+        departing(db, ctx, old.get("target"))?
         if !retire && old.str("role") != c.str("role") { fail no("invalid_role", "A lead's role cannot change during rotation or rebind.") }
     }
     let m = ctx.limit.clone()
@@ -331,8 +355,7 @@ fn bind(db: t3.sqlite.Db, ctx: Context, c: t3.V, mut result: t3.V) needs { t3.sq
         let child = e.get("child")
         let t = target_of(ctx.graph, child)
         if !t.is_null() {
-            let child_modes = access(db, ctx, t, retire)?
-            if !retire { covers(m, child_modes)? }
+            if retire { departing(db, ctx, t)? } else { covers(m, access(db, ctx, t)?)? }
         }
         if retire { children.push(put_edge(db, child, e, t3.js_null(), e.str("ownership"), ctx.now)?) }
     }
@@ -376,6 +399,7 @@ fn replay_access(db: t3.sqlite.Db, ctx: Context, c: t3.V, r: t3.V) needs { t3.sq
     let children = t3.js("[]")
     if c.has("lead") {
         targets.push(binding(s, c.get("lead")).get("target"))
+        if r.has("previousBinding.target") { targets.push(r.get("previousBinding.target")) }
         if c.has("target") { targets.push(c.get("target")) }
         let own = edge(s, subject(c.get("lead")))
         if own.has("parent") { targets.push(binding(s, own.get("parent")).get("target")) }
@@ -417,7 +441,7 @@ fn apply(db: t3.sqlite.Db, ctx: Context, c: t3.V, space: str) -> t3.V needs { t3
     result
 }
 
-fn changed() needs { t3.World } {
+pub fn changed() needs { t3.World } {
     t3.memory.Memory.put("lead:enabled", "1")
     if t3.hub.Hub.subs("server.leadSupervision").len() > 0 {
         if (try snapshot()) is .Ok(s) { t3.hub.Hub.publish("server.leadSupervision", t3.memory.Memory.add("lead:snapshot", 1), s.bytes().view_of()) }
@@ -428,9 +452,10 @@ pub fn dispatch(raw: t3.V, space: str, limit: Modes) -> t3.V needs { t3.World } 
     let here = t3.core.Cfg.get().environment_id
     let c = decode(raw, here)?
     let cap = managed(limit)?
-    let remote = remote_checks(c, here, cap)?
+    let remote = remote_checks(c, here, cap, space)?
     let r = t3.store.tx({ db =>
-        let ctx = Context { here: here.clone(), limit: managed(cap)?, remote: remote.clone(), graph: t3.js(t3.config.lead_snapshot(db, true)?), now: t3.core.now_iso() }
+        let limit = managed(cap)?
+        let ctx = Context { here: here.clone(), local_operator: operator(limit), limit, remote: remote.clone(), graph: t3.js(t3.config.lead_snapshot(db, true)?), now: t3.core.now_iso() }
         apply(db, ctx, c, space)?
     })?
     if !r.bool("replayed") { changed() }
@@ -498,7 +523,7 @@ pub fn tool(who: t3.tools.Caller, args: t3.V) -> t3.tools.Answer needs { t3.Worl
     if who.linked {
         if !who.links || args.str("threadId").len == 0 { return t3.tools.failed("capability_denied", "Linked inspection is unavailable.") }
         let t = t3.orch.thread(args.str("threadId"))?
-        if !t.is_null() && who.access != "full-access" && t.str("linkOrigin.sessionId") != who.client { return t3.tools.failed("capability_denied", "Thread is outside the link.") }
+        if who.access != "full-access" && t.str("linkOrigin.sessionId") != who.client { return t3.tools.failed("capability_denied", "Thread is outside the link.") }
         if live(t) && t.has("linkOrigin") && t.str("linkOrigin.access") != "full-access" && !t.bool("linkOrigin.adopted") { return t3.tools.failed("capability_denied", "A fenced thread cannot receive supervisor requests.") }
         let access = "read-only"
         if (try client_limit(who)) is .Ok(limit) && (limit.interaction != "plan" || t.str("interactionMode") == "plan") { access = limit.runtime.clone() }
@@ -536,40 +561,46 @@ pub fn ensure_system() needs { t3.World } {
     auto_bind(t3.core.Cfg.get().environment_id) catch { _ => std.sys.Stdio.eprintln("Lead supervision: system registration refused.") }
 }
 
-fn register(caller: str, worker: t3.V, replay: bool) -> bool needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+pub const SPAWN_REFUSED: str = "Supervision changed or refused this launch. No child was created."
+
+/// Internal only: capture the caller that selected the worker's modes before
+/// resolving its workspace. Neither public launch decoder accepts this field.
+pub fn spawn_context(who: t3.tools.Caller, t: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    if who.thread.len == 0 { return t3.js_null() }
     let here = t3.core.Cfg.get().environment_id
-    if caller == "thread:project-orchestrator:$here" { ensure_system() }
-    let id = worker.str("id")
-    let child = t3.js("{\"kind\":\"worker\",\"environmentId\":${t3.q(here)},\"threadId\":${t3.q(id)},\"projectId\":${t3.q(worker.str("projectId"))}}")
-    // Never acquire an existing thread on a retry, including after an explicit detach.
-    let s = snapshot()?
-    let old = edge(s, child)
-    if replay || !old.is_null() { return old.has("parent") }
-    let b = local_owner(s, here, caller)
-    if b.is_null() { return false }
-    let t = t3.orch.thread(caller)?
-    if !live(t) || (t.has("linkOrigin") && (t.str("linkOrigin.sessionId").len == 0 || t.str("linkOrigin.sessionId") != worker.str("linkOrigin.sessionId"))) { fail unavailable() }
-    let c = t3.js(r#"{"type":"supervision.reparent","expectedParent":null,"expectedRevision":0,"ownership":"spawned"}"#)
-    c.sets("commandId", "server:spawn:${t3.ids.digest(key(child))}")
-    c.set("parent", b.get("lead"))
-    c.set("child", child)
-    // Automatic registration is local only. Verify the caller still owns this binding
-    // under the same write lock as the edge CAS; never wait on a mirror during launch.
-    let _ = t3.store.tx({ db =>
-        let graph = t3.js(t3.config.lead_snapshot(db, true)?)
-        if !local_owner(graph, here, caller).same(b) { fail unavailable() }
-        let ctx = Context { here: here.clone(), limit: managed(modes(t))?, graph, remote: t3.js("{}"), now: t3.core.now_iso(), automatic: true }
-        apply(db, ctx, c, "auto")?
-    })?
-    changed()
-    recover(id)
-    true
+    if who.thread == "thread:project-orchestrator:$here" { ensure_system() }
+    let s = t3.js("{}")
+    s.sets("caller", who.thread)
+    s.set("binding", local_owner(snapshot()?, here, who.thread))
+    for k in ["runtimeMode", "interactionMode"] { s.set(k, t.get(k)) }
+    s
 }
 
-pub fn spawned(caller: str, worker: t3.V, replay: bool) -> bool needs { t3.World } {
-    if caller.len == 0 { return false }
-    register(caller, worker, replay) catch {
-        Denied { reason, .. } => { std.sys.Stdio.eprintln("Lead supervision: spawn refused ($reason)."); false }
-        t3.sqlite.SqlError { .. } => { std.sys.Stdio.eprintln("Lead supervision: spawn registration failed."); false }
+/// Runs before projection. The thread.create receipt covers the edge as well:
+/// replay never reacquires a worker that was subsequently detached.
+fn register(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.core.Cfg, t3.memory.Memory, std.sys.Clock } fails { Denied, t3.sqlite.SqlError } {
+    let s = p.cmd.get("supervisorSpawn")
+    let ctx = local_context(db)?
+    let caller = s.str("caller")
+    let b = local_owner(ctx.graph, ctx.here, caller)
+    if !b.same(s.get("binding")) { fail unavailable() }
+    if b.is_null() { return }
+    let t = t3.js(t3.events.thread(db, caller)? ?? "null")
+    let worker = t3.js_null()
+    for ev in p.events {
+        if ev.kind == "thread.created" && ev.thread == p.thread { worker = t3.js_bytes(ev.payload.view_of()); break }
     }
+    if !live(t) || !live(worker) || worker.str("id") != p.thread || worker.str("projectId").len == 0 ||
+        (t.has("linkOrigin") && (t.str("linkOrigin.sessionId").len == 0 || t.str("linkOrigin.sessionId") != worker.str("linkOrigin.sessionId"))) { fail unavailable() }
+    let child = t3.js("{\"kind\":\"worker\",\"environmentId\":${t3.q(ctx.here)},\"threadId\":${t3.q(p.thread)},\"projectId\":${t3.q(worker.str("projectId"))}}")
+    if !edge(ctx.graph, child).is_null() || !local_owner(ctx.graph, ctx.here, p.thread).is_null() { fail unavailable() }
+    ctx.automatic = true
+    covers(effectiveModeCeiling(ctx.limit, modes(s))?, modes(worker))?
+    let _ = path(db, ctx, child, modes(worker), b.get("lead"))?
+    let _ = put_edge(db, child, t3.js_null(), b.get("lead"), "spawned", ctx.now)?
+}
+
+pub fn has_supervisor(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("select count(*) from shuv_supervision_edges where child_kind='worker' and child_environment_id=? and child_thread_id=? and parent_lead_id is not null",
+        [.Text(t3.core.Cfg.get().environment_id), .Text(id.clone())])? > 0
 }

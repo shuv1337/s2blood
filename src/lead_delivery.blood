@@ -22,6 +22,13 @@ fn validate_change(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.
         if ev.kind != "thread.runtime-mode-updated" && ev.kind != "thread.interaction-mode-updated" { continue }
         let m = modes(t3.js_bytes(ev.payload.view_of()))
         covers(ctx.limit, m)?
+        // After a policy cut the whole chain may be over the limit. Let each
+        // node return to compliance independently. Plan.within still fences
+        // every new run, and the new mode must itself meet the policy.
+        if ev.kind == "thread.runtime-mode-updated" {
+            let old = modes(t3.js(t3.events.thread(db, p.thread)? ?? "null"))
+            if valid(old) && old.interaction == m.interaction && t3.mcp_http.rank(old.runtime) > t3.mcp_http.rank(ctx.limit.runtime) { continue }
+        }
         if e.bool("revalidationPending") { fail denied("The supervision edge requires revalidation.") }
         let _ = path(db, ctx, e.get("child"), m, e.get("parent"))?
         if b.is_null() { continue }
@@ -131,8 +138,19 @@ fn observe(db: t3.sqlite.Db, ctx: Context, id: str, kind: str, v: t3.V) needs { 
         if v.has("delegatedTaskId") || root.has("delegatedTaskId") { return }
         let follow_up = v.str("userMessageId").starts_with("message:supervisor-wake:") || root.str("userMessageId").starts_with("message:supervisor-wake:")
         if follow_up && e.str("child.kind") != "lead" { return }
-        let continued = root.str("id") != v.str("id")
-        queue(db, ctx, id, "completion", status, root.str("id"), if continued { "$status:${v.str("id")}" } else { "terminal" })?
+        let run = v.str("id")
+        let occurrence = if root.str("id") != run { "$status:$run" } else { "terminal" }
+        // A workspace retry reuses both the run and the attempt. The last
+        // preparing transition is stable across repeated updates and recovery.
+        if v.has("workspacePreparation") {
+            let retry = t3.store.int(db, """
+                select coalesce(max(sequence),0) from orchestration_events
+                where application_event_version=2 and aggregate_kind='thread' and stream_id=? and event_type='run.updated'
+                  and json_extract(payload_json,'$.id')=? and json_extract(payload_json,'$.status')='preparing'
+                """, [.Text(id.clone()), .Text(run.clone())])?
+            if retry > 0 { occurrence = "$status:$run:retry:$retry" }
+        }
+        queue(db, ctx, id, "completion", status, root.str("id"), occurrence)?
     } else if kind == "runtime-request.updated" && v.str("kind") == "user_input" {
         if status == "pending" {
             queue(db, ctx, id, if v.str("responseCapability.type") == "not_resumable" { "blocked" } else { "question" }, status, v.str("id"), "pending")?
@@ -200,6 +218,12 @@ fn deliver(db: t3.sqlite.Db, ctx: Context, p: t3.orch.Plan) needs { t3.sqlite.Li
 
 /// The existing event writer rolls back the message and its receipt together on refusal.
 pub fn guard(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.core.Cfg, t3.memory.Memory, std.sys.Clock } fails { t3.sqlite.SqlError } {
+    if p.kind == "thread.create" && p.cmd.has("supervisorSpawn") {
+        register(db, p) catch {
+            Denied { .. } => fail t3.sqlite.SqlError { code: 19, message: SPAWN_REFUSED }
+            t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        }
+    }
     if p.cmd.has("supervisorEvent") || p.kind is "thread.runtime-mode.set" | "thread.interaction-mode.set" {
         try {
             if p.cmd.has("supervisorEvent") { deliver(db, local_context(db)?, p)? } else { validate_change(db, p)? }
@@ -215,7 +239,7 @@ pub fn guard(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.core.C
         }
         if e.kind != "run.updated" && e.kind != "runtime-request.updated" && !e.kind.starts_with("thread.pull-request") { continue }
         let v = t3.js_bytes(e.payload.view_of())
-        if e.kind == "run.updated" && v.str("status") == "rolled_back" {
+        if e.kind == "run.updated" && (v.str("status") == "rolled_back" || (p.kind == "prepared-run.retry" && v.str("status") == "preparing")) {
             let _ = db.exec("update shuv_supervisor_deliveries set state='cancelled',updated_at=? where source_thread_id=? and admission_origin='local' and state in ('pending','blocked') and json_extract(payload_json,'$.runId')=?", [.Text(p.now.clone()),.Text(e.thread.clone()),.Text(v.str("id"))])?
         }
         if e.kind == "run.updated" && !eligible("worker", "completion", v.str("status")) { continue }
@@ -265,7 +289,7 @@ pub fn drain() needs { t3.World } {
     }
 }
 
-/// Cover a launch that completed before registration, and the last projection after restart.
+/// Recover the last projection after restart.
 fn recover(id: str) needs { t3.World } {
     t3.store.tx({ db =>
         let ctx = local_context(db)?

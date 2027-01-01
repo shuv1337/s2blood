@@ -223,14 +223,19 @@ priv fn once(v: t3.V, id: str, ids: Vec<str>) -> Result<Done, t3.orch.Refused> n
         t3.orch.Refused { name, message, cause, what, via } => {
             let e = t3.orch.Refused { name, message, cause, what, via }
             // These depend on what the person can change, so the same command may be tried again.
-            if e.name == "OrchestratorSteerBlockedByQuestionError" || e.name == "OrchestratorRuntimeModeAboveCeilingError" || e.name == "OrchestratorThreadAboveModeLimitError" || v.has("steerFollowUpOfRunId") { return .Err(e) }
+            if e.name == "OrchestratorSteerBlockedByQuestionError" || e.name == "OrchestratorRuntimeModeAboveCeilingError" || e.name == "OrchestratorThreadAboveModeLimitError" || v.has("steerFollowUpOfRunId") || v.has("supervisorEvent") { return .Err(e) }
             let text = said(e)
             t3.events.reject("thread", id, cid, kind, if text.len > 0 { text } else { e.message.clone() })?
             let files = kind == "queued-run.edit" || (kind == "message.dispatch" && v.get("attachments").len() > 0) || (kind == "runtime-request.respond" && v.has("attachmentsByQuestionId"))
             if files && e.name == "OrchestratorDispatchError" { e.name = "OrchestratorCommandRejectedError"; e.message = "Orchestration command $kind (${v.str("commandId")}) was rejected before commit." }
             .Err(e)
         }
-        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        t3.sqlite.SqlError { code, message } => {
+            if v.has("supervisorSpawn") && code == 19 && message == t3.lead.SPAWN_REFUSED {
+                return .Err(t3.orch.Refused { name: "OrchestratorThreadAboveModeLimitError", message })
+            }
+            fail t3.sqlite.SqlError { code, message }
+        }
     }
 }
 
@@ -248,6 +253,7 @@ priv fn quiet(v: t3.V) -> bool {
 
 /// What a committed command sets going in its thread's queue.
 priv fn after(v: t3.V, id: str, d: Done) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !d.replayed && v.has("supervisorSpawn.binding") { t3.lead.changed() }
     if v.str("type") == "thread.create" && id.starts_with("thread:project-orchestrator:") { t3.lead.ensure_system() }
     if d.replayed { } else if d.wake || v.str("type") == "notification.delivery.accept" { t3.delegate.offers(id)? }
     // No agent will report these ends: the queue goes on and whoever waits for the thread hears of it.

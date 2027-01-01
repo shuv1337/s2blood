@@ -22,14 +22,17 @@ priv fn refusal(c: t3.V, cap: Modes) -> str needs { t3.World } fails { t3.sqlite
         t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
     }
 }
-priv fn create(id: str, runtime: str = "full-access", interaction: str = "default", source: str = "web") needs { t3.World } fails { t3.sqlite.SqlError } {
+priv fn creation(id: str, runtime: str, interaction: str, source: str) -> t3.V {
     let c = t3.js(r#"{"type":"thread.create","createdBy":"user","projectId":"p","title":"Lead test","modelSelection":{"instanceId":"a","model":"shared"},"branch":null,"worktreePath":null}"#)
     c.sets("creationSource", source)
     c.sets("commandId", "create:$id")
     c.sets("threadId", id)
     c.sets("runtimeMode", runtime)
     c.sets("interactionMode", interaction)
-    assert t3.commands.dispatch(c)? is .Ok(_)
+    c
+}
+priv fn create(id: str, runtime: str = "full-access", interaction: str = "default", source: str = "web") needs { t3.World } fails { t3.sqlite.SqlError } {
+    assert t3.commands.dispatch(creation(id, runtime, interaction, source))? is .Ok(_)
 }
 
 priv fn setup(dir: str) needs { t3.World } fails { t3.sqlite.SqlError, std.sys.IoError } {
@@ -145,7 +148,6 @@ test "lead supervision: effectiveModeCeiling invalid, narrowed, policy, child, r
             create("top")?
             create("narrow","auto","plan")?
             create("write","approval-required","default")?
-            create("child","auto","plan")?
             create("lower","approval-required","plan")?
             let c = draft("bind --lead l --role lead --project p --thread wide")?
             let q = t3.js("{}")
@@ -165,11 +167,19 @@ test "lead supervision: effectiveModeCeiling invalid, narrowed, policy, child, r
             let _ = run_cli("bind --lead l --role lead --project p --thread narrow")?
             let _ = run_cli("bind --lead top --role pm --project p --thread top")?
             let _ = run_cli("adopt --child-lead l --parent top")?
+            let spawn = spawn_context(t3.tools.Caller { thread: "narrow" }, t3.orch.thread("narrow")?)?
             for id in ["wide","write"] {
                 assert refusal(draft("adopt --parent l --thread $id --project p")?, full())? == "capability_denied"
-                assert !spawned("narrow", t3.orch.thread(id)?, false)
+                let t = t3.orch.thread(id)?
+                let bad = creation("spawn-$id", t.str("runtimeMode"), t.str("interactionMode"), "mcp")
+                bad.set("supervisorSpawn", spawn)
+                assert t3.commands.dispatch(bad)? is .Err(_)
+                assert t3.orch.thread("spawn-$id")?.is_null()
             }
-            assert spawned("narrow", t3.orch.thread("child")?, false)
+            let make = creation("child","auto","plan","mcp")
+            make.set("supervisorSpawn", spawn)
+            assert t3.commands.dispatch(make)? is .Ok(_)
+            assert has_supervisor("child")?
             assert refusal(draft("rotate --lead l --thread lower --project p")?, full())? == "capability_denied"
             let change = t3.js(r#"{"type":"thread.runtime-mode.set","commandId":"escalate","threadId":"child","runtimeMode":"full-access"}"#)
             assert t3.commands.dispatch(change)? is .Err(_)
@@ -177,9 +187,55 @@ test "lead supervision: effectiveModeCeiling invalid, narrowed, policy, child, r
             let plan = t3.js(r#"{"type":"thread.interaction-mode.set","commandId":"escape-plan","threadId":"child","interactionMode":"default"}"#)
             assert t3.commands.dispatch(plan)? is .Err(_)
             assert t3.orch.thread("child")?.str("interactionMode") == "plan"
+            t3.memory.Memory.put("policy:doc", r#"{"limits":{"maxRuntimeMode":"approval-required"}}"#)
+            for id in ["narrow", "child", "top"] {
+                let lower = t3.js(r#"{"type":"thread.runtime-mode.set","runtimeMode":"approval-required"}"#)
+                lower.sets("threadId", id)
+                lower.sets("commandId", "lower:$id")
+                assert t3.commands.dispatch(lower)? is .Ok(_)
+                assert t3.orch.thread(id)?.str("runtimeMode") == "approval-required"
+            }
+            assert t3.commands.dispatch(change)? is .Err(_)
+            let _ = t3.memory.Memory.remove("policy:doc")
             let detached = run_cli("detach --project p --thread child")?
-            assert !spawned("narrow", t3.orch.thread("child")?, true)
+            assert t3.commands.dispatch(make)? is .Ok(_)
+            assert !has_supervisor("child")?
             assert !edge(snapshot()?, detached.get("edge.child")).has("parent")
+        }
+    }
+}
+
+test "lead supervision: tightened caller rolls back child, run and edge; public decoders strip spawn authority" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-admission")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            create("lead")?
+            let _ = run_cli("bind --lead l --role lead --project p --thread lead")?
+            let c = creation("child", "full-access", "default", "mcp")
+            c.set("supervisorSpawn", spawn_context(t3.tools.Caller { thread: "lead" }, t3.orch.thread("lead")?)?)
+            c.set("workspaceStrategy", t3.js(r#"{"type":"root"}"#))
+            if t3.command_types.decode(c) is .Ok(decoded) { assert !decoded.defined("supervisorSpawn") } else { assert false }
+            if t3.command_types.launch(c) is .Ok(decoded) { assert !decoded.defined("supervisorSpawn") } else { assert false }
+            c.set("initialMessage", t3.js(r#"{"messageId":"one","text":"Start","attachments":[]}"#))
+            assert t3.commands.dispatch(t3.js(r#"{"type":"thread.runtime-mode.set","threadId":"lead","commandId":"lower","runtimeMode":"auto"}"#))? is .Ok(_)
+            if t3.commands.dispatch(c)? is .Err(e) { assert e.message == SPAWN_REFUSED } else { assert false }
+            assert t3.orch.thread("child")?.is_null() && !has_supervisor("child")?
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id='child'", [])? == 0
+            assert t3.orch.count("select count(*) from orchestration_command_receipts where command_id='create:child'", [])? == 0
+            c.sets("runtimeMode","auto")
+            t3.store.tx({ db =>
+                db.script("create trigger fail_spawn before insert on shuv_supervision_edges begin select raise(abort,'edge write failed'); end")?
+            })?
+            assert (try t3.commands.dispatch(c)) is .Err(_)
+            assert t3.orch.thread("child")?.is_null() && !has_supervisor("child")?
+            t3.store.tx({ db => db.script("drop trigger fail_spawn")? })?
+            assert t3.commands.dispatch(c)? is .Ok(_)
+            assert has_supervisor("child")?
         }
     }
 }
@@ -283,6 +339,15 @@ test "lead supervision: quiet lead, active run and pending delivery holds, rotat
             assert t3.orch.count("select count(*) from orchestration_v2_projection_messages", [])? == 0
             let _ = t3.memory.Memory.remove("policy:doc")
             completed("worker","one","completed")?
+            t3.store.tx({ db =>
+                let _ = db.exec("update orchestration_v2_projection_threads set payload_json=json_set(payload_json,'$.handoff.state','departing') where thread_id='replacement'", [])?
+            })?
+            drain()
+            assert t3.orch.count("select count(*) from orchestration_command_receipts where command_id like 'server:supervisor-wake:%'", [])? == 0
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='pending'", [])? == 1
+            t3.store.tx({ db =>
+                let _ = db.exec("update orchestration_v2_projection_threads set payload_json=json_remove(payload_json,'$.handoff') where thread_id='replacement'", [])?
+            })?
             drain()
             drain()
             assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='replacement' and message_id like 'message:supervisor-wake:%'", [])? == 1
@@ -294,6 +359,90 @@ test "lead supervision: quiet lead, active run and pending delivery holds, rotat
             drain()
             assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='cancelled'", [])? == 1
             assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='parent'", [])? == 0
+        }
+    }
+}
+
+test "lead supervision: failed preparation, retry and recovery yield one fresh completion for the same run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-retry")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            create("lead")?
+            create("worker")?
+            let _ = run_cli("bind --lead l --role lead --project p --thread lead")?
+            let _ = run_cli("adopt --parent l --thread worker --project p")?
+            let m = t3.js(r#"{"type":"message.dispatch","commandId":"prepare","threadId":"worker","messageId":"start","createdBy":"user","creationSource":"web","text":"Work","attachments":[],"dispatchMode":{"type":"defer_start","workspaceStrategy":{"type":"worktree","baseRef":"main"}}}"#)
+            assert t3.commands.dispatch(m)? is .Ok(_)
+            let id = t3.mcp_access.active_run("worker")?
+            assert id.len > 0
+            let cmd = t3.js(r#"{"threadId":"worker","failure":{"message":"Preparation failed."}}"#)
+            cmd.sets("runId", id)
+            for n in 0..2 {
+                cmd.sets("type","prepared-run.fail")
+                cmd.sets("commandId","failed:$n")
+                assert t3.commands.dispatch(cmd)? is .Ok(_)
+                assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='pending'", [])? == 1
+                cmd.sets("type","prepared-run.retry")
+                cmd.sets("commandId","retry:$n")
+                assert t3.commands.dispatch(cmd)? is .Ok(_)
+                assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='pending'", [])? == 0
+            }
+            let run = t3.orch.one("runs","run_id",id)?
+            run.sets("status","completed")
+            run.sets("completedAt",t3.core.now_iso())
+            let p = t3.orch.system("worker")
+            p.run_event("run.updated",run,run)
+            p.settle()?
+            recover("worker")
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='cancelled'", [])? == 2
+            assert t3.orch.count("select count(*) from shuv_supervisor_deliveries where state='pending'", [])? == 1
+            drain()
+            assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='lead' and message_id like 'message:supervisor-wake:%'", [])? == 1
+        }
+    }
+}
+
+test "lead supervision: offline mirror cleanup, narrowed replay and fenced inspection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = scratch_dir("lead-offline")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            setup(dir)?
+            for id in ["first","second","worker","worker2"] { create(id)? }
+            create("lower","auto")?
+            let _ = run_cli("bind --lead l --role lead --thread first --project p")?
+            let rotate = draft("rotate --lead l --thread lower --project p")?
+            let _ = dispatch(rotate, "test", full())?
+            assert refusal(rotate, Modes { runtime: "auto", interaction: "default" })? == "capability_denied"
+            let _ = run_cli("bind --lead other --role lead --thread second --project p")?
+            for id in ["worker","worker2"] { let _ = run_cli("adopt --parent other --thread $id --project p")? }
+            t3.store.tx({ db =>
+                let _ = db.exec("update shuv_lead_bindings set target_environment_id='offline' where state='active'", [])?
+            })?
+            assert refusal(draft("rotate --lead l --environment offline --thread third --project p")?, full())? != ""
+            assert refusal(draft("adopt --parent l --thread worker --project p")?, full())? != ""
+            assert refusal(draft("retire --lead other")?, Modes { runtime: "auto", interaction: "default" })? != ""
+            let local = run_cli("rotate --lead l --thread first --project p")?
+            assert local.str("binding.target.environmentId") == "e"
+            let detached = run_cli("detach --thread worker --project p")?
+            assert !detached.has("edge.parent")
+            let adopted = run_cli("adopt --parent l --thread worker2 --project p")?
+            assert adopted.str("edge.parent.leadId") == "l"
+            t3.memory.Memory.put("policy:doc", r#"{"limits":{"maxRuntimeMode":"auto"}}"#)
+            let retired = run_cli("retire --lead other")?
+            assert retired.str("binding.state") == "retired"
+            let peer = t3.tools.Caller { client: "link", linked: true, access: "auto", capabilities: ["orchestration"] }
+            let a = tool(peer, t3.js(r#"{"threadId":"first"}"#))?
+            let b = tool(peer, t3.js(r#"{"threadId":"missing"}"#))?
+            if a is .Fail(x) && b is .Fail(y) { assert std.text.from_utf8_lossy(x.view_of()) == std.text.from_utf8_lossy(y.view_of()) } else { assert false }
         }
     }
 }
