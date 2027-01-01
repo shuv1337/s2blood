@@ -17,6 +17,79 @@ priv fn live_fixture(theme: ui.tokens.Theme, ro: bool) -> Live fails { std.json.
     move s
 }
 
+test "upload validates identity and size on the opened file and requires a MIME extension" {
+    for name in ["png", "jpg", "gif", "webp", "txt"] { assert file_mime(name) == "application/octet-stream" }
+    assert file_mime("photo.PnG") == "image/png"
+    provide { std.sys.Host } {
+        let path = "upload-${receipt()?}"
+        let other = "$path-new"
+        std.sys.Fs.write(path, b"old")?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let original = std.sys.Fs.stat(path)?
+        std.sys.Fs.write(other, b"new")?
+        defer { let _ = try std.sys.Fs.remove(other) }
+        std.sys.Fs.rename(other, path)?
+        assert read_upload(path, original, 3) is .Err("File changed. Select it again.")
+        let current = std.sys.Fs.stat(path)?
+        assert read_upload(path, current, 2) is .Err(_)
+        assert read_upload(path, current, 3) is .Ok(bytes) && bytes.view_of() == b"new"
+        assert read_upload(".", current, 3) is .Err(_)
+        std.sys.Fs.write(path, b"")?
+        assert read_upload(path, std.sys.Fs.stat(path)?, 3) is .Err("The file is empty.")
+    }
+}
+
+test "project drafts restore their checkout with files and text before thread creation" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    let second = s.servers[0].shell.projects[0].clone()
+    second.id = "q"
+    s.servers[0].shell.projects.push(move second)
+    s.reindex()
+    s.request(.NewThread { project: .Some(0) })
+    s.show_refs = true
+    s.refs = RefPage { at_root: true, refs: [RefChoice { name: "review", tree: "trees/review", current: false }] }
+    s.pick_ref(0)
+    s.desk.composer.set_text("Review changes")
+    s.desk.composer.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "notes.txt", id: "pending-note" })
+    update_live(mut s, .NextProject, mut cmds)
+    assert s.project.id == "q" && s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty()
+    assert s.desk.composer.workspace.worktree == "" && s.desk.composer.workspace.branch == ""
+    s.desk.composer.workspace.branch = "other"
+    update_live(mut s, .NextProject, mut cmds)
+    assert s.project.id == "p" && s.desk.composer.workspace.worktree == "trees/review"
+    s.select_thread(0)
+    assert s.desk.composer.workspace.worktree == ""
+    s.request(.NewThread { project: .Some(1) })
+    assert s.desk.composer.workspace.branch == "other"
+    s.request(.NewThread { project: .Some(0) })
+    s.pending.clear()
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    assert s.pending[0] is .Write { mutation: .Send { project: "p", submission, .. }, .. } &&
+        submission.branch == "review" && submission.worktree == "trees/review" &&
+        submission.text == "Review changes" && submission.attachments[0].id == "pending-note"
+}
+
+test "forgetting a new draft's environment clears pending file and checkout controls" {
+    for upload in [true, false] {
+        let s = live_fixture(.Dark, false)?
+        s.request(.NewThread { project: .Some(0) })
+        if upload {
+            s.picker = .Some(FilePicker { path: "notes.txt" })
+            s.upload_file()
+        } else {
+            s.show_refs = true
+            s.refs = RefPage { refs: [RefChoice { name: "topic", tree: "", current: false }] }
+            s.pick_ref(0)
+        }
+        assert s.desk.composer.busy
+        if upload { s.receive(Notice { slot: 1, change: .Failed }) }
+        else { s.request(.Remove { environment: 0 }) }
+        assert s.destination() == 0 && !s.desk.composer.busy && s.picker is .None
+        assert !s.show_refs && !s.changing_ref && s.refs.refs.is_empty()
+    }
+}
+
 test "offline pin, settle and archive preserve the selected thread, timeline and sidebar row" {
     let s = live_fixture(.Light, false)?
     let cmds = ui.Cmds.new<LiveMsg>()
@@ -91,7 +164,15 @@ test "side tabs fence delayed data, keep drafts and promote only the selected th
     assert s.side.active_tab() is .Some(.SideChat { title: "Review", .. })
     let first = s.binding.generation
     s.side_composer.set_text("Saved")
+    update_live(mut s, side_composer_msg(.Attach), mut cmds)
+    update_live(mut s, .FilePath("file.txt "), mut cmds)
+    update_live(mut s, .UploadFile, mut cmds)
+    let serial = s.upload_serial
+    assert s.side_composer.busy && s.pending[1] is .Upload { path: "file.txt ", .. }
     update_live(mut s, timeline_msg(.OpenThreadChip { thread_id: "agent" }), mut cmds)
+    assert s.picker is .None && !s.side_composer.busy && s.pending[2] is .CancelUpload { slot: 1, serial: cancelled } && cancelled == serial
+    s.receive(Notice { slot: 1, change: .Uploaded { serial, result: .Err("Late") } })
+    assert s.picker is .None
     assert s.side.active_tab() is .Some(.Subagent { .. }) && s.side_composer.text() == ""
     update_live(mut s, side_msg(.SelectTab { index: 0 }), mut cmds)
     assert s.binding.generation > first && s.side_composer.text() == "Saved"
@@ -393,8 +474,14 @@ test "live attachment panel and branch menu accept clicks and fit the conversati
         assert s.pending.len() == 1 && s.pending[0] is .Checkout { .. }
         let page = RefPage { refs: [RefChoice { name: "topic", tree: "workspace", current: true },
             RefChoice { name: "review", tree: "trees/review", current: false }] }
-        s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page } })
+        s.ref_cursor = 3
+        s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page: page.clone() } })
         assert lint_live(mut s, 1120.0, 760.0, "checkout") == 0
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, main.child("branches").child("controls").child("back"))
+        assert s.pending.len() == 2 && s.pending[1] is .Checkout { request, .. } && request.cursor == 0
+        s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page } })
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
         click_live(mut scene, mut s, main.child("branches").child("refs").child("ref-0"))
@@ -413,7 +500,7 @@ test "live attachment panel and branch menu accept clicks and fit the conversati
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
         click_live(mut scene, mut s, composer.child("chips").index(0).child("remove").child("action"))
-        assert s.pending[1] is .Write { mutation: .DiscardUpload("pending-photo"), .. }
+        assert s.pending[2] is .Write { mutation: .DiscardUpload("pending-photo"), .. }
         assert s.desk.composer.attachments().len == 1 && s.desk.composer.attachments()[0].path == "Notes.txt"
         s.request(.NewThread { project: .Some(0) })
         assert s.desk.composer.attachments().is_empty()
@@ -775,10 +862,11 @@ priv fn mock_reply(ws: std.os.Fd, request: str, value: str) needs { std.sys.Net 
     frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}")?
 }
 
-priv fn mock_refs(ws: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+priv fn mock_refs(ws: std.os.Fd, at_root: bool = true) needs { s2blood.net.Transport } fails { std.sys.IoError } {
     let list = frame_in(ws)?
     assert list.contains("vcs.listRefs") && list.contains("\"cwd\":\"workspace\"") && list.contains("\"refKind\":\"local\"")
-    mock_reply(ws, list, r#"{"refs":[{"name":"topic","current":true,"worktreePath":"workspace"},{"name":"feature","current":false,"worktreePath":null},{"name":"review","current":false,"worktreePath":"trees/review"}],"nextCursor":null}"#)?
+    let refs = r#"[{"name":"topic","current":true,"worktreePath":"workspace"},{"name":"feature","current":false,"worktreePath":null},{"name":"review","current":false,"worktreePath":"trees/review"}]"#
+    mock_reply(ws, list, "{\"isAtRepositoryRoot\":$at_root,\"refs\":$refs,\"nextCursor\":null}")?
 }
 
 priv fn mock_upload(listener: std.os.Fd, ws: std.os.Fd, image: bool, status: u16) needs { s2blood.net.Transport } fails { std.sys.IoError } {
@@ -861,7 +949,7 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"2\",\"values\":[{\"kind\":\"thread.removed\",\"threadId\":\"$child\"}]}")?
         assert frame_in(ws)? == s2blood.net.ack(2)
         assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(child_id) ?? 0)
-        mock_refs(ws)?
+        mock_refs(ws, false)?
         let switch = frame_in(ws)?
         assert switch.contains("vcs.switchRef") && switch.contains("\"refName\":\"feature\"") && switch.contains("\"cwd\":\"workspace\"")
         mock_reply(ws, switch, r#"{"refName":"feature"}"#)?
@@ -876,6 +964,9 @@ priv fn mock_server(listener: std.os.Fd, ro: bool, drop_link: std.sync.Channel<b
         let subscription = frame_in(ws)?
         assert subscription.contains("subscribeVcsStatus") && subscription.contains("\"cwd\":\"trees/review\"")
         let tree_id = std.num.parse_u64(string_at(std.json.Cursor.new(subscription), "id")) ?? 0
+        let abandoned = frame_in(ws)?
+        assert abandoned.contains("attachments.createUploadUrl")
+        assert frame_in(ws)? == s2blood.net.interrupt(std.num.parse_u64(string_at(std.json.Cursor.new(abandoned), "id")) ?? 0)
         let malformed = frame_in(ws)?
         assert malformed.contains("attachments.createUploadUrl")
         mock_reply(ws, malformed, r#"{"relativeUrl":"/api/attachments/upload/incomplete"}"#)?
@@ -1357,6 +1448,8 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, composer_msg(.Branch), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.refs.refs.len() == 3 })
+            update_live(mut s, .PickRef(2), mut cmds)
+            assert s.pending.is_empty() && s.show_refs && s.desk.composer.workspace.worktree == ""
             update_live(mut s, .PickRef(1), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.desk.composer.workspace.branch == "feature" })
@@ -1371,14 +1464,21 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, composer_msg(.Attach), mut cmds)
             update_live(mut s, .FilePath(note.clone()), mut cmds)
             update_live(mut s, .UploadFile, mut cmds)
+            s.close_picker()
+            flush_jobs(mut s, jobs)
+            update_live(mut s, composer_msg(.Attach), mut cmds)
+            update_live(mut s, .FilePath(note.clone()), mut cmds)
+            update_live(mut s, .UploadFile, mut cmds)
             update_live(mut s, composer_msg(.Send), mut cmds)
             assert s.desk.composer.text() == "Hello" && s.pending.len() == 1
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.picker is .Some(p) && p.error != "" })
+            assert s.picker is .Some(p) && p.error == "Invalid upload ID."
             assert s.desk.composer.attachments().is_empty()
             update_live(mut s, .UploadFile, mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.picker is .Some(p) && p.error != "" })
+            assert s.picker is .Some(p) && p.error.contains("HTTP 413")
             assert s.desk.composer.attachments().is_empty()
             update_live(mut s, .UploadFile, mut cmds)
             flush_jobs(mut s, jobs)
@@ -1493,7 +1593,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             update_live(mut s, sidebar_msg(.Archive { thread: 2 }), mut cmds)
             assert s.pending.len() == 0
             let _ = jobs.send(Job.Upload { slot: 2, thread: "t", path: image.clone(), serial: 10 })
-            assert out.recv()?.change is .Uploaded { file: .None, .. }
+            assert out.recv()?.change is .Uploaded { result: .Err("Uploads require a writable connection."), .. }
             let _ = jobs.send(Job.Checkout { slot: 2, thread: "t", request: CheckoutRequest { serial: 11, root: "workspace", previous: "", branch: "feature", switch_ref: true } })
             assert out.recv()?.change is .CheckoutFailed(11)
             let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Respond { id: "ask", response: .Answers(std.json.Value.parse(r#"{"many":["One"]}"#)?) } })

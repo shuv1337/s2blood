@@ -16,6 +16,7 @@ struct FilePicker {
 
 fn file_mime(name: str) -> str {
     let parts = std.text.split(std.text.ascii_lower_str(name), ".")
+    if parts.len() < 2 { return "application/octet-stream" }
     match parts[parts.len() - 1] {
         "png" => "image/png"
         "jpg" | "jpeg" => "image/jpeg"
@@ -40,39 +41,62 @@ fn file_metadata(file: s2blood.views.composer.Attachment) -> std.json.Value {
     data.finish()
 }
 
-/// Read the selected file once, off the UI thread. The RPC receives only
-/// the basename. A later reply cannot cause a second read of a changed path.
-fn begin_upload(mut c: s2blood.net.Client, mut r: Route, path: str, serial: u64) needs { std.sys.Fs, s2blood.net.Wire } fails { std.sys.IoError, s2blood.net.Error } {
-    if r.read_only || !(c.state() is .Online) || r.upload is .Some(_) { fail s2blood.net.Error.Auth }
-    let parts = std.text.split(path, "/")
-    let name = parts[parts.len() - 1].trim().clone()
-    if name == "" || name.len > 255 || path.contains("\0") || path.contains("\n") || path.contains("\r") { fail s2blood.net.Error.Protocol }
-    let mime = file_mime(name)
-    let limit: u64 = if mime.starts_with("image/") { 10 << 20 } else { 50 << 20 }
-    let stat = std.sys.Fs.stat(path)?
-    if !(stat.kind is .File) || stat.len == 0 || stat.len > limit { fail s2blood.net.Error.Limit }
-    let fd = std.sys.Fs.open(path, .Read)?
+// Nonblocking open also handles a FIFO substituted after the path check.
+// Only the opened file's size bounds the read.
+fn read_upload(path: str, expected: std.sys.Stat, limit: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    if !(expected.kind is .File) { return .Err("Choose a regular file.") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .Err("Could not open the file.")
     defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return .Err("Could not inspect the file.")
+    if !(stat.kind is .File) || stat.dev != expected.dev || stat.inode != expected.inode || stat.inode_hi != expected.inode_hi || stat.len != expected.len {
+        return .Err("File changed. Select it again.")
+    }
+    if stat.len == 0 { return .Err("The file is empty.") }
+    if stat.len > limit { return .Err("File exceeds the ${limit >> 20} MiB limit.") }
     let bytes = std.bytes.Bytes.new()
     while bytes.len() < stat.len {
-        if std.sys.Fs.read_at(fd, bytes.len(), stat.len - bytes.len(), mut bytes)? == 0 { fail s2blood.net.Error.Protocol }
+        let count = std.sys.Fs.read_at(fd, bytes.len(), stat.len - bytes.len(), mut bytes) ?? return .Err("Could not read the file.")
+        if count == 0 { return .Err("File changed. Select it again.") }
     }
-    let file = s2blood.views.composer.Attachment { kind: .File, path: name, mime, size: bytes.len() }
-    let key = c.call("attachments.createUploadUrl", file_metadata(file).encode())?
-    r.upload = .Some(Upload { key, file, bytes: move bytes, serial })
+    .Ok(move bytes)
 }
 
-fn finish_upload(c: s2blood.net.Client, read_only: bool, e: s2blood.net.Event, move upload: Upload) -> s2blood.views.composer.Attachment needs { s2blood.net.Wire } fails { s2blood.net.Error } {
-    if read_only || !(e.kind is .Success) { fail .Protocol }
+/// Read once off the UI thread. Only the basename goes to the server.
+fn begin_upload(mut c: s2blood.net.Client, mut r: Route, path: str, serial: u64) -> Result<(), str> needs { std.sys.Fs, s2blood.net.Wire } {
+    if r.read_only || !(c.state() is .Online) { return .Err("Uploads require a writable connection.") }
+    if r.upload is .Some(_) { return .Err("Another upload is in progress.") }
+    let parts = std.text.split(path, "/")
+    let name = parts[parts.len() - 1].trim().clone()
+    if name == "" || name.len > 255 || path.contains("\0") || path.contains("\n") || path.contains("\r") { return .Err("Invalid file path.") }
+    let mime = file_mime(name)
+    let limit: u64 = if mime.starts_with("image/") { 10 << 20 } else { 50 << 20 }
+    let stat = std.sys.Fs.stat(path) ?? return .Err("File unavailable. Check the path and permissions.")
+    let bytes = match move read_upload(path, stat, limit) {
+        .Ok(data) => move data
+        .Err(reason) => return .Err(reason)
+    }
+    let file = s2blood.views.composer.Attachment { kind: .File, path: name, mime, size: bytes.len() }
+    let key = c.call("attachments.createUploadUrl", file_metadata(file).encode()) ?? return .Err("Could not request an upload link.")
+    r.upload = .Some(Upload { key, file, bytes: move bytes, serial })
+    .Ok(())
+}
+
+fn finish_upload(c: s2blood.net.Client, read_only: bool, e: s2blood.net.Event, move upload: Upload) -> Result<s2blood.views.composer.Attachment, str> needs { s2blood.net.Wire } {
+    if read_only || !(e.kind is .Success) { return .Err("Server refused the upload request.") }
     let reply = std.json.Cursor.new(e.json)
     let id = string_at(reply, "attachmentId")
-    if !id.starts_with("pending-") || id.len <= 8 || id.len > 128 { fail .Protocol }
+    if !id.starts_with("pending-") || id.len <= 8 || id.len > 128 { return .Err("Invalid upload ID.") }
     for b in std.bytes.of_str(id) {
-        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail .Protocol }
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return .Err("Invalid upload ID.") }
     }
-    c.upload(string_at(reply, "relativeUrl"), move upload.bytes, read_only)?
+    c.upload(string_at(reply, "relativeUrl"), move upload.bytes, read_only) catch {
+        s2blood.net.Error.Http(status) => return .Err("Upload rejected (HTTP $status).")
+        s2blood.net.Error.Protocol => return .Err("Invalid upload link or response.")
+        s2blood.net.Error.Io(.TimedOut) => return .Err("Upload timed out.")
+        _ => return .Err("Upload interrupted. Check the connection.")
+    }
     upload.file.id = id
-    move upload.file
+    .Ok(move upload.file)
 }
 
 fn Live.pick_file(mut s: Live, side: bool) {
@@ -81,7 +105,10 @@ fn Live.pick_file(mut s: Live, side: bool) {
     s.picker = .Some(FilePicker { side_gen: if side { s.binding.generation } else { 0 } })
 }
 
-fn Live.close_picker(mut s: Live) {
+fn Live.close_picker(mut s: Live, completed: bool = false) {
+    if !completed && s.picker is .Some(p) && p.pending {
+        s.pending.push(.CancelUpload { slot: s.draft.slot, serial: s.upload_serial })
+    }
     s.picker = .None
     s.upload_serial += 1
     s.side_composer.busy = false
@@ -95,7 +122,7 @@ fn Live.upload_file(mut s: Live) {
     if side && (picker.side_gen != s.binding.generation || !s.side_allowed(s.binding.thread_id)) { return }
     s.upload_serial += 1
     s.pending.push(.Upload { slot: s.destination(), thread: if side { s.binding.thread_id.clone() } else { s.opened.id.clone() },
-        side_gen: picker.side_gen, path: picker.path.trim().clone(), serial: s.upload_serial })
+        side_gen: picker.side_gen, path: picker.path.clone(), serial: s.upload_serial })
     s.picker = .Some(FilePicker { pending: true, error: "", ..picker })
     if side { s.side_composer.busy = true } else { s.desk.composer.busy = true }
 }

@@ -24,6 +24,7 @@ enum Job {
     Side { slot: u64, parent: str, thread: str, generation: u64 }
     File { slot: u64, thread: str, path: str }
     Upload { slot: u64, thread: str, side_gen: u64 = 0, path: str, serial: u64 }
+    CancelUpload { slot: u64, serial: u64 }
     Checkout { slot: u64, thread: str, request: CheckoutRequest }
     Clear
     Write { slot: u64, thread: str, mutation: Mutation, side_gen: u64 = 0 }
@@ -48,7 +49,7 @@ enum Change {
     Context { provider_thread: str, meter: ContextMeter }
     Forked(str)
     File { path: str, contents: str }
-    Uploaded { serial: u64, file: Option<s2blood.views.composer.Attachment> }
+    Uploaded { serial: u64, result: Result<s2blood.views.composer.Attachment, str> }
     Refs { serial: u64, page: RefPage }
     CheckoutDone { serial: u64, branch: str, tree: str }
     CheckoutFailed(u64)
@@ -70,7 +71,13 @@ struct Follow {
 }
 
 struct RefChoice { name: str, tree: str, current: bool }
-struct RefPage { refs: Vec<RefChoice> = [], next: u64 = 0 }
+struct RefPage { refs: Vec<RefChoice> = [], next: u64 = 0, at_root: bool = false }
+
+// listRefs returns checkout roots, without the project's relative subdirectory.
+fn RefPage.blocks_worktree(page: RefPage, ref: RefChoice) -> bool {
+    !page.at_root && !ref.current && ref.tree != ""
+}
+
 struct CheckoutRequest {
     serial: u64
     root: str
@@ -426,7 +433,7 @@ fn checkout_result(mut c: s2blood.net.Client, mut r: Route, move req: CheckoutRe
     let v = std.json.Cursor.new(e.json)
     if req.branch == "" {
         let refs = v.field("refs")?
-        let page = RefPage { next: number_at(v, "nextCursor") }
+        let page = RefPage { next: number_at(v, "nextCursor"), at_root: v.bool_or("isAtRepositoryRoot", false)? }
         while refs.next_elem()? is .Some(ref) {
             let name = ref.field("name")?.as_str()?
             if name == "" || ref.bool_or("isRemote", false)? { continue }
@@ -465,8 +472,8 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
     if r.upload is .Some(pending) && pending.key == e.key {
         let .Some(upload) = std.mem.replace(mut r.upload, .None) else { return }
         let serial = upload.serial
-        let file: Option<s2blood.views.composer.Attachment> = try finish_upload(c, r.read_only, e, move upload)
-        notify(out, r, .Uploaded { serial, file: move file })
+        let result = finish_upload(c, r.read_only, e, move upload)
+        notify(out, r, .Uploaded { serial, result: move result })
         return
     }
     if settings_event(mut c, mut r, e, out)? { return }
@@ -575,7 +582,7 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
     }
     let target = match job {
         .Open { slot, .. } | .Write { slot, .. } | .Side { slot, .. } | .File { slot, .. } | .Settings { slot, .. }
-            | .Upload { slot, .. } | .Checkout { slot, .. } => slot
+            | .Upload { slot, .. } | .CancelUpload { slot, .. } | .Checkout { slot, .. } => slot
         .Reconnect(slot) | .Remove(slot) => slot
         _ => return
     }
@@ -591,9 +598,16 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             }
             .Upload { thread, side_gen, path, serial, .. } => {
                 let active = if side_gen == 0 { routes[i].thread == thread } else { routes[i].side.accepts_notice(target, thread, side_gen) }
-                let started: Option<()> = if active { try begin_upload(mut m.clients[ix], mut routes[i], path, serial) } else { .None }
-                if started is .None {
-                    notify(out, routes[i], .Uploaded { serial, file: .None })
+                let started: Result<(), str> = if active { begin_upload(mut m.clients[ix], mut routes[i], path, serial) } else { .Err("Upload target changed.") }
+                if move started is .Err(reason) {
+                    notify(out, routes[i], .Uploaded { serial, result: .Err(reason) })
+                }
+            }
+            .CancelUpload { serial, .. } => {
+                if routes[i].upload is .Some(u) && u.serial == serial {
+                    let key = u.key.clone()
+                    routes[i].upload = .None
+                    if m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
                 }
             }
             .Settings { epoch, request, .. } => {
@@ -669,6 +683,7 @@ fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) needs { s
                 m.clients[ix].disconnect()
                 routes[i].following.clear()
                 routes[i].upload = .None
+                routes[i].checkout = .None
                 let _ = routes[i].side.on_slot_offline(routes[i].slot)
                 notify(out, routes[i], .Offline)
             }

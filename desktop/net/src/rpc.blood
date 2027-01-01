@@ -33,19 +33,25 @@ pub fn eof() -> str { "{\"_tag\":\"Eof\"}" }
 fn upload_target(path: str) -> bool {
     let prefix = "/api/attachments/upload/"
     if !path.starts_with(prefix) || path.len == prefix.len { return false }
+    let signed = false
     for i in prefix.len..path.len {
         let b = path.byte(i)
-        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+        if b == '.' {
+            if signed || i == prefix.len || i + 1 == path.len { return false }
+            signed = true
+        } else if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
     }
-    true
+    signed
 }
 
-/// `http` takes UTF-8 text. Use the same transport and deadline for raw
-/// file bytes, including NULs and non-UTF-8 image data.
+// Match the web client's upload budget without extending ordinary RPCs.
+const UPLOAD_TIMEOUT_MS: u32 = 300_000
+
+/// Share a single deadline across connect, binary transfer and response.
 pub fn Client.upload(c: Client, path: str, move bytes: std.bytes.Bytes, read_only: bool) needs { Transport } fails { Error } {
     if read_only { fail .Auth }
     if !upload_target(path) || bytes.len() == 0 { fail .Protocol }
-    let until = deadline(c.at.timeout_ms)
+    let until = deadline(UPLOAD_TIMEOUT_MS)
     let conn = dial(c.at, until)?
     defer conn.close()
     let head = std.bytes.Bytes.new()
@@ -80,8 +86,44 @@ pub fn Client.set_checkout(mut c: Client, command: str, thread: str, branch: str
 
 test "upload targets stay on the signed attachment route" {
     assert upload_target("/api/attachments/upload/a-B_0.payload")
+    for token in [".", "..", "unsigned", ".sig", "claims.", "a.b.c", "a..b"] {
+        assert !upload_target("/api/attachments/upload/$token")
+    }
     for path in ["/api/attachments/upload/", "/api/attachments/upload/../other", "/api/attachments/upload/a\r\nInjected: b", "//example.test/upload", "/api/auth"] {
         assert !upload_target(path)
+    }
+}
+
+test "upload can finish with an expired ordinary RPC budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?) }
+        assert at.timeout_ms == 15_000 && UPLOAD_TIMEOUT_MS == 300_000
+        at.timeout_ms = 0
+        let m = Manager.new()
+        defer m.close()
+        m.clients.push_linear(Client { at, descriptor: "", bearer: "test", state: .Online,
+            router: Router { env: "test", pending: [] }, socket: Vec.new_linear<WebSocket>() })
+        scope {
+            let server = fork {
+                ready(listener, false, deadline(4000))?
+                let fd = std.sys.Net.accept(listener) catch { e => fail Error.Io(e.kind) }
+                defer std.sys.Net.close_quiet(move fd)
+                let request = std.bytes.Bytes.new()
+                let until = deadline(4000)
+                while !(request.to_str() ?? "").ends_with("\r\n\r\nsample") {
+                    ready(fd, false, until)?
+                    assert receive_fd(fd, mut request, until)?
+                }
+                std.sys.Net.send(fd, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n") catch { e => fail Error.Io(e.kind) }
+            }
+            defer { assert std.tasks.Task.join(move server) is .Ok(_) }
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str("sample")
+            m.clients[0].upload("/api/attachments/upload/link.signed", move bytes, false)?
+            assert (try m.clients[0].fetch_shell()) is .Err(.Io(.TimedOut))
+        }
     }
 }
 
