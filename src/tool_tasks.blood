@@ -345,9 +345,12 @@ pub fn commit(cwd: str, revision: str) -> str needs { t3.World } { (t3.projects.
 
 pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     let title = t3.tool_shared.one_line(i.str("title"))
-    let pooled = i.has("target.pool")
+    let want = i.get("target")
+    let pooled = want.has("pool")
+    if t3.tool_models.pool_conflict(want) is .Some(a) { return a }
     let far = i.str("target.environmentId")
     if far.len > 0 && far != t3.core.Cfg.get().environment_id {
+        if t3.tool_models.is_alias(want) { return t3.tools.failed("invalid_request", "Model alias pools are local. Omit target.environmentId to use this alias.") }
         let id = match t3.peers.delegate(who, i)? { .Ok(id) => id, .Err(a) => return a }
         return answer(if i.str("mode") == "wait" { wait(who, id, id, i.get("timeoutMs"))? } else { read(who, id, false, true)? }, pooled)
     }
@@ -361,12 +364,17 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wor
     let id = t3.tool_shared.command(who, "delegate-task", key)
     let again = t3.tool_shared.known(id)?
     let kid = "thread:delegated-task:${t3.ids.enc(id)}"
-    let (mode, interaction) = match t3.mcp_access.modes(t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }, i.str("runtimeMode"), i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
+    let g = match t3.tool_models.ceiling(who, t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }) { .Ok(g) => g, .Err(a) => return a }
+    let (mode, interaction) = match t3.mcp_access.modes(g, i.str("runtimeMode"), i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
     let to = if again && (pooled || i.bool("target.allowPoolFailover")) {
         let old = t3.orch.thread(kid)?
         t3.tool_models.Target { selection: old.get("modelSelection"), modes: t3.js_null() }
-    } else { match t3.tool_models.pick(t, i.get("target"), again, mode, i.str("runtimeMode") is "" | "inherit")? { .Ok(x) => x, .Err(a) => return a } }
-    let runtime = match t3.tool_models.runtime(t.str("runtimeMode"), i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
+    } else {
+        let caller = t.clone()
+        caller.sets("runtimeMode", g.runtime)
+        match t3.tool_models.pick(caller, want, again, mode, i.str("runtimeMode") is "" | "inherit")? { .Ok(x) => x, .Err(a) => return a }
+    }
+    let runtime = match t3.tool_models.runtime(g.runtime, i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
     let c = t3.js(r#"{"type":"delegated_task.request","createdBy":"agent","creationSource":"mcp"}"#)
     if i.str("isolation") == "worktree" && !again {
         match place(t)? { .Ok(w) => c.set("workspaceStrategy", w), .Err(a) => return a }
@@ -378,12 +386,14 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wor
     c.sets("task", if !i.has("role") || i.str("role") == "general" { i.str("task") } else { "Act as the ${i.str("role")} sub-agent for this task.\n\n${i.str("task")}" })
     if title.len > 0 { c.sets("title", title) }
     if i.has("target.providerInstanceId") { c.set("namedInstance", t3.tool_models.named(i.get("target"), to.validated_instance)) }
+    if !to.routing.is_null() { c.set("modelRouting", to.routing) }
     c.set("modelSelection", to.selection)
     c.sets("runtimeMode", runtime)
     c.sets("interactionMode", interaction)
     c.sets("completionWake", if i.str("mode") == "wait" { "settled_only" } else { "always" })
     if t3.commands.dispatch(c)? is .Err(e) {
         if e.name == "OrchestratorRuntimeModeAboveCeilingError" { return t3.tools.failed("runtime_mode_escalation_denied", e.message) }
+        if e.name == "ThreadManagementModelAliasUnavailableError" { return t3.tools.failed("model_alias_unavailable", e.message) }
         return if e.name is "ThreadManagementProviderInstanceDisabledError" | "ThreadManagementProviderInstanceUnavailableError" { t3.tools.failed("invalid_request", e.message) } else { t3.tools.failed("orchestration_error", "Unable to create delegated task: ${t3.tool_shared.why(e)}") }
     }
     let task = "node:delegated-task:${t3.ids.enc(id)}"

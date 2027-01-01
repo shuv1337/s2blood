@@ -4,9 +4,42 @@ namespace t3.tool_models
 priv const LISTED: u64 = 8
 
 /// A choice of agent for new work: its model selection, and the runtime modes that agent offers.
-pub struct Target { selection: t3.V, modes: t3.V, validated_instance: str = "" }
+pub struct Target { selection: t3.V, modes: t3.V, validated_instance: str = "", routing: t3.V = t3.js_null() }
 
 priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, message) }
+
+/// Apply the actual invocation and administrator caps before choosing a seat or
+/// checking agent-owned options, including on calls made by a supervised thread.
+pub fn ceiling(who: t3.tools.Caller, g: t3.mcp_access.Ground) -> Result<t3.mcp_access.Ground, t3.tools.Answer> needs { t3.memory.Memory } {
+    let limit = t3.lead.Modes { runtime: g.runtime.clone(), interaction: g.interaction.clone() }
+    let invocation = t3.lead.Modes {
+        runtime: if who.access == "" || who.access == "read-only" { g.runtime.clone() } else { who.access.clone() },
+        interaction: if who.interaction == "" { g.interaction.clone() } else { who.interaction.clone() }
+    }
+    let closed = no("capability_denied", "Missing or unknown runtime or interaction mode.")
+    let initial = try t3.lead.effectiveModeCeiling(limit, invocation)
+    limit = match initial { .Ok(m) => m, .Err(_) => return .Err(closed) }
+    for cap in [who.runtime.clone(), who.ceiling.clone(), t3.policy.max_mode()] {
+        if cap.len == 0 { continue }
+        let next = try t3.lead.effectiveModeCeiling(limit, t3.lead.Modes { runtime: cap.clone(), interaction: "default" })
+        limit = match next { .Ok(m) => m, .Err(_) => return .Err(closed) }
+    }
+    .Ok(t3.mcp_access.Ground { thread: g.thread.clone(), runtime: limit.runtime, interaction: limit.interaction })
+}
+
+pub fn pool_conflict(want: t3.V) -> Option<t3.tools.Answer> {
+    if !want.has("pool") { return .None }
+    let pool = want.str("pool")
+    let valid = if is_alias(want) { t3.acp.matches("^alias:[a-z0-9][a-z0-9_-]{0,31}$", pool) } else { t3.instances.valid_id(pool) }
+    if !valid { return .Some(no("invalid_request", "Pass a provider pool or alias:<name> from orchestrator_capabilities.")) }
+    if want.has("providerInstanceId") || want.has("driverKind") { return .Some(no("invalid_request", "Pass target.pool, or providerInstanceId or driverKind, not both.")) }
+    if is_alias(want) && (want.has("model") || want.has("options") || want.has("allowPoolFailover")) {
+        return .Some(no("invalid_request", "An alias sets the provider, model, and options. Omit model, options, and allowPoolFailover."))
+    }
+    .None
+}
+
+pub fn is_alias(want: t3.V) -> bool { want.str("pool").starts_with("alias:") }
 
 /// The agents as last checked, each listing the models its folder's own settings add.
 pub fn providers(cwd: str) -> Vec<t3.V> needs { t3.World } {
@@ -131,7 +164,12 @@ pub fn capabilities(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3
     out.set("providers", list)
     let settings = t3.V { raw: t3.settings.now() }
     let pools = t3.js("[]")
-    for group in t3.provider_route.pools(settings, move all, project) { pools.push(shown_pool(group, settings, had, terms)) }
+    for group in t3.provider_route.pools(settings, all.clone(), project) { pools.push(shown_pool(group, settings, had, terms)) }
+    if !t.is_null() && !who.linked && !t.has("linkOrigin") {
+        if ceiling(who, g) is .Ok(caller) {
+            for alias in move t3.provider_route.alias_pools(settings, move all, caller) { pools.push(alias.clone()) }
+        }
+    }
     out.set("pools", pools)
     .Ok(out.bytes())
 }
@@ -363,14 +401,18 @@ pub fn named(want: t3.V, validated_instance: str = "") -> t3.V {
 
 /// The agent, model and options for new work asked for with `want`, taken from the calling thread where left out.
 /// `again` repeats an accepted request, which nothing that changed since may refuse.
-pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "", can_narrow: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "", can_narrow: bool = false, batch: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
     let cwd = folder(t)?
     if want.has("pool") {
-        if want.has("providerInstanceId") || want.has("driverKind") { return .Err(no("invalid_request", "Pass target.pool, or providerInstanceId or driverKind, not both.")) }
-        let chosen = match t3.provider_route.pool_start(t.str("projectId"), cwd, mode, want, t.get("modelSelection"), can_narrow) { .Ok(s) => s, .Err(a) => return .Err(a) }
+        if pool_conflict(want) is .Some(a) { return .Err(a) }
+        if is_alias(want) {
+            let caller = t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }
+            return t3.provider_route.alias_start(t.str("projectId"), cwd, mode, want.str("pool"), caller, can_narrow)
+        }
+        let chosen = match t3.provider_route.pool_start(t.str("projectId"), cwd, mode, want, t.get("modelSelection"), can_narrow, batch) { .Ok(s) => s, .Err(a) => return .Err(a) }
         return resolve(t, want, providers(cwd), again, mode, chosen)
     }
-    let r = resolve(t, want, providers(cwd), again, mode, t3.js_null(), can_narrow)
+    let r = resolve(t, want, providers(cwd), again, mode, t3.js_null(), can_narrow, batch)
     let id = if want.has("providerInstanceId") { want.str("providerInstanceId") } else if want.has("driverKind") { "" } else { t.str("modelSelection.instanceId") }
     if id.len > 0 && !again && !want.bool("allowPoolFailover") {
         if r is .Err(.Fail(b)) {
@@ -379,14 +421,14 @@ pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "", can_narrow: bool =
                 // What was last heard of the agent may be out of date.
                 t3.provider_store.refresh(id, false)
                 if cwd.len > 0 { t3.provider_store.refresh_directory(id, cwd, false) }
-                return resolve(t, want, providers(cwd), again, mode, t3.js_null())
+                return resolve(t, want, providers(cwd), again, mode, t3.js_null(), can_narrow, batch)
             }
         }
     }
     r
 }
 
-priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, chosen: t3.V, can_narrow: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } {
+priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, chosen: t3.V, can_narrow: bool = false, batch: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } {
     let had = t.get("modelSelection")
     let driver = want.str("driverKind")
     let id = if chosen.is_null() { want.str("providerInstanceId") } else { chosen.str("instanceId") }
@@ -430,6 +472,12 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, cho
     let options = t3.js_null()
     if want.has("options") {
         match checked(p, model, want.get("options"), if other.is_null() { descriptors(m) } else { descriptors(other) }) { .Ok(o) => options = o, .Err(a) => if !again { return .Err(a) } }
+    }
+    if batch && want.has("providerInstanceId") && !again {
+        if !replaceable {
+            match t3.provider_route.failover(t.str("projectId"), mode, all, s, can_narrow, false) { .Ok(_) => {}, .Err(a) => return .Err(a) }
+        }
+        s.sets("instanceId", p.str("instanceId"))
     }
     if !again { if own_mode(t.str("runtimeMode"), options, d, if same { had.get("options") } else { t3.js_null() }) is .Some(a) { return .Err(a) } }
     let out = if same && slug(p, model) == slug(p, had.str("model")) { known(modern(d, had.get("options")), d) } else { t3.js_null() }
@@ -483,7 +531,7 @@ pub fn runtime(parent: str, asked: str, to: Target) -> Result<str, t3.tools.Answ
     for i in 0..to.modes.len() {
         let m = to.modes.item(i).text()
         all.push(m.clone())
-        if t3.mcp_http.rank(m) <= rank && (best == "" || t3.mcp_http.rank(m) > t3.mcp_http.rank(best)) { best = m.clone() }
+        if t3.mcp_http.rank(m) >= 0 && t3.mcp_http.rank(m) <= rank && (best == "" || t3.mcp_http.rank(m) > t3.mcp_http.rank(best)) { best = m.clone() }
     }
     if !inherited { return .Err(no("invalid_request", "Provider ${to.selection.str("instanceId")} does not offer runtime mode $mode, so it would run as approval-required. Use one of: ${std.text.join(all, ", ")}.")) }
     .Ok(if best == "" { "approval-required" } else { best })

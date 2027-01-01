@@ -332,6 +332,9 @@ pub fn create(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
     let key = t3.tool_shared.key(i)
     let out = t3.js("[]")
     let all = i.get("threads")
+    for n in 0..all.len() {
+        if t3.tool_models.pool_conflict(all.item(n).get("target")) is .Some(e) { return e }
+    }
     let spawn = t3.lead.spawn_context(who, t)?
     for n in 0..all.len() {
         let a = all.item(n)
@@ -340,10 +343,19 @@ pub fn create(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         let command = t3.tool_shared.command(who, "create-thread", key, "$n")
         let again = t3.tool_shared.known(command)?
         let want = a.get("target")
-        if again { let old = t3.orch.thread(id)?; if !old.is_null() { if want.is_null() { want = t3.js("{}") }; want.set("providerInstanceId", old.get("modelSelection.instanceId")) } }
-        let to = match t3.tool_models.pick(t, want, again)? { .Ok(x) => x, .Err(e) => return e }
-        let runtime = match t3.tool_models.runtime(t.str("runtimeMode"), a.str("runtimeMode"), to) { .Ok(m) => m, .Err(e) => return e }
-        let (_, interaction) = match t3.mcp_access.modes(t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }, "", a.str("interactionMode")) { .Ok(m) => m, .Err(e) => return e }
+        let parent = t3.orch.thread(who.thread)?
+        let g = match t3.tool_models.ceiling(who, t3.mcp_access.Ground { thread: parent, runtime: parent.str("runtimeMode"), interaction: parent.str("interactionMode") }) { .Ok(g) => g, .Err(e) => return e }
+        let (mode, interaction) = match t3.mcp_access.modes(g, a.str("runtimeMode"), a.str("interactionMode")) { .Ok(m) => m, .Err(e) => return e }
+        let old = if again { t3.orch.thread(id)? } else { t3.js_null() }
+        let to = if again {
+            t3.tool_models.Target { selection: old.get("modelSelection"), modes: t3.js_null(), routing: old.get("modelRouting") }
+        } else {
+            let caller = g.thread.clone()
+            caller.sets("runtimeMode", g.runtime)
+            let can_narrow = a.str("runtimeMode") is "" | "inherit"
+            match t3.tool_models.pick(caller, want, false, mode, can_narrow, true)? { .Ok(x) => x, .Err(e) => return e }
+        }
+        let runtime = if again { old.str("runtimeMode") } else { match t3.tool_models.runtime(g.runtime, a.str("runtimeMode"), to) { .Ok(m) => m, .Err(e) => return e } }
         if t3.tool_shared.off(t.str("projectId"), command, to.selection.str("instanceId"))? is .Some(e) { return e }
         let c = t3.js(r#"{"type":"thread.create","createdBy":"agent","creationSource":"mcp"}"#)
         c.set("supervisorSpawn", spawn)
@@ -353,6 +365,7 @@ pub fn create(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         c.sets("title", titled(t.str("title"), a.str("prompt"), a.str("title"), n))
         if t3.shape.trim(a.str("title")).len > 0 { c.setb("titleRenamed", true) }
         c.set("modelSelection", to.selection)
+        if !to.routing.is_null() { c.set("modelRouting", to.routing) }
         c.sets("runtimeMode", runtime)
         c.sets("interactionMode", interaction)
         for k in ["branch", "worktreePath"] { c.set(k, t.get(k)) }
@@ -363,6 +376,13 @@ pub fn create(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
             m.sets("messageId", "message:mcp:$tail")
             m.sets("text", a.str("prompt"))
             m.set("attachments", t3.js("[]"))
+            if want.has("pool") || want.has("providerInstanceId") {
+                // Placement was checked before creation, including for an idle thread.
+                // Its initial message must use that seat without rotating again.
+                m.setb("launchResolved", true)
+                m.set("namedInstance", t3.tool_models.named(t3.js_null()))
+            }
+            if !to.routing.is_null() { m.set("modelRouting", to.routing) }
             c.set("initialMessage", m)
         }
         let done = match t3.commands.dispatch(c)? { .Ok(d) => d, .Err(e) => return no("orchestration_error", "Unable to create thread ${n + 1}: ${t3.tool_shared.why(e)}") }
@@ -371,10 +391,16 @@ pub fn create(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
             m.sets("type", "message.dispatch")
             m.sets("createdBy", "agent")
             m.sets("creationSource", "mcp")
-            m.sets("commandId", t3.tool_shared.command(who, "dispatch-thread", key, "$n"))
+            let start = t3.tool_shared.command(who, "dispatch-thread", key, "$n")
+            m.sets("commandId", start)
             m.sets("threadId", id)
             m.set("modelSelection", made.get("modelSelection"))
             m.set("dispatchMode", t3.js(r#"{"type":"start_immediately"}"#))
+            m.setb("launchResolved", true)
+            m.set("namedInstance", t3.tool_models.named(t3.js_null()))
+            if !t3.tool_shared.known(start)? {
+                if t3.mcp_access.within(who, g, made) is .Some(e) { return e }
+            }
             if t3.commands.dispatch(m)? is .Err(e) { return if e.name == "ThreadManagementProviderInstanceDisabledError" { no("invalid_request", e.message) } else { no("orchestration_error", "Unable to start thread ${n + 1}: ${t3.tool_shared.why(e)}") } }
         }
         let runs = t3.orch.all("runs", id)?
@@ -395,8 +421,10 @@ pub fn create(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         o.setq("runId", first.str("id"))
         o.sets("status", if first.is_null() { "idle" } else { first.str("status") })
         for k in ["title", "createdBy", "creationSource"] { o.set(k, now.get(k)) }
-        o.set("providerInstanceId", made.get("modelSelection.instanceId"))
-        o.set("model", made.get("modelSelection.model"))
+        let selection = if first.has("modelSelection") { first.get("modelSelection") } else { made.get("modelSelection") }
+        o.set("providerInstanceId", selection.get("instanceId"))
+        if want.has("pool") { o.set("resolvedInstanceId", selection.get("instanceId")) }
+        o.set("model", selection.get("model"))
         out.push(o)
     }
     .Ok(t3.json.bytes("{\"threads\":${out.json()}}"))
