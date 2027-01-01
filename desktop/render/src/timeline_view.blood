@@ -59,6 +59,17 @@ pub struct ToolCallCard {
     pub kind: ToolCallKind
 }
 
+/// A page or file a tool made. Every field is plain text, free of links and bytes.
+pub struct ArtifactCard {
+    pub title: str
+    pub format: str
+    pub size: str = ""
+    pub summary: str = ""
+    pub status: ToolStatus = .Succeeded
+    pub path: str = ""
+    pub source: str = ""
+}
+
 pub struct ApprovalCard {
     pub request_id: str
     pub read_only: bool = false
@@ -91,6 +102,7 @@ pub enum TimelineItem {
     SubagentReport { child_thread_id: str, child_title: str, summary: str, markdown: str, expanded: bool = false }
     ThinkingBlock { summary: str, body: str, duration_ms: u64 = 0u64, expanded: bool = false, streaming: bool = false }
     ToolCall { call: ToolCallCard }
+    Artifact { card: ArtifactCard }
     Approval { card: ApprovalCard }
     Question { card: QuestionCard }
 }
@@ -109,6 +121,7 @@ pub enum TimelineAction {
     ForkFromTurn { entry_id: str }
     OpenFileChip { path: str, line: u64 }
     OpenThreadChip { thread_id: str }
+    OpenArtifact { entry_index: u64 }
     ToggleEntry { index: u64 }
     ToggleDiffFile { entry_index: u64, file_index: u64 }
     SwitchDiffMode { entry_index: u64, mode: DiffMode }
@@ -234,6 +247,7 @@ pub fn estimate_entry_height(entry: TimelineEntry) -> f32 {
                 }
             }
         }
+        .Artifact { .. } => 54.0
         .Approval { card } => {
             let lines = count_text_lines(card.detail).to_f32()
             std.num.max<f32>(104.0, 76.0 + lines * 18.0)
@@ -531,6 +545,8 @@ pub fn timeline_update(mut s: TimelineState, move action: TimelineAction) {
                 s.last_opened_thread = move thread_id
             }
         }
+        // The host owns the viewer.
+        .OpenArtifact { .. } => {}
         .ToggleEntry { index } => {
             if index >= s.entries.len() { return }
             match s.entries[index].item {
@@ -875,6 +891,44 @@ priv fn render_tool_call(
                 }
             }
         }
+    }
+}
+
+priv fn render_artifact_card(mut v: ui.View<TimelineAction>, entry_index: u64, card: ArtifactCard, col_w: f32, p: RenderPalette) {
+    let ready = !(card.status is .Running)
+    let st = v.style(ui.Style {
+        bg: .Some(p.surface_bg)
+        hover_bg: if ready { .Some(p.surface_alt_bg) } else { .None }
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        pad: ui.Insets.xy(11.0, 9.0)
+    })
+    let title_font = ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    let meta_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let status_font = ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    let status = if card.status is .Succeeded { "" } else { tool_status_label(card.status) }
+    let meta = card.format.clone()
+    if card.size != "" { meta = "$meta · ${card.size}" }
+    if card.summary != "" { meta = "$meta · ${card.summary}" }
+    // Padding, border, both icons and the gaps between them.
+    let room = std.num.max<f32>(40.0, col_w - 76.0 - (if status == "" { 0.0 } else { v.measure_text(status, status_font) + 9.0 }))
+    v.row("artifact", ui.Box { w: .Fill, max_w: TIMELINE_MAX_COL_W, h: .Hug, gap: 9.0, align: .Center, style: st }) { mut v =>
+        if ready {
+            v.on_click(.OpenArtifact { entry_index })
+            v.describe_label("Inspect ${card.title}, $meta")
+        }
+        draw_render_icon(mut v, "icon", if card.format is "HTML" | "SVG" { .FileCode } else if card.format == "Markdown" { .FileMd } else { .FileText }, 18.0, p.text_muted)
+        v.col("details", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let title = v.style(ui.Style { color: .Some(p.text), font: title_font })
+            let muted = v.style(ui.Style { color: .Some(p.text_muted), font: meta_font })
+            v.text("title", fit_inline_text(mut v, card.title, title_font, room), title)
+            v.text("meta", fit_inline_text(mut v, meta, meta_font, room), muted)
+        }
+        if status != "" {
+            v.text("status", status, v.style(ui.Style { color: .Some(tool_status_color(card.status, p)), font: status_font }))
+        }
+        if ready { draw_render_icon(mut v, "chev", .ChevronRight, 12.0, p.text_muted) }
     }
 }
 
@@ -1399,6 +1453,7 @@ priv fn render_timeline_entry(
             .ToolCall { call } => {
                 render_tool_call(mut v, "tool", entry_index, eid, call, copied_key, col_w, p)
             }
+            .Artifact { card } => render_artifact_card(mut v, entry_index, card, col_w, p)
             .Approval { card } => {
                 render_approval_card(mut v, "approval", entry_index, card, p)
             }
