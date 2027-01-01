@@ -50,6 +50,40 @@ pub fn key(child: t3.V) -> str {
 fn same(a: t3.V, b: t3.V) -> bool { a.is_null() == b.is_null() && a.str("homeEnvironmentId") == b.str("homeEnvironmentId") && a.str("leadId") == b.str("leadId") }
 pub fn scoped(target: t3.V) -> t3.V { t3.js("{\"environmentId\":${t3.q(target.str("environmentId"))},\"threadId\":${t3.q(target.str("threadId"))}}") }
 
+/// The same semantic digest as the original, excluding the wall-clock createdAt.
+pub fn wake_fingerprint(w: t3.V) -> str {
+    let o = t3.js("{}")
+    for k in ["eventKey", "recipient", "source", "kind", "taskId", "runId", "requestId", "terminalOccurrence", "summary", "text"] {
+        if w.has(k) { o.set(k, w.get(k)) }
+    }
+    t3.shape.digest(o.raw)
+}
+
+/// Verifies byte-exact canonical `supervisorWakeEventKey` formatting and consistency.
+pub fn canonical_wake(w: t3.V) -> bool {
+    let kind = w.str("kind")
+    if kind != "completion" && kind != "question" && kind != "blocked" && kind != "pr-terminal" { return false }
+    let parsed = t3.js(w.str("eventKey"))
+    if !parsed.raw.is_array() || parsed.len() != 6 { return false }
+    let source = w.get("source")
+    let subject = parsed.item(4).text()
+    let occurrence = parsed.item(5).text()
+    if parsed.item(0).text() != "supervisor-wake" || parsed.item(1).text() != source.str("environmentId") ||
+        parsed.item(2).text() != source.str("threadId") || parsed.item(3).text() != kind ||
+        subject.len == 0 || subject.trim() != subject || occurrence.len == 0 || occurrence.trim() != occurrence { return false }
+    if w.has("terminalOccurrence") && w.str("terminalOccurrence") != occurrence { return false }
+    if kind == "completion" {
+        let expected = if w.has("taskId") { w.str("taskId") } else if w.has("runId") { w.str("runId") } else { "" }
+        if expected.len == 0 || subject != expected { return false }
+    } else if kind == "question" || kind == "blocked" {
+        if occurrence != "pending" || !w.has("requestId") || subject != w.str("requestId") { return false }
+    }
+    let canonical = "[\"supervisor-wake\",${t3.q(source.str("environmentId"))},${t3.q(source.str("threadId"))},${t3.q(kind)},${t3.q(subject)},${t3.q(occurrence)}]"
+    w.str("eventKey") == canonical
+}
+
+pub fn inbound_row_key(peer: str, eventKey: str) -> str { "[\"inbound\",${t3.q(peer)},${t3.q(eventKey)}]" }
+
 pub fn binding(s: t3.V, lead: t3.V) -> t3.V {
     let rows = s.get("bindings")
     let latest = t3.js_null()
@@ -285,7 +319,16 @@ fn put_edge(db: t3.sqlite.Db, child: t3.V, old: t3.V, parent: t3.V, ownership: s
         """, [.Text(k.clone()), .Text(child.str("kind")), nullable(child.str("environmentId")), nullable(child.str("threadId")), .Text(child.json()),
         nullable(parent.str("homeEnvironmentId")), nullable(parent.str("leadId")), nullable(prev.str("homeEnvironmentId")), nullable(prev.str("leadId")), .Int(rev), .Text(ownership.clone()), .Text(now.clone())])?
     if !old.is_null() {
-        let _ = db.exec("update shuv_supervisor_deliveries set state='cancelled',updated_at=? where admission_origin='local' and admitted_child_key=? and state in ('pending','blocked')", [.Text(now.clone()), .Text(k)])?
+        let _ = db.exec("update shuv_supervisor_deliveries set state='cancelled',cancellation_kind='final',pending_retarget_json=null,next_retry_at=null,updated_at=? where admission_origin='local' and admitted_child_key=? and state in ('pending','blocked')", [.Text(now.clone()), .Text(k.clone())])?
+        let _ = db.exec("""
+            update shuv_supervisor_deliveries set state='cancelling', cancellation_kind='final',
+              cancel_requested_at=coalesce(cancel_requested_at,?1),
+              cancel_requested_generation=nullif(max(coalesce(claimed_generation,0),
+                coalesce(uncertain_replacement_generation,0),coalesce(cancel_requested_generation,0)),0),
+              pending_retarget_json=null, next_retry_at=null, updated_at=?1
+            where admission_origin='local' and admitted_child_key=?2
+              and state in ('dispatched','superseding','cancelling')
+            """, [.Text(now.clone()), .Text(k)])?
     }
     t3.js("{\"child\":${child.json()},\"parent\":${parent.json()},\"previousParent\":${prev.json()},\"revision\":$rev,\"ownership\":${t3.q(ownership)},\"changedAt\":${t3.q(now)}}")
 }
@@ -377,17 +420,63 @@ fn bind(db: t3.sqlite.Db, ctx: Context, c: t3.V, mut result: t3.V) needs { t3.sq
         let _ = db.exec("update shuv_supervision_edges set revalidation_pending_at=null where child_key=?", [.Text(key(subject(lead)))])?
         result.set("binding", t3.js("{\"lead\":${lead.json()},\"role\":${t3.q(c.str("role"))},\"target\":${target.json()},\"generation\":$generation,\"state\":\"active\",\"boundAt\":${t3.q(ctx.now)}}"))
     }
-    if active {
-        // This server dispatches only to local targets. A mirror keeps the
-        // reference for a subsequent local rotation without authorizing a send.
-        let waiting = if target.str("environmentId") == ctx.here { "pending" } else { "blocked" }
-        let _ = db.exec("""
-            update shuv_supervisor_deliveries set state=case when state='dispatched' then
-              case when ?1 then 'cancelling' else 'superseding' end else case when ?1 then 'cancelled' else ?5 end end,
-              cancellation_kind=case when state='dispatched' then case when ?1 then 'final' else 'transfer' end end,
-              updated_at=?2,next_retry_at=null where admission_origin='local' and recipient_home_environment_id=?3
-              and recipient_lead_id=?4 and state in ('pending','blocked','dispatched')
-            """, [.Int(if retire { 1 } else { 0 }), .Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(id), .Text(waiting)])?
+    if !old.is_null() {
+        // A child lead's old target thread is no longer that component's subject:
+        // withdraw wakes already emitted on its behalf instead of stranding them.
+        // Only an active departing binding owns those wakes; a retired identity rebound
+        // later must not cancel work another lead now supervises on that thread.
+        let oldTarget = old.get("target")
+        if active && oldTarget.str("environmentId") == ctx.here && oldTarget.str("threadId").len > 0 &&
+            (retire || oldTarget.str("threadId") != target.str("threadId")) {
+            let oldThread = oldTarget.str("threadId")
+            let _ = db.exec("""
+                update shuv_supervisor_deliveries set state='cancelled', cancellation_kind='final',
+                  cancel_requested_at=coalesce(cancel_requested_at,?1), pending_retarget_json=null,
+                  next_retry_at=null, updated_at=?1
+                where admission_origin='local' and source_environment_id=?2 and source_thread_id=?3 and admitted_child_key=?4
+                  and state in ('pending','blocked')
+                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(oldThread.clone()), .Text(key(subject(lead)).clone())])?
+            let _ = db.exec("""
+                update shuv_supervisor_deliveries set state='cancelling', cancellation_kind='final',
+                  cancel_requested_at=coalesce(cancel_requested_at,?1),
+                  cancel_requested_generation=nullif(max(coalesce(claimed_generation,0),
+                    coalesce(uncertain_replacement_generation,0),coalesce(cancel_requested_generation,0)),0),
+                  pending_retarget_json=null, next_retry_at=null, updated_at=?1
+                where admission_origin='local' and source_environment_id=?2 and source_thread_id=?3 and admitted_child_key=?4
+                  and state in ('dispatched','superseding','cancelling')
+                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(oldThread), .Text(key(subject(lead)))])?
+        }
+        if retire {
+            let _ = db.exec("""
+                update shuv_supervisor_deliveries set
+                  state=case when state in ('dispatched','superseding','cancelling') then 'cancelling' else 'cancelled' end,
+                  cancellation_kind='final', cancel_requested_at=coalesce(cancel_requested_at,?1),
+                  cancel_requested_generation=case when state in ('dispatched','superseding','cancelling')
+                    then nullif(max(coalesce(claimed_generation,0),coalesce(uncertain_replacement_generation,0),
+                      coalesce(cancel_requested_generation,0)),0) else cancel_requested_generation end,
+                  pending_retarget_json=null, next_retry_at=null, updated_at=?1
+                where admission_origin='local' and recipient_home_environment_id=?2
+                  and recipient_lead_id=?3 and state in ('pending','blocked','dispatched','superseding','cancelling')
+                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(id.clone())])?
+        } else {
+            let _ = db.exec("""
+                update shuv_supervisor_deliveries set
+                  state=case when state in ('dispatched','superseding','cancelling') then
+                    case when cancellation_kind='final' then 'cancelling' else 'superseding' end else 'pending' end,
+                  cancellation_kind=case when state in ('dispatched','superseding','cancelling')
+                    then case when cancellation_kind='final' then 'final' else 'transfer' end else null end,
+                  cancel_requested_at=case when state in ('dispatched','superseding','cancelling')
+                    then coalesce(cancel_requested_at,?1) else null end,
+                  cancel_requested_generation=case when state in ('dispatched','superseding','cancelling')
+                    then nullif(max(coalesce(claimed_generation,0),coalesce(uncertain_replacement_generation,0),
+                      coalesce(cancel_requested_generation,0)),0) else null end,
+                  uncertain_replacement_generation=case when state in ('dispatched','superseding','cancelling')
+                    then uncertain_replacement_generation else null end,
+                  pending_retarget_json=null, next_retry_at=null, updated_at=?1
+                where admission_origin='local' and recipient_home_environment_id=?2
+                  and recipient_lead_id=?3 and state in ('pending','blocked','dispatched','superseding','cancelling')
+                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(id.clone())])?
+        }
     }
 }
 
@@ -518,10 +607,12 @@ pub fn rpc(c: t3.rpc.Call, v: t3.V) -> t3.rpc.Reply needs { t3.World } fails { t
     .Ok(out.bytes())
 }
 
-pub fn tool(who: t3.tools.Caller, args: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+pub fn tool(who: t3.tools.Caller, name: str, args: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     if who.thread.len > 0 || who.client.len == 0 || !t3.tools.has(who.capabilities, "orchestration") { return t3.tools.failed("capability_denied", "External orchestration access required.") }
+    if name == "t3_lead_wake_deliver" { return wake_deliver(who, args)? }
+    if name == "t3_lead_wake_cancel" { return wake_cancel(who, args)? }
     if who.linked {
-        if !who.links || args.str("threadId").len == 0 { return t3.tools.failed("capability_denied", "Linked inspection is unavailable.") }
+        if name != "t3_lead_target_inspect" || !who.links || args.str("threadId").len == 0 { return t3.tools.failed("capability_denied", "Linked inspection is unavailable.") }
         let t = t3.orch.thread(args.str("threadId"))?
         if who.access != "full-access" && t.str("linkOrigin.sessionId") != who.client { return t3.tools.failed("capability_denied", "Thread is outside the link.") }
         if live(t) && t.has("linkOrigin") && t.str("linkOrigin.access") != "full-access" && !t.bool("linkOrigin.adopted") { return t3.tools.failed("capability_denied", "A fenced thread cannot receive supervisor requests.") }

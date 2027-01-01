@@ -1,6 +1,23 @@
 /// The commands that change a thread's own fields: names, modes, places in the lists, and rest.
 namespace t3.mutate
 
+/// Follows thread.workspace.move / thread.project.adopt-folder in the same commit that
+/// writes the thread: a moved thread keeps its binding and worker edge in the new project.
+pub fn sync_supervision(db: t3.sqlite.Db, thread: t3.V, here: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let id = thread.str("id")
+    let project = thread.str("projectId")
+    if id.len == 0 || project.len == 0 { return }
+    let _ = db.exec("update shuv_lead_bindings set target_project_id=? where state='active' and target_environment_id=? and target_thread_id=? and target_project_id<>?",
+        [.Text(project.clone()), .Text(here.clone()), .Text(id.clone()), .Text(project.clone())])?
+    let raw = t3.store.text(db, "select child_json from shuv_supervision_edges where child_kind='worker' and child_environment_id=? and child_thread_id=? limit 1", [.Text(here.clone()), .Text(id.clone())])? ?? ""
+    if raw.len == 0 { return }
+    let child = t3.js(raw)
+    if child.str("projectId") == project { return }
+    child.sets("projectId", project)
+    let _ = db.exec("update shuv_supervision_edges set child_json=? where child_kind='worker' and child_environment_id=? and child_thread_id=?",
+        [.Text(child.json()), .Text(here.clone()), .Text(id)])?
+}
+
 /// Decides one thread command (`dispatchThreadMutation` in the original); `false` when `kind` is not one.
 pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
     let event = match p.kind {
