@@ -21,7 +21,8 @@ Options:
                     commit). Exit 0 marks the commit good, 125 marks it
                     untestable, any other status below 128 marks it bad, and
                     128 or above stops the run. The worktree is reset and
-                    cleaned after every run of the check.
+                    cleaned after every run of the check, and the check does
+                    not inherit S2BLOOD_VERIFY_RECEIPT.
   --receipt <path>  Write a one-line JSON receipt of the result to <path>.
                     Fields: schema, repo, status, reason, good, bad,
                     first_bad, commits, runs, command (default|custom),
@@ -37,7 +38,8 @@ Exit status:
   2  usage error, refs that cannot be bisected, or an unusable TMPDIR or
      receipt path
   3  no verdict: --good fails too, a commit could not be tested, git bisect
-     stopped early, or the run itself failed
+     stopped early, or the run itself failed (a git command, the worktree
+     or the receipt)
 
 Environment:
   TMPDIR  Parent of the worktree (defaults to /mnt/data/tmp when writable, else /tmp)
@@ -91,7 +93,10 @@ while [ "$#" -gt 0 ]; do
       RECEIPT_PATH=$2
       shift
       ;;
-    --receipt=*) RECEIPT_PATH=${1#--receipt=} ;;
+    --receipt=*)
+      RECEIPT_PATH=${1#--receipt=}
+      [ -n "$RECEIPT_PATH" ] || usage_error "--receipt requires a value"
+      ;;
     --dry-run) DRY_RUN=1 ;;
     *) usage_error "unexpected argument: $1" ;;
   esac
@@ -192,8 +197,17 @@ TMPDIR_REAL=$(canonical_dir "$TMPDIR") || die "cannot resolve TMPDIR: $TMPDIR"
 [ -w "$TMPDIR_REAL" ] && [ -x "$TMPDIR_REAL" ] || die "TMPDIR is not writable: $TMPDIR"
 export TMPDIR=$TMPDIR_REAL
 
+if [ -n "$RECEIPT_PATH" ]; then
+  # Find an unwritable receipt location now, not after the bisect has run.
+  receipt_dir=$(dirname -- "$RECEIPT_PATH")
+  if ! mkdir -p -- "$receipt_dir" 2>/dev/null || [ ! -w "$receipt_dir" ] || [ -d "$RECEIPT_PATH" ]; then
+    die "cannot write receipt: $RECEIPT_PATH"
+  fi
+fi
+
 WORK=""
 WORKTREE=""
+WORKTREE_ADDED=0
 STATUS=error
 REASON=""
 FIRST_BAD=""
@@ -216,6 +230,8 @@ json_value() {
 repo_slug() {
   local url path name owner="" slug
   url=$(git -C "$ROOT" config --get remote.origin.url 2>/dev/null || true)
+  # A query or fragment can carry a token, so it goes before anything else.
+  url=${url%%[?#]*}
   url=${url%/}
   url=${url%.git}
   case "$url" in
@@ -290,24 +306,31 @@ write_receipt() {
 # Remove the worktree and its parent, and only those: the parent must be a real
 # directory made by this run directly under TMPDIR.
 remove_work() {
-  local real stale=0
+  local real="" stale=0
   [ -n "$WORK" ] || return 0
-  if [ -L "$WORK" ] || [ ! -d "$WORK" ]; then
-    return 0
+  if [ ! -L "$WORK" ] && [ -d "$WORK" ]; then
+    real=$(canonical_dir "$WORK") || real=""
+    case "$real" in
+      "${TMPDIR_REAL:?}"/s2blood-bisect.*) ;;
+      *)
+        log "refusing to remove unexpected path: ${real:-$WORK}"
+        real=""
+        ;;
+    esac
   fi
-  real=$(canonical_dir "$WORK") || return 0
-  case "$real" in
-    "${TMPDIR_REAL:?}"/s2blood-bisect.*) ;;
-    *)
-      log "refusing to remove unexpected path: $real"
-      return 0
-      ;;
-  esac
-  if [ -n "$WORKTREE" ] && [ ! -L "$WORKTREE" ] && [ -d "$WORKTREE" ]; then
-    git -C "$ROOT" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || stale=1
+  # The repo lists the worktree from the moment it was added, whatever the
+  # check did to the directory since. A check that deleted it leaves a stale
+  # registration behind, which only prune can drop.
+  if [ "$WORKTREE_ADDED" = 1 ]; then
+    if [ -n "$real" ] && [ ! -L "$WORKTREE" ] && [ -d "$WORKTREE" ]; then
+      git -C "$ROOT" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || stale=1
+    else
+      stale=1
+    fi
   fi
-  rm -rf -- "${real:?}"
-  # worktree remove failed, so the repo still lists the directory just deleted.
+  if [ -n "$real" ]; then
+    rm -rf -- "${real:?}"
+  fi
   if [ "$stale" = 1 ]; then
     git -C "$ROOT" worktree prune >/dev/null 2>&1 || true
   fi
@@ -320,13 +343,15 @@ cleanup() {
   runs=$(count_runs)
   remove_work
   # The exit status follows the verdict. Without one, a git command that
-  # failed on the way must not read as "the check passes" (0) or "first bad
-  # commit found" (1).
+  # failed on the way exits 3 whatever its own status was: it must not read as
+  # "the check passes" (0), "first bad commit found" (1) or a usage error (2).
+  # A signal keeps its own status.
   case "$STATUS" in
     pass) rc=0 ;;
     fail) rc=1 ;;
     inconclusive) rc=3 ;;
-    *) [ "$rc" -ge 2 ] || rc=3 ;;
+    interrupted) ;;
+    *) rc=3 ;;
   esac
   if ! write_receipt "$runs"; then
     log "cannot write receipt: $RECEIPT_PATH"
@@ -335,19 +360,9 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-if [ -n "$RECEIPT_PATH" ]; then
-  # Find an unwritable receipt location now, not after the bisect has run.
-  receipt_dir=$(dirname -- "$RECEIPT_PATH")
-  if ! mkdir -p -- "$receipt_dir" 2>/dev/null || [ ! -w "$receipt_dir" ] || [ -d "$RECEIPT_PATH" ]; then
-    unwritable_receipt=$RECEIPT_PATH
-    RECEIPT_PATH=""
-    die "cannot write receipt: $unwritable_receipt"
-  fi
-fi
+trap 'STATUS=interrupted; exit 129' HUP
+trap 'STATUS=interrupted; exit 130' INT
+trap 'STATUS=interrupted; exit 143' TERM
 
 # Deprioritize the check so other sessions stay usable.
 PRIORITY=()
@@ -366,6 +381,7 @@ RUNS_FILE="$WORK/runs"
 
 log "testing $COMMITS commits after $GOOD, up to $BAD"
 git -C "$ROOT" worktree add --quiet --detach "$WORKTREE" "$BAD" >&2
+WORKTREE_ADDED=1
 WORKTREE_REAL=$(canonical_dir "$WORKTREE")
 
 # One run of the check, for the two ends and for every git bisect step. It
@@ -376,6 +392,11 @@ WORKTREE_REAL=$(canonical_dir "$WORKTREE")
 # git bisect run exports GIT_DIR for the worktree. Left set, a check that runs
 # git init, or git in any other directory, would act on the caller's repo, so
 # the step drops it first.
+#
+# The step also drops S2BLOOD_VERIFY_RECEIPT. The default check is
+# scripts/verify, which would otherwise write one receipt per commit tested to
+# the caller's path, the last of them for whichever commit git bisect tried
+# last.
 #
 # The step refuses to reset or clean any directory but the worktree, which
 # matters when the check removed the worktree's .git and git would otherwise
@@ -389,6 +410,7 @@ check=$3
 shift 3
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
   GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
+unset S2BLOOD_VERIFY_RECEIPT
 [ "$(pwd -P)" = "$worktree" ] || exit 255
 printf "run\n" >>"$runs" || exit 255
 "$@" bash -c "$check"

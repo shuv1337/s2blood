@@ -382,6 +382,22 @@ for index in 0 1 2 3 4; do
 done
 expect_no_field 'checks\.5\.'
 
+# The receipt names the repo as owner/name and nothing else. The host, user,
+# password, port, query and fragment of the origin URL can each carry a token.
+git -C "$WORK/repo" remote add origin "https://builder:$secret@git.example.invalid:8443/acme/widget.git?access_token=$secret#$secret"
+if ! run_verify --receipt "$RECEIPT" >/dev/null; then
+  fail "origin receipt: verify fast failed"
+fi
+git -C "$WORK/repo" remote remove origin
+load_receipt "origin receipt" "$RECEIPT"
+expect_field repo acme/widget
+for private in "$secret" "${secret#ghp_}" builder example.invalid 8443 access; do
+  if grep -qF -- "$private" "$RECEIPT"; then
+    cat "$RECEIPT" >&2
+    fail "origin receipt: receipt repeats part of the origin URL: $private"
+  fi
+done
+
 # The flag wins over the environment, and a relative path is relative to the
 # caller's directory, not to the repo.
 if ! (cd "$WORK" && S2BLOOD_VERIFY_RECEIPT="$WORK/env-receipt.json" S2BLOOD_VERIFY_BASE=HEAD BLOOD_028="$TRUE_BIN" BLOOD_026="$TRUE_BIN" ./repo/scripts/verify --receipt=relative/receipt.json fast >/dev/null 2>&1); then

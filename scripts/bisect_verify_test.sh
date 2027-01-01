@@ -95,10 +95,12 @@ commit() {
   git -C "$REPO" rev-parse HEAD
 }
 
-# Stands in for scripts/verify: fast passes until broken.txt exists.
+# Stands in for scripts/verify: fast passes until broken.txt exists. Like the
+# real one, it writes a receipt wherever S2BLOOD_VERIFY_RECEIPT says.
 cat > "$REPO/scripts/verify" <<'EOF'
 #!/bin/sh
 [ "$1" = fast ] || exit 64
+[ -z "${S2BLOOD_VERIFY_RECEIPT:-}" ] || echo receipt > "$S2BLOOD_VERIFY_RECEIPT"
 [ ! -e broken.txt ]
 EOF
 chmod 755 "$REPO/scripts/verify"
@@ -113,6 +115,11 @@ echo four > "$REPO/notes.txt"
 C4=$(commit "four: still broken")
 echo five > "$REPO/notes.txt"
 C5=$(commit "five: still broken")
+
+# An origin URL with something private in every part a URL has. Receipts name
+# the repo as owner/name and must repeat none of the rest.
+URL_MARK="mark$$"
+git -C "$REPO" remote add origin "https://builder:pw$URL_MARK@git.example.invalid:8443/acme/widget.git?access=q$URL_MARK#f$URL_MARK"
 
 cp "$ROOT/scripts/bisect-verify" "$REPO/scripts/bisect-verify"
 chmod 755 "$REPO/scripts/bisect-verify"
@@ -204,7 +211,7 @@ load_receipt() {
   leftover=$(find "$(dirname -- "$2")" -name '.bisect-verify-receipt.*' | wc -l | tr -d ' ')
   [ "$leftover" -eq 0 ] || fail "$RECEIPT_NAME: temporary receipt file left behind"
   # Receipts must carry no path of this machine, and not the command.
-  for private in "$WORK" "$TMPBASE" "$HOME" "$ROOT" "broken.txt"; do
+  for private in "$WORK" "$TMPBASE" "$HOME" "$ROOT" "broken.txt" "$URL_MARK" builder example.invalid 8443; do
     if grep -qF -- "$private" "$2"; then
       cat "$2" >&2
       fail "$RECEIPT_NAME: receipt contains: $private"
@@ -250,6 +257,10 @@ expect_stderr "unknown option" "unexpected argument: --frobnicate"
 bisect --good
 expect_status "--good without a value" 2
 
+bisect --good "$C1" --receipt=
+expect_status "--receipt= without a value" 2
+expect_stderr "--receipt= without a value" "--receipt requires a value"
+
 bisect --good no-such-ref
 expect_status "unknown ref" 2
 expect_stderr "unknown ref" "--good is not a commit: no-such-ref"
@@ -281,7 +292,7 @@ expect_stdout "first bad" "three: breaks the check"
 expect_untouched "first bad"
 load_receipt "first bad receipt" "$RECEIPT"
 expect_field schema s2blood.bisect-verify.receipt/v1
-expect_field repo repo
+expect_field repo acme/widget
 expect_field status fail
 expect_field reason null
 expect_field good "$C1"
@@ -296,6 +307,15 @@ expect_field_like duration_ms '[0-9]+'
 # every commit would take five runs.
 runs=$(receipt_number runs)
 [ -n "$runs" ] && [ "$runs" -ge 3 ] && [ "$runs" -le 4 ] || fail "first bad receipt: expected 3 or 4 runs, got ${runs:-none}"
+
+# --- An exported S2BLOOD_VERIFY_RECEIPT stays out of the check ---------------
+# The default check is scripts/verify, which would write a receipt per commit
+# tested to that path, here inside the caller's checkout.
+S2BLOOD_VERIFY_RECEIPT="$REPO/inherited-receipt.json" bisect --good "$C1"
+expect_status "inherited receipt path" 1
+expect_stdout "inherited receipt path" "first bad commit: $C3"
+[ ! -e "$REPO/inherited-receipt.json" ] || fail "inherited receipt path: the check wrote to S2BLOOD_VERIFY_RECEIPT"
+expect_untouched "inherited receipt path"
 
 # --- Neighbouring commits need no bisect step --------------------------------
 bisect --good "$C2" --bad "$C3" --receipt "$RECEIPT"
@@ -367,6 +387,38 @@ load_receipt "untestable middle receipt" "$RECEIPT"
 expect_field status inconclusive
 expect_field reason bisect-stopped
 expect_field first_bad null
+
+# --- A check that deletes its own worktree -----------------------------------
+# The repo still lists a worktree whose directory is gone, so cleanup has to
+# drop the registration as well.
+# shellcheck disable=SC2016
+bisect --good "$C1" --receipt "$RECEIPT" --cmd '
+  case "$PWD" in
+    */s2blood-bisect.*/worktree) rm -rf "$PWD" ;;
+    *) exit 200 ;;
+  esac
+'
+expect_status "deleted worktree" 3
+expect_stdout "deleted worktree" "NO VERDICT: the check could not test --bad (exit 255)"
+expect_untouched "deleted worktree"
+load_receipt "deleted worktree receipt" "$RECEIPT"
+expect_field status inconclusive
+expect_field reason bad-untestable
+
+# --- A git command that fails on the way -------------------------------------
+# Its own exit status must not pass for a verdict or a usage error.
+REAL_GIT=$(command -v git)
+mkdir -p "$WORK/bin"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nif [ "$3" = worktree ] && [ "$4" = add ]; then exit 128; fi\nexec %s "$@"\n' "$REAL_GIT" > "$WORK/bin/git"
+chmod +x "$WORK/bin/git"
+PATH="$WORK/bin:$PATH" bisect --good "$C1" --receipt "$RECEIPT"
+expect_status "failing git worktree add" 3
+expect_untouched "failing git worktree add"
+load_receipt "failing git worktree add receipt" "$RECEIPT"
+expect_field status error
+expect_field first_bad null
+expect_field runs 0
 
 # --- A receipt that cannot be written ----------------------------------------
 : > "$WORK/not-a-directory"
