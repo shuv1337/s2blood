@@ -1,0 +1,43 @@
+namespace t3.cursor
+
+test "Cursor worker: scripts need Node, standalone installs beside linked clients run directly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-cursor-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/runtime/client")?
+        dir = std.sys.Fs.resolve(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.symlink("$dir/runtime/client", "$dir/client")?
+        std.sys.Fs.symlink("/bin/sh", "$dir/node")?
+        std.sys.Fs.symlink("/bin/sh", "$dir/runtime/t3")?
+        std.sys.Fs.write_atomic("$dir/t3", "")?
+        std.sys.Fs.symlink(t3.launchers.program(), "$dir/self")?
+        let cfg = t3.acp_registry.lab(dir)
+        cfg.client = "$dir/client"
+        cfg.env = ["PATH=", "T3CODE_CURSOR_WORKER="]
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            assert sibling("client", cfg.env) is .None
+            assert worker_at("$dir/self", cfg.env) is .None
+            assert worker_at("$dir/t3", cfg.env) is .None
+            let shell = std.sys.Fs.resolve("/bin/sh")?
+            let up = "."
+            for part in std.text.split(std.sys.Fs.resolve(".")?, "/") { if part.len > 0 { up = "$up/.." } }
+            assert worker_at("$up$dir/runtime/t3", cfg.env) is .Some(rel) && rel.0[0] == shell
+            assert worker() is .Some(w) && w.0 == [shell.clone(), "__cursor-sdk-worker"] && w.1 == cfg.env
+            std.sys.Fs.write_atomic("$dir/runtime/bin.mjs", "")?
+            assert worker_at("$up$dir/runtime/bin.mjs", ["PATH=$up$dir"]) is .Some(script) && script.0[0] == shell && script.0[1] == "$dir/runtime/bin.mjs"
+            t3.core.Cfg.set_env(["PATH=$dir"])
+            assert worker() is .Some(js) && js.0 == [shell.clone(), "$dir/runtime/bin.mjs", "__cursor-sdk-worker"] && js.1.contains("ELECTRON_RUN_AS_NODE=1")
+            std.sys.Fs.write_atomic("$dir/bin.mjs", "")?
+            assert worker() is .Some(local) && local.0[1] == "$dir/bin.mjs"
+            t3.core.Cfg.set_env(["T3CODE_CURSOR_WORKER=$dir/runtime/t3"])
+            assert worker() is .Some(bin) && bin.0 == [shell, "__cursor-sdk-worker"]
+            std.sys.Fs.write_atomic("$dir/main.CJS", "")?
+            t3.core.Cfg.set_env(["T3CODE_CURSOR_WORKER=$dir/main.CJS"])
+            assert worker() is .None
+            t3.core.Cfg.set_env(["PATH=$dir", "T3CODE_CURSOR_WORKER=$dir/main.CJS"])
+            assert worker() is .Some(custom) && custom.0[1] == "$dir/main.CJS"
+        }
+    }
+}
