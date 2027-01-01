@@ -423,26 +423,28 @@ fn bind(db: t3.sqlite.Db, ctx: Context, c: t3.V, mut result: t3.V) needs { t3.sq
     if !old.is_null() {
         // A child lead's old target thread is no longer that component's subject:
         // withdraw wakes already emitted on its behalf instead of stranding them.
+        // Only an active departing binding owns those wakes; a retired identity rebound
+        // later must not cancel work another lead now supervises on that thread.
         let oldTarget = old.get("target")
-        if oldTarget.str("environmentId") == ctx.here && oldTarget.str("threadId").len > 0 &&
+        if active && oldTarget.str("environmentId") == ctx.here && oldTarget.str("threadId").len > 0 &&
             (retire || oldTarget.str("threadId") != target.str("threadId")) {
             let oldThread = oldTarget.str("threadId")
             let _ = db.exec("""
                 update shuv_supervisor_deliveries set state='cancelled', cancellation_kind='final',
                   cancel_requested_at=coalesce(cancel_requested_at,?1), pending_retarget_json=null,
                   next_retry_at=null, updated_at=?1
-                where admission_origin='local' and source_environment_id=?2 and source_thread_id=?3
+                where admission_origin='local' and source_environment_id=?2 and source_thread_id=?3 and admitted_child_key=?4
                   and state in ('pending','blocked')
-                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(oldThread.clone())])?
+                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(oldThread.clone()), .Text(key(subject(lead)).clone())])?
             let _ = db.exec("""
                 update shuv_supervisor_deliveries set state='cancelling', cancellation_kind='final',
                   cancel_requested_at=coalesce(cancel_requested_at,?1),
                   cancel_requested_generation=nullif(max(coalesce(claimed_generation,0),
                     coalesce(uncertain_replacement_generation,0),coalesce(cancel_requested_generation,0)),0),
                   pending_retarget_json=null, next_retry_at=null, updated_at=?1
-                where admission_origin='local' and source_environment_id=?2 and source_thread_id=?3
+                where admission_origin='local' and source_environment_id=?2 and source_thread_id=?3 and admitted_child_key=?4
                   and state in ('dispatched','superseding','cancelling')
-                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(oldThread)])?
+                """, [.Text(ctx.now.clone()), .Text(ctx.here.clone()), .Text(oldThread), .Text(key(subject(lead)))])?
         }
         if retire {
             let _ = db.exec("""
@@ -459,8 +461,10 @@ fn bind(db: t3.sqlite.Db, ctx: Context, c: t3.V, mut result: t3.V) needs { t3.sq
         } else {
             let _ = db.exec("""
                 update shuv_supervisor_deliveries set
-                  state=case when state in ('dispatched','superseding','cancelling') then 'superseding' else 'pending' end,
-                  cancellation_kind=case when state in ('dispatched','superseding','cancelling') then 'transfer' else null end,
+                  state=case when state in ('dispatched','superseding','cancelling') then
+                    case when cancellation_kind='final' then 'cancelling' else 'superseding' end else 'pending' end,
+                  cancellation_kind=case when state in ('dispatched','superseding','cancelling')
+                    then case when cancellation_kind='final' then 'final' else 'transfer' end else null end,
                   cancel_requested_at=case when state in ('dispatched','superseding','cancelling')
                     then coalesce(cancel_requested_at,?1) else null end,
                   cancel_requested_generation=case when state in ('dispatched','superseding','cancelling')
