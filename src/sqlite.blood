@@ -19,6 +19,11 @@ pub shareable extern service Lib {
     priv fn views_take(p: u64, mut plan: u64) -> u64 = "t3_views_take";
     priv fn views_give(p: u64, db: u64, plan: u64) -> i32 = "t3_views_give";
     priv fn views_free(p: u64) = "t3_views_free";
+    priv fn diag_open(db: u64) = "t3_sqlite_diag_open";
+    fn diag_borrow(overflow: i32) = "t3_sqlite_diag_borrow";
+    priv fn diag_snapshot(now_ms: i64, mut ptr: u64) -> u64 = "t3_sqlite_diag_snapshot";
+    priv fn diag_copy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn free(text: u64) = "sqlite3_free";
     fn fixture_readonly() -> i32 = "t3_fixture_readonly";
     priv fn sql(stmt: u64) -> std.ffi.Ptr<u8> = "sqlite3_sql";
     priv fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
@@ -109,6 +114,17 @@ pub fn Db.immutable(path: str) -> Db needs { Lib } fails { SqlError } {
 /// The process-wide fixture flag, parsed once at startup in native code.
 pub fn fixture_readonly() -> bool needs { Lib } { Lib.fixture_readonly() != 0 }
 
+/// Drain the process-wide counters. Empty when disabled or between scheduled summaries.
+pub fn diagnostics(now_ms: i64 = 0) -> str needs { Lib } {
+    let p: u64 = 0
+    let n = Lib.diag_snapshot(now_ms, mut p)
+    if n == 0 { return "" }
+    defer Lib.free(p)
+    let out = std.bytes.Bytes.zeroed(n)
+    let _ = Lib.diag_copy(mut out.slice_mut(0, n), p, n)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib, std.sys.Fs } fails { SqlError } {
     if t3.fixture.readonly() && path != ":memory:" {
         return Db.immutable(path) catch { SqlError { code, message } => fail SqlError { code, message: "${t3.fixture.text("opening database $path")} ($message)" } }
@@ -143,6 +159,7 @@ priv fn Db.with(path: str, how: i32) -> Db needs { Lib } fails { SqlError } {
         fail SqlError { code: rc, message: "cannot open $path (SQLite error $rc)" }
     }
     let _ = Lib.busy_timeout(raw, 5000)
+    Lib.diag_open(raw)
     Db { raw }
 }
 

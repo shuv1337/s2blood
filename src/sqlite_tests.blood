@@ -1,5 +1,45 @@
 namespace t3.sqlite
 
+priv extern service Probe {
+    fn status(stmt: u64, op: i32, reset: i32) -> i32 = "sqlite3_stmt_status";
+}
+
+test "SQLite diagnostics leave statement counters untouched when off and bound periodic output" {
+    provide { std.sys.Host, Lib, Probe } {
+        let enabled = (std.sys.Env.var("T3B_SQLITE_DIAG") ?? "") == "1"
+        let db = Db.open(":memory:", false)?
+        defer db.close()
+        let _ = diagnostics()
+        let st = db.prepare("select 1")?
+        defer st.finish()
+        assert st.step()?
+        st.reset()
+        // SQLITE_STMTSTATUS_VM_STEP is reset by PROFILE only when installed.
+        assert (Probe.status(st.raw, 4, 0) == 0) == enabled
+        let first = diagnostics(1000)
+        db.script("select 'hidden-value'; select 2; select 3")?
+        assert diagnostics(30999) == ""
+        let next = diagnostics(31000)
+        if enabled {
+            let row = t3.js(next).get("statements").item(0)
+            assert row.int("executions") == 3 && !next.contains("hidden-value")
+            assert t3.js(first).get("statements").item(0).int("executions") == 1
+            assert t3.js(diagnostics()).get("statements").len() == 0
+            let extra = Db.open(":memory:", false)?
+            errdefer extra.close()
+            for name in ["a","b","c","d","e","f","g","h","i","j","k","l","m"] {
+                extra.script("select 1 as $name")?
+            }
+            let summary = t3.js(diagnostics(61000))
+            extra.close()
+            assert summary.get("statements").len() == 12 && summary.int("omitted") == 1
+            assert t3.js(diagnostics()).int("cache_used") < summary.int("cache_used")
+        } else {
+            assert first == "" && next == ""
+        }
+    }
+}
+
 test "NULL and empty values read as nothing" {
     provide { std.sys.Host, Lib } {
         let db = Db.open(":memory:", false)?

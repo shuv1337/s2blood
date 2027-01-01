@@ -1,5 +1,44 @@
 namespace t3.runs_tests
 
+priv fn idle_probe(db: t3.sqlite.Db, session: str, active: bool) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let sql = t3.runs.ACTIVE_SESSION_SQL
+    let plan = db.prepare("explain query plan $sql")?
+    defer plan.finish()
+    plan.bind(1, .Text(session.clone()))?
+    let runs = false
+    let threads = false
+    while plan.step()? {
+        let detail = plan.text(3)
+        assert !detail.contains("SCAN")
+        if detail.contains("orchestration_v2_projection_runs_recovery_idx") { runs = true }
+        if detail.contains("orchestration_v2_projection_provider_threads_session_idx") { threads = true }
+    }
+    assert runs && threads
+    assert t3.store.int(db, sql, [.Text(session.clone())])? == (if active { 1 } else { 0 })
+}
+
+test "idle session probe uses both indexes and protects only active turns" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let db = t3.sqlite.Db.open(":memory:", false)?
+        defer db.close()
+        db.script(t3.schema.SQL)?
+        for status in ["queued", "preparing", "starting", "running", "waiting", "completed"] {
+            let _ = db.exec("insert into orchestration_v2_projection_provider_threads(provider_thread_id, provider_session_id, provider, status, updated_at, payload_json) values (?1, ?1, 'p', 'open', '', '{}')", [.Text(status.clone())])?
+            let _ = db.exec("insert into orchestration_v2_projection_runs(run_id, thread_id, ordinal, provider, status, requested_at, payload_json) values (?1, ?1, 1, 'p', ?1, '', json_object('providerThreadId', ?1))", [.Text(status.clone())])?
+        }
+        for status in ["queued", "preparing", "starting", "running", "waiting", "completed"] {
+            idle_probe(db, status, status is "starting" | "running" | "waiting")?
+        }
+        idle_probe(db, "absent", false)?
+        db.script("update orchestration_v2_projection_provider_threads set provider_session_id = 'p:shared' where provider_thread_id in ('queued','completed')")?
+        idle_probe(db, "p:shared", false)?
+        db.script("update orchestration_v2_projection_provider_threads set provider_session_id = 'p:shared' where provider_thread_id = 'waiting'")?
+        idle_probe(db, "p:shared", true)?
+        db.script("update orchestration_v2_projection_provider_threads set provider_session_id = 'p:shared'")?
+        idle_probe(db, "p:shared", true)?
+    }
+}
+
 priv linear struct Going { priv task: std.tasks.Task<(), std.tasks.NoError> }
 
 /// The jobs of a real server, with the pretend agent in the place of Claude.

@@ -126,6 +126,12 @@ priv fn end(v: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
 }
 priv fn later(session: str, at: i64) needs { t3.memory.Memory } { t3.memory.Memory.put("session:look:$session", t3.json.bytes("$at").view_of()) }
 
+// Match the recovery index predicate verbatim. Only the narrower set keeps a session alive.
+pub const ACTIVE_SESSION_SQL: str = r#"select 1 from orchestration_v2_projection_provider_threads h
+    join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.providerThreadId') = h.provider_thread_id
+    where r.status in ('queued','preparing','starting','running','waiting')
+      and h.provider_session_id = ? and r.status in ('starting','running','waiting') limit 1"#
+
 /// Lets go of agents nobody has used for a while, and of the records of agents that vanished.
 priv fn idle(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
     let live = t3.jobs.Jobs.names("session:").len().to_i64()
@@ -156,7 +162,8 @@ priv fn idle(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
         let unwanted = t3.runs_instances.unwanted(session)
         if now - used < least && !unwanted { continue }
         if t3.memory.Memory.get("session:look:$session") is .Some(b) { if now < (t3.js_bytes(b.view_of()).raw.as_i64() ?? 0) { continue } }
-        if t3.orch.count("select count(*) from orchestration_v2_projection_provider_threads h join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.providerThreadId') = h.provider_thread_id where h.provider_session_id = ? and r.status in ('starting','running','waiting')", [.Text(session.clone())])? > 0 { t3.turns.touch(session); continue }
+        // Even a pinned session needs its timestamp refreshed during a quiet turn.
+        if t3.orch.count(ACTIVE_SESSION_SQL, [.Text(session.clone())])? > 0 { t3.turns.touch(session); continue }
         if s.is_null() { s = t3.orch.one("provider_sessions", "provider_session_id", session)? }
         let rest = rest_of(s)
         if now - used < (if unwanted { 0 } else if least < IDLE { least } else { rest }) { continue }
