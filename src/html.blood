@@ -163,7 +163,7 @@ priv fn publish(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer need
 
 /// `[[width, height], ..]` when the browser is here and in time, "" otherwise: the page is published either way.
 priv fn measured(html: str) -> str needs { t3.World } {
-    let executable = t3.preview.installed_browser() ?? return ""
+    let executable = installed_browser() ?? return ""
     let widths: Vec<u64> = []
     for w in WIDTHS { widths.push(w) }
     let shot = t3.chrome.draw(t3.chrome.Ask {
@@ -177,6 +177,26 @@ priv fn measured(html: str) -> str needs { t3.World } {
 
 // ---- html_preview
 
+/// Prefer the native pin, then the system browsers available for HTML on Linux.
+priv fn available_browser(pinned: Option<str>, bin: str) -> Option<str> needs { std.sys.Fs } {
+    if pinned is .Some(path) { return .Some(path.clone()) }
+    if !std.os.linux() { return .None }
+    for name in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"] {
+        let path = "$bin/$name"
+        if t3.browser_install.is_executable(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn installed_browser() -> Option<str> needs { t3.World } {
+    available_browser(t3.preview.installed_browser(), "/usr/bin")
+}
+
+priv fn browser() -> str needs { t3.World } fails { t3.preview.NoBrowser } {
+    if installed_browser() is .Some(path) { return path }
+    t3.preview.browser()?
+}
+
 priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError, Refused, regex.Refused } {
     let input = source(who, i)?
     let width = std.num.max(240, std.num.min(1600, number(i, "width") ?? COLUMN)).to_u64()
@@ -185,7 +205,7 @@ priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer need
     let asked = t3.dom.opt(i, "appearance") ?? ""
     let appearance = if asked != "" { asked } else if seen != "" { seen.clone() } else { "dark" }
     let page = finished(read(input)?, input.images)?
-    let executable = t3.preview.browser() catch { t3.preview.NoBrowser { message } => fail Refused { code: "orchestration_error", message } }
+    let executable = browser() catch { t3.preview.NoBrowser { message } => fail Refused { code: "orchestration_error", message } }
     let theme = t3.dom.parse(if appearance == "light" { t3.html_assets.LIGHT } else { t3.html_assets.DARK })
     if viewer is .Some(v) {
         if seen == appearance {
