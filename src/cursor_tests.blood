@@ -41,3 +41,31 @@ test "Cursor worker: scripts need Node, standalone installs beside linked client
         }
     }
 }
+
+test "Cursor worker: one that cannot run says which setting to fix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-cursor-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/folder.js")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write_atomic("$dir/plain", "")?
+        std.sys.Fs.write_atomic("$dir/worker.mjs", "")?
+        std.sys.Fs.symlink(t3.launchers.program(), "$dir/self")?
+        let cfg = t3.acp_registry.lab(dir)
+        cfg.env = ["PATH="]
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            assert worker() is .None
+            assert worker_missing() == "Grok Build needs a T3 Code server with the Cursor SDK. Set T3CODE_CURSOR_WORKER to its standalone t3 executable or its bin.mjs with Node.js on the server's PATH."
+            let cases: Vec<(str, str)> = [
+                ("gone", "does not exist"), ("plain", "is not an executable file"), ("self", "is this server itself, which has no Cursor SDK worker"),
+                ("folder.js", "is not a file"), ("worker.mjs", "is a script, and Node.js is not on the server's PATH"),
+            ]
+            for (name, why) in cases {
+                t3.core.Cfg.set_env(["PATH=", "T3CODE_CURSOR_WORKER=$dir/$name"])
+                assert worker() is .None
+                assert worker_missing() == "T3CODE_CURSOR_WORKER is set to $dir/$name, which $why. Point it at the standalone t3 executable of a T3 Code server with the Cursor SDK, or at its bin.mjs with Node.js on the server's PATH."
+            }
+        }
+    }
+}

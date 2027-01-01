@@ -133,3 +133,56 @@ test "OpenCode 2 keeps un-restored MCP registrations across reconnect retries" {
     assert saved.len() == 1 && saved[0].0 == 0 && peek(saved[0].1, "name") == o2_mcp_name("thread-a")
     assert o2_restore_plan(saved, true).len() == 1
 }
+
+test "Cursor worker: a failure says why in the message that callers show" {
+    let missing = cu_error("worker.launch", cu_plain_error("Set T3CODE_CURSOR_WORKER."))
+    assert peek(missing, "_tag") == "CursorAgentSdkRunnerError" && peek(missing, "method") == "worker.launch"
+    assert peek(missing, "message") == "Cursor Agent SDK worker.launch failed: Set T3CODE_CURSOR_WORKER."
+    assert raw(missing, "cause") == cu_plain_error("Set T3CODE_CURSOR_WORKER.")
+    // A turn that could not start shows the message of its cause.
+    let told = wrapped(Who { session: "s1", driver: "cursor", instance: "seat" }, "turn", "{}", missing)
+    assert peek(told, "_tag") == "ProviderAdapterTurnStartError" && dig(told, "cause.message") == peek(missing, "message")
+    let unspawned = cu_unspawned("/opt/t3/t3", "/work", std.os.Errno { code: 2 })
+    assert peek(unspawned, "method") == "worker.spawn"
+    assert peek(unspawned, "message") == "Cursor Agent SDK worker.spawn failed: Could not start the Cursor SDK worker /opt/t3/t3 in /work: No such file or directory (ENOENT)."
+    assert peek(cu_unspawned("/opt/t3/t3", "/work", std.os.Errno { code: 9999 }), "message").ends_with(" (errno 9999).")
+    // What the SDK says keeps its code and status. Without a cause only the method is known.
+    assert peek(cu_error("run.start", "{\"message\":\" boom \",\"code\":\"resource_exhausted\",\"status\":429}"), "message") == "Cursor Agent SDK run.start failed: boom (resource_exhausted, HTTP 429)"
+    assert peek(cu_error("run.wait", ""), "message") == "Cursor Agent SDK run.wait failed."
+    let gone = with(cu_plain_error("Cursor SDK worker exited unexpectedly (code 1)."), [("cause", cu_plain_error("stderr of the worker"))])
+    assert peek(cu_error("agent.create", gone), "message") == "Cursor Agent SDK agent.create failed: Cursor SDK worker exited unexpectedly (code 1)."
+    assert dig(cu_error("agent.create", gone), "cause.cause.message") == "stderr of the worker"
+}
+
+test "Cursor worker: a seat that cannot launch sits out until it opens an agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-agents-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let cfg = t3.acp_registry.lab(dir)
+        cfg.env = ["PATH="]
+        let conns = t3.store.Connections.open("$dir/test.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            let s = Cu { w: Who { session: "s1", driver: "cursor", instance: "seat-a" }, box: "session:s1", cwd: dir.clone(), policy: "null", selection: "null", thread: "t" }
+            let none: Result<str, No> = try cu_opened(mut s, [])
+            assert none is .Err(e) && peek(e.cause, "method") == "worker.launch"
+                && peek(e.cause, "message") == "Cursor Agent SDK worker.launch failed: Grok Build needs a T3 Code server with the Cursor SDK. Set T3CODE_CURSOR_WORKER to its standalone t3 executable or its bin.mjs with Node.js on the server's PATH."
+            let now = t3.core.now_ms()
+            assert t3.provider_route.launch_cooldown_until("seat-a", now) > now && t3.provider_route.launch_cooldown_until("seat-b", now) == 0
+
+            // An agent that opens ends the wait. A worker that is still there failed for another reason than its launch.
+            cu_seat(s, true)
+            assert t3.provider_route.launch_cooldown_until("seat-a", now) == 0
+            s.pid = 7
+            cu_seat(s, false)
+            assert t3.provider_route.launch_cooldown_until("seat-a", t3.core.now_ms()) == 0
+            s.pid = 0
+
+            t3.core.Cfg.set_env(["PATH=", "T3CODE_CURSOR_WORKER=$dir/gone/t3"])
+            let lost: Result<str, No> = try cu_opened(mut s, [])
+            assert lost is .Err(e) && peek(e.cause, "message").starts_with("Cursor Agent SDK worker.launch failed: T3CODE_CURSOR_WORKER is set to $dir/gone/t3, which does not exist. ")
+            assert t3.provider_route.launch_cooldown_until("seat-a", t3.core.now_ms()) > now
+        }
+    }
+}

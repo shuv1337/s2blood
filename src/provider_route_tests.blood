@@ -128,6 +128,50 @@ test "routing: exact models, runtime support and availability limit pool members
     assert pick(e, selected(), true, 0) == "b"
 }
 
+test "routing: a seat that failed to launch sits out a bounded cooldown while its pool fails over" {
+    provide { std.sys.Random.Live, t3.memory.Memory.Live } {
+        let e = seats()
+        // b has used less, so a healthy pool starts there.
+        assert pick(e, selected(), true, 0) == "b"
+        record_launch_failure("b", e.now)
+        assert launch_cooldown_until("b", e.now) == e.now + LAUNCH_COOLDOWN_MS && launch_cooldown_until("a", e.now) == 0
+        e.cooling = cooling(e.providers, e.now)
+        assert e.cooling == ["b"]
+        assert member_issue(e, e.providers[1], "b") == "is cooling down after a launch failure" && member_issue(e, e.providers[0], "a") == ""
+        assert pick(e, selected(), true, 0) == "a" && pick(e, selected(), false, 0) == ""
+        assert members(e, "codex").ids == ["a"]
+        let named = selected()
+        named.sets("instanceId", "b")
+        assert named_seat(e, named, false) is .Err(bound) && bound.message == "Requested provider instance \"b\" is cooling down after a launch failure; pass allowPoolFailover: true to use another pool instance."
+        assert named_seat(e, named, true) is .Ok(peer) && peer == "a"
+        let c = t3.js("{}")
+        e.cooling = ["a"]
+        assert select_alias(e, "fast", t3.js_null(), true, mut c) is .None
+        assert c.str("modelSelection.instanceId") == "b" && c.str("modelRouting.rationale") == "Skipped a · test-model: is cooling down after a launch failure."
+        // With every seat out, the pool says so instead of starting where a launch just failed.
+        e.cooling = ["a", "b"]
+        assert pick(e, selected(), true, 0) == "" && members(e, "codex").ids.len() == 0
+        assert select_alias(e, "fast", t3.js_null(), true, mut c) is .Some(none) && none.message.contains("No candidate can run now")
+
+        // The time runs out by itself, and a clock that was set back cannot stretch it.
+        let end = e.now + LAUNCH_COOLDOWN_MS
+        assert launch_cooldown_until("b", end - 1) == end && launch_cooldown_until("b", end) == 0
+        assert launch_cooldown_until("b", e.now - 1) == 0
+        assert cooling(e.providers, end - 1) == ["b"] && cooling(e.providers, end).len() == 0
+        e.now = end
+        e.cooling = cooling(e.providers, e.now)
+        assert pick(e, selected(), true, 0) == "b"
+
+        // A seat that launches, or whose health check finds it well, is back at once. Another failure starts over.
+        record_launch_failure("b", end)
+        assert launch_cooldown_until("b", end) == end + LAUNCH_COOLDOWN_MS
+        clear_launch_failure("b")
+        assert launch_cooldown_until("b", end) == 0 && t3.memory.Memory.keys("providers:launch_cooldown:").len() == 0
+        record_launch_failure("", end)
+        assert t3.memory.Memory.keys("providers:launch_cooldown:").len() == 0
+    }
+}
+
 test "routing: named refusals only suggest failover within a pool" {
     let e = seats()
     mark_spent(mut e)
@@ -313,6 +357,42 @@ test "routing: durable receipts, timeline quota disablement and queued recovery 
         let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "test", label: "test", machine: "test", started: t3.core.now_iso(), env: [] }
         provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([1, 2]), t3.app.App.Live } {
             timeline(dir)?
+        }
+    }
+}
+
+/// Starts read the cooldowns that sessions left in memory. Nothing is launched.
+priv fn cooled() needs { t3.World } {
+    let e = seats()
+    assert (try std.sys.Fs.write(t3.settings.path(), std.bytes.of_str(e.settings.json()))) is .Ok(_)
+    assert t3.settings.reload()
+    for p in e.providers { t3.memory.Memory.put("providers:snap:${p.str("instanceId")}", p.bytes().view_of()) }
+    let want = t3.js(r#"{"pool":"codex","model":"test-model"}"#)
+    assert pool_start("p", "", "approval-required", want, t3.js_null(), false) is .Ok(first) && first.str("instanceId") == "b"
+    record_launch_failure("b", t3.core.now_ms())
+    assert pool_start("p", "", "approval-required", want, t3.js_null(), false) is .Ok(next) && next.str("instanceId") == "a"
+    let named = selected()
+    named.sets("instanceId", "b")
+    let all = t3.tool_models.providers("")
+    assert failover("p", "approval-required", all, named, false) is .Ok(peer) && peer.str("instanceId") == "a"
+    assert failover("p", "approval-required", all, named, false, false) is .Err(_)
+    record_launch_failure("a", t3.core.now_ms())
+    assert pool_start("p", "", "approval-required", want, t3.js_null(), false) is .Err(_)
+    clear_launch_failure("b")
+    assert pool_start("p", "", "approval-required", want, t3.js_null(), false) is .Ok(back) && back.str("instanceId") == "b"
+    assert failover("p", "approval-required", all, named, false, false) is .Ok(same) && same.str("instanceId") == "b"
+}
+
+test "routing: starts skip a seat in its launch cooldown and return to it after recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "/tmp/t3b-route-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata/secrets")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "test", label: "test", machine: "test", started: t3.core.now_iso(), env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([1, 2]), t3.app.App.Live } {
+            cooled()
         }
     }
 }
