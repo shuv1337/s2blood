@@ -135,6 +135,90 @@ test "a new database gets the whole schema; a failed transaction leaves nothing"
     }
 }
 
+priv fn active_plan(db: t3.sqlite.Db) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let sql = t3.runs.ACTIVE_SESSION_SQL
+    let plan = db.prepare("EXPLAIN QUERY PLAN $sql")?
+    defer plan.finish()
+    plan.bind(1, .Text("s1"))?
+    let details = std.bytes.Bytes.new()
+    while plan.step()? { details.push_str("${plan.text(3)}\n") }
+    let text = std.bytes.Bytes.into_str_lossy(move details)
+    assert !text.contains("SCAN") && !text.contains("TEMP B-TREE")
+    assert text.starts_with("SEARCH r USING INDEX orchestration_v2_projection_runs_recovery_idx")
+    assert text.contains("orchestration_v2_projection_provider_threads_session_idx (provider_session_id=? AND provider_thread_id=?)")
+    assert int(db, sql, [.Text("s1")])? == 1
+    assert int(db, sql, [.Text("s2")])? == 0
+    text
+}
+
+priv fn active_probe_micros(db: t3.sqlite.Db) -> i64 needs { t3.sqlite.Lib, std.sys.Clock } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(t3.runs.ACTIVE_SESSION_SQL)?
+    defer st.finish()
+    let hits: i64 = 0
+    let start = std.sys.Clock.wall().ns
+    for _ in 0..500 {
+        for session in ["s1", "s2"] {
+            st.bind(1, .Text(session.clone()))?
+            if st.step()? { hits += 1 }
+            st.reset()
+        }
+    }
+    assert hits == 500
+    (std.sys.Clock.wall().ns - start) / 1000
+}
+
+test "SQLite startup keeps statistics and the indexed idle session plan" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = "$root/t3b-store-stats-${t3.core.uuid()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/a.sqlite"
+        let stats_sql = "select group_concat(tbl || ':' || idx || ':' || stat, '|') from (select * from sqlite_stat1 order by tbl, idx)"
+        let before: str = ""
+        let before_us: i64 = 0
+        let stats: str = ""
+        {
+            let conns = Connections.open(path)?
+            defer conns.close()
+            let db = conns.writer
+            assert int(db, "select count(*) from sqlite_schema where name='sqlite_stat1'", [])? == 0
+            db.script("""
+                with recursive n(i) as (values(1) union all select i+1 from n where i<512)
+                insert into orchestration_v2_projection_provider_threads
+                    (provider_thread_id, provider_session_id, provider, status, updated_at, payload_json)
+                    select 'pt'||i, case when i between 2 and 32 then 's2' else 's'||i end,
+                          'p', 'open', 't', '{}' from n;
+                with recursive n(i) as (values(0) union all select i+1 from n where i<4095)
+                insert into orchestration_v2_projection_runs
+                    (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+                    select 'r'||i, 't'||(i%512+1), i/512+1, 'p',
+                          case when i%512 in (0, 40, 120) and i<512 then 'running' else 'completed' end,
+                          't', json_object('providerThreadId', 'pt'||(i%512+1)) from n
+            """)?
+            before = active_plan(conns.readers[0])?
+            before_us = active_probe_micros(conns.readers[0])?
+            db.script("ANALYZE orchestration_v2_projection_runs; ANALYZE orchestration_v2_projection_provider_threads")?
+            stats = text(db, stats_sql, [])? ?? ""
+            assert stats.len > 0
+        }
+        let reopened = Connections.open(path)?
+        defer reopened.close()
+        assert text(reopened.writer, stats_sql, [])? == .Some(stats)
+        let after = active_plan(reopened.readers[0])?
+        let after_us = active_probe_micros(reopened.readers[0])?
+        std.sys.Stdio.eprintln("Without statistics:\n$before\nAfter ANALYZE and reopen:\n$after")
+        std.sys.Stdio.eprintln("SQLite idle probe, 1000 queries: no_stats_us=$before_us retained_stats_us=$after_us")
+        assert int(reopened.writer, "pragma synchronous", [])? == 1
+        assert int(reopened.writer, "pragma wal_autocheckpoint", [])? == 1000
+        assert int(reopened.writer, "pragma journal_size_limit", [])? == 134217728
+        for db in [reopened.writer, reopened.readers[0]] {
+            assert int(db, "pragma mmap_size", [])? == 0
+            assert int(db, "pragma busy_timeout", [])? == 5000
+        }
+    }
+}
+
 test "pooled readers are reused without fd leaks and overflow closes on release" {
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = t3.core.scratch("store-overflow")?

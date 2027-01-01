@@ -2,7 +2,8 @@
 namespace t3.store
 
 priv const READERS: u64 = 16
-priv const SETUP: str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON; PRAGMA journal_size_limit = 134217728"
+// The checkpoint threshold is in pages; journal_size_limit only caps retention after a reset.
+priv const SETUP: str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON; PRAGMA wal_autocheckpoint = 1000; PRAGMA journal_size_limit = 134217728"
 
 pub shareable service Store {
     /// The writer. Outside `tx`, use it only for a single statement.
@@ -136,8 +137,7 @@ priv fn open_writer(path: str, told: Atomic<u64>, ro: bool) -> t3.sqlite.Db need
     if ro { return db }
     db.script(SETUP)?
     t3.store_upgrade.run(db, told)?
-    // Statistics somebody collected once mislead the planner as the tables grow.
-    if int(db, "select count(*) from sqlite_schema where name = 'sqlite_stat1'", [])? > 0 { db.script("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema")? }
+    // Keep existing planner statistics. Collecting new ones is maintenance, not part of opening a database.
     db
 }
 
