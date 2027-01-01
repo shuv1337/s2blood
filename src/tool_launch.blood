@@ -57,8 +57,14 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
     }
     let want = i.get("modelSelection")
     let cwd = if s.str("type") == "existing_worktree" { s.str("worktreePath") } else { root.clone() }
+    let to = t3.tool_models.Target { selection: want.clone(), modes: t3.js_null() }
+    if g.thread.is_null() && !again && !i.has("runtimeMode") { if t3.tool_models.runtime(runtime, setting(project, "defaultRuntimeMode").text(), to) is .Ok(m) { runtime = m } }
     if !again && i.has("pool") {
-        want = match pooled(g, i, cwd, project) { .Ok(m) => m, .Err(a) => return a }
+        want = match t3.provider_route.pool_start(project, cwd, runtime, i, g.thread.get("modelSelection")) { .Ok(m) => m, .Err(a) => return a }
+    } else if !again && named && i.bool("allowPoolFailover") {
+        let peer = match t3.provider_route.failover(project, runtime, t3.tool_models.providers(cwd), want) { .Ok(p) => p, .Err(a) => return a }
+        to.modes = peer.get("supportedRuntimeModes")
+        want = match fitting(g, want, peer) { .Ok(m) => m, .Err(a) => return a }
     } else if !want.is_null() && !again {
         want = match model(g, want, cwd) { .Ok(m) => m, .Err(a) => return a }
     }
@@ -71,13 +77,11 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         if !s.has("startFromOrigin") { s.setb("startFromOrigin", setting(project, "newWorktreesStartFromOrigin").raw.as_bool() ?? false) }
         if !t3.projects.is_scratch(project)? { if unfit(t3.projects.row(project)?, s) is .Some((why, hint)) { return bad("$why No thread was created. $hint") } }
     }
-    let outside = g.thread.is_null() && !again
     let sel = if again { old.get("modelSelection") } else if !want.is_null() { want } else if !g.thread.is_null() { g.thread.get("modelSelection") } else { preferred(project) }
     if sel.is_null() { return bad("Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.") }
-    let to = t3.tool_models.Target { selection: sel.clone(), modes: t3.js_null() }
-    if outside && !i.has("runtimeMode") { if t3.tool_models.runtime(runtime, setting(project, "defaultRuntimeMode").text(), to) is .Ok(m) { runtime = m } }
     if !again {
-        to.modes = t3.tool_models.provider_of(t3.tool_models.providers(""), sel.str("instanceId")).get("supportedRuntimeModes")
+        to.selection = sel.clone()
+        if !(named && i.bool("allowPoolFailover")) { to.modes = t3.tool_models.provider_of(t3.tool_models.providers(""), sel.str("instanceId")).get("supportedRuntimeModes") }
         runtime = match t3.tool_models.runtime(runtime, i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
     }
     let c = t3.js(r#"{"createdBy":"agent","creationSource":"mcp"}"#)
@@ -116,7 +120,8 @@ pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World
         .Ok(v) => v.bool("resumed")
         .Err(e) => {
             if !t3.tool_shared.known(id)? { t3.tool_files.release(claims) }
-            if e.name == "ThreadManagementProviderInstanceUnavailableError" { return no("provider_unavailable", e.message) }
+            if e.name == "ThreadManagementProviderInstanceUnavailableError" { return bad(e.message) }
+            if e.name == "OrchestratorRuntimeModeAboveCeilingError" { return no("runtime_mode_escalation_denied", e.message) }
             return if e.name == "OrchestratorDispatchError" { bad(e.message) } else if e.cause.contains("above the administrator's") { bad(e.cause) } else { t3.tool_shared.unavailable() }
         }
     }
@@ -204,21 +209,6 @@ priv fn unfit(p: t3.V, s: t3.V) -> Option<(str, str)> needs { t3.World } {
 
 priv fn commit(cwd: str, r: str) -> bool needs { t3.World } { r.starts_with(":") || t3.git.holds(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${if r == "-" { "@{-1}" } else { r }}^{commit}"]) }
 
-/// A workspace can add models. Recheck every member before refusing a pooled launch.
-priv fn pooled(g: t3.mcp_access.Ground, i: t3.V, cwd: str, project: str) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
-    let settings = t3.V { raw: t3.settings.now() }
-    let all = t3.tool_models.providers(cwd)
-    let inherited = g.thread.get("modelSelection")
-    let r = t3.provider_route.pool_start(settings, all, project, i, inherited)
-    if r is .Err(.Fail(b)) && t3.js_bytes(b.view_of()).str("code") == "model_unavailable" {
-        for p in all {
-            if p.str("driver") == i.str("pool") && p.bool("enabled") { t3.provider_store.refresh_directory(p.str("instanceId"), cwd, false) }
-        }
-        return t3.provider_route.pool_start(settings, t3.tool_models.providers(cwd), project, i, inherited)
-    }
-    r
-}
-
 /// The model asked for, checked against what its agent offers in the folder the thread will run in.
 priv fn model(g: t3.mcp_access.Ground, want: t3.V, cwd: str) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
     let id = want.str("instanceId")
@@ -232,7 +222,7 @@ priv fn fitting(g: t3.mcp_access.Ground, want: t3.V, p: t3.V) -> Result<t3.V, t3
     let all = t3.js("[]")
     let list = p.get("models")
     for i in 0..list.len() { let d = t3.tool_models.descriptors(list.item(i)); for k in 0..d.len() { all.push(d.item(k)) } }
-    if t3.tool_models.own_mode(g.runtime, options, all, if g.thread.str("modelSelection.instanceId") == want.str("instanceId") { g.thread.get("modelSelection.options") } else { t3.js_null() }) is .Some(a) { return .Err(a) }
+    if t3.tool_models.own_mode(g.runtime, options, all, if g.thread.str("modelSelection.instanceId") == p.str("instanceId") { g.thread.get("modelSelection.options") } else { t3.js_null() }) is .Some(a) { return .Err(a) }
     if p.is_null() { return .Ok(want.clone()) }
     let other = t3.tool_models.switched(p, name, options)
     if other.is_null() { if t3.tool_models.listed(p, name) is .Some(a) { return .Err(a) } }

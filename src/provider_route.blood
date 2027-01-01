@@ -280,18 +280,28 @@ pub fn pools(settings: t3.V, move providers: Vec<t3.V>, project: str) -> Vec<Poo
     out
 }
 
-/// Validate and rank against the workspace catalogs. Only dispatch advances the rotation,
-/// after it has checked for a receipt and knows the actual runtime mode.
-pub fn pool_start(settings: t3.V, providers: Vec<t3.V>, project: str, want: t3.V, inherited: t3.V) -> Result<t3.V, t3.tools.Answer> needs { std.sys.Clock } {
+/// Both MCP entry points retry a missing model once against the pool's workspace catalogs.
+pub fn pool_start(project: str, cwd: str, mode: str, want: t3.V, inherited: t3.V) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+    let e = inputs(t3.V { raw: t3.settings.now() }, project, mode, cwd)
+    let r = start(e, want, inherited)
+    if cwd.len > 0 && r is .Err(.Fail(b)) && t3.js_bytes(b.view_of()).str("code") == "model_unavailable" {
+        for id in members(e, want.str("pool")).ids { t3.provider_store.refresh_directory(id, cwd, false) }
+        e.providers = t3.tool_models.providers(cwd)
+        return start(e, want, inherited)
+    }
+    r
+}
+
+/// Only dispatch advances the rotation, after it has checked for a receipt.
+priv fn start(e: Inputs, want: t3.V, inherited: t3.V) -> Result<t3.V, t3.tools.Answer> {
     let driver = want.str("pool")
     let label = pool_label(driver)
     let count: u64 = 0
-    for id in settings.get("providerInstances").keys() { if pool(settings, id) == driver { count += 1 } }
+    for id in e.settings.get("providerInstances").keys() { if pool(e.settings, id) == driver { count += 1 } }
     let model = want.str("model")
-    if model.len == 0 && count >= 2 && pool(settings, inherited.str("instanceId")) == driver { model = inherited.str("model") }
+    if model.len == 0 && count >= 2 && pool(e.settings, inherited.str("instanceId")) == driver { model = inherited.str("model") }
     if model.len == 0 { return .Err(t3.tools.failed("target_required", "Pass a model with the pool.")) }
     if count < 2 { return .Err(t3.tools.failed("provider_unavailable", "There is no $label.")) }
-    let e = Inputs { settings: settings.clone(), providers: providers.clone(), project: project.clone(), mode: "", now: t3.core.now_ms() }
     let group = members(e, driver)
     let none = t3.tools.failed("provider_unavailable", "No $label member can take $model now.")
     if group.ids.len() == 0 { return .Err(none) }
@@ -311,6 +321,37 @@ priv fn unavailable(id: str, why: str) -> t3.orch.Refused {
     t3.orch.Refused { name: "ThreadManagementProviderInstanceUnavailableError", message: "Requested provider instance \"$id\" $why." }
 }
 
+/// Failover can cover a temporary outage, but not a disabled driver or a missing adapter.
+priv fn replaceable(p: t3.V) -> bool {
+    t3.instances.known(p.str("driver")) && p.str("availability") != "unavailable" && p.str("status") != "disabled"
+}
+
+priv fn named_seat(e: Inputs, selection: t3.V, allow: bool) -> Result<str, t3.orch.Refused> {
+    let id = selection.str("instanceId")
+    let p = t3.tool_models.provider_of(e.providers, id)
+    let why = issue(e, p, selection, false)
+    if why.len == 0 { return .Ok(id) }
+    if pool(e.settings, id).len == 0 { return .Err(unavailable(id, why)) }
+    if !allow { return .Err(unavailable(id, "$why; pass allowPoolFailover: true to use another pool instance")) }
+    if !replaceable(p) { return .Err(unavailable(id, why)) }
+    let to = pick(e, selection, false, 0)
+    if to.len > 0 { return .Ok(to) }
+    .Err(unavailable(id, "$why, and no other pool instance can take ${selection.str("model")}"))
+}
+
+/// Check the replacement's catalog and modes while keeping the original request for dispatch.
+pub fn failover(project: str, mode: str, all: Vec<t3.V>, selection: t3.V) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+    let p = t3.tool_models.provider_of(all, selection.str("instanceId"))
+    if !replaceable(p) {
+        return .Err(t3.tools.failed("provider_unavailable", "Provider ${selection.str("instanceId")} is disabled or has no V2 adapter."))
+    }
+    let e = Inputs { settings: t3.V { raw: t3.settings.now() }, providers: all.clone(), project: project.clone(), mode: mode.clone(), now: t3.core.now_ms() }
+    match named_seat(e, selection, true) {
+        .Ok(id) => .Ok(t3.tool_models.provider_of(all, id))
+        .Err(err) => .Err(t3.tools.failed("invalid_request", err.message))
+    }
+}
+
 /// Only explicit MCP instance targets are named. A composer's explicit pick overrides
 /// thread affinity but still participates in first-start and spent-account routing.
 priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> Option<t3.orch.Refused> needs { t3.memory.Memory } {
@@ -322,10 +363,7 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
     let moved = spent(e.settings, id)
     let to = ""
     if c.has("namedInstance") {
-        let why = issue(e, t3.tool_models.provider_of(e.providers, id), selection, false)
-        if why.len == 0 { return .None }
-        if c.bool("namedInstance.allowPoolFailover") { to = pick(e, selection, false, 0) }
-        if to.len == 0 { return .Some(unavailable(id, why)) }
+        to = match named_seat(e, selection, c.bool("namedInstance.allowPoolFailover")) { .Ok(id) => id, .Err(err) => return .Some(err) }
     } else if !first && !c.bool("modelSelectionExplicit") && !c.has("movedOffSpentInstanceId") && peers(e.settings, id, current) && (enabled(e, id) || moved) && enabled(e, current) {
         to = current
     } else if moved {
@@ -337,6 +375,20 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
         if to.len == 0 && alias.len == 0 { return .Some(unavailable(id, "has no eligible pool member for this model")) }
     }
     if to.len > 0 && to != id {
+        // Rotation can select a different seat than the MCP preflight, even on a quota tie.
+        if first && alias.len == 0 && c.str("creationSource") == "mcp" && selection.get("options").len() > 0 {
+            let p = t3.tool_models.provider_of(e.providers, to)
+            let model = selection.str("model")
+            let d = t3.tool_models.descriptors(t3.tool_models.advertised(p, model))
+            let options = selection.get("options")
+            match t3.tool_models.checked(p, model, options, d) {
+                .Ok(o) => selection.set("options", o)
+                .Err(_) => return .Some(unavailable(to, "does not support the selected options for $model"))
+            }
+            if t3.tool_models.own_mode(e.mode, options, d, t3.js_null()) is .Some(_) {
+                return .Some(t3.orch.Refused { name: "OrchestratorRuntimeModeAboveCeilingError", message: "Only a full-access caller may set the agent's mode on provider $to." })
+            }
+        }
         selection.sets("instanceId", to)
         c.set("modelSelection", selection)
         if moved && c.str("type") != "delegated_task.request" { c.sets("movedOffSpentInstanceId", id) }

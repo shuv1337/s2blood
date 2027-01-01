@@ -171,7 +171,7 @@ priv fn catalog(p: t3.V, prefs: t3.V, pinned: Vec<str>, terms: Vec<str>) -> (Vec
     let listed: Vec<t3.V> = []
     let most: u64 = 0
     if wanted.len() > 0 {
-        for m in all { if wanted.contains(low(m.str("slug"))) || wanted.all({ w => said(m).contains(w) }) { most += 1; if listed.len() < LISTED { listed.push(m.clone()) } } }
+        for m in all { if wanted.all({ w => said(m).contains(w) }) { most += 1; if listed.len() < LISTED { listed.push(m.clone()) } } }
     } else {
         most = all.len()
         let driver = p.str("driver")
@@ -362,36 +362,34 @@ pub fn named(want: t3.V) -> t3.V {
 
 /// The agent, model and options for new work asked for with `want`, taken from the calling thread where left out.
 /// `again` repeats an accepted request, which nothing that changed since may refuse.
-pub fn pick(t: t3.V, want: t3.V, again: bool) -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "") -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
     let cwd = folder(t)?
-    let r = resolve(t, want, providers(cwd), again)
-    let id = if want.has("providerInstanceId") { want.str("providerInstanceId") } else if want.has("driverKind") || want.has("pool") { "" } else { t.str("modelSelection.instanceId") }
-    if id.len > 0 {
+    if want.has("pool") {
+        if want.has("providerInstanceId") || want.has("driverKind") { return .Err(no("invalid_request", "Pass target.pool, or providerInstanceId or driverKind, not both.")) }
+        let chosen = match t3.provider_route.pool_start(t.str("projectId"), cwd, mode, want, t.get("modelSelection")) { .Ok(s) => s, .Err(a) => return .Err(a) }
+        return resolve(t, want, providers(cwd), again, mode, chosen)
+    }
+    let r = resolve(t, want, providers(cwd), again, mode, t3.js_null())
+    let id = if want.has("providerInstanceId") { want.str("providerInstanceId") } else if want.has("driverKind") { "" } else { t.str("modelSelection.instanceId") }
+    if id.len > 0 && !again && !want.bool("allowPoolFailover") {
         if r is .Err(.Fail(b)) {
             let code = t3.js_bytes(b.view_of()).str("code")
             if code == "provider_unavailable" || code == "model_unavailable" {
                 // What was last heard of the agent may be out of date.
                 t3.provider_store.refresh(id, false)
                 if cwd.len > 0 { t3.provider_store.refresh_directory(id, cwd, false) }
-                return resolve(t, want, providers(cwd), again)
+                return resolve(t, want, providers(cwd), again, mode, t3.js_null())
             }
         }
     }
     r
 }
 
-priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Target, t3.tools.Answer> needs { t3.World } {
+priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, chosen: t3.V) -> Result<Target, t3.tools.Answer> needs { t3.World } {
     let had = t.get("modelSelection")
     let driver = want.str("driverKind")
-    let id = want.str("providerInstanceId")
-    let asked = want.str("model")
-    if want.has("pool") {
-        if id.len > 0 || driver.len > 0 { return .Err(no("invalid_request", "Pass target.pool, or providerInstanceId or driverKind, not both.")) }
-        match t3.provider_route.pool_start(t3.V { raw: t3.settings.now() }, all, t.str("projectId"), want, had) {
-            .Err(a) => return .Err(a)
-            .Ok(selection) => { id = selection.str("instanceId"); asked = selection.str("model") }
-        }
-    }
+    let id = if chosen.is_null() { want.str("providerInstanceId") } else { chosen.str("instanceId") }
+    let asked = if chosen.is_null() { want.str("model") } else { chosen.str("model") }
     if id.len == 0 && driver.len > 0 {
         let some = false
         let healthy: Vec<str> = []
@@ -417,6 +415,13 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Targ
     let (family, thinking) = if asked.len > 0 { suffixed(p, asked) } else { ("", t3.js_null()) }
     let model = if family.len > 0 { family.clone() } else if asked.len > 0 { asked.clone() } else if same { had.str("model") } else if again { p.get("models").item(0).str("slug") } else { default_model(p) }
     if model.len == 0 { return .Err(no("model_unavailable", "Provider $id has no model available for inheritance.")) }
+    let s = t3.js("{}")
+    s.sets("instanceId", id)
+    s.sets("model", model)
+    if replaceable && !again {
+        p = match t3.provider_route.failover(t.str("projectId"), mode, all, s) { .Ok(peer) => peer, .Err(a) => return .Err(a) }
+        same = p.str("instanceId") == had.str("instanceId")
+    }
     let other = if asked.len > 0 { switched(p, model, want.get("options")) } else { t3.js_null() }
     if asked.len > 0 && other.is_null() { if listed(p, model) is .Some(a) { return .Err(a) } }
     let m = advertised(p, model)
@@ -433,9 +438,6 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Targ
         for i in 0..options.len() { put(mut merged, options.item(i)) }
         out = merged
     }
-    let s = t3.js("{}")
-    s.sets("instanceId", id)
-    s.sets("model", model)
     if !out.is_null() { s.set("options", out) }
     .Ok(Target { selection: s, modes: p.get("supportedRuntimeModes") })
 }

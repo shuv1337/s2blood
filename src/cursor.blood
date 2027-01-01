@@ -204,30 +204,35 @@ priv fn parameter(option: str) -> str { match option { "contextWindow" => "conte
 priv fn plain(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
 
 priv fn worker_at(entry: str, original: Vec<str>) -> Option<(Vec<str>, Vec<str>)> needs { t3.World } {
-    if !t3.paths.is_file(entry) { return .None }
     let lower = std.text.ascii_lower_str(entry)
     if !lower.ends_with(".mjs") && !lower.ends_with(".js") && !lower.ends_with(".cjs") {
-        if t3.instances.real(entry) == t3.cli.own_path() { return .None }
+        if !t3.launchers.runs(entry) || t3.instances.real(entry) == t3.launchers.program() { return .None }
         return .Some(([entry.clone(), "__cursor-sdk-worker"], original.clone()))
     }
+    if !t3.paths.is_file(entry) { return .None }
     let env = original.clone()
     let node = t3.instances.which("node", env) ?? return .None
     t3.instances.put(mut env, "ELECTRON_RUN_AS_NODE", "1")
     .Some(([node, entry.clone(), "__cursor-sdk-worker"], env))
 }
 
-/// Staged clients may link into a standalone install. Prefer the JS server in either location.
+/// An explicit worker wins. Only absolute clients identify an install: never search a project
+/// for a sibling worker. Prefer JS beside either client, then an executable other than ourselves.
 pub fn worker() -> Option<(Vec<str>, Vec<str>)> needs { t3.World } {
     let cfg = t3.core.Cfg.get()
     let entry = t3.instances.get(cfg.env, "T3CODE_CURSOR_WORKER") ?? ""
     if entry.len > 0 { return worker_at(entry, cfg.env) }
-    if cfg.client.len == 0 { return .None }
-    let client = t3.paths.resolve(cfg.cwd, cfg.client)
+    sibling(cfg.client, cfg.env)
+}
+
+priv fn sibling(path: str, env: Vec<str>) -> Option<(Vec<str>, Vec<str>)> needs { t3.World } {
+    if !path.starts_with("/") { return .None }
+    let client = t3.paths.resolve("/", path)
     let local = t3.paths.dir(client)
     let installed = t3.paths.dir(std.sys.Fs.resolve(client) ?? client.clone())
     for file in ["bin.mjs", "t3"] {
-        if worker_at("$local/$file", cfg.env) is .Some(w) { return .Some(w) }
-        if installed != local && worker_at("$installed/$file", cfg.env) is .Some(w) { return .Some(w) }
+        if worker_at("$local/$file", env) is .Some(w) { return .Some(w) }
+        if installed != local && worker_at("$installed/$file", env) is .Some(w) { return .Some(w) }
     }
     .None
 }
@@ -236,16 +241,22 @@ test "Cursor worker: scripts need Node, standalone installs beside linked client
     provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
         let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-cursor-${t3.core.uuid()}"
         std.sys.Fs.make_dir_all("$dir/runtime/client")?
+        dir = std.sys.Fs.resolve(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         std.sys.Fs.symlink("$dir/runtime/client", "$dir/client")?
         std.sys.Fs.symlink("/bin/sh", "$dir/node")?
         std.sys.Fs.symlink("/bin/sh", "$dir/runtime/t3")?
+        std.sys.Fs.write_atomic("$dir/t3", "")?
+        std.sys.Fs.symlink(t3.launchers.program(), "$dir/self")?
         let cfg = t3.acp_registry.lab(dir)
         cfg.client = "$dir/client"
         cfg.env = ["PATH=", "T3CODE_CURSOR_WORKER="]
         let conns = t3.store.Connections.open("$dir/test.sqlite")?
         defer conns.close()
         provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([]) } {
+            assert sibling("client", cfg.env) is .None
+            assert worker_at("$dir/self", cfg.env) is .None
+            assert worker_at("$dir/t3", cfg.env) is .None
             assert worker() is .Some(w) && w.0 == ["$dir/runtime/t3", "__cursor-sdk-worker"] && w.1 == cfg.env
             std.sys.Fs.write_atomic("$dir/runtime/bin.mjs", "")?
             t3.core.Cfg.set_env(["PATH=$dir"])

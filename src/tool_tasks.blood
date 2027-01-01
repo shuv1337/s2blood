@@ -361,12 +361,12 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wor
     let id = t3.tool_shared.command(who, "delegate-task", key)
     let again = t3.tool_shared.known(id)?
     let kid = "thread:delegated-task:${t3.ids.enc(id)}"
-    let to = if again && pooled {
+    let (mode, interaction) = match t3.mcp_access.modes(t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }, i.str("runtimeMode"), i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
+    let to = if again && (pooled || i.bool("target.allowPoolFailover")) {
         let old = t3.orch.thread(kid)?
         t3.tool_models.Target { selection: old.get("modelSelection"), modes: t3.js_null() }
-    } else { match t3.tool_models.pick(t, i.get("target"), again)? { .Ok(x) => x, .Err(a) => return a } }
+    } else { match t3.tool_models.pick(t, i.get("target"), again, mode)? { .Ok(x) => x, .Err(a) => return a } }
     let runtime = match t3.tool_models.runtime(t.str("runtimeMode"), i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
-    let (_, interaction) = match t3.mcp_access.modes(t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }, "", i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
     let c = t3.js(r#"{"type":"delegated_task.request","createdBy":"agent","creationSource":"mcp"}"#)
     if i.str("isolation") == "worktree" && !again {
         match place(t)? { .Ok(w) => c.set("workspaceStrategy", w), .Err(a) => return a }
@@ -383,8 +383,8 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.Wor
     c.sets("interactionMode", interaction)
     c.sets("completionWake", if i.str("mode") == "wait" { "settled_only" } else { "always" })
     if t3.commands.dispatch(c)? is .Err(e) {
-        if e.name == "ThreadManagementProviderInstanceUnavailableError" { return t3.tools.failed("provider_unavailable", e.message) }
-        return if e.name == "ThreadManagementProviderInstanceDisabledError" { t3.tools.failed("invalid_request", e.message) } else { t3.tools.failed("orchestration_error", "Unable to create delegated task: ${t3.tool_shared.why(e)}") }
+        if e.name == "OrchestratorRuntimeModeAboveCeilingError" { return t3.tools.failed("runtime_mode_escalation_denied", e.message) }
+        return if e.name is "ThreadManagementProviderInstanceDisabledError" | "ThreadManagementProviderInstanceUnavailableError" { t3.tools.failed("invalid_request", e.message) } else { t3.tools.failed("orchestration_error", "Unable to create delegated task: ${t3.tool_shared.why(e)}") }
     }
     let task = "node:delegated-task:${t3.ids.enc(id)}"
     t3.launch.prepare_run(id, kid, t3.ids.run(kid, 1))?

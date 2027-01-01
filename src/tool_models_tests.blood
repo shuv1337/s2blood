@@ -27,6 +27,8 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     assert pools.item(0).same(t3.js(r#"{"pool":"cursor","driver":"cursor","label":"Cursor pool","memberInstanceIds":["a","b"],"models":["shared"],"omittedModels":1}"#))
     let found = call(outside, "orchestrator_capabilities", r#"{"search":"cursor legacy"}"#)?.get("pools").item(0)
     assert found.get("models").json() == r#"["legacy"]"# && !found.has("omittedModels")
+    let unmatched = call(outside, "orchestrator_capabilities", r#"{"search":"shared absent"}"#)?
+    assert unmatched.get("pools").item(0).get("models").len() == 0 && unmatched.get("providers").item(0).get("models").len() == 0
     assert call(outside, "orchestrator_capabilities", r#"{"search":"private"}"#)?.get("pools").item(0).get("models").len() == 0
     let empty = a.clone()
     empty.set("models", t3.js("[]"))
@@ -51,20 +53,54 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     assert parent.str("resolvedInstanceId") == "b" && parent.str("modelSelection.instanceId") == "b"
     let who = t3.tools.Caller { session: "agent", thread: parent.str("threadId"), instance: "b", capabilities: ["orchestration"] }
     assert call(who, "orchestrator_capabilities", "{}")?.get("pools").item(0).get("models").json() == r#"["shared","local"]"#
-    assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"only-a"}}"#)?.str("code") == "model_unavailable"
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"codex","model":"shared"}}"#)?.str("code") == "provider_unavailable"
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"codex"}}"#)?.str("code") == "target_required"
     assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","providerInstanceId":"a"}}"#)?.str("code") == "invalid_request"
     let request = r#"{"task":"Check","target":"{\"pool\":\"cursor\"}","clientRequestId":"pooled"}"#
     let child = call(who, "delegate_task", request)?
     assert child.str("resolvedInstanceId") == "b" && child.str("model") == "local"
+    // Both stale workspace snapshots omit legacy. Refreshing them exposes the global catalogs.
+    let refreshed = call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"legacy"}}"#)?
+    assert refreshed.str("resolvedInstanceId") == "b" && refreshed.str("model") == "legacy"
+    assert call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"only-a"}}"#)?.str("code") == "model_unavailable"
+    a.del("workspaceSnapshots")
+    b.del("workspaceSnapshots")
     let exact = call(who, "delegate_task", r#"{"task":"Check","target":{"providerInstanceId":"a","model":"shared"}}"#)?
     assert exact.str("providerInstanceId") == "a" && !exact.has("resolvedInstanceId")
+
+    let other = call(who, "delegate_task", r#"{"task":"Check","target":{"providerInstanceId":"b","model":"only-a","allowPoolFailover":true}}"#)?
+    assert other.str("providerInstanceId") == "a" && other.str("model") == "only-a"
+    let other_launch = call(outside, "t3_thread_launch", r#"{"title":"Peer model","projectId":"p","modelSelection":{"instanceId":"b","model":"only-a"},"allowPoolFailover":true,"workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+    assert other_launch.str("modelSelection.instanceId") == "a"
+
+    // The lowest-usage seat cannot run this mode. Validate options on the seat that can.
+    b.set("supportedRuntimeModes", t3.js(r#"["full-access"]"#))
+    t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
+    let limited = call(who, "delegate_task", r#"{"task":"Check","runtimeMode":"approval-required","target":{"pool":"cursor","model":"shared"}}"#)?
+    assert limited.str("resolvedInstanceId") == "a"
+    let limited_launch = call(outside, "t3_thread_launch", r#"{"title":"Limited","projectId":"p","pool":"cursor","model":"shared","runtimeMode":"approval-required","workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+    assert limited_launch.str("resolvedInstanceId") == "a"
+    let strict = a.clone()
+    strict.set("models", t3.js(r#"[{"slug":"shared","capabilities":{"optionDescriptors":[{"id":"control","type":"boolean","role":"mode"}]}}]"#))
+    t3.memory.Memory.put("providers:snap:a", strict.bytes().view_of())
+    assert call(who, "delegate_task", r#"{"task":"Check","runtimeMode":"approval-required","target":{"pool":"cursor","model":"shared","options":{"control":true}}}"#)?.str("code") == "runtime_mode_escalation_denied"
+    assert call(who, "delegate_task", r#"{"task":"Check","runtimeMode":"approval-required","target":{"pool":"cursor","model":"shared","options":{"other":true}}}"#)?.str("code") == "invalid_request"
+    b.del("supportedRuntimeModes")
+    t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
+
+    let failover = r#"{"task":"Check","target":{"providerInstanceId":"a","model":"shared","allowPoolFailover":true}}"#
+    for patch in [r#"{"status":"disabled"}"#, r#"{"availability":"unavailable"}"#] {
+        let blocked = a.clone()
+        blocked.merge(t3.js(patch))
+        t3.memory.Memory.put("providers:snap:a", blocked.bytes().view_of())
+        assert call(who, "delegate_task", failover)?.str("code") == "provider_unavailable"
+        assert call(outside, "t3_thread_launch", r#"{"title":"Blocked","projectId":"p","modelSelection":{"instanceId":"a","model":"shared"},"allowPoolFailover":true}"#)?.str("code") == "provider_unavailable"
+    }
 
     a.setb("enabled", false)
     t3.memory.Memory.put("providers:snap:a", a.bytes().view_of())
     assert call(outside, "orchestrator_capabilities", "{}")?.get("pools").len() == 0
-    let replacement = call(who, "delegate_task", r#"{"task":"Check","target":{"providerInstanceId":"a","model":"shared","allowPoolFailover":true}}"#)?
+    let replacement = call(who, "delegate_task", failover)?
     assert replacement.str("providerInstanceId") == "b"
     let launch = call(outside, "t3_thread_launch", r#"{"title":"Failover","projectId":"p","modelSelection":{"instanceId":"a","model":"shared"},"allowPoolFailover":true,"workspaceStrategy":{"type":"root","branch":"main"}}"#)?
     assert launch.str("modelSelection.instanceId") == "b" && !launch.has("warning")
@@ -73,8 +109,26 @@ priv fn cursor_pools(dir: str) needs { t3.World } fails { std.json.Bad, t3.sqlit
     t3.memory.Memory.put("providers:snap:b", b.bytes().view_of())
     let none = call(who, "delegate_task", r#"{"task":"Check","target":{"pool":"cursor","model":"shared"}}"#)?
     assert none.str("code") == "provider_unavailable" && none.str("message") == "No Cursor pool member can take shared now."
+    let denied = call(who, "delegate_task", r#"{"task":"Check","target":{"providerInstanceId":"b","model":"shared"}}"#)?
+    assert denied.str("code") == "invalid_request" && denied.str("message").ends_with("; pass allowPoolFailover: true to use another pool instance.")
+    let refused = call(outside, "t3_thread_launch", r#"{"title":"Quota","projectId":"p","modelSelection":{"instanceId":"b","model":"shared"},"workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+    assert refused.str("code") == "invalid_request" && refused.str("message") == denied.str("message")
+    let no_peer = call(who, "delegate_task", failover)?
+    assert no_peer.str("code") == "invalid_request" && no_peer.str("message").ends_with(", and no other pool instance can take shared.")
     let again = call(who, "delegate_task", request)?
     assert again.str("childThreadId") == child.str("childThreadId") && again.str("resolvedInstanceId") == "b"
+
+    // A recorded delegation replays even when there is no reachable peer to query.
+    let remote = t3.js(r#"{"type":"delegated_task.remote.request","driver":"remote","task":"Check","remoteChild":{"environmentId":"elsewhere","threadId":"there","label":"Peer"},"modelSelection":{"instanceId":"b","model":"shared"}}"#)
+    let id = t3.tool_shared.command(who, "remote-delegate", "linked")
+    let run = t3.orch.latest_run(t3.orch.all("runs", who.thread)?)
+    remote.sets("commandId", id)
+    remote.sets("parentThreadId", who.thread)
+    remote.set("parentRunId", run.get("id"))
+    remote.set("parentNodeId", run.get("rootNodeId"))
+    assert t3.commands.dispatch(remote)? is .Ok(_)
+    let replay = t3.js(r#"{"clientRequestId":"linked","task":"Check","target":{"environmentId":"elsewhere","pool":"cursor","model":"shared"}}"#)
+    assert t3.peers.delegate(who, replay)? is .Ok(task) && task == "node:delegated-task:${t3.ids.enc(id)}"
 }
 
 test "MCP pools: capabilities, quota placement, named failover and accepted retries" {
