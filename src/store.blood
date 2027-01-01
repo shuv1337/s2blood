@@ -69,15 +69,16 @@ pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib, std.sys.Fs } 
     fn reader() -> t3.sqlite.Db {
         // Always take a pooled reader first, even while stopping; never open an overflow when one is idle.
         match move readers.recv_timeout(50_000_000) {
-            .Ok(db) => return db
+            .Ok(db) => { t3.sqlite.Lib.diag_borrow(0); return db }
             .Err(_) => {}
         }
         // The pool stayed empty: give this owner a bounded overflow connection. Fixture/read-only
         // stores must use SQLite's immutable URI so opening the overflow has no filesystem side effects.
-        if c.readonly || t3.fixture.readonly() {
-            return t3.sqlite.Db.immutable(c.path.clone()) catch { t3.sqlite.SqlError { .. } => t3.sqlite.Db.fresh_readonly(c.path.clone()) }
-        }
-        t3.sqlite.Db.fresh_readonly(c.path.clone())
+        let db = if c.readonly || t3.fixture.readonly() {
+            t3.sqlite.Db.immutable(c.path.clone()) catch { t3.sqlite.SqlError { .. } => t3.sqlite.Db.fresh_readonly(c.path.clone()) }
+        } else { t3.sqlite.Db.fresh_readonly(c.path.clone()) }
+        if db.handle() != 0 { t3.sqlite.Lib.diag_borrow(1) }
+        db
     }
     fn release(db: t3.sqlite.Db) {
         let raw = t3.sqlite.Db.handle(db)

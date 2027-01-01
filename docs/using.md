@@ -59,6 +59,20 @@ original does. The system's trusted ones always count, so `NODE_USE_SYSTEM_CA` i
 To go back, stop this program and start the original. It is the same database, with everything done meanwhile in it.
 If you had installed the background service, run `~/t3b/t3b service uninstall --base-dir ~/.t3` first.
 
+## SQLite diagnostics
+
+Set `T3B_SQLITE_DIAG=1` before starting the server to write a `sqlite:` JSON line to stderr on
+the first tick and every 30 seconds. Leave it unset for normal use. No SQL text, arguments or
+row data are logged. Each interval shows the 12 statement hashes with the most SQLite VM
+steps, with executions, full-scan steps, sorts and total SQLite profile time in milliseconds.
+Time includes time holding a partially read result and can round to zero for short statements.
+
+`borrows` counts reader checkouts, including `overflows` opened after the pool wait. The separate
+snapshot reader cache contributes to SQLite metrics only. `cache_hit` and `cache_miss` count page
+accesses across connections; `cache_used` sums the latest cache size in bytes per open connection.
+`omitted` counts hashes outside the top 12; `untracked` counts executions beyond the 1,024-template
+capacity. In code, `t3.sqlite.diagnostics()` drains the current interval with all tracked hashes.
+
 ## What is missing
 
 - `t3b update` does not know this program: it installs the original's next release. To update, build again. The

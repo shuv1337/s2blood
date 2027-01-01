@@ -2,6 +2,56 @@ namespace t3.store
 
 priv struct Stop {}
 
+// Run with and without T3B_SQLITE_DIAG=1. The flag is fixed before worker threads start.
+test "SQLite diagnostics count reader overflow, cold reads and reused statements without values" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let enabled = (std.sys.Env.var("T3B_SQLITE_DIAG") ?? "") == "1"
+        let dir = t3.core.scratch("sqlite-diag")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = Connections.as_is("$dir/probe.sqlite")?
+        defer conns.close()
+        provide { Store.Live(conns) } {
+            Store.writer().script("create table private_probe(v); insert into private_probe values ('private-row'), ('b'), ('a')")?
+            let _ = t3.sqlite.diagnostics()
+            let held: Vec<t3.sqlite.Db> = []
+            for _ in 0..17 { held.push(Store.reader()) }
+            defer { for i in 0..held.len() { Store.release(held[i]) } }
+            assert !in_pool(conns, held[16].handle())
+            let pool = t3.sqlite.diagnostics()
+            let st = held[0].prepare("select v from private_probe where v <> ? order by v")?
+            defer st.finish()
+            for value in ["first-private-bind", "second-private-bind"] {
+                st.bind(1, .Text(value.clone()))?
+                assert st.step()? && st.text(0) == "a"
+                st.clear()?
+            }
+            let scans = t3.sqlite.diagnostics()
+            let _ = text(held[0], "SELECT v FROM private_probe WHERE v <> 'private-literal' ORDER BY v", [])?
+            let once = t3.sqlite.diagnostics()
+            if enabled {
+                assert t3.js(pool).int("borrows") == 17 && t3.js(pool).int("overflows") == 1
+                let counters = t3.js(scans)
+                assert counters.int("borrows") == 0 && counters.int("overflows") == 0
+                assert counters.int("cache_hit") > 0 && counters.int("cache_miss") > 0 && counters.int("cache_used") > 0
+                assert counters.get("statements").len() == 1
+                let row = counters.get("statements").item(0)
+                assert row.str("id").len == 16 && row.int("executions") == 2
+                assert row.int("fullscan_step") == 4 && row.int("sort") == 2 && row.int("vm_step") > 0
+                assert row.has("total_ms") && row.int("total_ms") >= 0
+                let warm = t3.js(once)
+                assert warm.int("cache_hit") > 0 && warm.int("cache_miss") == 0
+                assert warm.int("cache_used") == counters.int("cache_used")
+                let single = warm.get("statements").item(0)
+                assert single.str("id") == row.str("id") && single.int("executions") == 1
+                assert single.int("fullscan_step") == 2 && single.int("sort") == 1
+                assert !scans.contains("private") && !once.contains("private") && !scans.contains("select")
+            } else {
+                assert pool == "" && scans == "" && once == ""
+            }
+        }
+    }
+}
+
 priv fn schema_objects(db: t3.sqlite.Db) -> Vec<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let out: Vec<str> = []
     let st = db.prepare("select type || '|' || name || '|' || tbl_name || '|' || coalesce(sql, '') from sqlite_schema order by type, name")?
