@@ -79,7 +79,7 @@ priv fn crosses(mount: str, path: str) -> bool {
 /// server can be added at its root. Another name's port is not this machine's to publish on. Publishing ends Funnel for
 /// every path on its port, so a port another app has opened to the internet is not one either, under any name. And a
 /// handler that crosses one of the server's own paths would split the server between two programs.
-priv fn shares(v: t3.V, name: str, https: u16) -> bool {
+priv fn shares(v: t3.V, name: str, https: u16, rooted: bool = false) -> bool {
     let port = ":$https"
     for site in v.get("AllowFunnel").keys() { if site.ends_with(port) && v.get("AllowFunnel").get_key(site).json() == "true" { return false } }
     if name.len == 0 { return false }
@@ -88,15 +88,28 @@ priv fn shares(v: t3.V, name: str, https: u16) -> bool {
     for site in v.get("Web").keys() {
         if std.text.ascii_lower_str(site) != own { continue }
         open = true
-        for mount in v.get("Web").get_key(site).get("Handlers").keys() { for path in OWN_PATHS { if crosses(mount, path) { return false } } }
+        for mount in v.get("Web").get_key(site).get("Handlers").keys() { for path in OWN_PATHS { if crosses(mount, path) && !(rooted && mount.len < 2) { return false } } }
     }
     open
 }
 
-/// `shares` for what Serve has now; `None` when that cannot be read.
-pub fn shareable(name: str, https: u16) -> Option<bool> needs { std.sys.Process } {
+/// Whether this server may take the root of a port that did not answer as a server of ours. `said` is whether Serve
+/// itself answered that nothing is mounted there, and then the port has to share. One that gave no answer is free
+/// when Serve has nothing on it, and has to share otherwise: a handler that is dead still takes the server's paths.
+/// Only its root handler, a route of ours or of a server that is gone, is left for `holder` to judge.
+priv fn free(v: t3.V, name: str, https: u16, said: bool) -> bool {
+    if said { return shares(v, name, https) }
+    let port = ":$https"
+    let used = false
+    for site in v.get("Web").keys() { if site.ends_with(port) { used = true } }
+    for site in v.get("AllowFunnel").keys() { if site.ends_with(port) && v.get("AllowFunnel").get_key(site).json() == "true" { used = true } }
+    !used || shares(v, name, https, true)
+}
+
+/// `free` for what Serve has now; `None` when that cannot be read.
+pub fn shareable(name: str, https: u16, said: bool) -> Option<bool> needs { std.sys.Process } {
     let v = served() ?? return .None
-    .Some(shares(v, name, https))
+    .Some(free(v, name, https, said))
 }
 
 priv fn served() -> Option<t3.V> needs { std.sys.Process } {
@@ -276,6 +289,11 @@ test "a port where another app has only a path of its own is still free for this
     ] { assert !shares(mounted(site, mount), site, 443) }
     for mount in ["/app", "/app/", "/app/api", "/apiary", "/pairing", "/wsx", "/mcp-tools", "/oauth2", "/.well-knownx", "/connect", "/API"] { assert shares(mounted(site, mount), site, 443) }
     assert crosses("/api", "/api") && crosses("/api/x", "/api") && crosses("/", "/api") && crosses("", "/api") && !crosses("/ap", "/api") && !crosses("/apix", "/api")
+    // A port that gave no answer is looked at as well: a handler that is dead still takes the server's paths.
+    assert !free(mounted(site, "/.well-known"), site, 443, false) && !free(funnel, site, 443, false) && !free(other, "other.example.ts.net", 443, false) && !free(t3.js("{\"AllowFunnel\":{\"$site:443\":true}}"), site, 443, false)
+    // Nothing of Serve's on it, another app's own path, or a root that `holder` judges leaves it free.
+    assert free(t3.js("{}"), site, 443, false) && free(other, site, 8443, false) && free(other, site, 443, false) && free(mounted(site, "/"), site, 443, false)
+    assert !free(mounted(site, "/"), site, 443, true) && free(other, site, 443, true) && !free(t3.js("{}"), site, 443, true)
     // Only Serve's own answer says that a path is free; another server's 404 is that server's.
     assert told(404, std.bytes.of_str("404 page not found\n")).text() == "unmounted"
     for (status, body) in [(404u16, "404 page not found"), (404u16, "Not Found"), (404u16, ""), (200u16, "<html>"), (200u16, "{\"environmentId\":\"e\"}"), (401u16, "404 page not found\n")] {

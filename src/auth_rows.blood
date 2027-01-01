@@ -340,12 +340,15 @@ pub fn exchange(code: str, wanted: Option<str>, given: Client, proof: Option<t3.
     let client = given.clone()
     client.label = plain_name(given.label)
     client.os = plain_name(given.os)
+    // A name with nothing left in it is not the same as none given: wherever the device is kept, it is "S2 Connect".
+    let shown = client.clone()
+    if given.label is .Some(_) && client.label is .None { shown.label = .Some("S2 Connect") }
     let now = t3.core.now_ms()
     let jkt: Option<str> = if proof is .Some(p) { Option.Some(p.thumbprint.clone()) } else { Option.None }
     let state = t3.core.Cfg.get().state
-    let done = try_exchange(code, wanted, client, proof, jkt, state, now) catch {
+    let done = try_exchange(code, wanted, client, shown, proof, jkt, state, now) catch {
         Denied { reason, session, dpop } => {
-            if reason == "connect_approval_pending" { note_request(code, client)? }
+            if reason == "connect_approval_pending" { note_request(code, shown)? }
             fail Denied { reason, session, dpop }
         }
         _ => ?
@@ -369,7 +372,7 @@ pub fn plain_name(given: Option<str>) -> Option<str> {
     for ch in text.chars() {
         let c: u32 = ch
         let control = c < 0x20 || (c >= 0x7f && c < 0xa0)
-        let unseen = c == 0xad || (c >= 0x200b && c <= 0x200f) || c == 0x2028 || c == 0x2029 || (c >= 0x2060 && c <= 0x2064) || c == 0xfeff
+        let unseen = c == 0xad || c == 0x34f || c == 0x180e || (c >= 0x200b && c <= 0x200f) || c == 0x2028 || c == 0x2029 || (c >= 0x2060 && c <= 0x2064) || (c >= 0x206a && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe01ef)
         let turning = c == 0x61c || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
         if !(control || unseen || turning) { std.text.push_scalar(mut out, c) }
     }
@@ -378,7 +381,7 @@ pub fn plain_name(given: Option<str>) -> Option<str> {
     if kept.len > 0 { .Some(kept) } else { .None }
 }
 
-priv fn try_exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3.dpop.Proof>, jkt: Option<str>, state: str, now: i64) -> (Grant, Option<Issued>) needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+priv fn try_exchange(code: str, wanted: Option<str>, client: Client, shown: Client, proof: Option<t3.dpop.Proof>, jkt: Option<str>, state: str, now: i64) -> (Grant, Option<Issued>) needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
     t3.store.tx { db =>
         let g = spend(db, code, Spend { jkt: jkt.clone(), any_of: wanted.clone() }, now)?
         let scopes = if wanted is .Some(w) { overlap(w, g.scopes) } else { g.scopes.clone() }
@@ -391,7 +394,7 @@ priv fn try_exchange(code: str, wanted: Option<str>, client: Client, proof: Opti
             n.ttl = if g.subject == CONNECT { connect_ttl(p.thumbprint) } else { HOUR }
             // Every S2 Connect device that gets in is remembered, so asking for approval later keeps it.
             if g.subject == CONNECT {
-                let _ = db.exec("insert into auth_connect_devices (proof_key_thumbprint, client_json, approved_at) values (?1, ?2, ?3) on conflict (proof_key_thumbprint) do update set client_json = coalesce(excluded.client_json, auth_connect_devices.client_json)", [t(p.thumbprint), t(client_json(client)), t(t3.core.iso(now))])?
+                let _ = db.exec("insert into auth_connect_devices (proof_key_thumbprint, client_json, approved_at) values (?1, ?2, ?3) on conflict (proof_key_thumbprint) do update set client_json = coalesce(excluded.client_json, auth_connect_devices.client_json)", [t(p.thumbprint), t(client_json(shown)), t(t3.core.iso(now))])?
             }
             // Only plain pairing links renew. The others keep their own lifetimes, so unlinking still cuts off.
             if g.subject == "one-time-token" {
