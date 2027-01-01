@@ -1,5 +1,5 @@
 /// Cursor's agent as events: its worker process, its turns, text, tools and subagents.
-/// The Cursor Agent SDK only runs in Node, so a worker of the original (`bin.mjs __cursor-sdk-worker`) runs it and speaks JSON lines.
+/// The SDK runs in the original server's `__cursor-sdk-worker` process and speaks JSON lines.
 namespace t3.agents
 
 /// A stretch of text as it grows; `native` is "" when there is none.
@@ -86,25 +86,15 @@ priv fn cu_blocked(e: str) -> Vec<str> {
     out
 }
 
-/// How the worker is started: `T3CODE_CURSOR_WORKER`, else the original's server beside the web client, in Node.
-priv fn cu_launch(s: Cu) -> (Vec<str>, Vec<str>) needs { t3.World } fails { No } {
-    let cfg = t3.core.Cfg.get()
-    let env = cfg.env.clone()
-    let entry = t3.program.env_of(env, "T3CODE_CURSOR_WORKER")
-    if entry.len == 0 { entry = "${cfg.client}/../bin.mjs" }
-    let kept: Vec<str> = []
-    for e in env { if !e.starts_with("ELECTRON_RUN_AS_NODE=") { kept.push(e.clone()) } }
-    kept.push("ELECTRON_RUN_AS_NODE=1")
-    let node = t3.program.located("node", kept)
-    let _ = s
-    if node.len == 0 || !(std.sys.Fs.exists(entry) ?? false) { fail No { cause: cu_error("worker.launch", cu_plain_error("Grok Build needs Node.js on the server's PATH and the T3 Code server files with the Cursor SDK. Set T3CODE_CURSOR_WORKER to that server's bin.mjs.")) } }
-    ([node, entry, "__cursor-sdk-worker"], kept)
+priv fn cu_launch() -> (Vec<str>, Vec<str>) needs { t3.World } fails { No } {
+    if t3.cursor.worker() is .Some(worker) { return worker }
+    fail No { cause: cu_error("worker.launch", cu_plain_error("Grok Build needs a T3 Code server with the Cursor SDK. Set T3CODE_CURSOR_WORKER to its standalone t3 executable or its bin.mjs with Node.js on the server's PATH.")) }
 }
 
 // ponytail: one worker per session; the original shares one between all of them. Share it when many Cursor threads run at once.
 priv fn cu_wake(mut s: Cu) needs { t3.World } fails { No } {
     if s.pid > 0 { return }
-    let (argv, env) = cu_launch(s)?
+    let (argv, env) = cu_launch()?
     let started: Result<t3.child.Child, std.os.Errno> = try t3.agent_scopes.spawn("cursor-sdk", argv, s.cwd, env, "", true)
     let c = match move started { .Ok(c) => c, .Err(e) => fail No { cause: cu_error("worker.spawn", cu_plain_error("spawn ${argv[0]} errno ${e.code}")) } }
     s.pid = c.pid

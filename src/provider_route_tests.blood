@@ -128,6 +128,38 @@ test "routing: exact models, runtime support and availability limit pool members
     assert pick(e, selected(), true, 0) == "b"
 }
 
+test "routing: named refusals only suggest failover within a pool" {
+    let e = seats()
+    mark_spent(mut e)
+    assert named_seat(e, selected(), false) is .Err(bound) && bound.message.contains("; pass allowPoolFailover: true")
+    e.providers[1].sets("status", "error")
+    assert named_seat(e, selected(), true) is .Err(full) && full.message.ends_with(", and no other pool instance can take test-model.")
+    e.settings.set("providerInstances", t3.js(r#"{"a":{"driver":"codex","enabled":true}}"#))
+    e.providers[0].sets("status", "error")
+    for allow in [false, true] {
+        assert named_seat(e, selected(), allow) is .Err(lone) && lone.message == "Requested provider instance \"a\" is failing: status error."
+    }
+}
+
+test "routing: MCP rotation rechecks options and agent mode on the final seat" {
+    provide { std.sys.Random.Live, t3.memory.Memory.Live } {
+        let e = seats()
+        e.providers[1].set("usageLimits", e.providers[0].get("usageLimits"))
+        let c = t3.js(r#"{"type":"delegated_task.request","creationSource":"mcp"}"#)
+        c.set("modelSelection", selected())
+        assert resolve(e, t3.js_null(), true, "", mut c) is .None && c.str("modelSelection.instanceId") == "a"
+        e.providers[1].set("models", t3.js(r#"[{"slug":"test-model","capabilities":{"optionDescriptors":[{"id":"effort","type":"select","role":"mode","options":[{"id":"low"}]}]}}]"#))
+        assert resolve(e, t3.js_null(), true, "", mut c) is .Some(mode) && mode.name == "OrchestratorRuntimeModeAboveCeilingError"
+        assert resolve(e, t3.js_null(), true, "", mut c) is .None
+        e.providers[1].set("models", t3.js(r#"[{"slug":"test-model","capabilities":{"optionDescriptors":[]}}]"#))
+        assert resolve(e, t3.js_null(), true, "", mut c) is .Some(bad) && bad.message.contains("does not support the selected options")
+        // The requested seat recovered after preflight checked a replacement.
+        c.set("namedInstance", t3.js(r#"{"allowPoolFailover":true}"#))
+        e.providers[0].set("models", e.providers[1].get("models"))
+        assert resolve(e, t3.js_null(), true, "", mut c) is .Some(recovered) && recovered.message.contains("does not support the selected options")
+    }
+}
+
 test "routing: independently rotate tied starts per driver in instance-id order" {
     provide { std.sys.Random.Live, t3.memory.Memory.Live } {
         let e = seats()

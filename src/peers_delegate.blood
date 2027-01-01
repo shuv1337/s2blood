@@ -80,6 +80,20 @@ priv fn project_there(who: t3.tools.Caller, env: str, project: str) -> str needs
     fail no("invalid_request", if ids.len() == 0 { "No project there has this repository ($key). Pass target.projectId; t3_project_list with this environmentId lists them. To bring the repository there, use t3_project_clone and then t3_project_create with this environmentId." } else { "Several projects there have this repository: ${std.text.join(names, ", ")}. Pass target.projectId." })
 }
 
+priv fn offers_pool(capabilities: t3.V, driver: str) -> bool {
+    let pools = capabilities.get("pools")
+    for n in 0..pools.len() {
+        let p = pools.item(n)
+        if (if p.has("pool") { p.str("pool") } else { p.str("driver") }) == driver { return true }
+    }
+    false
+}
+
+/// A caller-supplied key may replay a launch even if its local receipt was never written.
+priv fn new_launch(i: t3.V, made: t3.V) -> bool {
+    !i.has("clientRequestId") && !made.bool("creationReplayed") && !made.bool("resumed")
+}
+
 /// Starts `delegate_task` input `i`, whose `target.environmentId` is another environment, and returns
 /// the id of the task it recorded.
 pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
@@ -88,15 +102,32 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails {
     let run = t3.js_null()
     for r in t3.orch.all("runs", who.thread)? { if t3.orch.active(r.str("status")) && (run.is_null() || r.int("ordinal") > run.int("ordinal")) { run = r.clone() } }
     if !run.has("rootNodeId") || run.str("providerInstanceId") != who.instance { fail no("parent_not_active", "Delegated tasks require an active run owned by this MCP provider session.") }
+    let key = t3.tool_shared.key(i)
+    let id = t3.tool_shared.command(who, "remote-delegate", key)
+    if i.has("clientRequestId") {
+        let status = t3.store.read_text("select status from orchestration_command_receipts where command_id = ?", [.Text(id.clone())])? ?? ""
+        if status == "accepted" { return "node:delegated-task:${t3.ids.enc(id)}" }
+        if status == "rejected" { fail no("orchestration_error", "The delegated task was previously rejected.") }
+    }
     let env = i.str("target.environmentId")
     let own = t.get("modelSelection")
     let own_instance = own.str("instanceId")
     let named = i.str("target.providerInstanceId")
+    let pooled = i.has("target.pool")
+    if pooled && (named.len > 0 || i.has("target.driverKind") || i.has("target.options")) {
+        fail no("invalid_request", "In a linked environment, target.pool takes only target.model; omit providerInstanceId, driverKind and options.")
+    }
     let instance = if i.has("target.driverKind") { instance_there(who, env, i.str("target.driverKind"), named, own_instance)? } else if named.len > 0 { named } else { own_instance.clone() }
-    let model = if i.has("target.model") { i.str("target.model") } else if instance == own_instance { own.str("model") } else { "" }
+    let model = if i.has("target.model") { i.str("target.model") } else if !pooled && instance == own_instance { own.str("model") } else { "" }
     if model.len == 0 { fail no("target_required", "Pass target.model from orchestrator_capabilities with this environmentId.") }
+    if pooled {
+        let caps = t3.peers_client.forward(who, env, "orchestrator_capabilities", t3.js("{}"))?
+        if !offers_pool(caps, i.str("target.pool")) {
+            fail no("provider_unavailable", "That environment does not advertise the requested pool. Pass target.providerInstanceId there instead.")
+        }
+    }
     let pick = t3.js("{\"instanceId\":${t3.q(instance)},\"model\":${t3.q(model)}}")
-    if i.has("target.options") { pick.set("options", i.get("target.options")) } else if own.has("options") && instance == own_instance && model == own.str("model") {
+    if i.has("target.options") { pick.set("options", i.get("target.options")) } else if !pooled && own.has("options") && instance == own_instance && model == own.str("model") {
         // Only full access may pick an agent's own mode there, and the other side cannot see that this thread already runs in one.
         let access = t3.peers_links.get(env) catch { t3.peers_links.Failed { .. } => t3.js_null() }
         pick.set("options", if t.str("runtimeMode") == "full-access" && access.str("access") == "full-access" { own.get("options") } else { tame(own.get("options"), instance) })
@@ -109,12 +140,17 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails {
     if interaction.len > 0 && interaction != "inherit" { args.sets("interactionMode", limit(t.str("interactionMode"), interaction, "interaction", plans && interaction != "plan")?) }
     args.sets("projectId", if i.has("target.projectId") { i.str("target.projectId") } else { project_there(who, env, t.str("projectId"))? })
     // One key for the launch there and the record here, so a retry finds both.
-    let key = if i.has("clientRequestId") { i.str("clientRequestId") } else { t3.core.uuid() }
     let role = i.str("role")
     let task = if role.len == 0 || role == "general" { i.str("task") } else { "Act as the $role sub-agent for this task.\n\n${i.str("task")}" }
     let title = if i.has("title") { i.str("title") } else { t.str("title") }
     args.sets("title", title)
-    args.set("modelSelection", pick)
+    if pooled {
+        args.set("pool", i.get("target.pool"))
+        args.sets("model", model)
+    } else {
+        args.set("modelSelection", pick)
+        if named.len > 0 && i.bool("target.allowPoolFailover") { args.setb("allowPoolFailover", true) }
+    }
     if i.str("isolation") == "worktree" { args.set("workspaceStrategy", t3.js(r#"{"type":"worktree","startFromOrigin":true}"#)) }
     args.sets("message", task)
     args.sets("clientRequestId", "delegate:${who.thread}:$key")
@@ -134,19 +170,31 @@ pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails {
     child.sets("label", if link.is_null() { env } else { link.str("label") })
     child.sets("title", title)
     if made.has("runId") { child.sets("runId", made.str("runId")) }
-    let id = "command:mcp:${t3.ids.enc(who.session)}:remote-delegate:${t3.ids.enc(key)}"
     let c = record(id, who.thread, run, task, child)
     if i.has("title") { c.sets("title", title) }
     // The driver runs there; this side only labels the task with it.
     c.sets("driver", "remote")
     c.set("modelSelection", made.get("modelSelection"))
     c.sets("completionWake", if i.str("mode") == "wait" { "settled_only" } else { "always" })
-    if !dispatch(c)? {
-        // Nothing here follows a thread the task was never recorded for, so stop it there.
-        stop_there(following(who.thread, who.instance), child, "stop", "") catch { t3.peers_client.Refused { message, .. } => std.sys.Stdio.eprintln("a thread in ${child.str("label")} may still run: $message"), _ => ? }
-        fail no("orchestration_error", "Unable to record the delegated task.")
+    let unsupported = pooled && (!made.has("resolvedInstanceId") || made.str("modelSelection.model") != model)
+    if unsupported || !dispatch(c)? {
+        if new_launch(i, made) {
+            stop_there(following(who.thread, who.instance), child, "stop", "") catch { t3.peers_client.Refused { message, .. } => std.sys.Stdio.eprintln("a thread in ${child.str("label")} may still run: $message"), _ => ? }
+        }
+        if unsupported { fail no("provider_unavailable", "That environment does not support target.pool yet. Pass target.providerInstanceId there instead.") }
+        fail no("orchestration_error", if i.has("clientRequestId") { "Unable to record the delegated task. Retry with the same clientRequestId to recover it." } else { "Unable to record the delegated task." })
     }
     started(who.thread, id)
+}
+
+test "linked pools: older peers need an advertised pool and replays are never stopped" {
+    assert !offers_pool(t3.js("{}"), "cursor")
+    assert !offers_pool(t3.js(r#"{"pools":[{"pool":"codex"}]}"#), "cursor")
+    assert offers_pool(t3.js(r#"{"pools":[{"driver":"cursor"}]}"#), "cursor")
+    assert offers_pool(t3.js(r#"{"pools":[{"pool":"cursor"}]}"#), "cursor")
+    assert new_launch(t3.js("{}"), t3.js("{}"))
+    assert !new_launch(t3.js(r#"{"clientRequestId":"retry"}"#), t3.js("{}"))
+    assert !new_launch(t3.js("{}"), t3.js(r#"{"creationReplayed":true}"#))
 }
 
 priv fn record(id: str, thread: str, run: t3.V, task: str, child: t3.V) -> t3.V {

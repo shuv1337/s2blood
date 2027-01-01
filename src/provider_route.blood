@@ -10,10 +10,8 @@ struct Inputs {
     now: i64,
 }
 
-priv fn inputs(s: t3.V, project: str, mode: str) -> Inputs needs { t3.World } {
-    let providers: Vec<t3.V> = []
-    for x in move t3.provider_store.all() { providers.push(t3.V { raw: x }) }
-    Inputs { settings: s.clone(), project: project.clone(), mode: mode.clone(), providers, now: t3.core.now_ms() }
+priv fn inputs(s: t3.V, project: str, mode: str, cwd: str = "") -> Inputs needs { t3.World } {
+    Inputs { settings: s.clone(), project: project.clone(), mode: mode.clone(), providers: t3.tool_models.providers(cwd), now: t3.core.now_ms() }
 }
 
 priv fn instance(s: t3.V, id: str) -> t3.V { s.get("providerInstances").get_key(id) }
@@ -125,9 +123,7 @@ priv fn quota(p: t3.V, model: str, now: i64) -> Rank {
 }
 
 /// Reasons can become durable routing history. Never include provider process diagnostics here.
-priv fn unfit(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
-    let id = selection.str("instanceId")
-    let model = selection.str("model")
+priv fn member_issue(e: Inputs, p: t3.V, id: str) -> str {
     if spent(e.settings, id) { return "was turned off at its usage limit" }
     if p.is_null() { return "is not configured" }
     if !enabled(e, id) { return "is disabled for this project" }
@@ -136,9 +132,14 @@ priv fn unfit(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
     if p.str("auth.status") == "unauthenticated" { return "is signed out" }
     if p.str("availability") == "unavailable" { return "is unavailable" }
     if p.str("status") == "error" { return "is failing: status error" }
+    ""
+}
+priv fn unfit(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
+    let why = member_issue(e, p, selection.str("instanceId"))
+    if why.len > 0 { return why }
     if alias && p.str("status") != "ready" { return "is not ready" }
     if e.mode.len > 0 && p.get("supportedRuntimeModes").len() > 0 && !p.get("supportedRuntimeModes").holds(e.mode) { return "does not offer this runtime mode" }
-    if !offers(p, model, alias) { return "does not offer this model" }
+    if !offers(p, selection.str("model"), alias) { return "does not offer this model" }
     ""
 }
 priv fn issue(e: Inputs, p: t3.V, selection: t3.V, alias: bool) -> str {
@@ -236,8 +237,123 @@ priv fn pick(e: Inputs, requested: t3.V, include_requested: bool, rotation: u64)
     if tied.len() == 0 { "" } else { tied[rotation % tied.len()].clone() }
 }
 
+pub fn pool_label(driver: str) -> str {
+    let name = match driver { "githubCopilot" => "GitHub Copilot", "grok" => "Grok", _ => t3.instances.title(driver) }
+    "$name pool"
+}
+
+/// Keep registry order. A member without a catalog has not narrowed the intersection yet.
+pub struct Pool { driver: str, ids: Vec<str> = [], catalog: t3.V }
+
+priv fn members(e: Inputs, driver: str) -> Pool {
+    let group = Pool { driver: driver.clone(), catalog: t3.js_null() }
+    for p in e.providers {
+        let id = p.str("instanceId")
+        if p.str("driver") != driver || pool(e.settings, id) != driver || member_issue(e, p, id).len > 0 { continue }
+        group.ids.push(id)
+        let offered = p.get("models")
+        if offered.len() == 0 { continue }
+        if group.catalog.is_null() { group.catalog = p.clone(); continue }
+        let slugs: Vec<str> = []
+        for i in 0..offered.len() { slugs.push(offered.item(i).str("slug")) }
+        let models = group.catalog.get("models")
+        let shared = t3.js("[]")
+        for i in 0..models.len() { let m = models.item(i); if slugs.contains(m.str("slug")) { shared.push(m) } }
+        group.catalog.set("models", shared)
+    }
+    if group.catalog.is_null() && group.ids.len() > 0 { group.catalog = t3.tool_models.provider_of(e.providers, group.ids[0]) }
+    group
+}
+
+pub fn pools(settings: t3.V, move providers: Vec<t3.V>, project: str) -> Vec<Pool> {
+    let e = Inputs { settings: settings.clone(), providers, project: project.clone(), mode: "", now: 0 }
+    let seen: Vec<str> = []
+    let out: Vec<Pool> = []
+    for p in e.providers {
+        let driver = p.str("driver")
+        let id = p.str("instanceId")
+        if driver.len == 0 || seen.contains(driver) || pool(settings, id) != driver || member_issue(e, p, id).len > 0 { continue }
+        seen.push(driver.clone())
+        let group = members(e, driver)
+        if group.ids.len() >= 2 { out.push(group) }
+    }
+    out
+}
+
+/// Both MCP entry points retry a missing model once against the pool's workspace catalogs.
+pub fn pool_start(project: str, cwd: str, mode: str, want: t3.V, inherited: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+    let e = inputs(t3.V { raw: t3.settings.now() }, project, mode, cwd)
+    let r = start(mut e, want, inherited, can_narrow)
+    if cwd.len > 0 && r is .Err(.Fail(b)) && t3.js_bytes(b.view_of()).str("code") == "model_unavailable" {
+        for id in members(e, want.str("pool")).ids { t3.provider_store.refresh_directory(id, cwd, false) }
+        e.providers = t3.tool_models.providers(cwd)
+        return start(mut e, want, inherited, can_narrow)
+    }
+    r
+}
+
+/// Only dispatch advances the rotation, after it has checked for a receipt.
+priv fn start(mut e: Inputs, want: t3.V, inherited: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> {
+    let driver = want.str("pool")
+    let label = pool_label(driver)
+    let count: u64 = 0
+    for id in e.settings.get("providerInstances").keys() { if pool(e.settings, id) == driver { count += 1 } }
+    let model = want.str("model")
+    if model.len == 0 && count >= 2 && pool(e.settings, inherited.str("instanceId")) == driver { model = inherited.str("model") }
+    if model.len == 0 { return .Err(t3.tools.failed("target_required", "Pass a model with the pool.")) }
+    if count < 2 { return .Err(t3.tools.failed("provider_unavailable", "There is no $label.")) }
+    let group = members(e, driver)
+    let none = t3.tools.failed("provider_unavailable", "No $label member can take $model now.")
+    if group.ids.len() == 0 { return .Err(none) }
+    if !offers(group.catalog, model, false) {
+        return .Err(t3.tools.failed("model_unavailable", "Not every $label member has $model. orchestrator_capabilities lists the models they share."))
+    }
+    let selection = t3.js("{}")
+    selection.sets("instanceId", group.ids[0])
+    selection.sets("model", model)
+    let id = pick(e, selection, true, 0)
+    // Only an inherited mode can narrow to what the selected provider offers.
+    if id.len == 0 && can_narrow { e.mode = ""; id = pick(e, selection, true, 0) }
+    if id.len == 0 { return .Err(none) }
+    selection.sets("instanceId", id)
+    .Ok(selection)
+}
+
 priv fn unavailable(id: str, why: str) -> t3.orch.Refused {
     t3.orch.Refused { name: "ThreadManagementProviderInstanceUnavailableError", message: "Requested provider instance \"$id\" $why." }
+}
+
+/// Failover can cover a temporary outage, but not a disabled driver or a missing adapter.
+priv fn replaceable(p: t3.V) -> bool {
+    t3.instances.known(p.str("driver")) && p.str("availability") != "unavailable" && (!p.bool("enabled") || p.str("status") != "disabled")
+}
+
+priv fn named_seat(e: Inputs, selection: t3.V, allow: bool) -> Result<str, t3.orch.Refused> {
+    let id = selection.str("instanceId")
+    let p = t3.tool_models.provider_of(e.providers, id)
+    let why = issue(e, p, selection, false)
+    if why.len == 0 { return .Ok(id) }
+    if pool(e.settings, id).len == 0 { return .Err(unavailable(id, why)) }
+    if !allow { return .Err(unavailable(id, "$why; pass allowPoolFailover: true to use another pool instance")) }
+    if !replaceable(p) { return .Err(unavailable(id, why)) }
+    let to = pick(e, selection, false, 0)
+    if to.len > 0 { return .Ok(to) }
+    .Err(unavailable(id, "$why, and no other pool instance can take ${selection.str("model")}"))
+}
+
+/// Check the replacement's catalog and modes while keeping the original request for dispatch.
+pub fn failover(project: str, mode: str, all: Vec<t3.V>, selection: t3.V, can_narrow: bool) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+    let p = t3.tool_models.provider_of(all, selection.str("instanceId"))
+    if !replaceable(p) {
+        return .Err(t3.tools.failed("provider_unavailable", "Provider ${selection.str("instanceId")} is disabled or has no V2 adapter."))
+    }
+    let e = Inputs { settings: t3.V { raw: t3.settings.now() }, providers: all.clone(), project: project.clone(), mode: mode.clone(), now: t3.core.now_ms() }
+    let seat = named_seat(e, selection, true)
+    if seat is .Err(_) && can_narrow { e.mode = ""; seat = named_seat(e, selection, true) }
+    match seat {
+        .Ok(id) => .Ok(t3.tool_models.provider_of(all, id))
+        .Err(err) => .Err(t3.tools.failed("invalid_request", err.message))
+    }
 }
 
 /// Only explicit MCP instance targets are named. A composer's explicit pick overrides
@@ -251,10 +367,7 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
     let moved = spent(e.settings, id)
     let to = ""
     if c.has("namedInstance") {
-        let why = issue(e, t3.tool_models.provider_of(e.providers, id), selection, false)
-        if why.len == 0 { return .None }
-        if c.bool("namedInstance.allowPoolFailover") { to = pick(e, selection, false, 0) }
-        if to.len == 0 { return .Some(unavailable(id, why)) }
+        to = match named_seat(e, selection, c.bool("namedInstance.allowPoolFailover")) { .Ok(id) => id, .Err(err) => return .Some(err) }
     } else if !first && !c.bool("modelSelectionExplicit") && !c.has("movedOffSpentInstanceId") && peers(e.settings, id, current) && (enabled(e, id) || moved) && enabled(e, current) {
         to = current
     } else if moved {
@@ -265,10 +378,24 @@ priv fn resolve(e: Inputs, seat: t3.V, first: bool, alias: str, mut c: t3.V) -> 
         to = pick(e, selection, true, rotation.to_u64())
         if to.len == 0 && alias.len == 0 { return .Some(unavailable(id, "has no eligible pool member for this model")) }
     }
-    if to.len > 0 && to != id {
+    if to.len > 0 && (to != id || c.bool("namedInstance.allowPoolFailover")) {
+        // Preflight already checked the parent's held mode on the validated seat.
+        if to != c.str("namedInstance.validatedInstanceId") && first && alias.len == 0 && c.str("creationSource") == "mcp" && selection.get("options").len() > 0 {
+            let p = t3.tool_models.provider_of(e.providers, to)
+            let model = selection.str("model")
+            let d = t3.tool_models.descriptors(t3.tool_models.advertised(p, model))
+            let options = selection.get("options")
+            match t3.tool_models.checked(p, model, options, d) {
+                .Ok(o) => selection.set("options", o)
+                .Err(_) => return .Some(unavailable(to, "does not support the selected options for $model"))
+            }
+            if t3.tool_models.own_mode(e.mode, options, d, t3.js_null()) is .Some(_) {
+                return .Some(t3.orch.Refused { name: "OrchestratorRuntimeModeAboveCeilingError", message: "Only a full-access caller may set the agent's mode on provider $to." })
+            }
+        }
         selection.sets("instanceId", to)
         c.set("modelSelection", selection)
-        if moved && c.str("type") != "delegated_task.request" { c.sets("movedOffSpentInstanceId", id) }
+        if moved && to != id && c.str("type") != "delegated_task.request" { c.sets("movedOffSpentInstanceId", id) }
     }
     .None
 }
@@ -282,7 +409,14 @@ pub fn prepare(mut c: t3.V, t: t3.V, launch: bool = false) -> Option<t3.orch.Ref
     let s = t3.V { raw: t3.settings.now() }
     if alias.len == 0 && !c.has("namedInstance") && pool(s, id).len == 0 && !spent(s, id) { return .None }
     let first = launch || c.str("type") == "delegated_task.request" || t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ?", [.Text(t.str("id"))])? == 0
-    let e = inputs(s, if launch { c.str("projectId") } else { t.str("projectId") }, if c.has("runtimeMode") { c.str("runtimeMode") } else { t.str("runtimeMode") })
+    let project = if launch { c.str("projectId") } else { t.str("projectId") }
+    // Use the same workspace catalog that MCP checked before handing the start to dispatch.
+    let cwd = ""
+    if c.str("creationSource") == "mcp" {
+        if launch { cwd = if c.str("workspaceStrategy.type") == "existing_worktree" { c.str("workspaceStrategy.worktreePath") } else { t3.projects.root(project)? } }
+        else if c.str("type") == "delegated_task.request" { cwd = t3.tool_models.folder(t)? }
+    }
+    let e = inputs(s, project, if c.has("runtimeMode") { c.str("runtimeMode") } else { t.str("runtimeMode") }, cwd)
     resolve(e, seat, first, alias, mut c)
 }
 

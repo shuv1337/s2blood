@@ -4,15 +4,15 @@ namespace t3.tool_models
 priv const LISTED: u64 = 8
 
 /// A choice of agent for new work: its model selection, and the runtime modes that agent offers.
-pub struct Target { selection: t3.V, modes: t3.V }
+pub struct Target { selection: t3.V, modes: t3.V, validated_instance: str = "" }
 
 priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, message) }
 
 /// The agents as last checked, each listing the models its folder's own settings add.
 pub fn providers(cwd: str) -> Vec<t3.V> needs { t3.World } {
     let out: Vec<t3.V> = []
-    for p in t3.provider_store.all() {
-        let v = t3.V { raw: p.clone() }
+    for p in move t3.provider_store.all() {
+        let v = t3.V { raw: p }
         if cwd.len > 0 { let l = v.get("workspaceSnapshots"); for i in 0..l.len() { let w = l.item(i); if w.str("cwd") == cwd && w.has("models") { v.set("models", w.get("models")) } } }
         out.push(v)
     }
@@ -129,15 +129,43 @@ pub fn capabilities(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3
     out.sets("runtimeMode", g.runtime)
     out.sets("interactionMode", g.interaction)
     out.set("providers", list)
+    let settings = t3.V { raw: t3.settings.now() }
+    let pools = t3.js("[]")
+    for group in t3.provider_route.pools(settings, move all, project) { pools.push(shown_pool(group, settings, had, terms)) }
+    out.set("pools", pools)
     .Ok(out.bytes())
 }
 
-priv fn shown(p: t3.V, on: bool, had: t3.V, terms: Vec<str>) -> t3.V needs { t3.World } {
-    let id = p.str("instanceId")
-    let why = constraints(p, on && p.bool("enabled"))
-    let all = visible(p, preferences(id))
-    let starred = favorites(p)
-    let about = low("$id ${p.str("driver")} ${p.str("displayName")}")
+priv fn shown_pool(group: t3.provider_route.Pool, settings: t3.V, had: t3.V, terms: Vec<str>) -> t3.V {
+    let prefs = settings.get("providerModelPreferences")
+    let merged = t3.js("{}")
+    merged.set("modelOrder", prefs.get_key(group.catalog.str("instanceId")).get("modelOrder"))
+    let hidden = t3.js("[]")
+    for id in group.ids {
+        let list = prefs.get_key(id).get("hiddenModels")
+        for k in 0..list.len() { hidden.push(list.item(k)) }
+    }
+    merged.set("hiddenModels", hidden)
+    let pinned: Vec<str> = []
+    let stars = settings.get("favorites")
+    for i in 0..stars.len() { if group.ids.contains(stars.item(i).str("provider")) { pinned.push(stars.item(i).str("model")) } }
+    if group.ids.contains(had.str("instanceId")) { pinned.push(had.str("model")) }
+    let (listed, omitted) = catalog(group.catalog, merged, pinned, terms)
+    let models = t3.js("[]")
+    for m in listed { models.push(m.get("slug")) }
+    let o = t3.js("{}")
+    o.sets("pool", group.driver)
+    o.sets("driver", group.driver)
+    o.sets("label", t3.provider_route.pool_label(group.driver))
+    o.set("memberInstanceIds", t3.js(std.json.encode(group.ids)))
+    o.set("models", models)
+    if omitted > 0 { o.seti("omittedModels", omitted.to_i64()) }
+    o
+}
+
+priv fn catalog(p: t3.V, prefs: t3.V, pinned: Vec<str>, terms: Vec<str>) -> (Vec<t3.V>, u64) {
+    let all = visible(p, prefs)
+    let about = low("${p.str("instanceId")} ${p.str("driver")} ${p.str("displayName")}")
     let wanted: Vec<str> = []
     for w in terms { if !whole(about, w) && (!about.contains(w) || all.any({ m => said(m).contains(w) })) { wanted.push(w.clone()) } }
     let listed: Vec<t3.V> = []
@@ -147,14 +175,25 @@ priv fn shown(p: t3.V, on: bool, had: t3.V, terms: Vec<str>) -> t3.V needs { t3.
     } else {
         most = all.len()
         let driver = p.str("driver")
-        let every = driver == "codex" || driver == "claudeAgent" || driver == "muse"
+        let every = driver is "codex" | "claudeAgent" | "muse" | "grok" | "antigravity"
         let current: u64 = 0
         for m in all {
             let show = false
             if !m.bool("isLegacy") { show = every || current < LISTED; current += 1 }
-            if show || m.bool("isCustom") || (had.str("instanceId") == id && had.str("model") == m.str("slug")) || starred.any({ s => s == m.str("slug") }) { listed.push(m.clone()) }
+            if show || m.bool("isCustom") || pinned.contains(m.str("slug")) { listed.push(m.clone()) }
         }
     }
+    let omitted = most - listed.len()
+    (listed, omitted)
+}
+
+priv fn shown(p: t3.V, on: bool, had: t3.V, terms: Vec<str>) -> t3.V needs { t3.World } {
+    let id = p.str("instanceId")
+    let why = constraints(p, on && p.bool("enabled"))
+    let starred = favorites(p)
+    let pinned = starred.clone()
+    if had.str("instanceId") == id { pinned.push(had.str("model")) }
+    let (listed, omitted) = catalog(p, preferences(id), pinned, terms)
     let list = t3.js("[]")
     for m in listed {
         let x = t3.js("{}")
@@ -186,7 +225,7 @@ priv fn shown(p: t3.V, on: bool, had: t3.V, terms: Vec<str>) -> t3.V needs { t3.
     o.set("driverKind", p.get("driver"))
     o.setq("displayName", p.str("displayName"))
     o.set("models", list)
-    if most > listed.len() { o.seti("omittedModels", (most - listed.len()).to_i64()) }
+    if omitted > 0 { o.seti("omittedModels", omitted.to_i64()) }
     if p.get("supportedRuntimeModes").len() > 0 { o.set("runtimeModes", p.get("supportedRuntimeModes")) }
     o.setb("canRunChildTask", why.len() == 0)
     o.setb("canRunCrossProviderChildTask", why.len() == 0)
@@ -315,30 +354,43 @@ pub fn own_mode(runtime: str, picked: t3.V, d: t3.V, held: t3.V) -> Option<t3.to
 
 // Picking
 
+pub fn named(want: t3.V, validated_instance: str = "") -> t3.V {
+    let o = t3.js("{}")
+    o.setb("allowPoolFailover", want.bool("allowPoolFailover"))
+    if want.bool("allowPoolFailover") && validated_instance.len > 0 { o.sets("validatedInstanceId", validated_instance) }
+    o
+}
+
 /// The agent, model and options for new work asked for with `want`, taken from the calling thread where left out.
 /// `again` repeats an accepted request, which nothing that changed since may refuse.
-pub fn pick(t: t3.V, want: t3.V, again: bool) -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+pub fn pick(t: t3.V, want: t3.V, again: bool, mode: str = "", can_narrow: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
     let cwd = folder(t)?
-    let r = resolve(t, want, providers(cwd), again)
+    if want.has("pool") {
+        if want.has("providerInstanceId") || want.has("driverKind") { return .Err(no("invalid_request", "Pass target.pool, or providerInstanceId or driverKind, not both.")) }
+        let chosen = match t3.provider_route.pool_start(t.str("projectId"), cwd, mode, want, t.get("modelSelection"), can_narrow) { .Ok(s) => s, .Err(a) => return .Err(a) }
+        return resolve(t, want, providers(cwd), again, mode, chosen)
+    }
+    let r = resolve(t, want, providers(cwd), again, mode, t3.js_null(), can_narrow)
     let id = if want.has("providerInstanceId") { want.str("providerInstanceId") } else if want.has("driverKind") { "" } else { t.str("modelSelection.instanceId") }
-    if id.len > 0 {
+    if id.len > 0 && !again && !want.bool("allowPoolFailover") {
         if r is .Err(.Fail(b)) {
             let code = t3.js_bytes(b.view_of()).str("code")
             if code == "provider_unavailable" || code == "model_unavailable" {
                 // What was last heard of the agent may be out of date.
                 t3.provider_store.refresh(id, false)
                 if cwd.len > 0 { t3.provider_store.refresh_directory(id, cwd, false) }
-                return resolve(t, want, providers(cwd), again)
+                return resolve(t, want, providers(cwd), again, mode, t3.js_null())
             }
         }
     }
     r
 }
 
-priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Target, t3.tools.Answer> needs { t3.World } {
+priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool, mode: str, chosen: t3.V, can_narrow: bool = false) -> Result<Target, t3.tools.Answer> needs { t3.World } {
     let had = t.get("modelSelection")
     let driver = want.str("driverKind")
-    let id = want.str("providerInstanceId")
+    let id = if chosen.is_null() { want.str("providerInstanceId") } else { chosen.str("instanceId") }
+    let asked = if chosen.is_null() { want.str("model") } else { chosen.str("model") }
     if id.len == 0 && driver.len > 0 {
         let some = false
         let healthy: Vec<str> = []
@@ -358,12 +410,19 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Targ
     if p.is_null() { return .Err(no("provider_unavailable", "Provider instance $id is not registered.")) }
     if driver.len > 0 && p.str("driver") != driver { return .Err(no("invalid_request", "Provider instance $id uses driver ${p.str("driver")}, not $driver.")) }
     let why = constraints(p, p.bool("enabled"))
-    if why.len() > 0 { return .Err(no("provider_unavailable", "Provider $id cannot run a child task: ${std.text.join(why, " ")}")) }
+    let replaceable = want.has("providerInstanceId") && want.bool("allowPoolFailover")
+    if why.len() > 0 && !replaceable { return .Err(no("provider_unavailable", "Provider $id cannot run a child task: ${std.text.join(why, " ")}")) }
     let same = id == had.str("instanceId")
-    let asked = want.str("model")
     let (family, thinking) = if asked.len > 0 { suffixed(p, asked) } else { ("", t3.js_null()) }
     let model = if family.len > 0 { family.clone() } else if asked.len > 0 { asked.clone() } else if same { had.str("model") } else if again { p.get("models").item(0).str("slug") } else { default_model(p) }
     if model.len == 0 { return .Err(no("model_unavailable", "Provider $id has no model available for inheritance.")) }
+    let s = t3.js("{}")
+    s.sets("instanceId", id)
+    s.sets("model", model)
+    if replaceable && !again {
+        p = match t3.provider_route.failover(t.str("projectId"), mode, all, s, can_narrow) { .Ok(peer) => peer, .Err(a) => return .Err(a) }
+        same = p.str("instanceId") == had.str("instanceId")
+    }
     let other = if asked.len > 0 { switched(p, model, want.get("options")) } else { t3.js_null() }
     if asked.len > 0 && other.is_null() { if listed(p, model) is .Some(a) { return .Err(a) } }
     let m = advertised(p, model)
@@ -380,11 +439,8 @@ priv fn resolve(t: t3.V, want: t3.V, all: Vec<t3.V>, again: bool) -> Result<Targ
         for i in 0..options.len() { put(mut merged, options.item(i)) }
         out = merged
     }
-    let s = t3.js("{}")
-    s.sets("instanceId", id)
-    s.sets("model", model)
     if !out.is_null() { s.set("options", out) }
-    .Ok(Target { selection: s, modes: p.get("supportedRuntimeModes") })
+    .Ok(Target { selection: s, modes: p.get("supportedRuntimeModes"), validated_instance: p.str("instanceId") })
 }
 
 priv fn put(mut list: t3.V, o: t3.V) {
@@ -431,6 +487,38 @@ pub fn runtime(parent: str, asked: str, to: Target) -> Result<str, t3.tools.Answ
     }
     if !inherited { return .Err(no("invalid_request", "Provider ${to.selection.str("instanceId")} does not offer runtime mode $mode, so it would run as approval-required. Use one of: ${std.text.join(all, ", ")}.")) }
     .Ok(if best == "" { "approval-required" } else { best })
+}
+
+test "MCP pools: same-seat failover keeps a restricted parent's held agent mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/t3b-mode-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all("$dir/userdata")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(t3.acp_registry.lab(dir)), t3.store.Store.Live(conns), t3.auth.Keys.Live([]), t3.app.App.Live } {
+            std.sys.Fs.write_atomic(t3.settings.path(), r#"{"providerInstances":{"a":{"driver":"cursor","enabled":true,"disableOnUsageLimit":true},"b":{"driver":"cursor","enabled":true,"disableOnUsageLimit":true}}}"#)?
+            assert t3.settings.reload()
+            let p = t3.js(r#"{"driver":"cursor","enabled":true,"installed":true,"status":"ready","models":[{"slug":"shared","capabilities":{"optionDescriptors":[{"id":"control","type":"boolean","role":"mode"}]}}]}"#)
+            for id in ["a", "b"] {
+                p.sets("instanceId", id)
+                t3.memory.Memory.put("providers:snap:$id", p.bytes().view_of())
+            }
+            t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p', 'project', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
+            let outside = t3.tools.Caller { session: "outside", access: "full-access", capabilities: ["orchestration"] }
+            let parent = call(outside, "t3_thread_launch", r#"{"title":"Parent","projectId":"p","runtimeMode":"approval-required","modelSelection":{"instanceId":"a","model":"shared","options":{"control":true}},"message":"Start","workspaceStrategy":{"type":"root","branch":"main"}}"#)?
+            let who = t3.tools.Caller { session: "agent", thread: parent.str("threadId"), instance: "a", capabilities: ["orchestration"] }
+            let held = t3.orch.thread(who.thread)?
+            assert held.str("runtimeMode") == "approval-required" && held.get("modelSelection.options").item(0).bool("value")
+            let task = call(who, "delegate_task", r#"{"task":"Check","target":{"providerInstanceId":"a","allowPoolFailover":true}}"#)?
+            assert task.str("providerInstanceId") == "a"
+            assert t3.orch.thread(task.str("childThreadId"))?.get("modelSelection.options").same(held.get("modelSelection.options"))
+            // If preflight checked b and a recovered, a's mode still needs validation.
+            let changed = t3.js(r#"{"type":"delegated_task.request","creationSource":"mcp","namedInstance":{"allowPoolFailover":true,"validatedInstanceId":"b"}}"#)
+            changed.set("modelSelection", held.get("modelSelection"))
+            assert t3.provider_route.prepare(mut changed, held)? is .Some(e) && e.name == "OrchestratorRuntimeModeAboveCeilingError"
+        }
+    }
 }
 
 test "options are checked against what a model offers" {
