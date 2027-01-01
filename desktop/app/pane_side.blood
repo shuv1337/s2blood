@@ -13,7 +13,11 @@ fn Live.bind_side(mut s: Live, reconnect: bool = false) {
     let thread = if tab is .Some(t) { t.thread_id() ?? "" } else { "" }
     if s.binding.is_active() && !reconnect && thread == s.binding.thread_id { return }
     if s.binding.is_active() {
-        s.side_drafts.insert(s.binding.thread_id.clone(), s.side_composer.text())
+        let text = s.side_composer.text()
+        let files = s.side_composer.take_attachments()
+        if text != "" || !files.is_empty() {
+            s.side_drafts.insert(s.binding.thread_id.clone(), SavedDraft { text, files: move files })
+        }
     }
     if s.binding.is_active() || thread != "" {
         let _ = s.binding.open(slot, thread)
@@ -21,7 +25,10 @@ fn Live.bind_side(mut s: Live, reconnect: bool = false) {
         s.side_run = ""
         s.side_timeline = s2blood.render.TimelineState.new(s.desk.theme(), s.height)
         s.side_composer = s2blood.views.composer.Composer.new(s.servers[i].providers.clone())
-        s.side_composer.set_text(s.side_drafts.remove(thread) ?? "")
+        if s.side_drafts.remove(thread) is .Some(saved) {
+            s.side_composer.set_text(saved.text)
+            s.side_composer.restore_attachments(move saved.files)
+        }
         s.sync_access()
         s.layout()
         s.pending.push(.Side { slot, parent: s.opened.id.clone(), thread: thread.clone(), generation: s.binding.generation })
@@ -173,6 +180,16 @@ fn Live.fork_chat(mut s: Live) {
 fn Live.inspect_action(mut s: Live, move msg: s2blood.views.inspector.Msg) {
     let intent = s2blood.views.inspector.update(mut s.inspector, move msg)
     if s.inspector.thread_id != s.opened.id || s.opened.id == "" { return }
+    if intent is .OpenScheduledTasks {
+        let i = s.index(s.opened.slot) ?? return
+        if s.desk.settings_environment() != i {
+            let _ = s2blood.views.sidebar.update(mut s.desk.sidebar, .PickEnvironment { environment: i })
+            s.choose_project(0)
+        }
+        s.desk.open_settings(.ScheduledTasks)
+        s.sync_settings()
+        return
+    }
     if intent is .OpenSideThread { thread_id } {
         s.open_chat(thread_id)
         if s.panes(s.width, s.height).inspector_mode is .Popover { s.desk.inspector_open = false }

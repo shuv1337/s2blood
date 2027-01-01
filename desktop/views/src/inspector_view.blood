@@ -14,6 +14,10 @@ pub struct Automation {
     pub title: str
     pub enabled: bool
     pub schedule: str
+    pub prompt: str = ""
+    pub last_status: str = "never"
+    pub last_run: str = ""
+    pub next_run: str = ""
     pub is_webhook: bool = false
     pub running: bool = false
     pub failed: bool = false
@@ -71,6 +75,7 @@ pub enum Intent {
     AddProjectScript
     RunProjectScript { id: str }
     OpenDiffTab
+    OpenScheduledTasks
     RunAutomation { id: str }
     SetAutomationEnabled { id: str, enabled: bool }
     OpenSideThread { thread_id: str }
@@ -100,7 +105,7 @@ pub fn update(mut m: Inspector, move msg: Msg) -> Intent {
         }
         .Choose { id } => { m.selected_provider = id; m.picking = false }
         .Request(action) => {
-            if m.read_only && !(action is .OpenSideThread { .. }) { return .None }
+            if m.read_only && !(action is .OpenSideThread { .. } | .OpenScheduledTasks) { return .None }
             if action is .SetAutomationEnabled { .. } { m.editing = "" }
             return action
         }
@@ -220,15 +225,15 @@ priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Token
     let first = std.num.min((m.task_scroll / TASK_ROW + 0.5).to_u64(), m.automations.len() - count)
     let at_end = first + count == m.automations.len()
     v.row("tasks", ui.Box { h: .Fixed(TASK_HEADER), align: .Center }) { mut v =>
-        label(mut v, "heading", "Automations", width - 72.0, t.text_muted, true)
+        label(mut v, "heading", "Scheduled tasks", width - 84.0, t.text_muted, true)
         v.describe_heading()
         if count < m.automations.len() {
             icon_action(mut v, "previous", "Previous automation", .ChevronUp, first > 0, t, .ScrollTasks { dy: -TASK_ROW }, 13.0)
             icon_action(mut v, "next", "Next automation", .ChevronDown, !at_end, t, .ScrollTasks { dy: TASK_ROW }, 13.0)
         }
-        symbol(mut v, .Sliders, t.text_muted)
+        icon_action(mut v, "manage", "Open scheduled tasks", .Sliders, true, t, .Request(.OpenScheduledTasks))
     }
-    if m.automations.is_empty() { label(mut v, "empty", "No automations", width, t.text_muted); return }
+    if m.automations.is_empty() { label(mut v, "empty", "No scheduled tasks", width, t.text_muted); return }
     v.col("automations-scroll", ui.Box { h: .Fixed(TASK_ROW * count.to_f32()) }) { mut v =>
         for i in first..first + count {
             let a = m.automations[i]
