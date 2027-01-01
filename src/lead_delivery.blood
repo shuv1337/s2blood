@@ -15,12 +15,12 @@ fn supervised(ctx: Context, id: str) -> t3.V {
 
 fn validate_change(db: t3.sqlite.Db, p: t3.orch.Plan) needs { t3.sqlite.Lib, t3.core.Cfg, t3.memory.Memory, std.sys.Clock } fails { t3.sqlite.SqlError, Denied } {
     let ctx = local_context(db)?
-    let ceiling = t3.store.text(db, "select json_object('runtime',max_runtime_mode,'interaction',max_interaction_mode) from shuv_supervisor_deliveries where admission_origin='inbound' and claimed_target_environment_id=? and claimed_target_thread_id=? and state in ('pending','dispatched','superseding','cancelling') and max_runtime_mode is not null order by rowid limit 1", [.Text(ctx.here.clone()), .Text(p.thread.clone())])?
-    if ceiling is .Some(text) {
-        let cap = t3.js(text)
-        for ev in p.events {
-            if ev.kind != "thread.runtime-mode-updated" && ev.kind != "thread.interaction-mode-updated" { continue }
-            let asked = modes(t3.js_bytes(ev.payload.view_of()))
+    let ceilings = t3.js(t3.store.text(db, "select coalesce(json_group_array(json_object('runtime',max_runtime_mode,'interaction',max_interaction_mode)),'[]') from shuv_supervisor_deliveries where admission_origin='inbound' and claimed_target_environment_id=? and claimed_target_thread_id=? and state in ('pending','dispatched','superseding','cancelling') and max_runtime_mode is not null", [.Text(ctx.here.clone()), .Text(p.thread.clone())])? ?? "[]")
+    for ev in p.events {
+        if ev.kind != "thread.runtime-mode-updated" && ev.kind != "thread.interaction-mode-updated" { continue }
+        let asked = modes(t3.js_bytes(ev.payload.view_of()))
+        for i in 0..ceilings.len() {
+            let cap = ceilings.item(i)
             if t3.mcp_http.rank(asked.runtime) > t3.mcp_http.rank(cap.str("runtime")) ||
                 (asked.interaction == "default" && cap.str("interaction") == "plan") {
                 fail denied("An inbound supervisor wake is queued under a narrower mode ceiling.")

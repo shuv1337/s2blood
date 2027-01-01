@@ -961,13 +961,16 @@ test "lead supervision: peer session identity cannot be forged or reused across 
             assert denied_cancel.bool("ok") == false && err_code(denied_cancel) == "capability_denied"
             let ghost = t3.tools.Caller { client: "missing-session", linked: true, label: "${t3.peers_links.PREFIX}Peer B", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
             assert err_code(wake_outcome(ghost, "t3_lead_wake_deliver", deliver_args(w, "target", 1))?) == "capability_denied"
-            // Raising a target thread above an admitted queued wake ceiling is refused.
-            create("ceiling", "auto", "default")?
-            let narrow = t3.tools.Caller { client: "sess-c", linked: true, label: "${t3.peers_links.PREFIX}Peer C", access: "full-access", runtime: "auto", interaction: "default", capabilities: ["orchestration"], links: true }
-            let ceiling_wake = wake_outcome(narrow, "t3_lead_wake_deliver", deliver_args(wake_of("peer-c", "worker-ceil", "completion", "run-ceil", "terminal", "Ceil"), "ceiling", 1, "auto", "default"))?
-            assert ceiling_wake.bool("ok") && ceiling_wake.str("value.status") == "queued"
-            assert t3.commands.dispatch(t3.js(r#"{"type":"thread.runtime-mode.set","commandId":"raise-ceiling","threadId":"ceiling","runtimeMode":"full-access"}"#))? is .Err(_)
-            assert t3.orch.thread("ceiling")?.str("runtimeMode") == "auto"
+            // Two queued wakes: A broad, B narrow; every wake's ceiling gates both mode raises.
+            create("ceiling", "auto", "plan")?
+            let broad = t3.tools.Caller { client: "sess-c", linked: true, label: "${t3.peers_links.PREFIX}Peer C", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            let narrow = t3.tools.Caller { client: "sess-c", linked: true, label: "${t3.peers_links.PREFIX}Peer C", access: "full-access", runtime: "auto", interaction: "plan", capabilities: ["orchestration"], links: true }
+            assert wake_outcome(broad, "t3_lead_wake_deliver", deliver_args(wake_of("peer-c", "worker-a", "completion", "run-ceil-a", "terminal", "A"), "ceiling", 1, "auto", "plan"))?.str("value.status") == "queued"
+            assert wake_outcome(narrow, "t3_lead_wake_deliver", deliver_args(wake_of("peer-c", "worker-b", "completion", "run-ceil-b", "terminal", "B"), "ceiling", 1, "auto", "plan"))?.str("value.status") == "queued"
+            assert t3.commands.dispatch(t3.js(r#"{"type":"thread.runtime-mode.set","commandId":"raise-runtime","threadId":"ceiling","runtimeMode":"full-access"}"#))? is .Err(_)
+            assert t3.commands.dispatch(t3.js(r#"{"type":"thread.interaction-mode.set","commandId":"raise-interaction","threadId":"ceiling","interactionMode":"default"}"#))? is .Err(_)
+            let cthread = t3.orch.thread("ceiling")?
+            assert cthread.str("runtimeMode") == "auto" && cthread.str("interactionMode") == "plan"
         }
     }
 }
