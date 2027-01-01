@@ -1,0 +1,48 @@
+/// Sessions of devices that come in through S2 Connect (`EnvironmentAuth.ts`).
+namespace t3.auth
+
+priv fn label_of(session: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.read_text("select client_label from auth_sessions where session_id = ?1", [.Text(session.clone())])? ?? ""
+}
+
+test "an S2 Connect device is listed under its own name, and its login ends at its own minute" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = t3.core.scratch("auth-connect")?
+        std.sys.Fs.make_dir_all("$dir/secrets")?
+        let conns = t3.store.Connections.open("$dir/a.sqlite")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: dir.clone(), state: dir.clone(), client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "", machine: "", started: "", env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), Keys.Live(secret(dir, "server-signing-key")?) } {
+            // Every device comes in on a code with the same label, so one that says its own name keeps it.
+            let began = t3.core.now_ms()
+            let named = exchange(connect_code("key-a", false)?.0, .None, Client { label: .Some("Sam's phone") }, .Some(t3.dpop.Proof { thumbprint: "key-a", jti: "1", iat: 0 }))?
+            assert label_of(named.id)? == "Sam's phone"
+            let plain = exchange(connect_code("key-b", false)?.0, .None, Client {}, .Some(t3.dpop.Proof { thumbprint: "key-b", jti: "2", iat: 0 }))?
+            assert label_of(plain.id)? == "S2 Connect"
+            // A pairing link's label is a name somebody chose for it, and stays.
+            let chosen = exchange(pair(NewLink { label: .Some("Work laptop") })?.code, .None, Client { label: .Some("Chrome") }, .None)?
+            assert label_of(chosen.id)? == "Work laptop"
+            let unnamed = exchange(pair(NewLink {})?.code, .None, Client { label: .Some("Chrome") }, .None)?
+            assert label_of(unnamed.id)? == "Chrome"
+
+            // A login lasts 50 to 60 minutes, the same for a device each time, so that devices do not all renew together.
+            for (got, key) in [(named.clone(), "key-a"), (plain.clone(), "key-b")] {
+                let lasts = got.expires - began
+                assert lasts >= connect_ttl(key) && lasts < connect_ttl(key) + 60_000
+            }
+            let again = exchange(connect_code("key-a", false)?.0, .None, Client {}, .Some(t3.dpop.Proof { thumbprint: "key-a", jti: "3", iat: 0 }))?
+            assert again.expires >= named.expires
+            let seen: Vec<i64> = []
+            for i in 0..200 {
+                let ttl = connect_ttl("device-$i")
+                assert ttl >= 3_000_000 && ttl <= 3_600_000 && ttl % 1000 == 0 && ttl == connect_ttl("device-$i")
+                if !seen.contains(ttl) { seen.push(ttl) }
+            }
+            assert seen.len() > 100
+            // Any other proof-bound login keeps the whole hour.
+            let link = exchange(pair(NewLink {})?.code, .None, Client {}, .Some(t3.dpop.Proof { thumbprint: "key-c", jti: "4", iat: 0 }))?
+            assert link.expires - began >= 3_600_000
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
