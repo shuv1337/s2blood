@@ -332,9 +332,42 @@ fn reference(project: str, t: t3.reviews_target.Target) -> t3.V {
 /// The caller's thread, the pull request it means (its branch's without a number) and how that is read.
 pub struct Found { thread: t3.V, home: t3.reviews_target.Home, target: t3.reviews_target.Target, ref: t3.V }
 
-fn locate(who: t3.tools.Caller, i: t3.V) -> Found needs { t3.World } fails { t3.reviews_target.Bad, t3.sqlite.SqlError } {
+const PR_URL_EXAMPLE: str = "https://github.com/owner/repo/pull/123"
+
+/// `pull_request_read` takes a URL in `repository`, where the other tools take a repository name.
+fn resolve_read_target(named: t3.V, home: t3.reviews_target.Home) -> t3.reviews_target.Target fails { t3.reviews_target.Bad } {
+    t3.reviews_target.resolve(named, .Some(home.clone())) catch {
+        t3.reviews_target.Bad { tag, message, rest } => fail t3.reviews_target.Bad { tag: tag.clone(), rest, message: match tag {
+            "PullRequestHostRequiredError" => "This thread's project has no recognised remote. Pass the full PR URL in repository (for example, $PR_URL_EXAMPLE).",
+            "PullRequestUrlInvalidError" => "This is not a recognised pull request URL. Pass the full PR URL in repository (for example, $PR_URL_EXAMPLE), or pass repository and number.",
+            "PullRequestTargetIncompleteError" => "Pass repository and number (default: this project's), or the full PR URL in repository.",
+            "PullRequestUrlUnavailableError" => "This thread's project is on a host with no known pull request URL shape. Pass the full PR URL in repository (for example, $PR_URL_EXAMPLE).",
+            _ => message.clone(),
+        } }
+    }
+}
+
+fn read_url(i: t3.V, home: t3.reviews_target.Home) -> Option<t3.reviews_target.Target> fails { t3.reviews_target.Bad } {
+    let repository = i.str("repository")
+    if !repository.contains("://") { return .None }
+    let target = resolve_read_target(t3.js("{\"url\":${t3.q(repository)}}"), home)?
+    if i.has("number") && i.int("number") != target.number {
+        fail t3.reviews_target.Bad {
+            tag: "OrchestratorMcpFailure", rest: ",\"code\":\"invalid_request\"",
+            message: "repository is the URL of PR #${target.number}, but number is ${i.int("number")}. Pass repository (\"owner/name\") and number instead of a URL.",
+        }
+    }
+    .Some(target)
+}
+
+fn locate(who: t3.tools.Caller, i: t3.V, reads_url: bool = false) -> Found needs { t3.World } fails { t3.reviews_target.Bad, t3.sqlite.SqlError } {
     let thread = own(who)?
     let home = t3.reviews_target.home(thread.str("projectId"))? ?? fail no_project(i.str("repository"))
+    if reads_url {
+        if read_url(i, home)? is .Some(target) {
+            return Found { thread, home, target, ref: reference(home.project, target) }
+        }
+    }
     let links = t3.links.of(thread)
     let none = bad("PullRequestBranchHasNoneError", "This thread's branch has no known PR. Pass number, or open one with pull_request_create.")
     let named = t3.js("{}")
@@ -355,7 +388,7 @@ fn locate(who: t3.tools.Caller, i: t3.V) -> Found needs { t3.World } fails { t3.
         if b.is_null() { fail none }
         for k in ["url", "repository", "number"] { named.set(k, b.get(k)) }
     }
-    let t = t3.reviews_target.resolve(named, .Some(home.clone()))?
+    let t = if reads_url { resolve_read_target(named, home)? } else { t3.reviews_target.resolve(named, .Some(home.clone()))? }
     let ref = reference(home.project, t)
     if fresh { if seen("summary", ref)?.str("headBranch") != thread.str("branch") { fail none } }
     Found { thread, home, target: t, ref }
@@ -380,7 +413,7 @@ fn packed(json: str) -> str { std.enc.base64_str(std.bytes.of_str(json), .UrlNoP
 fn read(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { t3.reviews_target.Bad, t3.sqlite.SqlError } {
     let from = if i.has("cursor") { cursor(i.str("cursor"), PLACE)? } else { t3.js_null() }
     let talk = from.defined("includeResolved")
-    let f = locate(who, i)?
+    let f = locate(who, i, true)?
     // A cursor continues the one section it came from, with that read's options.
     let want: Vec<str> = []
     if !i.has("cursor") { let l = i.get("include"); for j in 0..l.len() { want.push(l.item(j).text()) } }
