@@ -105,7 +105,7 @@ fn send_event(mut c: s2blood.net.Client, mut r: Route, move pending: PendingSend
         .Dispatch(_) | .Broken => {}
         .Create(thread) => {
             send.thread = thread
-            let _ = out.send(Notice { slot: r.slot, thread: send.thread.clone(), change: .Created })
+            let _ = out.send(Notice { slot: r.slot, thread: send.thread.clone(), change: .Created(send.project.clone()) })
             follow_send(mut c, mut r, move key, move send, out)?
         }
         .Interrupt => {
@@ -132,7 +132,8 @@ fn Route.confirm_send(mut r: Route, message: str) {
 /// The socket went while these were unanswered. Any of them may have arrived.
 fn Route.fail_sends(mut r: Route, out: std.sync.Channel<Notice>) {
     let sends = std.mem.take(mut r.sends)
-    for pending in move sends {
+    // Newest first. Each draft returns above what its composer holds, so the oldest ends on top.
+    while sends.try_pop() is .Some(pending) {
         let PendingSend { send, .. } = move pending
         send_failed(out, r.slot, move send, true)
     }
@@ -141,7 +142,7 @@ fn Route.fail_sends(mut r: Route, out: std.sync.Channel<Notice>) {
 /// Closes a route's connection, tells the window why, then gives back what was
 /// on its way, in that order: the words about a lost message are the last the
 /// status line gets. Every link that breaks ends here.
-fn drop_route(mut c: s2blood.net.Client, mut r: Route, reason: s2blood.net.Disconnect, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } {
+fn drop_route(mut c: s2blood.net.Client, mut r: Route, reason: s2blood.net.Disconnect, out: std.sync.Channel<Notice>, move broken: Option<Outbound> = .None) needs { s2blood.net.Wire } {
     c.disconnect()
     r.upload = .None
     r.checkout = .None
@@ -150,6 +151,7 @@ fn drop_route(mut c: s2blood.net.Client, mut r: Route, reason: s2blood.net.Disco
     let _ = r.side.on_slot_offline(r.slot)
     r.lost = reason
     notify(out, r, .Offline(reason))
+    if move broken is .Some(send) { send_failed(out, r.slot, move send, true) }
     r.fail_sends(out)
 }
 

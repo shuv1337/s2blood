@@ -10,12 +10,15 @@ struct OutputFrame {
     /// The server left out the start of the output.
     truncated: bool = false
     running: bool = false
+    /// Which of the window's requests to follow this answers.
+    serial: u64 = 0
 }
 
 /// The card a pane follows and the subscription that feeds it.
 struct OutputStream {
     key: Option<s2blood.net.Key> = .None
     item: str = ""
+    serial: u64 = 0
 }
 
 fn cancel_output(mut c: s2blood.net.Client, mut r: Route, side: bool) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
@@ -26,11 +29,11 @@ fn cancel_output(mut c: s2blood.net.Client, mut r: Route, side: bool) needs { s2
 
 /// Follows `item` in the pane's thread in place of what the pane followed
 /// before. An empty `item` only stops.
-fn request_output(mut c: s2blood.net.Client, mut r: Route, side: bool, item: str) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+fn request_output(mut c: s2blood.net.Client, mut r: Route, side: bool, item: str, serial: u64) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     cancel_output(mut c, mut r, side)?
     if item == "" { return }
     let thread = if side { r.side.thread_id.clone() } else { r.thread.clone() }
-    let stream = OutputStream { key: .Some(c.subscribe_command_output(thread, item)?), item: item.clone() }
+    let stream = OutputStream { key: .Some(c.subscribe_command_output(thread, item)?), item: item.clone(), serial }
     if side { r.side_output = move stream } else { r.output = move stream }
 }
 
@@ -38,9 +41,10 @@ fn request_output(mut c: s2blood.net.Client, mut r: Route, side: bool, item: str
 /// closes this card's feed and never reaches the socket's error path.
 fn output_event(mut r: Route, side: bool, e: s2blood.net.Event, out: std.sync.Channel<Notice>) {
     let item = if side { r.side_output.item.clone() } else { r.output.item.clone() }
+    let serial = if side { r.side_output.serial } else { r.output.serial }
     if !(e.kind is .Chunk) {
         if side { r.side_output = OutputStream {} } else { r.output = OutputStream {} }
-        if !(e.kind is .Success) { notify(out, r, .OutputFailed(item), true, side) }
+        if !(e.kind is .Success) { notify(out, r, .OutputFailed(serial), true, side) }
         return
     }
     let values = std.json.Cursor.new(e.json)
@@ -48,7 +52,7 @@ fn output_event(mut r: Route, side: bool, e: s2blood.net.Event, out: std.sync.Ch
         let kind = string_at(value, "kind")
         if !(kind is "replace" | "append") { continue }
         let frame = OutputFrame {
-            replace: kind == "replace", text: string_at(value, "text"),
+            replace: kind == "replace", text: string_at(value, "text"), serial,
             truncated: value.bool_or("truncated", false) ?? false, running: value.bool_or("running", false) ?? false
         }
         notify(out, r, .Output { item: item.clone(), frame }, true, side)

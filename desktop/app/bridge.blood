@@ -27,7 +27,7 @@ enum Job {
     CancelUpload { slot: u64, serial: u64 }
     Checkout { slot: u64, thread: str, request: CheckoutRequest }
     /// Follow the output of command card `item` in this pane's thread. An empty `item` stops.
-    Output { slot: u64, thread: str, item: str, side_gen: u64 = 0 }
+    Output { slot: u64, thread: str, item: str, side_gen: u64 = 0, serial: u64 = 0 }
     Clear
     Write { slot: u64, thread: str, mutation: Mutation, side_gen: u64 = 0 }
     Quit
@@ -66,9 +66,10 @@ enum Change {
     Diff(s2blood.render.DiffDocument)
     /// What the followed command card printed.
     Output { item: str, frame: OutputFrame }
-    /// The server would not stream this card's output.
-    OutputFailed(str)
-    Created
+    /// The server would not stream the output followed under this serial.
+    OutputFailed(u64)
+    /// A thread was made, for a send that started in this project.
+    Created(str)
 }
 struct Notice { slot: u64, thread: str = "", change: Change, side_gen: u64 = 0 }
 
@@ -286,6 +287,7 @@ fn request_diff(mut c: s2blood.net.Client, mut r: Route, turns: u64) needs { s2b
 fn open_thread(mut c: s2blood.net.Client, mut r: Route, thread: str, root: str, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     let body = c.fetch_thread(thread)?
     let data = transcript(std.json.Cursor.new(body)) catch { _ => fail s2blood.net.Error.Protocol }
+    for entry in data.entries { r.confirm_send(entry.id) }
     r.thread = thread.clone()
     r.stream = .Some(c.subscribe_thread(thread)?)
     r.cwd = if data.workspace.worktree != "" { data.workspace.worktree.clone() } else { root.clone() }
@@ -699,16 +701,18 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
                 }
             }
             .Open { thread, root, .. } => {
-                if (try open_thread(mut m.clients[ix], mut routes[i], thread, root, out)) is .Err(_) {
-                    notify(out, routes[i], if m.clients[ix].state() is .Offline { .Offline(routes[i].lost) } else { .Error })
+                if (try open_thread(mut m.clients[ix], mut routes[i], thread, root, out)) is .Err(e) {
+                    // Only the thread's own fetch can be refused here. The session is gone, and this socket with it.
+                    if e.reason() is .Unauthorized { drop_route(mut m.clients[ix], mut routes[i], .Unauthorized, out) }
+                    else { notify(out, routes[i], if m.clients[ix].state() is .Offline { .Offline(routes[i].lost) } else { .Error }) }
                 }
             }
-            .Output { thread, item, side_gen, .. } => {
+            .Output { thread, item, side_gen, serial, .. } => {
                 let side = side_gen != 0
                 let open = if side { routes[i].side.accepts_notice(target, thread, side_gen) } else { routes[i].thread == thread && thread != "" }
                 if !open { return }
-                if (try request_output(mut m.clients[ix], mut routes[i], side, item)) is .Err(_) && item != "" {
-                    notify(out, routes[i], .OutputFailed(item), true, side)
+                if (try request_output(mut m.clients[ix], mut routes[i], side, item, serial)) is .Err(_) && item != "" {
+                    notify(out, routes[i], .OutputFailed(serial), true, side)
                 }
             }
             .Side { parent, thread, generation, .. } => {
@@ -735,11 +739,11 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
                     let broke = online && !(m.clients[ix].state() is .Online)
                     let offline = m.clients[ix].state() is .Offline
                     // The link is reported down before any draft comes back.
-                    if broke { drop_route(mut m.clients[ix], mut routes[i], e.reason(), out) }
+                    if broke { drop_route(mut m.clients[ix], mut routes[i], e.reason(), out, std.mem.replace(mut draft, .None)) }
                     else if offline { notify(out, routes[i], .Offline(routes[i].lost)) }
                     match move draft {
-                        .Some(send) => send_failed(out, target, move send, broke)
-                        .None => { if !offline { notify(out, routes[i], .Error) } }
+                        .Some(send) => send_failed(out, target, move send, false)
+                        .None => { if !broke && !offline { notify(out, routes[i], .Error) } }
                     }
                 }
             }

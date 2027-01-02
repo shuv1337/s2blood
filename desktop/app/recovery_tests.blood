@@ -33,8 +33,8 @@ priv fn shell_output(t: s2blood.render.TimelineState, index: u64) -> (str, bool,
     ("", false, false)
 }
 
-priv fn output(item: str, replace: bool, text: str, truncated: bool = false) -> Change {
-    .Output { item: item.clone(), frame: OutputFrame { replace, text: text.clone(), truncated, running: true } }
+priv fn output(item: str, replace: bool, text: str, truncated: bool = false, serial: u64 = 1) -> Change {
+    .Output { item: item.clone(), frame: OutputFrame { replace, text: text.clone(), truncated, running: true, serial } }
 }
 
 priv fn banner_id() -> ui.Id {
@@ -245,8 +245,10 @@ test "an undelivered message returns to its composer, or waits in its thread's d
     // The link going down again, or the worker repeating that it is down, leaves those words.
     s.receive(Notice { slot: 1, change: .Offline(.Network) })
     assert s.status == "Connection dropped while sending — check the thread before resending."
+    // Nor does reconnecting wipe them, or a plain refusal that comes after.
     s.receive(Notice { slot: 1, change: .Online })
-    assert s.status == ""
+    s.receive(failed(Outbound { thread: "t", submission: message("Later") }, false))
+    assert s.status == "Connection dropped while sending — check the thread before resending."
 
     // Another page is showing: the message waits in the thread's saved draft.
     s.desk.composer.set_text("")
@@ -354,7 +356,7 @@ test "a created thread owns what its composer holds from then on" {
     s.desk.composer.set_text("Fresh")
     update_live(mut s, composer_msg(.Send), mut cmds)
     assert s.creating == 1 && s.draft.id == "project:p"
-    s.receive(Notice { slot: 1, thread: "made", change: .Created })
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
     assert s.opened.id == "made" && s.draft.id == "thread:made"
     // The message to the new thread failed after the thread itself was made.
     s.receive(failed(Outbound { thread: "made", submission: message("Fresh") }, true))
@@ -381,17 +383,21 @@ test "a thread made after the user moved to another project leaves that project'
     s.pending.clear()
     s.desk.composer.set_text("Fresh")
     update_live(mut s, composer_msg(.Send), mut cmds)
-    assert s.creating == 1 && s.creating_from.id == "project:p"
+    assert s.creating == 1
     // The create is still out when the user turns to the other project.
     update_live(mut s, .NextProject, mut cmds)
     assert s.project.id == "q" && s.desk.composer.text() == "Other project" && s.draft.id == "project:q"
-    s.receive(Notice { slot: 1, thread: "made", change: .Created })
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
     assert s.opened.id == "made" && s.draft.id == "project:q" && s.desk.composer.text() == "Other project"
     // The new thread opens empty, and the other project still has its draft.
     s.receive(Notice { slot: 1, change: .Row(LiveRow { id: "made", project: "p", active: "", view: s2blood.views.sidebar.Thread { title: "Fresh" } }) })
     assert s.desk.sidebar.selected() is .Some(j) && s.threads[j].id == "made" && s.desk.composer.text() == ""
     s.request(.NewThread { project: .Some(1) })
     assert s.desk.composer.text() == "Other project"
+    // A second create is out from q when a late answer for one from p arrives. It does not take q's composer.
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    s.receive(Notice { slot: 1, thread: "late", change: .Created("p") })
+    assert s.creating == 1 && s.opened.id == "late" && s.draft.id == "project:q"
 }
 
 test "a link that comes up only to drop again spends its attempts, and one that holds gets them back" {
@@ -511,7 +517,7 @@ test "each pane follows one card, a refused stream keeps the stored output, and 
     s.timeline_action(false, .ToggleEntry { index: 2 })
     assert s.output.item == "tool" && s.side_output.item == "first"
     s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: output("first", true, "side\n") })
-    s.receive(Notice { slot: 1, thread: "t", change: output("tool", true, "main\n") })
+    s.receive(Notice { slot: 1, thread: "t", change: output("tool", true, "main\n", false, 2) })
     assert shell_output(s.side_timeline, 0).0 == "side\n" && shell_output(s.timeline, 2).0 == "main\n"
     // A second card in the same pane takes the stream. The first keeps what it had.
     s.timeline_action(true, .ToggleEntry { index: 1 })
@@ -519,13 +525,16 @@ test "each pane follows one card, a refused stream keeps the stored output, and 
     s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: output("first", false, "late\n") })
     assert shell_output(s.side_timeline, 0) == ("side\n", false, true)
     // The server will not stream it: the stored output stays and the card stays open.
-    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: .OutputFailed("second") })
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: .OutputFailed(3) })
     assert s.side_output.item == "" && shell_output(s.side_timeline, 1) == ("stored", false, true)
     assert s.status == "Live command output is unavailable."
     // Closing the tab lets go of the side card and leaves the main one alone.
     s.timeline_action(true, .ToggleEntry { index: 0 })
     s.timeline_action(true, .ToggleEntry { index: 0 })
-    assert s.side_output.item == "first"
+    // A refusal or a frame left over from the card's first stream does not touch the one just opened.
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: .OutputFailed(1) })
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: output("first", true, "stale\n") })
+    assert s.side_output.item == "first" && shell_output(s.side_timeline, 0).0 == "side\n"
     s.side_action(.ClosePane)
     assert s.side_output.item == "" && s.output.item == "tool"
 }
@@ -549,7 +558,7 @@ test "a finished command's stored output replaces a tail that never got its last
 
     // The last frame did come: it is the whole output with its escapes taken out,
     // so a row that arrives after it changes nothing.
-    s.receive(Notice { slot: 1, thread: "t", change: .Output { item: "tool", frame: OutputFrame { replace: true, text: "\u{1b}[32mall\u{1b}[0m\n", running: false } } })
+    s.receive(Notice { slot: 1, thread: "t", change: .Output { item: "tool", frame: OutputFrame { replace: true, text: "\u{1b}[32mall\u{1b}[0m\n", running: false, serial: 1 } } })
     assert shell_output(s.timeline, 0) == ("all\n", false, true)
     let raw = std.json.Cursor.new(r#"{"id":"tool","type":"command_execution","input":"echo sample","status":"completed","output":"\u001b[32mall\u001b[0m\n"}"#)
     for entry in timeline_records(raw, "") { s.receive(Notice { slot: 1, thread: "t", change: .Entry(entry.clone()) }) }
@@ -1013,8 +1022,8 @@ test "the worker keeps sixteen unanswered sends, refuses a seventeenth unsent, a
                     texts.push(send.submission.text.clone())
                 }
             }
-            // Every one that went out returns, in the order it was sent.
-            for i in 0..16 { assert texts[i] == "m$i" }
+            // Every one that went out returns, newest first, so a composer ends with the oldest on top.
+            for i in 0..16 { assert texts[i] == "m${15 - i}" }
             std.sys.Clock.sleep(std.time.millis(60))
             assert out.try_recv() is .Err(_)
         }
@@ -1049,6 +1058,7 @@ priv fn run_jobs(mut s: Live, mut m: s2blood.net.Manager, mut routes: Vec<Route>
 priv fn link_notices(out: std.sync.Channel<Notice>, mut seen: Vec<Notice>) -> bool {
     let down = false
     while out.try_recv() is .Ok(n) {
+        assert !(n.change is .Error)
         if n.change is .Offline(_) { down = true }
         if n.change is .Created | .Offline(_) | .SendFailed { .. } { seen.push(move n) }
     }
@@ -1070,6 +1080,12 @@ test "a socket that breaks under a write reports the link down before it returns
         scope {
             let server = fork {
                 vanish_after_open(listener)?
+                let _ = gone.send(true)
+                let refused = mock_connect(listener, "writer")?
+                defer std.sys.Net.close_quiet(move refused)
+                mock_http(listener, "GET /api/orchestration/threads/t?limit=50", "writer", "{}", 403)?
+                let again = mock_connect(listener, "writer")?
+                std.sys.Net.close_quiet(move again)
                 let _ = gone.send(true)
             }
             defer { assert std.tasks.Task.join(move server) is .Ok(_) }
@@ -1100,12 +1116,24 @@ test "a socket that breaks under a write reports the link down before it returns
             // Down first, then every message that was written, each one uncertain.
             assert seen.len() == sent + 1 && seen[0].change is .Offline(reason) && reason is .Network
             for i in 0..sent {
-                assert seen[i + 1].change is .SendFailed { send, uncertain } && uncertain && send.submission.text == "m$i"
+                assert seen[i + 1].change is .SendFailed { send, uncertain } && uncertain && send.submission.text == "m${sent - 1 - i}"
             }
+            // A thread fetch the server refuses means the session is gone, and the link says so.
+            process_job(mut m, mut routes, .Reconnect(1), out)
+            process_job(mut m, mut routes, .Open { slot: 1, thread: "t", root: "workspace" }, out)
+            assert link_notices(out, mut seen) && seen[sent + 1].change is .Offline(reason) && reason is .Unauthorized
+            // A write that is not a send breaks the socket the same way, and no "Request failed" follows.
+            process_job(mut m, mut routes, .Reconnect(1), out)
+            let _ = gone.recv()?
+            for _ in 0..2 {
+                process_job(mut m, mut routes, .Write { slot: 1, thread: "t", mutation: .Pin(true) }, out)
+                std.sys.Clock.sleep(std.time.millis(30))
+            }
+            assert link_notices(out, mut seen) && m.clients[0].state() is .Offline
         }
         for n in move seen { s.receive(move n) }
         assert s.status == "Connection dropped while sending — check the thread before resending."
-        assert s.desk.composer.text().starts_with("m") && s.servers[0].view.link is .Offline
+        assert s.desk.composer.text().starts_with("m0") && s.servers[0].view.link is .Offline
 
         // The message that follows a finished thread.create, written to such a socket.
         let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

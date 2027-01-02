@@ -46,6 +46,7 @@ struct Live {
     side_run: str = ""
     side_drafts: Map<str, SavedDraft> = Map.new<str, SavedDraft>()
     output: OutputView = OutputView {}
+    output_serial: u64 = 0
     side_output: OutputView = OutputView {}
     file_lines: Map<str, u64> = Map.new<str, u64>()
     preview: Vec<str> = []
@@ -68,8 +69,6 @@ struct Live {
     changing_ref: bool = false
     choice: ModelChoice = ModelChoice {}
     creating: u64 = 0
-    /// The draft the pending `thread.create` was sent from.
-    creating_from: Target = Target {}
     active: str = ""
     timeline: s2blood.render.TimelineState
     diff: s2blood.render.DiffDocument
@@ -541,13 +540,13 @@ fn Live.receive(mut s: Live, move n: Notice) {
         if s.binding.accepts_notice(n.slot, n.thread, n.side_gen) { s.receive_side(i, move n.change) }
         return
     }
-    if n.change is .Created {
+    if n.change is .Created(project) {
         if s.creating == n.slot {
             s.opened = Target { slot: n.slot, id: n.thread.clone() }
             // What the composer holds from here on belongs to the new thread, not
             // to the project's next one. Unless the user moved on meanwhile: then
             // it shows another project's draft, which stays that project's.
-            if s.draft == s.creating_from { s.draft = Target { slot: n.slot, id: "thread:${n.thread}" } }
+            if s.draft == (Target { slot: n.slot, id: "project:$project" }) { s.draft = Target { slot: n.slot, id: "thread:${n.thread}" } }
             s.reindex()
         }
         return
@@ -564,7 +563,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.servers[i].view.link = .Online
             s.desk.set_link(i, .Online)
             s.refresh_supervision()
-            s.status = ""
+            if s.status != SEND_UNCERTAIN { s.status = "" }
             if s.project.slot == 0 { s.choose_project(0) }
             if s.opened.slot == n.slot && s.desk.sidebar.selected() is .Some(j) { s.open_subscription(j) }
         }
@@ -738,7 +737,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         }
         .Snapshot(data) => {
             s.loaded = true
-            s.status = ""
+            if s.status != SEND_UNCERTAIN { s.status = "" }
             s.sync_access()
             s.timeline.now_s = s.now_s
             set_snapshot(mut s.timeline, move data.entries, s.inspector.read_only)
@@ -763,7 +762,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         .Run { id, status } => s.set_run(status, id)
         .Diff(doc) => { s.diff = move doc; s.collapsed.clear() }
         .Output { item, frame } => s.receive_output(false, item, frame)
-        .OutputFailed(item) => s.output_failed(false, item)
+        .OutputFailed(serial) => s.output_failed(false, serial)
         .SendFailed { .. } | .Created => {}
     }
 }
@@ -782,7 +781,6 @@ fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.
     }
     if target.id == "" {
         s.creating = target.slot
-        s.creating_from = s.draft.clone()
         s.status = "Creating thread…"
     }
     s.write(target, .Send { submission: move submission, project: s.project.id.clone(), queue,
