@@ -87,6 +87,14 @@ priv fn sets_up(command: str) -> bool {
     " auth project up status update uninstall doctor connect mcp ".contains(" $first ") || (first == "service" && command != "service protect") || command == "environment list" || command == "environment unlink"
 }
 
+/// The environment label a CLI command should advertise: stored `environmentName` first,
+/// matching `t3.environment.label()` in `serve`, else `T3CODE_ENVIRONMENT_LABEL` / machine name.
+pub fn resolved_label(state: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let p = t3.cli.Place { base: "", given: .None, explicit: false, state: state.clone(), here: ".", home: "" }
+    let own = if (try t3.cli_theme.settings(p)) is .Ok((v, _)) { v.str("environmentName").trim().clone() } else { "" }
+    if own.len > 0 { own } else { t3.cli.machine_name() }
+}
+
 /// The thread whose terminal runs this command, "" for none.
 priv fn thread() -> str needs { std.sys.Env } { (std.sys.Env.var("T3CODE_THREAD_ID") ?? "").trim().clone() }
 
@@ -118,6 +126,7 @@ priv fn run(a: t3.cli_parse.Args, client: str) -> u8 needs { t3.cli_serve.Needs 
             cfg.environment_id = t3.environment.identity(state, readonly)?
             cfg.state = state
             cfg.readonly = readonly
+            cfg.label = resolved_label(cfg.state)
             let real: t3.store.Connections = provide { t3.core.Cfg.Live(cfg.clone()) } { opened(cfg.state, readonly)? }
             defer real.close()
             let key = if cfg.readonly { t3.auth.existing_secret(cfg.state, "server-signing-key") ?? (std.sys.Random.bytes(32) catch { std.os.Errno { .. } => [] }) } else { t3.auth.secret(cfg.state, "server-signing-key")? }

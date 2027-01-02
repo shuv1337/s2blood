@@ -8,6 +8,15 @@ priv const REDIRECT: str = "http://127.0.0.1/t3code-peer-link"
 priv const STORAGE: str = "Linked environments could not be read or saved here. The server log has details."
 /// What a link's session is called in the peer's Connections, before this environment's name.
 pub const PREFIX: str = "T3 Code · "
+/// What `s2code` calls its peer link sessions in Connections.
+pub const S2CODE_PREFIX: str = "S2Code · "
+
+/// Strips a known peer-link client name prefix (`S2Code · ` or `T3 Code · `).
+pub fn strip_prefix(name: str) -> str {
+    if name.starts_with(S2CODE_PREFIX) { return name[t3.cut.at(name, S2CODE_PREFIX.len)..name.len].clone() }
+    if name.starts_with(PREFIX) { return name[t3.cut.at(name, PREFIX.len)..name.len].clone() }
+    name.clone()
+}
 
 /// A `PeerLinkError`.
 pub struct Failed {
@@ -68,15 +77,22 @@ priv fn code(detail: str) -> str {
 }
 
 /// The environment at `at`, tried twice within its patience, or why nothing there answers as T3 Code.
-pub fn probe(at: str) -> t3.V needs { t3.World } fails { Failed } {
-    let limit = patience(at)
+pub fn probe(at: str) -> t3.V needs { t3.World } fails { Failed } { probe_within(at, 0)? }
+
+/// Same as `probe`, clamped to `max_ms` milliseconds when `max_ms > 0`.
+priv fn probe_within(at: str, max_ms: i64) -> t3.V needs { t3.World } fails { Failed } {
+    let default_ms = patience(at).to_i64() * 1000
+    let budget_ms = if max_ms > 0 && max_ms < default_ms { max_ms } else { default_ms }
+    let limit = ((budget_ms + 999) / 1000).to_u64()
+    if budget_ms <= 0 { fail late(at, 0) }
     let start = t3.core.now_ms()
     let last = Failed { reason: "unreachable", message: "" }
     for round in 0..2 {
-        let left = limit.to_i64() * 1000 - (t3.core.now_ms() - start) - if round > 0 { 1000 } else { 0 }
+        let left = budget_ms - (t3.core.now_ms() - start) - if round > 0 { 1000 } else { 0 }
         if left <= 0 { fail late(at, limit) }
         if round > 0 { std.time.sleep(std.time.millis(1000)) }
-        let got = try t3.web.attempt(.Get, "$at/.well-known/t3/environment", [], "", (left.to_u64() + 999) / 1000, 1 << 20)
+        let secs = (left.to_u64() + 999) / 1000
+        let got = try t3.web.attempt(.Get, "$at/.well-known/t3/environment", [], "", if secs == 0 { 1 } else { secs }, 1 << 20)
         match got {
             .Ok(a) => {
                 let v = t3.js_bytes(a.body.view_of())
@@ -112,6 +128,12 @@ priv fn certificate(k: http.TlsErrorKind) -> str {
 /// The first of `urls` that answers as `id`, with what it said. They race, so a silent one never delays another.
 fn race(urls: t3.V, id: str, ms: i64) -> Option<(str, t3.V)> needs { t3.World } {
     if urls.len() == 0 { return .None }
+    if urls.len() == 1 {
+        if ms <= 0 { return .None }
+        let only = urls.item(0).text()
+        let peer = (try probe_within(only, ms)).ok() ?? return .None
+        return if peer.str("environmentId") == id { .Some((only, peer)) } else { .None }
+    }
     let box = "peers:probe:${t3.core.uuid()}"
     if !t3.jobs.Jobs.open(box) { return .None }
     for i in 0..urls.len() {
@@ -318,7 +340,8 @@ pub fn link(input: t3.V, keep: bool) -> (t3.V, bool) needs { t3.World } fails { 
     let secret = "peer-link-${std.enc.hex_str(random(16)?.view_of())}"
     t3.settings.write_secret(secret, .Some(issued.str("access_token"))) catch { std.sys.IoError { .. } => fail storage("the token could not be written") }
     let old = replace_row(made, secret) catch { Failed { reason, message, answered_as } => { let _ = try t3.settings.write_secret(secret, .None); fail Failed { reason, message, answered_as } } }
-    if !old.is_null() && old.str("secret") != secret { end_there(old) }
+    if !old.is_null() && old.str("secret") != secret { let _ = end_there(old, primary) }
+    t3.lead.peer_link_recovered(id)
     (made, false)
 }
 
@@ -392,8 +415,13 @@ priv fn unreadable(at: str) -> Failed { Failed { reason: "incompatible", message
 /// Signs in to the peer's `/mcp`: register, decide with the code, exchange.
 priv fn sign_in(at: str, pairing: str, access: str) -> t3.V needs { t3.World } fails { Failed } {
     let json = "application/json"
+    let own_label = t3.environment.label().trim().clone()
+    if own_label.len == 0 {
+        let from_env = t3.environment.variable("T3CODE_ENVIRONMENT_LABEL").trim().clone()
+        own_label = if from_env.len > 0 { from_env } else { t3.here.label().trim().clone() }
+    }
     let r = t3.js("{}")
-    r.sets("client_name", "$PREFIX${t3.environment.label()}")
+    r.sets("client_name", "$PREFIX$own_label")
     r.set("redirect_uris", t3.js("[${t3.q(REDIRECT)}]"))
     r.sets("software_id", "t3code-peer-link")
     let client = step(at, "/oauth/mcp/register", json, r.json(), "The peer refused to register this environment: ")?.str("client_id")
@@ -434,13 +462,20 @@ priv fn sign_in(at: str, pairing: str, access: str) -> t3.V needs { t3.World } f
 // Unlinking
 
 /// Best effort: asks the peer to end the session of a link that is gone here, and forgets its token.
-priv fn end_there(old: t3.V) -> bool needs { t3.World } {
+priv fn end_there(old: t3.V, direct: str = "") -> bool needs { t3.World } {
     let secret = old.str("secret")
     let token = t3.settings.read_secret(secret)
     let _ = try t3.settings.write_secret(secret, .None)
     let given = token ?? return false
     // An address can change hands after linking; only the linked peer may see the token.
-    let (url, _) = race(old.get("urls"), old.str("environmentId"), 11_000) ?? return false
+    let url = if direct.len > 0 {
+        let checked = (try probe(direct)).ok() ?? return false
+        if checked.str("environmentId") != old.str("environmentId") { return false }
+        direct.clone()
+    } else {
+        let (found, _) = race(old.get("urls"), old.str("environmentId"), 11_000) ?? return false
+        found
+    }
     let form = ""
     std.url.push_query(mut form, "token", given)
     let a = t3.web.ask(.Post, "$url/oauth/mcp/revoke", [("content-type", "application/x-www-form-urlencoded")], form, patience(url), 1 << 20) ?? return false

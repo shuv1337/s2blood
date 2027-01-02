@@ -21,6 +21,8 @@ pub struct Send {
     schema: t3.V,
     command: str,
     message: str,
+    /// Caller-supplied `clientRequestId` when present, for replay mismatch checks.
+    client_request_id: str = "",
 }
 
 /// Why a result cannot be asked for in a message; "" when it can (`outputRequestProblem`).
@@ -76,12 +78,22 @@ pub fn send(who: t3.tools.Caller, t: t3.V, s: Send) -> Result<t3.V, t3.tools.Ans
         let gone = t3.restore.unsendable(t, c)?
         if gone.len > 0 { return .Err(no("thread_not_sendable", gone)) }
     }
-    if t3.tool_shared.dispatch(who, c)? is .Err(e) {
-        return .Err(match e.name {
+    let dispatched = match t3.tool_shared.dispatch(who, c)? {
+        .Ok(d) => d
+        .Err(e) => return .Err(match e.name {
             "ThreadManagementProviderInstanceDisabledError" => no("invalid_request", e.message)
             "OrchestratorSteerBlockedByQuestionError" | "OrchestratorSubagentThreadReadOnlyError" => no("thread_not_sendable", e.message)
             _ => no("orchestration_error", "Unable to send to thread $id: ${t3.tool_shared.why(e)}")
         })
+    }
+    if dispatched.replayed && s.client_request_id.len > 0 {
+        // Compare with the stored message event first, falling back to the durable message
+        // projection when raw events were pruned, and fail closed if neither exists.
+        let stored = t3.orch.row("select payload_json from orchestration_events where command_id = ?1 and event_type = 'message.updated' and json_extract(payload_json, '$.id') = ?2 order by sequence limit 1", [.Text(s.command.clone()), .Text(s.message.clone())])?
+        if stored.is_null() { stored = t3.orch.one("messages", "message_id", s.message)? }
+        if stored.is_null() || stored.str("text") != s.text {
+            return .Err(no("invalid_request", "clientRequestId ${s.client_request_id} was already used for a different message, so this message was not sent. Use a new clientRequestId."))
+        }
     }
     let r = t3.orch.one("runs", "run_id", t3.orch.one("messages", "message_id", s.message)?.str("runId"))?
     let i = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'user_message' and json_extract(payload_json,'$.messageId') = ? order by ordinal limit 1", [.Text(id.clone()), .Text(s.message.clone())])?
@@ -111,8 +123,9 @@ pub fn sendable(who: t3.tools.Caller, t: t3.V) -> Option<t3.tools.Answer> {
 pub fn thread_send(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
     let t = match t3.tool_threads.target(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
     if sendable(who, t) is .Some(a) { return a }
-    let key = t3.tool_shared.key(i)
-    answer(send(who, t, Send { text: i.str("message"), attachments: t3.js("[]"), mode: if i.has("mode") { i.str("mode") } else { "auto" }, fresh: i.bool("freshContext"), schema: i.get("outputSchema"), command: t3.tool_shared.command(who, "thread-send", key), message: t3.tool_shared.message(who, "thread-send", key) })?)
+    let req_id = if i.has("clientRequestId") { i.str("clientRequestId") } else { "" }
+    let key = if req_id.len > 0 { req_id.clone() } else { t3.core.uuid() }
+    answer(send(who, t, Send { text: i.str("message"), attachments: t3.js("[]"), mode: if i.has("mode") { i.str("mode") } else { "auto" }, fresh: i.bool("freshContext"), schema: i.get("outputSchema"), command: t3.tool_shared.command(who, "thread-send", key), message: t3.tool_shared.message(who, "thread-send", key), client_request_id: req_id })?)
 }
 pub fn answer(r: Result<t3.V, t3.tools.Answer>) -> t3.tools.Answer { match r { .Ok(o) => .Ok(o.bytes()), .Err(a) => a.clone() } }
 

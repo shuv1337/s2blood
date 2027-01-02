@@ -106,7 +106,9 @@ pub fn Plan.latest(p: Plan, prefix: str, id: str) -> t3.V {
 
 pub fn Plan.commit(p: Plan) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
     let c = t3.events.Commit { thread: p.thread.clone(), command: p.id.clone(), command_type: p.kind.clone(), events: p.events.clone(), effects: p.effects.clone(), cancel: p.cancel.clone() }
-    let n = t3.events.commit(c, { db => t3.lead.guard(db, p)? })?
+    let lead_dirty: Atomic<u64> = Atomic.new<u64>(0)
+    let n = t3.events.commit(c, { db => if t3.lead.guard(db, p)? { lead_dirty.store(1, .Release) } })?
+    if lead_dirty.load(.Acquire) != 0 { t3.lead.changed() }
     t3.delegate.watch(p.events)
     t3.background.watch(p.events)
     t3.compaction.watch(p.events)
