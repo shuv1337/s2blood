@@ -45,6 +45,7 @@ pub linear struct Client {
     priv state: State,
     priv router: Router,
     priv socket: Vec<WebSocket>,
+    priv upload: Vec<UploadTransfer> = Vec.new_linear<UploadTransfer>(),
 }
 
 pub fn Manager.new() -> Manager { Manager { clients: Vec.new_linear<Client>() } }
@@ -52,7 +53,8 @@ pub fn Manager.new() -> Manager { Manager { clients: Vec.new_linear<Client>() } 
 pub fn Manager.close(move m: Manager) needs { Wire } {
     let Manager { clients } = move m
     std.Vec.drain_with(move clients) { move c =>
-        let Client { socket, .. } = move c
+        let Client { socket, upload, .. } = move c
+        std.Vec.drain_with(move upload) { move u => u.abort() }
         std.Vec.drain_with(move socket) { move s => s.close() }
     }
 }
@@ -68,7 +70,8 @@ pub fn Manager.remove(mut m: Manager, env: str) needs { Wire } {
     let old = std.mem.replace(mut m.clients, Vec.new_linear<Client>())
     std.Vec.drain_with(move old) { move c =>
         if c.router.env == env {
-            let Client { socket, .. } = move c
+            let Client { socket, upload, .. } = move c
+            std.Vec.drain_with(move upload) { move u => u.abort() }
             std.Vec.drain_with(move socket) { move s => s.close() }
         } else { m.clients.push_linear(move c) }
     }
@@ -118,6 +121,7 @@ pub fn Manager.add(mut m: Manager, at: Endpoint) -> u64 needs { Transport } fail
     m.clients.push_linear(Client {
         at: at.clone(), descriptor: desc, bearer: "", state: .Offline,
         router: Router { env, pending: [] }, socket: Vec.new_linear<WebSocket>(),
+        upload: Vec.new_linear<UploadTransfer>(),
     })
     i
 }
@@ -147,6 +151,7 @@ pub fn Client.received(c: Client) -> u64 {
 priv fn lost(mut c: Client) needs { std.sys.Net } {
     c.state = .Lost
     c.router.reset()
+    c.cancel_upload()
     let socket = c.socket.pop_linear() catch { _ => return }
     socket.abort()
 }
@@ -154,6 +159,7 @@ priv fn lost(mut c: Client) needs { std.sys.Net } {
 pub fn Client.disconnect(mut c: Client) needs { Wire } {
     c.state = .Offline
     c.router.reset()
+    c.cancel_upload()
     let socket = c.socket.pop_linear() catch { _ => return }
     socket.close()
 }

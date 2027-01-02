@@ -564,11 +564,12 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
         }
         return
     }
-    if r.upload is .Some(pending) && pending.key == e.key {
+    if r.upload is .Some(pending) && !pending.transferring && pending.key == e.key {
         let .Some(upload) = std.mem.replace(mut r.upload, .None) else { return }
         let serial = upload.serial
-        let result = finish_upload(c, r.read_only, e, move upload)
-        notify(out, r, .Uploaded { serial, result: move result })
+        if start_upload(mut c, mut r, e, move upload) is .Some(reason) {
+            notify(out, r, .Uploaded { serial, result: .Err(reason) })
+        }
         return
     }
     if settings_event(mut c, mut r, e, out)? { return }
@@ -694,7 +695,7 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             if routes[i].family is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             let _ = try cancel_file(mut m.clients[ix], mut routes[i])
             routes[i].vcs = .None
-            routes[i].upload = .None
+            cancel_upload(mut m.clients[ix], mut routes[i])
             routes[i].checkout = .None
             routes[i].family = .None
             routes[i].repo = InspectorVcs {}
@@ -730,9 +731,7 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             }
             .CancelUpload { serial, .. } => {
                 if routes[i].upload is .Some(u) && u.serial == serial {
-                    let key = u.key.clone()
-                    routes[i].upload = .None
-                    if m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
+                    cancel_upload(mut m.clients[ix], mut routes[i])
                 }
             }
             .Settings { epoch, request, .. } => {

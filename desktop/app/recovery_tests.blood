@@ -466,7 +466,7 @@ test "a delivery warning stays with the draft it is about, and a later message g
         assert s.desk.composer.attachments().is_empty() && s.delivery() is .None
 
         // A draft that could not start its thread keeps the warning on the project's new-thread
-        // page, until a thread is made from it.
+        // page, and carries it onto the new thread across `.Created` until `.Sent` confirms it.
         s.request(.NewThread { project: .Some(0) })
         s.receive(failed(Outbound { thread: "", project: "p", submission: message("New work") }, false))
         assert s.delivery() == .Some(.Failed) && s.desk.composer.text() == "New work"
@@ -475,6 +475,14 @@ test "a delivery warning stays with the draft it is about, and a later message g
         s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
         s.request(.NewThread { project: .Some(0) })
         assert s.delivery() is .None && s.desk.composer.text() == "New work"
+        // The warning and its serial threshold moved to the created thread: an older `.Sent`
+        // leaves it, and only a later send going out clears it.
+        assert s.servers[0].undelivered.lookup("project:p") is .None
+        assert s.servers[0].undelivered.lookup("thread:made") is .Some(w) && w.kind == .Failed && w.after == again
+        s.receive(Notice { slot: 1, change: .Sent { thread: "made", serial: again } })
+        assert s.servers[0].undelivered.lookup("thread:made") is .Some(_)
+        s.receive(Notice { slot: 1, change: .Sent { thread: "made", serial: again + 1 } })
+        assert s.servers[0].undelivered.len() == 0
         // A warning goes with its thread when the thread is deleted.
         s.receive(failed(Outbound { thread: "u", submission: message("For B") }, true))
         assert s.servers[0].undelivered.len() == 1
@@ -1530,6 +1538,252 @@ test "a read-only link streams command output into the expanded card and cancels
             // The card keeps what it had, and no stream is followed over a dead socket.
             assert s.output.item == "" && shell_output(s.timeline, 0) == ("again\n", false, true)
             flush_jobs(mut s, jobs)
+        }
+    }
+}
+
+priv fn created_then_refused_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "writer")?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    let create = frame_in(ws)?
+    assert create.contains("thread.create") && create.contains("\"projectId\":\"p\"")
+    let thread = string_at(std.json.Cursor.new(create).field("payload") ?? fail std.sys.io(.Invalid, "mock"), "threadId")
+    assert thread != ""
+    mock_reply(ws, create, "{}")?
+    let dispatch = frame_in(ws)?
+    assert dispatch.contains("message.dispatch") && dispatch.contains(thread) && dispatch.contains("Retry work")
+    mock_refuse(ws, dispatch)?
+    let _ = frame_in(ws, true)?
+}
+
+test "a project delivery warning carries across Created until message.dispatch is confirmed" {
+    // Window-level check: warning kind and serial threshold migrate from project to thread.
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    s.request(.NewThread { project: .Some(0) })
+    s.pending.clear()
+    s.desk.composer.set_text("Retry work")
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    assert s.sends == 1 && s.creating == 1
+    // First attempt dropped mid-create: project carries an Uncertain warning with after == 1.
+    s.receive(failed(Outbound { thread: "", project: "p", serial: 1, submission: message("Retry work") }, true))
+    assert s.creating == 0 && s.delivery() == .Some(.Uncertain)
+    assert s.servers[0].undelivered.lookup("project:p") is .Some(w) && w.kind == .Uncertain && w.after == 1
+
+    // User retries: thread.create succeeds, emitting `.Created` before `message.dispatch` completes.
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    assert s.sends == 2 && s.creating == 1 && s.delivery() == .Some(.Uncertain)
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+    assert s.opened.id == "made" && s.draft.id == "thread:made"
+    // The warning stays attached to the new thread, not dropped on `.Created`, and project is clear.
+    assert s.delivery() == .Some(.Uncertain)
+    assert s.servers[0].undelivered.lookup("project:p") is .None
+    assert s.servers[0].undelivered.lookup("thread:made") is .Some(carried) && carried.kind == .Uncertain && carried.after == 1
+    // A stale `.Sent` at or below the carried threshold does not clear it.
+    s.receive(Notice { slot: 1, change: .Sent { thread: "made", serial: 1 } })
+    assert s.delivery() == .Some(.Uncertain)
+    // Even if the thread row arrives while `message.dispatch` is still pending or dropped, it stays.
+    s.receive(Notice { slot: 1, change: .Row(LiveRow { id: "made", project: "p", active: "", view: s2blood.views.sidebar.Thread { title: "Retry work" } }) })
+    assert s.opened.id == "made" && s.creating == 0 && s.delivery() == .Some(.Uncertain)
+    // If `message.dispatch` is then refused (plain failure), the draft returns and keeps the graver Uncertain warning.
+    s.receive(failed(Outbound { thread: "made", serial: 2, submission: message("Retry work") }, false))
+    assert s.desk.composer.text() == "Retry work" && s.delivery() == .Some(.Uncertain)
+    assert s.servers[0].undelivered.lookup("thread:made") is .Some(after_fail) && after_fail.after == 2
+    // Retrying again and confirming with `.Sent` clears it; an older `.Sent` does not.
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    assert s.sends == 3 && s.delivery() == .Some(.Uncertain)
+    s.receive(Notice { slot: 1, change: .Sent { thread: "made", serial: 2 } })
+    assert s.delivery() == .Some(.Uncertain)
+    s.receive(Notice { slot: 1, change: .Sent { thread: "made", serial: 3 } })
+    assert s.delivery() is .None && s.servers[0].undelivered.len() == 0
+
+    // End-to-end loopback check: project had an Uncertain warning, retry creates the thread,
+    // then `message.dispatch` is refused; the warning stays attached to the new thread as Uncertain.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let live = Live.new(.Dark, 0)
+        scope {
+            let server = fork { created_then_refused_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            live.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: false, bearer: "writer" })
+            flush_jobs(mut live, jobs)
+            wait_for(mut live, out, { x => x.servers[0].view.link is .Online && !x.servers[0].providers.is_empty() && x.project.id == "p" })
+            // Seed a prior uncertain project delivery warning, then retry.
+            live.receive(failed(Outbound { thread: "", project: "p", submission: message("Retry work") }, true))
+            assert live.delivery() == .Some(.Uncertain) && live.desk.composer.text() == "Retry work"
+            update_live(mut live, composer_msg(.Send), mut cmds)
+            flush_jobs(mut live, jobs)
+            wait_for(mut live, out, { x => x.opened.id != "" && x.desk.composer.text() == "Retry work" })
+            assert live.draft.id == "thread:${live.opened.id}"
+            assert live.delivery() == .Some(.Uncertain)
+            assert live.servers[0].undelivered.lookup("project:p") is .None
+            assert live.servers[0].undelivered.lookup("thread:${live.opened.id}") is .Some(w) && w.kind == .Uncertain
+        }
+    }
+}
+
+test "a late side-chat refusal restores into the visible side composer after switching its parent thread" {
+    let s = two_composers(.Dark)?
+    // Step 1: User sends from side chat `chat` while open beside main thread `t` (A).
+    let gen_a = s.binding.generation
+    assert s.opened.id == "t" && s.binding.is_active() && s.binding.thread_id == "chat"
+    let sent = message("Late side draft")
+    sent.attachments.push(note())
+    let from_a = Outbound { thread: "chat", parent: "t", side_gen: gen_a, queue: true, submission: sent.clone() }
+
+    // Step 2: User switches main thread to `u` (B) and opens side chat `chat` beside `u`.
+    s.select_thread(1)
+    assert s.opened.id == "u" && !s.binding.is_active()
+    s.open_chat("chat")
+    assert s.opened.id == "u" && s.binding.is_active() && s.binding.thread_id == "chat"
+    assert s.binding.generation != gen_a
+    // Pretend a newer queued send is counted on the new side composer instance.
+    s.side_composer.queued = 1
+
+    // Step 3: Late refusal for the send made beside A arrives while C is visible beside B.
+    s.receive(failed(from_a, false))
+    assert s.side_delivery() == .Some(.Failed) && s.delivery() is .None
+    assert s.side_composer.text() == "Late side draft" && s.side_composer.attachments().len == 1
+    assert s.side_composer.attachments()[0].id == "pending-note"
+    // Old queue count from the previous parent's composer must not clobber the new composer's count.
+    assert s.side_composer.queued == 1
+    // Must NOT be parked offscreen while the warning sits over the visible side composer.
+    assert s.servers[0].drafts.lookup("thread:chat") is .None && s.side_drafts.lookup("chat") is .None
+    assert s.desk.composer.text() == ""
+
+    // A late refusal for a same-named side chat on a different server must NOT land in slot 1's side composer.
+    s.add(Connection { url: "http://localhost:82", label: "Second", read_only: false })
+    s.receive(Notice { slot: 2, change: .Online })
+    let other_server = Outbound { thread: "chat", parent: "t", side_gen: gen_a, submission: message("Other server") }
+    s.receive(Notice { slot: 2, change: .SendFailed { send: other_server, uncertain: false } })
+    assert s.side_composer.text() == "Late side draft"
+    assert s.servers[1].drafts.lookup("thread:chat") is .Some(d) && d.text == "Other server"
+}
+
+priv fn stalled_upload_server(listener: std.os.Fd, stalled: std.sync.Channel<bool>, closed: std.sync.Channel<bool>) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "writer")?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    let _ = mock_open(listener, ws, "writer", r#"{"thread":{"id":"t"}}"#)?
+
+    // First upload: return signed URL, accept HTTP POST, read body, and stall without responding.
+    let offer1 = frame_in(ws)?
+    assert offer1.contains("attachments.createUploadUrl")
+    mock_reply(ws, offer1, r#"{"attachmentId":"pending-slow","relativeUrl":"/api/attachments/upload/slow.signed"}"#)?
+    readable(listener)?
+    let slow = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move slow)
+    let head1 = request_head(slow, b"slow-data")?
+    assert head1.starts_with("POST /api/attachments/upload/slow.signed HTTP/1.1") && !head1.contains("Authorization:")
+    let _ = stalled.send(true)
+
+    // While the HTTP POST is stalled, the bridge must still process normal WS requests and events.
+    let pin = frame_in(ws)?
+    assert pin.contains("thread.pin")
+    mock_reply(ws, pin, "{}")?
+    frame_out(ws, r#"{"_tag":"Chunk","requestId":"2","values":[{"kind":"thread.updated","thread":{"id":"t","projectId":"p","title":"Pinned during upload","status":"idle","pinnedAt":"2026-01-01T00:00:00Z"}}]}"#)?
+    assert frame_in(ws)? == s2blood.net.ack(2)
+
+    // Wait for CancelUpload to close the stalled HTTP socket promptly.
+    readable(slow)?
+    let drain = std.bytes.Bytes.new()
+    let got = try std.sys.Net.recv_upto(slow, mut drain, 16)
+    assert got is .Ok(0) | .Err(_)
+    let _ = closed.send(true)
+
+    // Second upload immediately after cancellation completes normally with HTTP 204.
+    let offer2 = frame_in(ws)?
+    assert offer2.contains("attachments.createUploadUrl")
+    mock_reply(ws, offer2, r#"{"attachmentId":"pending-fast","relativeUrl":"/api/attachments/upload/fast.signed"}"#)?
+    readable(listener)?
+    let fast = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fast)
+    let head2 = request_head(fast, b"fast-data")?
+    assert head2.starts_with("POST /api/attachments/upload/fast.signed HTTP/1.1") && !head2.contains("Authorization:")
+    std.sys.Net.send(fast, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")?
+
+    let _ = frame_in(ws, true)?
+}
+
+test "cancelling an in-progress HTTP attachment upload aborts promptly without blocking the bridge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let slow_path = "upload-stall-${receipt()?}.txt"
+        let fast_path = "upload-fast-${receipt()?}.txt"
+        std.sys.Fs.write(slow_path, b"slow-data")?
+        defer { let _ = try std.sys.Fs.remove(slow_path) }
+        std.sys.Fs.write(fast_path, b"fast-data")?
+        defer { let _ = try std.sys.Fs.remove(fast_path) }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let stalled = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move stalled)
+        let closed = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move closed)
+        let s = Live.new(.Dark, 0)
+        let cmds = ui.Cmds.new<LiveMsg>()
+        scope {
+            let server = fork { stalled_upload_server(listener, stalled, closed)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: false, bearer: "writer" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].view.link is .Online && x.servers[0].hydrated })
+            s.select_thread(0)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.loaded && x.family_loaded })
+
+            // Start the stalled upload and wait until the server has received the POST body.
+            update_live(mut s, composer_msg(.Attach), mut cmds)
+            update_live(mut s, .FilePath(slow_path.clone()), mut cmds)
+            update_live(mut s, .UploadFile, mut cmds)
+            assert s.picker is .Some(p) && p.pending
+            flush_jobs(mut s, jobs)
+            assert stalled.recv()?
+
+            // Prove the bridge is not blocked by the in-flight HTTP POST: pin the thread and observe the update.
+            update_live(mut s, sidebar_msg(.Pin { thread: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].shell.rows[0].view.title == "Pinned during upload" && x.servers[0].shell.rows[0].view.pinned })
+            assert s.picker is .Some(p) && p.pending
+
+            // Cancel the upload and assert the server observes the aborted HTTP POST promptly.
+            let t0 = std.perf.now_ns()
+            update_live(mut s, .CancelUpload, mut cmds)
+            assert s.picker is .None && !s.desk.composer.busy
+            flush_jobs(mut s, jobs)
+            assert closed.recv()?
+            assert std.perf.now_ns() - t0 < 2_000_000_000
+            // No stale Uploaded notice should follow the cancelled transfer.
+            std.sys.Clock.sleep(std.time.millis(30))
+            while out.try_recv() is .Ok(n) { assert !(n.change is .Uploaded { .. }) }
+
+            // Start a second upload right away and verify it completes with HTTP 204.
+            update_live(mut s, composer_msg(.Attach), mut cmds)
+            update_live(mut s, .FilePath(fast_path.clone()), mut cmds)
+            update_live(mut s, .UploadFile, mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.picker is .None && x.desk.composer.attachments().len == 1 })
+            assert s.desk.composer.attachments()[0].id == "pending-fast"
         }
     }
 }

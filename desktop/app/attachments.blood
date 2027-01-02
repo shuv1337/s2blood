@@ -5,6 +5,7 @@ struct Upload {
     serial: u64
     file: s2blood.views.composer.Attachment
     bytes: std.bytes.Bytes
+    transferring: bool = false
 }
 
 struct FilePicker {
@@ -110,22 +111,61 @@ fn begin_upload(mut c: s2blood.net.Client, mut r: Route, path: str, serial: u64)
     .Ok(())
 }
 
-fn finish_upload(c: s2blood.net.Client, read_only: bool, e: s2blood.net.Event, move upload: Upload) -> Result<s2blood.views.composer.Attachment, str> needs { s2blood.net.Wire } {
-    if read_only || !(e.kind is .Success) { return .Err("Server refused the upload request.") }
+priv fn upload_error(e: s2blood.net.Error) -> str {
+    match e {
+        .Http(status) => "Upload rejected (HTTP $status)."
+        .Protocol => "Invalid upload link or response."
+        .Io(.TimedOut) => "Upload timed out."
+        _ => "Upload interrupted. Check the connection."
+    }
+}
+
+/// Aborts any pending upload RPC or in-flight HTTP transfer on `r`.
+fn cancel_upload(mut c: s2blood.net.Client, mut r: Route) needs { s2blood.net.Wire } {
+    let .Some(upload) = std.mem.replace(mut r.upload, .None) else { return }
+    if upload.transferring { c.cancel_upload() }
+    else if c.pending(upload.key) { let _ = try c.cancel(upload.key) }
+}
+
+/// Validates the signed upload reply and starts the non-blocking HTTP transfer.
+/// Returns `.Some(reason)` if it failed immediately without starting a transfer.
+fn start_upload(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, move upload: Upload) -> Option<str> needs { s2blood.net.Wire } {
+    if r.read_only || !(e.kind is .Success) { return .Some("Server refused the upload request.") }
     let reply = std.json.Cursor.new(e.json)
     let id = string_at(reply, "attachmentId")
-    if !id.starts_with("pending-") || id.len <= 8 || id.len > 128 { return .Err("Invalid upload ID.") }
+    if !id.starts_with("pending-") || id.len <= 8 || id.len > 128 { return .Some("Invalid upload ID.") }
     for b in std.bytes.of_str(id) {
-        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return .Err("Invalid upload ID.") }
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return .Some("Invalid upload ID.") }
     }
-    c.upload(string_at(reply, "relativeUrl"), move upload.bytes, read_only) catch {
-        s2blood.net.Error.Http(status) => return .Err("Upload rejected (HTTP $status).")
-        s2blood.net.Error.Protocol => return .Err("Invalid upload link or response.")
-        s2blood.net.Error.Io(.TimedOut) => return .Err("Upload timed out.")
-        _ => return .Err("Upload interrupted. Check the connection.")
+    let url = string_at(reply, "relativeUrl")
+    let bytes = std.mem.replace(mut upload.bytes, std.bytes.Bytes.new())
+    if (try c.start_upload(url, move bytes, r.read_only)) is .Err(err) {
+        return .Some(upload_error(err))
     }
     upload.file.id = id
-    .Ok(move upload.file)
+    upload.transferring = true
+    r.upload = .Some(move upload)
+    .None
+}
+
+/// Advances any in-flight HTTP attachment transfer without blocking the bridge loop.
+fn poll_upload(mut c: s2blood.net.Client, mut r: Route, out: std.sync.Channel<Notice>) -> bool needs { s2blood.net.Wire } {
+    match c.poll_upload() {
+        .Idle | .Waiting => false
+        .Progress => true
+        .Done => {
+            if std.mem.replace(mut r.upload, .None) is .Some(upload) {
+                notify(out, r, .Uploaded { serial: upload.serial, result: .Ok(move upload.file) })
+            }
+            true
+        }
+        .Failed(err) => {
+            if std.mem.replace(mut r.upload, .None) is .Some(upload) {
+                notify(out, r, .Uploaded { serial: upload.serial, result: .Err(upload_error(err)) })
+            }
+            true
+        }
+    }
 }
 
 fn Live.pick_file(mut s: Live, side: bool) {

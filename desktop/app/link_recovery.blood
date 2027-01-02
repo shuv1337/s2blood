@@ -242,6 +242,21 @@ priv fn Live.warn_undelivered(mut s: Live, i: u64, id: str, uncertain: bool) {
     s.servers[i].undelivered.insert(id.clone(), Undelivered { kind: if graver { .Uncertain } else { .Failed }, after: s.sends })
 }
 
+/// Moves a draft's delivery warning onto `to`, keeping the graver kind and higher threshold
+/// if `to` already has one.
+fn Live.carry_undelivered(mut s: Live, i: u64, from: str, to: str) {
+    let warning = s.servers[i].undelivered.remove(from) ?? return
+    if to == "" { return }
+    if s.servers[i].undelivered.remove(to) is .Some(existing) {
+        let graver = warning.kind is .Uncertain || existing.kind is .Uncertain
+        warning = Undelivered {
+            kind: if graver { .Uncertain } else { .Failed }
+            after: std.num.max<u64>(warning.after, existing.after)
+        }
+    }
+    s.servers[i].undelivered.insert(to.clone(), warning)
+}
+
 /// Send `serial` from the draft `id` went out. It ends that draft's warning if it was made after the warning.
 fn Live.delivered(mut s: Live, i: u64, id: str, serial: u64) {
     if s.servers[i].undelivered.lookup(id) is .Some(warning) && serial > warning.after { let _ = s.servers[i].undelivered.remove(id) }
@@ -340,15 +355,17 @@ priv fn Live.save_failed(mut s: Live, i: u64, id: str, move submission: s2blood.
 fn Live.send_failed(mut s: Live, i: u64, move send: Outbound, uncertain: bool) {
     let slot = s.servers[i].slot
     if send.thread == "" && s.creating == slot { s.creating = 0 }
-    let Outbound { thread, project, parent, queue, submission, .. } = move send
+    let Outbound { thread, project, parent, side_gen, queue, submission, .. } = move send
     let id = if thread == "" { "project:$project" } else { "thread:$thread" }
     s.warn_undelivered(i, id, uncertain)
-    let beside = parent != "" && s.opened.slot == slot && s.opened.id == parent
-    if beside && s.binding.is_active() && s.binding.thread_id == thread {
-        if queue { s.side_composer.unqueue() }
+    // Match the currently visible side composer by (server, thread) first, even if
+    // the chat was reopened beside a different parent thread since sending.
+    if thread != "" && s.binding.is_active() && s.binding.slot == slot && s.binding.thread_id == thread {
+        if queue && side_gen != 0 && side_gen == s.binding.generation { s.side_composer.unqueue() }
         s.side_composer.recover(submission.text, move submission.attachments)
         return
     }
+    let beside = parent != "" && s.opened.slot == slot && s.opened.id == parent
     if beside {
         let saved = s.side_drafts.remove(thread) ?? SavedDraft {}
         saved.recover(submission.text, move submission.attachments)
