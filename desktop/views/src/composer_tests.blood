@@ -294,3 +294,31 @@ test "R3-B: toolbar branch icon and provider glyph render with zero lint finding
     }
     assert total_bad == 0u64
 }
+
+test "an undelivered message returns above newer text with its files, and leaves the queue count" {
+    let c = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    let note = s2blood.views.composer.Attachment { kind: .File, path: "notes.txt", id: "pending-note" }
+    let photo = s2blood.views.composer.Attachment { kind: .File, path: "photo.png", id: "pending-photo" }
+    // An empty composer takes the message as it was.
+    c.recover("First try", [note.clone()])
+    assert c.text() == "First try" && c.attachments().len == 1 && c.attachments()[0].id == "pending-note"
+    // Words written since stay, below it. A file already attached is not doubled.
+    c.set_text("Written since")
+    c.recover("Second try", [note.clone(), photo.clone()])
+    assert c.text() == "Second try\n\nWritten since"
+    assert c.attachments().len == 2 && c.attachments()[1].id == "pending-photo"
+    // A message of files alone adds no blank lines.
+    c.recover("", [photo.clone()])
+    assert c.text() == "Second try\n\nWritten since" && c.attachments().len == 2
+    // A locked composer still takes it, to show once the connection is back.
+    let locked = s2blood.views.composer.Composer.new(s2blood.views.composer.catalog())
+    locked.set_read_only(true)
+    locked.recover("Held", [note])
+    assert locked.text() == "Held" && locked.attachments().len == 1 && locked.is_read_only()
+
+    c.queued = 2
+    c.unqueue()
+    c.unqueue()
+    c.unqueue()
+    assert c.queued == 0
+}

@@ -26,6 +26,8 @@ enum Job {
     Upload { slot: u64, thread: str, side_gen: u64 = 0, path: str, serial: u64 }
     CancelUpload { slot: u64, serial: u64 }
     Checkout { slot: u64, thread: str, request: CheckoutRequest }
+    /// Follow the output of command card `item` in this pane's thread. An empty `item` stops.
+    Output { slot: u64, thread: str, item: str, side_gen: u64 = 0, serial: u64 = 0 }
     Clear
     Write { slot: u64, thread: str, mutation: Mutation, side_gen: u64 = 0 }
     Quit
@@ -35,8 +37,11 @@ enum Change {
     Settings { epoch: u64, result: SettingsResult }
     Online
     Failed
-    Offline
+    Offline(s2blood.net.Disconnect)
     Error
+    /// A message did not go out. `uncertain` when the socket went before the
+    /// server answered: it may have arrived all the same.
+    SendFailed { send: Outbound, uncertain: bool }
     Shell(LiveShell)
     Row(LiveRow)
     Deleted(str)
@@ -59,17 +64,14 @@ enum Change {
     Delta { id: str, offset: u64, chunk: str, done: bool }
     Run { id: str, status: s2blood.views.sidebar.Run }
     Diff(s2blood.render.DiffDocument)
-    Created
+    /// What the followed command card printed.
+    Output { item: str, frame: OutputFrame }
+    /// The server would not stream the output followed under this serial.
+    OutputFailed(u64)
+    /// A thread was made, for a send that started in this project.
+    Created(str)
 }
 struct Notice { slot: u64, thread: str = "", change: Change, side_gen: u64 = 0 }
-
-struct Follow {
-    key: s2blood.net.Key
-    thread: str
-    submission: s2blood.views.composer.Submission
-    created: bool
-    side_gen: u64 = 0
-}
 
 struct RefChoice { name: str, tree: str, current: bool }
 struct RefPage { refs: Vec<RefChoice> = [], next: u64 = 0, at_root: bool = false }
@@ -114,9 +116,16 @@ struct Route {
     stream: Option<s2blood.net.Key> = .None
     diff: Option<s2blood.net.Key> = .None
     thread: str = ""
-    following: Vec<Follow> = []
+    sends: Vec<PendingSend> = []
+    output: OutputStream = OutputStream {}
+    side_output: OutputStream = OutputStream {}
     upload: Option<Upload> = .None
     checkout: Option<CheckoutCall> = .None
+    /// Bytes the socket had read at the last poll that found more, and when that was.
+    received: u64 = 0
+    heard: u64 = 0
+    /// Why the link last went down.
+    lost: s2blood.net.Disconnect = .Network
 }
 
 pub struct ParsedOrigin {
@@ -223,7 +232,10 @@ fn connect(mut c: s2blood.net.Client, mut r: Route, out: std.sync.Channel<Notice
     r.settings.clear()
     r.upload = .None
     r.checkout = .None
-    r.following.clear()
+    // A reconnect can come before the poll loop has seen the old socket fail.
+    r.fail_sends(out)
+    r.output = OutputStream {}
+    r.side_output = OutputStream {}
     r.forks.clear()
     let _ = r.side.clear()
     r.vcs = .None
@@ -240,11 +252,22 @@ fn connect(mut c: s2blood.net.Client, mut r: Route, out: std.sync.Channel<Notice
     r.shell = .Some(c.subscribe_shell()?)
     r.quotas = .Some(c.subscribe_server_config()?)
     r.tasks = .Some(c.subscribe_scheduled_tasks()?)
+    r.received = c.received()
+    r.heard = std.sys.Clock.now()
     notify(out, r, .Online)
 }
 
+/// Discovery carries no credential, so a refusal there says nothing about the
+/// session. Only the authenticated steps after it can report `Unauthorized`.
+fn discover_slot(mut manager: s2blood.net.Manager, url: str) -> u64 needs { s2blood.net.Wire, std.sys.Dns } fails { s2blood.net.Error } {
+    manager.add(endpoint(url)?) catch {
+        s2blood.net.Error.Http(_) | s2blood.net.Error.Auth => fail s2blood.net.Error.Environment
+        _ => ?
+    }
+}
+
 fn add_connection(mut manager: s2blood.net.Manager, slot: u64, spec: Connection, out: std.sync.Channel<Notice>) -> Route needs { s2blood.net.Wire, std.sys.Dns } fails { s2blood.net.Error } {
-    let i = manager.add(endpoint(spec.url)?)?
+    let i = discover_slot(mut manager, spec.url)?
     let env = manager.clients[i].environment()
     errdefer manager.remove(env)
     if spec.code != "" {
@@ -264,6 +287,7 @@ fn request_diff(mut c: s2blood.net.Client, mut r: Route, turns: u64) needs { s2b
 fn open_thread(mut c: s2blood.net.Client, mut r: Route, thread: str, root: str, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     let body = c.fetch_thread(thread)?
     let data = transcript(std.json.Cursor.new(body)) catch { _ => fail s2blood.net.Error.Protocol }
+    for entry in data.entries { r.confirm_send(entry.id) }
     r.thread = thread.clone()
     r.stream = .Some(c.subscribe_thread(thread)?)
     r.cwd = if data.workspace.worktree != "" { data.workspace.worktree.clone() } else { root.clone() }
@@ -276,6 +300,7 @@ fn open_thread(mut c: s2blood.net.Client, mut r: Route, thread: str, root: str, 
 }
 
 fn switch_side(mut c: s2blood.net.Client, mut r: Route, thread: str, generation: u64) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+    cancel_output(mut c, mut r, true)?
     if r.side.open(r.slot, thread) is .Some(prev) && c.pending(prev) { c.cancel(prev)? }
     if !r.side.is_active() { return }
     // UI generations also fence notices already waiting in the output channel.
@@ -316,7 +341,8 @@ fn receipt() -> str needs { std.sys.Random } fails { s2blood.net.Error } {
     std.enc.hex_str(bytes)
 }
 
-fn send_text(mut c: s2blood.net.Client, thread: str, s: s2blood.views.composer.Submission, queue: bool) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+/// `message` is the ID the server will show the message under.
+fn send_text(mut c: s2blood.net.Client, thread: str, message: str, s: s2blood.views.composer.Submission, queue: bool) -> s2blood.net.Key needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     let files = std.buf.new<std.json.Value>()
     for a in s.attachments {
         if a.kind is .Mention { continue }
@@ -324,10 +350,9 @@ fn send_text(mut c: s2blood.net.Client, thread: str, s: s2blood.views.composer.S
         files.push(file_metadata(a))
     }
     if files.len() > 0 {
-        let _ = c.dispatch_attached(receipt()?, thread, receipt()?, s.text, .List { items: move files }, queue, s.provider, s.model, s.effort, s.effort_id)?
-        return
+        return c.dispatch_attached(receipt()?, thread, message, s.text, .List { items: move files }, queue, s.provider, s.model, s.effort, s.effort_id)?
     }
-    let _ = c.dispatch_message(receipt()?, thread, receipt()?, s.text, queue, s.provider, s.model, s.effort, s.effort_id)?
+    c.dispatch_message(receipt()?, thread, message, s.text, queue, s.provider, s.model, s.effort, s.effort_id)?
 }
 
 /// This gate belongs to the worker. An injected UI request cannot bypass
@@ -367,14 +392,9 @@ fn write_action(mut c: s2blood.net.Client, mut r: Route, thread: str, side_gen: 
             }
         }
         .Send { submission, project, queue, interrupt } => {
-            if thread == "" {
-                let created = receipt()?
-                let key = c.create_at(id, created, project, submission.provider, submission.model, submission.runtime.id(), submission.interaction.id(), submission.branch, submission.worktree)?
-                r.following.push(Follow { key, thread: created, submission: move submission, created: true })
-            } else if interrupt != "" {
-                let key = c.interrupt_run(id, thread, interrupt)?
-                r.following.push(Follow { key, thread: thread.clone(), submission: move submission, created: false, side_gen })
-            } else { send_text(mut c, thread, submission, queue)? }
+            let send = Outbound { thread: thread.clone(), project, parent: if side_gen != 0 { r.thread.clone() } else { "" },
+                side_gen, queue, submission: move submission }
+            begin_send(mut c, mut r, id, move send, interrupt)?
         }
         .Stop => { let _ = c.stop_thread(id, thread)? }
         .Pin(on) => { let _ = c.pin_thread(id, thread, on)? }
@@ -386,7 +406,11 @@ fn write_action(mut c: s2blood.net.Client, mut r: Route, thread: str, side_gen: 
 
 fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out: std.sync.Channel<Notice>, side: bool) needs { s2blood.net.Wire } fails { std.json.Bad, s2blood.net.Error } {
     match string_at(v, "kind") {
-        "snapshot" => notify(out, r, .Snapshot(transcript(v)?), true, side)
+        "snapshot" => {
+            let data = transcript(v)?
+            for entry in data.entries { r.confirm_send(entry.id) }
+            notify(out, r, .Snapshot(move data), true, side)
+        }
         "text-delta" => notify(out, r, .Delta { id: string_at(v, "id"), offset: v.u64_or("offset", std.u64.MAX)?,
             chunk: string_at(v, "chunk"), done: v.bool_or("done", false)? }, true, side)
         "event" => {
@@ -414,7 +438,10 @@ fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out
                     if string_at(e, "type") == "plan.updated" && string_at(p, "kind") != "proposed_plan" { return }
                     let fallback = match string_at(e, "type") { "message.updated" => "message", "plan.updated" => "proposed_plan", _ => "" }
                     let entries = timeline_records(p, fallback)
-                    for entry in move entries { notify(out, r, .Entry(move entry), true, side) }
+                    for entry in move entries {
+                        r.confirm_send(entry.id)
+                        notify(out, r, .Entry(move entry), true, side)
+                    }
                 }
                 _ => {}
             }
@@ -492,6 +519,10 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
     if settings_event(mut c, mut r, e, out)? { return }
     let v = std.json.Cursor.new(e.json)
     let key: Option<s2blood.net.Key> = .Some(e.key.clone())
+    if r.output.key == key || r.side_output.key == key {
+        output_event(mut r, r.side_output.key == key, e, out)
+        return
+    }
     if r.supervision == key {
         // This optional stream owns no other subscriptions. An RPC rejection or
         // incompatible snapshot must never bubble up to the socket's error path.
@@ -515,13 +546,10 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
         r.family = .Some(c.get_thread_family(parent)?)
         return
     }
-    for i in 0..r.following.len() {
-        if r.following[i].key != e.key { continue }
-        let f = r.following.swap_remove(i) ?? return
-        if !(e.kind is .Success) || r.read_only { notify(out, r, .Error); return }
-        if f.side_gen != 0 && !r.side.accepts_notice(r.slot, f.thread, f.side_gen) { return }
-        if f.created { let _ = out.send(Notice { slot: r.slot, thread: f.thread.clone(), change: .Created }) }
-        send_text(mut c, f.thread, f.submission, false)?
+    for i in 0..r.sends.len() {
+        if r.sends[i].key != e.key { continue }
+        let pending = r.sends.remove(i) ?? return
+        send_event(mut c, mut r, move pending, e, out)?
         return
     }
     if e.kind is .Failure | .Defect {
@@ -605,6 +633,8 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
                 let _ = try m.clients[ix].cancel(key)
             }
             if routes[i].side.clear() is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
+            let _ = try cancel_output(mut m.clients[ix], mut routes[i], false)
+            let _ = try cancel_output(mut m.clients[ix], mut routes[i], true)
             if routes[i].vcs is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             if routes[i].family is .Some(key) && m.clients[ix].pending(key) { let _ = try m.clients[ix].cancel(key) }
             let _ = try cancel_file(mut m.clients[ix], mut routes[i])
@@ -620,13 +650,14 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
     }
     let target = match job {
         .Open { slot, .. } | .Write { slot, .. } | .Side { slot, .. } | .File { slot, .. } | .Settings { slot, .. }
-            | .Upload { slot, .. } | .CancelUpload { slot, .. } | .Checkout { slot, .. } => slot
+            | .Upload { slot, .. } | .CancelUpload { slot, .. } | .Checkout { slot, .. } | .Output { slot, .. } => slot
         .Reconnect(slot) | .Remove(slot) => slot
         _ => return
     }
+    let reconnecting = job is .Reconnect(_)
     for i in 0..routes.len() {
         if routes[i].slot != target { continue }
-        let ix = m.lookup(routes[i].env) ?? return
+        let ix = m.lookup(routes[i].env) ?? break
         match move job {
             .Checkout { thread, request, .. } => {
                 let serial = request.serial
@@ -651,7 +682,7 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             .Settings { epoch, request, .. } => {
                 let loading = request is .Load
                 if (try dispatch_settings(mut m.clients[ix], mut routes[i], epoch, move request, out)) is .Err(_) {
-                    if m.clients[ix].state() is .Offline { notify(out, routes[i], .Offline) }
+                    if m.clients[ix].state() is .Offline { notify(out, routes[i], .Offline(routes[i].lost)) }
                     else { notify(out, routes[i], .Settings { epoch, result: if loading { .Unavailable } else { .Failed } }) }
                 }
             }
@@ -660,14 +691,28 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
                 let _ = try routes.swap_remove(i)
             }
             .Reconnect(_) => {
-                if (try connect(mut m.clients[ix], mut routes[i], out)) is .Err(_) {
+                // A notice can cross a job, so a second attempt may be queued behind
+                // one that got through. The link is up: it has nothing to do.
+                if m.clients[ix].state() is .Online { return }
+                if (try connect(mut m.clients[ix], mut routes[i], out)) is .Err(e) {
                     m.clients[ix].disconnect()
-                    notify(out, routes[i], .Offline)
+                    routes[i].lost = e.reason()
+                    notify(out, routes[i], .Offline(routes[i].lost))
                 }
             }
             .Open { thread, root, .. } => {
-                if (try open_thread(mut m.clients[ix], mut routes[i], thread, root, out)) is .Err(_) {
-                    notify(out, routes[i], if m.clients[ix].state() is .Offline { .Offline } else { .Error })
+                if (try open_thread(mut m.clients[ix], mut routes[i], thread, root, out)) is .Err(e) {
+                    // Only the thread's own fetch can be refused here. The session is gone, and this socket with it.
+                    if e.reason() is .Unauthorized { drop_route(mut m.clients[ix], mut routes[i], .Unauthorized, out) }
+                    else { notify(out, routes[i], if m.clients[ix].state() is .Offline { .Offline(routes[i].lost) } else { .Error }) }
+                }
+            }
+            .Output { thread, item, side_gen, serial, .. } => {
+                let side = side_gen != 0
+                let open = if side { routes[i].side.accepts_notice(target, thread, side_gen) } else { routes[i].thread == thread && thread != "" }
+                if !open { return }
+                if (try request_output(mut m.clients[ix], mut routes[i], side, item, serial)) is .Err(_) && item != "" {
+                    notify(out, routes[i], .OutputFailed(serial), true, side)
                 }
             }
             .Side { parent, thread, generation, .. } => {
@@ -683,50 +728,44 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
                 }
             }
             .Write { thread, mutation, side_gen, .. } => {
-                if (try write_action(mut m.clients[ix], mut routes[i], thread, side_gen, move mutation)) is .Err(_) {
-                    notify(out, routes[i], if m.clients[ix].state() is .Offline { .Offline } else { .Error })
+                // A send that never reached the server hands its draft back at once.
+                let draft: Option<Outbound> = if mutation is .Send { submission, project, queue, .. } {
+                    .Some(Outbound { thread: thread.clone(), project: project.clone(), parent: if side_gen != 0 { routes[i].thread.clone() } else { "" },
+                        side_gen, queue, submission: submission.clone() })
+                } else { .None }
+                let online = m.clients[ix].state() is .Online
+                if (try write_action(mut m.clients[ix], mut routes[i], thread, side_gen, move mutation)) is .Err(e) {
+                    // The socket broke under this write, and part of it may have gone out.
+                    let broke = online && !(m.clients[ix].state() is .Online)
+                    let offline = m.clients[ix].state() is .Offline
+                    // The link is reported down before any draft comes back.
+                    if broke { drop_route(mut m.clients[ix], mut routes[i], e.reason(), out, std.mem.replace(mut draft, .None)) }
+                    else if offline { notify(out, routes[i], .Offline(routes[i].lost)) }
+                    match move draft {
+                        .Some(send) => send_failed(out, target, move send, false)
+                        .None => { if !broke && !offline { notify(out, routes[i], .Error) } }
+                    }
                 }
             }
             _ => {}
         }
         return
     }
+    // Every reconnect gets an answer, so the window never waits on one forever.
+    if reconnecting { let _ = out.send(Notice { slot: target, change: .Offline(.Network) }) }
 }
 
-fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
+fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>, pace: Liveness = Liveness {}) needs { s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
     let m = s2blood.net.Manager.new()
     defer m.close()
     let routes: Vec<Route> = []
-    let last = std.sys.Clock.now()
+    let pinged = std.sys.Clock.now()
     loop {
         if jobs.try_recv() is .Ok(job) {
             if job is .Quit { return }
             process_job(mut m, mut routes, move job, out)
         }
-        let heartbeat = std.sys.Clock.now() - last > 20_000_000_000
-        if heartbeat { last = std.sys.Clock.now() }
-        let busy = false
-        for i in 0..routes.len() {
-            let ix = m.lookup(routes[i].env) ?? continue
-            if m.clients[ix].state() is .Offline { continue }
-            let result: Option<()> = try {
-                if heartbeat { m.clients[ix].heartbeat()? }
-                let batch = m.clients[ix].poll()?
-                for e in batch {
-                    busy = true
-                    route_event(mut m.clients[ix], mut routes[i], e, out)?
-                }
-            }
-            if result is .None {
-                m.clients[ix].disconnect()
-                routes[i].following.clear()
-                routes[i].upload = .None
-                routes[i].checkout = .None
-                let _ = routes[i].side.on_slot_offline(routes[i].slot)
-                notify(out, routes[i], .Offline)
-            }
-        }
-        if !busy { std.sys.Clock.sleep(std.time.millis(8)) }
+        if !poll_routes(mut m, mut routes, pace, mut pinged, out) { std.sys.Clock.sleep(std.time.millis(8)) }
     }
 }
 

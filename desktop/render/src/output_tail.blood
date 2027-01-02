@@ -1,0 +1,201 @@
+/// The end of what a command printed, as plain lines for an expanded tool card.
+///
+/// Frames arrive as a terminal would receive them. The fold keeps what a reader
+/// needs: colours and cursor moves are dropped, a carriage return starts its line
+/// over, and an erase empties the line or the blank rows before it. It is not a
+/// terminal: output that moves the cursor up shows as new lines.
+namespace s2blood.render
+
+/// Lines an expanded card shows and a tail keeps. Each is one text node, so two
+/// open cards stay far below the scene's 4096 nodes.
+pub const OUTPUT_TAIL_LINES: u64 = 400
+
+/// Bytes an unfinished line may hold before its start is cut.
+priv const OUTPUT_LINE_BYTES: u64 = 16384
+/// An escape sequence longer than this is not one.
+priv const OUTPUT_ESCAPE_BYTES: u64 = 256
+
+pub struct OutputTail {
+    /// Finished lines, oldest first.
+    priv lines: Vec<str> = []
+    /// The line still being written.
+    priv open: str = ""
+    /// A carriage return came: the next character starts the line over.
+    priv returned: bool = false
+    /// An escape sequence the next frame has to finish.
+    priv pending: str = ""
+    /// Lines were dropped here, or the server had already cut its copy.
+    pub truncated: bool = false
+}
+
+pub fn OutputTail.new() -> OutputTail { OutputTail {} }
+
+/// Starts over with `text` as the whole output.
+pub fn OutputTail.replace(mut t: OutputTail, text: str, truncated: bool) {
+    t = OutputTail { truncated }
+    t.feed(text)
+}
+
+/// Adds what the command printed since the last frame.
+pub fn OutputTail.append(mut t: OutputTail, text: str, truncated: bool) {
+    if truncated { t.truncated = true }
+    t.feed(text)
+}
+
+pub fn OutputTail.is_empty(t: OutputTail) -> bool { t.lines.is_empty() && t.open == "" }
+
+/// Lines held, counting an unfinished last one.
+pub fn OutputTail.line_count(t: OutputTail) -> u64 { t.lines.len() + (if t.open == "" { 0 } else { 1 }) }
+
+/// The kept lines, each finished one with its newline.
+pub fn OutputTail.text(t: OutputTail) -> str {
+    let out = ""
+    for line in t.lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out.push(t.open)
+    out
+}
+
+/// What Copy takes from a command card: its output, then what it wrote to stderr.
+pub fn command_output_text(stdout: str, stderr: str) -> str {
+    if stderr == "" { return stdout.clone() }
+    if stdout == "" { return stderr.clone() }
+    if stdout.ends_with("\n") { "$stdout$stderr" } else { "$stdout\n$stderr" }
+}
+
+/// Where the last `most` lines of `text` begin: 0 when it has no more than that.
+pub fn tail_start(text: str, most: u64) -> u64 {
+    let b: [u8] = text
+    let i = b.len
+    // A final newline ends the last line; it does not start another.
+    if i > 0 && b[i - 1] == 10u8 { i -= 1 }
+    let seen: u64 = 0
+    while i > 0 {
+        if b[i - 1] == 10u8 {
+            seen += 1
+            if seen >= most { return i }
+        }
+        i -= 1
+    }
+    0
+}
+
+/// One past the escape sequence that starts at `at`, or `.None` while its end has not arrived.
+priv fn escape_end(b: [u8], at: u64) -> Option<u64> {
+    if at + 1 >= b.len { return .None }
+    let kind = b[at + 1]
+    // CSI: parameters, then one final byte.
+    if kind == 91u8 {
+        for j in at + 2..b.len {
+            if b[j] >= 64u8 && b[j] <= 126u8 { return .Some(j + 1) }
+        }
+        return .None
+    }
+    // OSC: up to a bell, or an escape that ends it or starts the next sequence.
+    if kind == 93u8 {
+        for j in at + 2..b.len {
+            if b[j] == 7u8 { return .Some(j + 1) }
+            if b[j] != 27u8 { continue }
+            if j + 1 >= b.len { return .None }
+            return .Some(if b[j + 1] == 92u8 { j + 2 } else { j })
+        }
+        return .None
+    }
+    // A character-set choice takes one more byte. Never cut a character in two.
+    if kind == 40u8 || kind == 41u8 {
+        if at + 2 >= b.len { return .None }
+        return .Some(if b[at + 2] < 128u8 { at + 3 } else { at + 2 })
+    }
+    .Some(if kind < 128u8 { at + 2 } else { at + 1 })
+}
+
+priv fn OutputTail.put(mut t: OutputTail, run: str) {
+    if run.len == 0 { return }
+    if t.returned {
+        t.open = ""
+        t.returned = false
+    }
+    t.open.push(run)
+    if t.open.len > OUTPUT_LINE_BYTES {
+        let from = t.open.len - OUTPUT_LINE_BYTES
+        while !t.open.is_char_boundary(from) { from += 1 }
+        t.open = t.open[from..t.open.len].clone()
+        t.truncated = true
+    }
+}
+
+priv fn OutputTail.end_line(mut t: OutputTail) {
+    t.lines.push(std.mem.take(mut t.open))
+    t.returned = false
+    if t.lines.len() >= 2 * OUTPUT_TAIL_LINES { t.trim() }
+}
+
+priv fn OutputTail.escape(mut t: OutputTail, seq: str) {
+    match seq {
+        "\u{1b}[2K" => {
+            t.open = ""
+            t.returned = false
+        }
+        // A cleared screen: the blank rows that scrolled the old one away go with it.
+        "\u{1b}[2J" | "\u{1b}[3J" => {
+            t.open = ""
+            t.returned = false
+            while t.lines.len() > 0 && t.lines[t.lines.len() - 1] == "" { t.lines.truncate(t.lines.len() - 1) }
+        }
+        _ => {}
+    }
+}
+
+/// Keeps the last lines, so the card never shows more than `OUTPUT_TAIL_LINES`.
+/// An unfinished last line counts as one of them.
+priv fn OutputTail.trim(mut t: OutputTail) {
+    let most = if t.open == "" { OUTPUT_TAIL_LINES } else { OUTPUT_TAIL_LINES - 1 }
+    if t.lines.len() <= most { return }
+    let kept: Vec<str> = []
+    for j in t.lines.len() - most..t.lines.len() { kept.push(t.lines[j].clone()) }
+    t.lines = move kept
+    t.truncated = true
+}
+
+priv fn OutputTail.feed(mut t: OutputTail, chunk: str) {
+    let text = std.mem.take(mut t.pending)
+    text.push(chunk)
+    let b: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        // Printable text, including every byte of a longer character.
+        if c >= 32u8 && c != 127u8 {
+            i += 1
+            continue
+        }
+        t.put(text[from..i])
+        if c == 27u8 {
+            match escape_end(b, i) {
+                .Some(end) => {
+                    t.escape(text[i..end])
+                    i = end
+                }
+                .None => {
+                    if b.len - i <= OUTPUT_ESCAPE_BYTES {
+                        t.pending = text[i..b.len].clone()
+                        t.trim()
+                        return
+                    }
+                    i += 1
+                }
+            }
+        } else {
+            if c == 10u8 { t.end_line() }
+            else if c == 13u8 { t.returned = true }
+            else if c == 9u8 { t.put("    ") }
+            i += 1
+        }
+        from = i
+    }
+    t.put(text[from..b.len])
+    t.trim()
+}

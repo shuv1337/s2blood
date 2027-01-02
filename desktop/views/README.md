@@ -45,6 +45,10 @@ Things a host has to do:
   composer takes no typing, shows no picker or mention menu, and sends nothing. `Workbench` does
   this itself on every message; call `Workbench.sync_composer` after changing its `sidebar`
   directly.
+- Give back a message the server did not take. The composer empties itself when it hands over a
+  `Send`, `Queue` or `Interrupt`, so call `Workbench.restore` with the submission, or
+  `Composer.recover` and `Composer.unqueue` on a composer of your own. The message returns above
+  anything written since, with its attachments.
 - Focus the composer with `composer.line_id(<the id it is scoped under>)`.
 - Treat `Intent.Pair` and `Intent.AddReadOnly` as secrets. The form clears its copy when it hands
   the code or token over, and when the page closes. Answer with `Settings.added` or

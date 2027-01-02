@@ -42,6 +42,21 @@ fetches a new ticket, reloads the shell and reopens the selected thread without
 replaying writes. Remove closes and forgets the environment, deleting its managed
 token file. An externally supplied token file is left where it is.
 
+When a connection drops, the conversation shows a banner with its state and a
+**Reconnect** button. The desktop reconnects by itself up to five times, after
+about 1, 2, 5, 10 and 30 seconds, then waits for **Reconnect**. The count
+starts again once a connection has held for ten seconds, so a server that
+accepts and drops at once is not retried forever. A server that has sent
+nothing for 45 seconds counts as dropped. Once the connection is back, the open
+thread reloads.
+
+If the server refuses the session (HTTP 401 or 403), the banner reads "Session
+expired or revoked. Pair again in Settings." and nothing is retried. The saved
+environment and its token are left as they are: remove the environment in
+Settings, then add it again with a new pairing code or token. A token file this
+computer cannot read is a local fault, not a refused session, and shows the
+ordinary banner.
+
 Saved environments, light/dark theme, inspector visibility and the selected
 environment survive restarts. The desktop stores metadata in `settings.json`
 and managed bearers in separate per-environment files. It creates the profile
@@ -93,6 +108,14 @@ not load or update the desktop profile.
 - Enter sends or queues, Shift+Enter adds a line, and Ctrl/Cmd+Enter interrupts
   an active run before sending. Choose runtime and interaction modes when
   creating a thread. Existing threads display their server modes.
+- A message that could not be sent returns to its composer with its
+  attachments, above anything written since. If you have moved to another
+  thread, it waits in that thread's draft. A message that was counted as queued
+  leaves the count. When the connection drops before the server answers, the
+  status line reads "Connection dropped while sending — check the thread before
+  resending.", because the message may have arrived. The desktop never sends a
+  message a second time by itself. A connection carries sixteen unanswered
+  messages at most, and one more comes straight back.
 - Attach a local file from the main or side composer. Enter its path and choose
   **Upload** (10 MiB for images, 50 MiB for other files). Switching side tabs
   keeps the text and completed uploads with each chat while the parent thread
@@ -100,6 +123,12 @@ not load or update the desktop profile.
 - Respond to approvals and answer single-choice, multi-select or free-text
   questions. Multi-select cards show selection limits. At the maximum
   (`maxItems`), deselect an option before choosing another.
+- Expand a **SHELL** card to follow what its command prints while it runs. A
+  finished command shows its stored output. The card keeps the last 400 lines
+  of output and of stderr, notes **Output truncated** when earlier lines were
+  left out, and **Copy** copies the output followed by stderr. Colours and
+  cursor movement are not drawn. Each pane follows one card at a time, and
+  read-only connections can follow output too.
 - Use the branch control in the header to **Switch here** to a local branch or
   **Use worktree** for an existing checkout. Switching worktrees requires a
   project at the repository root. Switch before creating a thread or while
@@ -167,6 +196,8 @@ their environment. Both the UI and worker enforce read-only access.
 `app/integration_tests.blood` runs two loopback HTTP/WebSocket servers and
 exercises the native scene, streaming and actions without external credentials.
 It also checks the sidebar and palette with 12,000 threads.
+`app/recovery_tests.blood` does the same for dropped and silent connections,
+refused sessions, messages that did not go out and command output.
 
 The MIT-licensed prototype came from `s2blood-native` at
 `0c6249e607186a261cb70ce91c35b0677497a82e`. [PREVIEW.md](PREVIEW.md)

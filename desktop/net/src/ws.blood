@@ -10,6 +10,8 @@ pub linear struct WebSocket {
     priv text: std.bytes.Bytes,
     priv fragmented: bool = false,
     priv closing: bool = false,
+    /// Bytes read since the upgrade, whatever they belong to.
+    priv received: u64 = 0,
 }
 
 fn accept_key(key: str) -> str {
@@ -62,6 +64,10 @@ priv fn send(mut s: WebSocket, op: u8, payload: [u8]) needs { Wire } fails { Err
     frame(mut s.tx, op, payload)?
     let _ = flush(mut s.conn, mut s.tx, .Some(deadline(s.timeout_ms)))?
 }
+
+/// Bytes read so far: text, control frames and frames still arriving. A count
+/// that stops moving is a peer gone quiet.
+pub fn WebSocket.received(s: WebSocket) -> u64 { s.received }
 
 pub fn WebSocket.send_text(mut s: WebSocket, text: str) needs { Wire } fails { Error } { send(mut s, 1, text)? }
 pub fn WebSocket.ping(mut s: WebSocket, data: [u8]) needs { Wire } fails { Error } { send(mut s, 9, data)? }
@@ -135,7 +141,8 @@ pub fn WebSocket.poll(mut s: WebSocket) -> Option<str> needs { Wire } fails { Er
         let .Some(f) = peek(s.rx.view_of(), s.fragmented, s.text.len())? else {
             if read { return .None }
             read = true
-            let .Some(_) = try_recv_conn(mut s.conn, mut s.rx)? else { return .None }
+            let .Some(n) = try_recv_conn(mut s.conn, mut s.rx)? else { return .None }
+            s.received += n
             continue
         }
         let data = s.rx.view_of()[f.start..f.end]

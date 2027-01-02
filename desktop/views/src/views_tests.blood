@@ -1235,3 +1235,25 @@ test "workbench: leaving the settings page by any route forgets an unsent code" 
         let _ = w.step_with(app, mut sh, ui.OutlineText {}, bench_draw)
     }
 }
+
+test "workbench: a request the host could not carry out returns to the composer" {
+    let app = s2blood.views.workbench.Workbench.new(environments(), projects(3), threads(3, 9), NOW_S)
+    let cmds = ui.Cmds.new<s2blood.views.workbench.Msg>()
+    s2blood.views.workbench.update(mut app, .Sidebar { msg: .Open { thread: 0 } }, mut cmds)
+    let _ = app.take_requests()
+    app.composer.turn = .Running
+    app.composer.set_text("Queue this")
+    app.composer.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "notes.txt", id: "pending-note" })
+    s2blood.views.workbench.update(mut app, .Composer { msg: .Queue }, mut cmds)
+    let asked = app.take_requests()
+    let s2blood.views.workbench.Request.Queue { submission, .. } = asked[0] else { assert false; return }
+    assert app.composer.queued == 1 && app.composer.text() == "" && app.composer.attachments().is_empty()
+    app.restore(submission.clone(), true)
+    assert app.composer.queued == 0 && app.composer.text() == "Queue this"
+    assert app.composer.attachments().len == 1 && app.composer.attachments()[0].id == "pending-note"
+    // A plain send was never counted, so the count stays where it is. Newer words stay too.
+    app.composer.queued = 1
+    app.composer.set_text("Newer")
+    app.restore(submission.clone(), false)
+    assert app.composer.queued == 1 && app.composer.text() == "Queue this\n\nNewer" && app.composer.attachments().len == 1
+}

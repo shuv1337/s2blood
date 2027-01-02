@@ -781,3 +781,56 @@ test "consume_tls_moved preserves unwritten tail bytes across partial TLS writes
     assert tx.len() == 0
     assert consume_tls_moved(mut tx, 0)
 }
+
+test "a failure reads as a lost network, a refused session or an unusable answer" {
+    for e in [Error.Http(401), Error.Http(403)] { assert e.reason() == .Unauthorized }
+    for e in [Error.Io(.TimedOut), Error.Io(.WouldBlock), Error.Disconnected, Error.Stale, Error.Random] { assert e.reason() == .Network }
+    for e in [Error.Http(400), Error.Http(404), Error.Http(500), Error.Protocol, Error.Limit, Error.Environment] { assert e.reason() == .Protocol }
+    // This client declining to go on, with no token it can read or at a read-only
+    // fence, is not the server refusing the session.
+    assert Error.Auth.reason() == .Protocol
+}
+
+priv fn poll_until(mut s: WebSocket, bytes: u64) -> Option<str> needs { Transport } fails { Error } {
+    let end = deadline(3000)
+    loop {
+        if s.poll()? is .Some(text) { return .Some(text) }
+        if s.received() >= bytes { return .None }
+        assert std.perf.now_ns() < end
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+test "received counts every byte read: a pong, half a frame and its text" {
+    provide { Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let at = endpoint(l)?
+        scope {
+            let t = fork {
+                let fd = accept(l)?
+                defer std.sys.Net.close_quiet(move fd)
+                upgrade(fd, "ok", b"")?
+                assert client_frame(fd, 9)? == "a"
+                write(fd, b"\x8a\x01a")?
+                assert client_frame(fd, 9)? == "b"
+                write(fd, b"\x81\x05he")?
+                assert client_frame(fd, 9)? == "c"
+                write(fd, b"llo")?
+                let _ = client_frame(fd, 8)?
+            }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+            let s = websocket(at, "/ws?orchestrationProtocol=2&wsTicket=ok")?
+            defer s.close()
+            assert s.poll()? is .None && s.received() == 0
+            // A control frame gives the caller nothing, yet the peer was heard.
+            s.ping("a")?
+            assert poll_until(mut s, 3)? is .None && s.received() == 3
+            // So is a frame that is still arriving.
+            s.ping("b")?
+            assert poll_until(mut s, 7)? is .None && s.received() == 7
+            s.ping("c")?
+            assert poll_until(mut s, 99)? == .Some("hello") && s.received() == 10
+        }
+    }
+}

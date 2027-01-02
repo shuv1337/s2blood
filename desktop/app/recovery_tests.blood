@@ -1,0 +1,1303 @@
+/// Reconnecting, silent links, sends that did not go out and live command
+/// output. The window tests use no socket. The rest run the production worker
+/// against a scripted loopback server, which fails on any frame it did not
+/// expect, so a message sent twice could not pass.
+namespace s2blood.desktop
+
+priv fn message(text: str) -> s2blood.views.composer.Submission {
+    s2blood.views.composer.Submission {
+        text: text.clone(), attachments: [], provider: "local", model: "sample", effort: "",
+        runtime: .ApprovalRequired, interaction: .Default
+    }
+}
+
+priv fn note() -> s2blood.views.composer.Attachment {
+    s2blood.views.composer.Attachment { kind: .File, path: "notes.txt", id: "pending-note" }
+}
+
+priv fn failed(send: Outbound, uncertain: bool) -> Notice {
+    Notice { slot: 1, change: .SendFailed { send: send.clone(), uncertain } }
+}
+
+priv fn numbered_lines(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("line-$i\n") }
+    out
+}
+
+/// A command card's output, whether it was cut, and whether the card is open.
+priv fn shell_output(t: s2blood.render.TimelineState, index: u64) -> (str, bool, bool) {
+    if index < t.entries.len() && t.entries[index].item is .ToolCall { call } && call.kind is .CommandExecution { stdout, truncated, .. } {
+        return (stdout.clone(), truncated, call.expanded)
+    }
+    ("", false, false)
+}
+
+priv fn output(item: str, replace: bool, text: str, truncated: bool = false, serial: u64 = 1) -> Change {
+    .Output { item: item.clone(), frame: OutputFrame { replace, text: text.clone(), truncated, running: true, serial } }
+}
+
+priv fn banner_id() -> ui.Id {
+    ui.key("workbench").child("frame").child("main").child("link").child("banner")
+}
+
+// ---- The window alone
+
+test "reconnect waits grow through five steps, each stretched by no more than a quarter" {
+    for (attempt, base) in [(0u64, 1_000u64), (1u64, 2_000u64), (2u64, 5_000u64), (3u64, 10_000u64), (4u64, 30_000u64)] {
+        let least = std.u64.MAX
+        let most: u64 = 0
+        for salt in 0..2000 {
+            let wait = retry_wait_ms(attempt, salt * 7919 + attempt) ?? 0
+            assert wait >= base && wait <= base + base / 4
+            least = std.num.min<u64>(least, wait)
+            most = std.num.max<u64>(most, wait)
+        }
+        // The stretch is real. Clients that dropped together come back apart.
+        assert most - least > base / 8
+    }
+    assert retry_wait_ms(5, 1) is .None && retry_wait_ms(99, 1) is .None
+}
+
+test "a dropped link reconnects by itself five times, one attempt at a time, then waits for the user" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    assert s.link_banner() is .None && !s.tick(1_000)
+    s.receive(Notice { slot: 1, change: .Offline(.Network) })
+    assert s.status == "" && s.desk.composer.is_read_only()
+    let now: u64 = 1_000
+    for round in 0..5 {
+        let .Some(banner) = s.link_banner() else { assert false; return }
+        assert banner.title == "Disconnected" && banner.action is .Reconnect && banner.environment == 0
+        assert banner.detail == "Example · retrying shortly (attempt ${round + 1} of 5)"
+        let due = s.servers[0].retry.at_ms
+        assert due >= now + RETRY_WAITS_MS[round] && due <= now + RETRY_WAITS_MS[round] + RETRY_WAITS_MS[round] / 4
+        assert !s.tick(due - 1) && s.pending.is_empty()
+        // Settings is closed. The attempt comes from the window's own turn.
+        assert s.tick(due) && !(s.desk.page is .Settings)
+        assert s.pending.len() == 1 && s.pending[0] is .Reconnect(slot) && slot == 1
+        assert s.servers[0].view.link is .Reconnecting && s.desk.sidebar.environments()[0].link is .Reconnecting
+        assert s.link_banner() is .Some(b) && b.title == "Reconnecting…" && b.action is .Waiting
+        // However late its answer, no second attempt starts beside it.
+        now = due + 600_000
+        assert !s.tick(now) && s.pending.len() == 1
+        s.pending.clear()
+        s.receive(Notice { slot: 1, change: .Offline(.Protocol) })
+    }
+    // The attempts are spent: nothing more is scheduled, however long the wait.
+    assert s.servers[0].retry.attempt == 5 && s.servers[0].retry.at_ms == 0
+    for later in [1_000u64, 3_600_000u64, 86_400_000u64] { assert !s.tick(now + later) }
+    assert s.pending.is_empty()
+    assert s.link_banner() is .Some(b) && b.detail == "Example · automatic retries stopped" && b.action is .Reconnect
+    // A repeated notice for the same drop schedules nothing either.
+    s.receive(Notice { slot: 1, change: .Offline(.Protocol) })
+    assert s.servers[0].retry.at_ms == 0
+
+    // Asking by hand works with Settings closed and renews the attempts.
+    update_live(mut s, settings_msg(.Reconnect { environment: 0 }), mut cmds)
+    assert s.pending.len() == 1 && s.pending[0] is .Reconnect(_) && !(s.desk.page is .Settings)
+    assert s.servers[0].retry.attempt == 0 && s.servers[0].retry.busy
+    update_live(mut s, settings_msg(.Reconnect { environment: 0 }), mut cmds)
+    assert s.pending.len() == 1
+    s.pending.clear()
+    s.receive(Notice { slot: 1, change: .Offline(.Network) })
+    assert s.servers[0].retry.at_ms >= s.mono_ms + 1_000 && s.servers[0].retry.at_ms <= s.mono_ms + 1_250
+
+    // Back online: the count starts again and the open thread is asked for anew.
+    s.receive(Notice { slot: 1, change: .Online })
+    assert s.servers[0].retry.attempt == 0 && s.servers[0].retry.at_ms == 0 && !s.servers[0].retry.busy
+    assert s.link_banner() is .None && !s.tick(s.mono_ms + 86_400_000)
+    assert s.pending.len() == 1 && s.pending[0] is .Open { thread: "t", .. }
+}
+
+test "a refused session says how to pair again and is never retried" {
+    let s = live_fixture(.Dark, false)?
+    s.receive(Notice { slot: 1, change: .Offline(.Unauthorized) })
+    let .Some(banner) = s.link_banner() else { assert false; return }
+    assert banner.title == "Session expired or revoked. Pair again in Settings." && banner.action is .Settings
+    assert s.servers[0].retry.at_ms == 0 && s.status == ""
+    for later in [1_000u64, 60_000u64, 86_400_000u64] { assert !s.tick(later) }
+    // The worker repeats the reason when asked to work on a closed link.
+    s.receive(Notice { slot: 1, change: .Offline(.Unauthorized) })
+    assert s.servers[0].retry.at_ms == 0 && !s.tick(172_800_000) && s.pending.is_empty()
+    // Once the user has paired or reconnected, a plain drop is retried again.
+    s.receive(Notice { slot: 1, change: .Online })
+    s.receive(Notice { slot: 1, change: .Offline(.Network) })
+    assert s.servers[0].retry.at_ms != 0 && s.link_banner() is .Some(b) && b.title == "Disconnected"
+}
+
+test "the banner follows the conversation's server, and the status line names another" {
+    let fresh = Live.new(.Dark, 0)
+    fresh.add(Connection { url: "http://localhost", label: "Example", read_only: false })
+    assert fresh.link_banner() is .Some(b) && b.title == "Connecting…" && b.action is .Waiting
+    assert !fresh.tick(86_400_000) && fresh.pending.len() == 1
+
+    let s = live_fixture(.Dark, false)?
+    s.add(Connection { url: "http://localhost:81", label: "Second", read_only: true })
+    s.pending.clear()
+    // The open thread's server is up, so the conversation says nothing.
+    assert s.link_banner() is .None
+    s.receive(Notice { slot: 2, change: .Online })
+    s.receive(Notice { slot: 2, change: .Offline(.Network) })
+    assert s.link_banner() is .None && s.status == "Second disconnected. Reconnect in Settings."
+    assert s.servers[1].retry.at_ms != 0 && s.servers[0].retry.at_ms == 0
+    s.receive(Notice { slot: 2, change: .Offline(.Unauthorized) })
+    assert s.status == "Second: session expired or revoked. Pair again in Settings."
+    // With no thread open, a filtered sidebar decides.
+    s.request(.NewThread { project: .None })
+    let _ = s2blood.views.sidebar.update(mut s.desk.sidebar, .PickEnvironment { environment: 1 })
+    s.choose_project(0)
+    assert s.link_banner() is .Some(b) && b.environment == 1 && b.action is .Settings
+}
+
+test "the banner's buttons reconnect with Settings closed and open Settings for a refused session" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, false)?
+        // At this width the inspector is a popover over the pane's right edge.
+        s.desk.inspector_open = false
+        s.resize(1120.0, 760.0)
+        s.receive(Notice { slot: 1, change: .Offline(.Network) })
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert shown.contains("Disconnected") && shown.contains("retrying shortly (attempt 1 of 5)")
+        let words = banner_id().child("words")
+        click_live(mut scene, mut s, words.child("reconnect"))
+        assert s.pending.len() == 1 && s.pending[0] is .Reconnect(_) && !(s.desk.page is .Settings)
+        assert s.servers[0].view.link is .Reconnecting && s.servers[0].retry.attempt == 0
+        // While the attempt is on its way the button keeps its place and sends nothing.
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("Reconnecting…")
+        click_live(mut scene, mut s, words.child("reconnect"))
+        assert s.pending.len() == 1
+        s.pending.clear()
+
+        s.receive(Notice { slot: 1, change: .Offline(.Unauthorized) })
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("Session expired or revoked. Pair again in Settings.")
+        assert scene.rect_of(words.child("reconnect")) is .None
+        click_live(mut scene, mut s, words.child("settings"))
+        assert s.desk.page is .Settings && s.desk.settings.section is .Environments && s.pending.is_empty()
+
+        // Beside a side chat the pane is too narrow for one line: the button moves below the words.
+        let narrow = live_fixture(.Light, true)?
+        populate_panes(mut narrow)
+        narrow.desk.inspector_open = false
+        narrow.resize(960.0, 640.0)
+        narrow.receive(Notice { slot: 1, change: .Offline(.Unauthorized) })
+        let tight = ui.Scene.open<LiveMsg>(4096, narrow.width, narrow.height)
+        defer tight.close()
+        tight.prefer(.Instant)
+        let _ = tight.step_host_with(narrow, mut sh, draw_live)
+        assert tight.rect_of(words.child("settings")) is .None
+        let .Some(line) = tight.rect_of(words) else { assert false; return }
+        let .Some(button) = tight.rect_of(banner_id().child("more").child("settings")) else { assert false; return }
+        assert button.y >= line.y + line.h
+        click_live(mut tight, mut narrow, banner_id().child("more").child("settings"))
+        assert narrow.desk.page is .Settings && narrow.desk.settings.section is .Environments
+    }
+}
+
+test "link banner passes layout and contrast in both themes, on one line and on two" {
+    provide { ui.WindowHost } {
+        let failures: u64 = 0
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] {
+                for reason in [s2blood.net.Disconnect.Network, s2blood.net.Disconnect.Unauthorized] {
+                    let s = live_fixture(theme, false)?
+                    s.receive(Notice { slot: 1, change: .Offline(reason) })
+                    failures += lint_live(mut s, w, h, "link down")
+                    if s.tick(60_000) { failures += lint_live(mut s, w, h, "reconnecting") }
+                    // Beside a side chat the conversation is narrow and the banner takes two lines.
+                    let ro = live_fixture(theme, true)?
+                    populate_panes(mut ro)
+                    ro.receive(Notice { slot: 1, change: .Offline(reason) })
+                    failures += lint_live(mut ro, w, h, "link down beside a side chat")
+                }
+            }
+        }
+        assert failures == 0
+    }
+}
+
+test "an undelivered message returns to its composer, or waits in its thread's draft" {
+    let s = live_fixture(.Dark, false)?
+    let sent = message("Not sent")
+    sent.attachments.push(note())
+    // The thread is open and its composer empty: the message is back as it was.
+    s.desk.composer.queued = 2
+    s.receive(failed(Outbound { thread: "t", queue: true, submission: sent.clone() }, false))
+    assert s.desk.composer.text() == "Not sent" && s.desk.composer.attachments().len == 1
+    assert s.desk.composer.attachments()[0].id == "pending-note"
+    assert s.desk.composer.queued == 1 && s.status == "Message could not be sent — draft restored."
+    // Written since: both stay, the undelivered one first, and the file is not doubled.
+    s.desk.composer.set_text("Newer")
+    s.receive(failed(Outbound { thread: "t", submission: sent.clone() }, true))
+    assert s.desk.composer.text() == "Not sent\n\nNewer" && s.desk.composer.attachments().len == 1
+    assert s.desk.composer.queued == 1
+    assert s.status == "Connection dropped while sending — check the thread before resending."
+    // The link going down again, or the worker repeating that it is down, leaves those words.
+    s.receive(Notice { slot: 1, change: .Offline(.Network) })
+    assert s.status == "Connection dropped while sending — check the thread before resending."
+    // Nor does reconnecting wipe them, or a plain refusal that comes after.
+    s.receive(Notice { slot: 1, change: .Online })
+    s.receive(failed(Outbound { thread: "t", submission: message("Later") }, false))
+    assert s.status == "Connection dropped while sending — check the thread before resending."
+
+    // Another page is showing: the message waits in the thread's saved draft.
+    s.desk.composer.set_text("")
+    let _ = s.desk.composer.take_attachments()
+    s.request(.NewThread { project: .Some(0) })
+    s.receive(failed(Outbound { thread: "t", submission: sent.clone() }, false))
+    assert s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty()
+    s.receive(failed(Outbound { thread: "t", submission: message("Second") }, false))
+    s.select_thread(0)
+    assert s.desk.composer.text() == "Second\n\nNot sent" && s.desk.composer.attachments().len == 1
+
+    // A thread that was never created gives the message back to its project, with its checkout.
+    let fresh = message("New work")
+    fresh.branch = "review"
+    fresh.worktree = "trees/review"
+    s.creating = 1
+    s.receive(failed(Outbound { thread: "", project: "p", submission: fresh.clone() }, false))
+    assert s.creating == 0 && s.desk.composer.text() == "Second\n\nNot sent"
+    s.request(.NewThread { project: .Some(0) })
+    assert s.desk.composer.text() == "New work" && s.desk.composer.workspace.branch == "review"
+    assert s.desk.composer.workspace.worktree == "trees/review"
+    // On the new-thread page itself it returns straight to the composer.
+    s.desk.composer.set_text("")
+    s.creating = 1
+    s.receive(failed(Outbound { thread: "", project: "p", submission: fresh }, true))
+    assert s.creating == 0 && s.desk.composer.text() == "New work"
+    // Nothing above asked the worker to send anything again.
+    for job in s.pending { assert !(job is .Write { .. }) }
+}
+
+test "an undelivered side-chat message returns to its tab, its parent's drafts or its own thread" {
+    let s = live_fixture(.Dark, false)?
+    s.open_chat("chat")
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: s.binding.generation, change: .Snapshot(Transcript {}) })
+    let sent = message("Side note")
+    sent.attachments.push(note())
+    let send = Outbound { thread: "chat", parent: "t", side_gen: s.binding.generation, queue: true, submission: sent }
+    // Its tab is showing: the side composer takes it and the queue count drops.
+    s.side_composer.queued = 1
+    s.desk.composer.set_text("Main draft")
+    s.receive(failed(send, false))
+    assert s.side_composer.text() == "Side note" && s.side_composer.attachments().len == 1 && s.side_composer.queued == 0
+    assert s.desk.composer.text() == "Main draft" && s.status == "Message could not be sent — draft restored."
+    // The notice is not fenced by the side generation: a later tab still gets its draft.
+    s.side_composer.set_text("")
+    let _ = s.side_composer.take_attachments()
+    s.side_action(.ClosePane)
+    assert !s.binding.is_active()
+    s.receive(failed(send, true))
+    assert s.side_drafts.lookup("chat") is .Some(d) && d.text == "Side note" && d.files.len() == 1
+    s.side_open = true
+    s.bind_side()
+    assert s.side_composer.text() == "Side note" && s.side_composer.attachments().len == 1
+    // The parent closed: a side chat is a thread too, so the draft waits under its own name.
+    s.request(.NewThread { project: .Some(0) })
+    s.receive(failed(send, false))
+    assert s.servers[0].drafts.lookup("thread:chat") is .Some(d) && d.text == "Side note"
+    assert s.desk.composer.text() == ""
+
+    // The side chat was promoted and is the open thread now: its message returns to
+    // the main composer. The queue count it was under went with the side composer.
+    s.select_thread(0)
+    s.desk.composer.set_text("")
+    s.desk.composer.queued = 1
+    let promoted = Outbound { thread: "t", parent: "root", side_gen: 7, queue: true, submission: message("From the side") }
+    s.receive(failed(promoted, false))
+    assert s.desk.composer.text() == "From the side" && s.desk.composer.queued == 1
+    s.receive(failed(promoted, true))
+    assert s.desk.composer.text() == "From the side\n\nFrom the side"
+    // Not open any more: it waits under the thread's own name, not among side drafts.
+    s.desk.composer.set_text("")
+    s.request(.NewThread { project: .Some(0) })
+    s.receive(failed(promoted, false))
+    assert s.side_drafts.lookup("t") is .None && s.servers[0].drafts.lookup("thread:t") is .Some(d) && d.text == "From the side"
+}
+
+test "a request the window turns away gives the message back and uncounts a queued one" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    s.set_run(.Running, "run")
+    s.desk.composer.set_text("Queue this")
+    s.desk.composer.uploaded(note())
+    // Another request is still creating a thread, so nothing may be queued now.
+    s.creating = 1
+    update_live(mut s, composer_msg(.Queue), mut cmds)
+    assert s.pending.is_empty() && s.desk.composer.queued == 0
+    assert s.desk.composer.text() == "Queue this" && s.desk.composer.attachments().len == 1
+    // An interrupt with no run to stop keeps the side message and its file.
+    s.creating = 0
+    s.open_chat("chat")
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: s.binding.generation, change: .Snapshot(Transcript { active: "side-run" }) })
+    s.pending.clear()
+    s.side_composer.set_text("Instead")
+    s.side_composer.uploaded(note())
+    s.side_run = ""
+    update_live(mut s, side_composer_msg(.Interrupt), mut cmds)
+    assert s.pending.is_empty() && s.side_composer.text() == "Instead" && s.side_composer.attachments().len == 1
+}
+
+test "a created thread owns what its composer holds from then on" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    s.request(.NewThread { project: .Some(0) })
+    s.pending.clear()
+    s.desk.composer.set_text("Fresh")
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    assert s.creating == 1 && s.draft.id == "project:p"
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+    assert s.opened.id == "made" && s.draft.id == "thread:made"
+    // The message to the new thread failed after the thread itself was made.
+    s.receive(failed(Outbound { thread: "made", submission: message("Fresh") }, true))
+    assert s.desk.composer.text() == "Fresh"
+    // The row arrives and the thread opens: the draft is still there, and the
+    // project's next thread starts empty.
+    s.receive(Notice { slot: 1, change: .Row(LiveRow { id: "made", project: "p", active: "", view: s2blood.views.sidebar.Thread { title: "Fresh" } }) })
+    assert s.desk.sidebar.selected() is .Some(j) && s.threads[j].id == "made" && s.creating == 0
+    assert s.desk.composer.text() == "Fresh"
+    s.request(.NewThread { project: .Some(0) })
+    assert s.desk.composer.text() == ""
+}
+
+test "a thread made after the user moved to another project leaves that project's draft alone" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    let second = s.servers[0].shell.projects[0].clone()
+    second.id = "q"
+    s.servers[0].shell.projects.push(move second)
+    s.reindex()
+    s.request(.NewThread { project: .Some(1) })
+    s.desk.composer.set_text("Other project")
+    s.request(.NewThread { project: .Some(0) })
+    s.pending.clear()
+    s.desk.composer.set_text("Fresh")
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    assert s.creating == 1
+    // The create is still out when the user turns to the other project.
+    update_live(mut s, .NextProject, mut cmds)
+    assert s.project.id == "q" && s.desk.composer.text() == "Other project" && s.draft.id == "project:q"
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+    assert s.opened.id == "made" && s.draft.id == "project:q" && s.desk.composer.text() == "Other project"
+    // The new thread opens empty, and the other project still has its draft.
+    s.receive(Notice { slot: 1, change: .Row(LiveRow { id: "made", project: "p", active: "", view: s2blood.views.sidebar.Thread { title: "Fresh" } }) })
+    assert s.desk.sidebar.selected() is .Some(j) && s.threads[j].id == "made" && s.desk.composer.text() == ""
+    s.request(.NewThread { project: .Some(1) })
+    assert s.desk.composer.text() == "Other project"
+    // A second create is out from q when a late answer for one from p arrives. It does not take q's composer.
+    update_live(mut s, composer_msg(.Send), mut cmds)
+    s.receive(Notice { slot: 1, thread: "late", change: .Created("p") })
+    assert s.creating == 1 && s.opened.id == "late" && s.draft.id == "project:q"
+}
+
+test "a link that comes up only to drop again spends its attempts, and one that holds gets them back" {
+    let s = live_fixture(.Dark, false)?
+    let cmds = ui.Cmds.new<LiveMsg>()
+    let now: u64 = 1_000
+    assert !s.tick(now)
+    s.receive(Notice { slot: 1, change: .Offline(.Network) })
+    for round in 0..5 {
+        // Every attempt gets through, and the waits grow all the same.
+        let due = s.servers[0].retry.at_ms
+        assert due >= now + RETRY_WAITS_MS[round] && due <= now + RETRY_WAITS_MS[round] + RETRY_WAITS_MS[round] / 4
+        assert s.tick(due)
+        s.receive(Notice { slot: 1, change: .Online })
+        assert s.servers[0].retry.attempt == round + 1 && s.link_banner() is .None
+        // The server took the socket and dropped it half a second later.
+        now = due + 500
+        assert !s.tick(now) && s.servers[0].retry.attempt == round + 1
+        s.pending.clear()
+        s.receive(Notice { slot: 1, change: .Offline(.Protocol) })
+    }
+    assert s.servers[0].retry.attempt == 5 && s.servers[0].retry.at_ms == 0
+    for later in [1_000u64, 3_600_000u64, 86_400_000u64] { assert !s.tick(now + later) }
+    assert s.pending.is_empty() && s.link_banner() is .Some(b) && b.detail == "Example · automatic retries stopped"
+
+    // The user reconnects and this time the link holds. One tick short of ten
+    // seconds the attempts still count. At ten they start from zero.
+    update_live(mut s, settings_msg(.Reconnect { environment: 0 }), mut cmds)
+    s.receive(Notice { slot: 1, change: .Online })
+    s.receive(Notice { slot: 1, change: .Offline(.Network) })
+    let due = s.servers[0].retry.at_ms
+    assert s.tick(due)
+    s.receive(Notice { slot: 1, change: .Online })
+    assert s.servers[0].retry.attempt == 1
+    assert !s.tick(due + RETRY_HEALTHY_MS - 1) && s.servers[0].retry.attempt == 1
+    assert !s.tick(due + RETRY_HEALTHY_MS) && s.servers[0].retry.attempt == 0
+    s.receive(Notice { slot: 1, change: .Offline(.Network) })
+    let next = s.servers[0].retry.at_ms
+    assert next >= s.mono_ms + RETRY_WAITS_MS[0] && next <= s.mono_ms + RETRY_WAITS_MS[0] + RETRY_WAITS_MS[0] / 4
+}
+
+test "an expanded command card follows its output, capped, on writable and read-only links alike" {
+    for ro in [false, true] {
+        let s = live_fixture(.Dark, ro)?
+        assert s.writable(1) != ro
+        // Entry 2 is the fixture's command. Opening it asks for its output.
+        s.timeline_action(false, .ToggleEntry { index: 2 })
+        assert s.pending.len() == 1 && s.pending[0] is .Output { slot: 1, thread: "t", item: "tool", side_gen: 0 }
+        assert s.output.item == "tool" && shell_output(s.timeline, 2).2
+        s.receive(Notice { slot: 1, thread: "t", change: output("tool", true, "one\n") })
+        assert shell_output(s.timeline, 2).0 == "one\n"
+        s.receive(Notice { slot: 1, thread: "t", change: output("tool", false, "two\n\u{1b}[32mthree\u{1b}[0m\n") })
+        assert shell_output(s.timeline, 2) == ("one\ntwo\nthree\n", false, true)
+        // Frames for a card that is not followed, or for another thread, change nothing.
+        s.receive(Notice { slot: 1, thread: "t", change: output("other", true, "stray") })
+        s.receive(Notice { slot: 1, thread: "elsewhere", change: output("tool", true, "stray") })
+        assert shell_output(s.timeline, 2).0 == "one\ntwo\nthree\n"
+        s.timeline_action(false, .CopyOutput { entry_index: 2 })
+        assert s.copy == "one\ntwo\nthree\n"
+
+        // The stored row changes under it. The card stays open on the live tail.
+        let row = std.json.Cursor.new(r#"{"id":"tool","type":"command_execution","input":"echo sample","status":"running","output":"stored"}"#)
+        for entry in timeline_records(row, "") { s.receive(Notice { slot: 1, thread: "t", change: .Entry(entry.clone()) }) }
+        assert shell_output(s.timeline, 2) == ("one\ntwo\nthree\n", false, true)
+        // So does a whole new snapshot of the thread.
+        let again = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"id":"u","type":"user_message","text":"Check."},{"id":"tool","type":"command_execution","input":"echo sample","status":"running"}]}}"#))?
+        s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move again) })
+        assert shell_output(s.timeline, 1) == ("one\ntwo\nthree\n", false, true) && s.output.item == "tool"
+
+        // A long output keeps its last 400 lines and says that it was cut.
+        s.receive(Notice { slot: 1, thread: "t", change: output("tool", true, numbered_lines(1000)) })
+        let (text, cut, _) = shell_output(s.timeline, 1)
+        assert cut && std.text.lines(text).len() == 400 && text.starts_with("line-600\n") && text.ends_with("line-999\n")
+        // A cut made by the server shows as well, however short what is left.
+        s.receive(Notice { slot: 1, thread: "t", change: output("tool", true, "tail\n", true) })
+        assert shell_output(s.timeline, 1) == ("tail\n", true, true)
+
+        // Closing the card ends its stream.
+        s.pending.clear()
+        s.timeline_action(false, .ToggleEntry { index: 1 })
+        assert s.pending.len() == 1 && s.pending[0] is .Output { item: "", thread: "t", .. }
+        assert s.output.item == "" && !shell_output(s.timeline, 1).2
+        s.receive(Notice { slot: 1, thread: "t", change: output("tool", false, "late\n") })
+        assert shell_output(s.timeline, 1).0 == "tail\n"
+
+        // Leaving the thread forgets the followed card. The worker cancels on its side.
+        s.timeline_action(false, .ToggleEntry { index: 1 })
+        assert s.output.item == "tool"
+        s.request(.NewThread { project: .None })
+        assert s.output.item == "" && s.side_output.item == ""
+
+        // So does a dropped link, and while it is down a card opens without asking.
+        s.select_thread(0)
+        let data = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"id":"tool","type":"command_execution","input":"echo sample","status":"completed","output":"kept"}]}}"#))?
+        s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move data) })
+        s.timeline_action(false, .ToggleEntry { index: 0 })
+        assert s.output.item == "tool"
+        s.receive(Notice { slot: 1, change: .Offline(.Network) })
+        assert s.output.item == "" && shell_output(s.timeline, 0) == ("kept", false, true)
+        s.pending.clear()
+        s.timeline_action(false, .ToggleEntry { index: 0 })
+        s.timeline_action(false, .ToggleEntry { index: 0 })
+        assert s.pending.is_empty() && s.output.item == "" && shell_output(s.timeline, 0).2
+    }
+}
+
+test "each pane follows one card, a refused stream keeps the stored output, and a tab switch lets go" {
+    let s = live_fixture(.Dark, true)?
+    let side = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"id":"first","type":"command_execution","input":"make","status":"running"},{"id":"second","type":"command_execution","input":"make test","status":"completed","output":"stored"}]}}"#))?
+    s.open_chat("chat")
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: s.binding.generation, change: .Snapshot(move side) })
+    s.pending.clear()
+    let gen = s.binding.generation
+    s.timeline_action(true, .ToggleEntry { index: 0 })
+    assert s.pending.len() == 1 && s.pending[0] is .Output { thread: "chat", item: "first", side_gen, .. } && side_gen == gen
+    // The main pane's card is its own.
+    s.timeline_action(false, .ToggleEntry { index: 2 })
+    assert s.output.item == "tool" && s.side_output.item == "first"
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: output("first", true, "side\n") })
+    s.receive(Notice { slot: 1, thread: "t", change: output("tool", true, "main\n", false, 2) })
+    assert shell_output(s.side_timeline, 0).0 == "side\n" && shell_output(s.timeline, 2).0 == "main\n"
+    // A second card in the same pane takes the stream. The first keeps what it had.
+    s.timeline_action(true, .ToggleEntry { index: 1 })
+    assert s.side_output.item == "second" && s.pending[2] is .Output { item: "second", .. }
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: output("first", false, "late\n") })
+    assert shell_output(s.side_timeline, 0) == ("side\n", false, true)
+    // The server will not stream it: the stored output stays and the card stays open.
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: .OutputFailed(3) })
+    assert s.side_output.item == "" && shell_output(s.side_timeline, 1) == ("stored", false, true)
+    assert s.status == "Live command output is unavailable."
+    // Closing the tab lets go of the side card and leaves the main one alone.
+    s.timeline_action(true, .ToggleEntry { index: 0 })
+    s.timeline_action(true, .ToggleEntry { index: 0 })
+    // A refusal or a frame left over from the card's first stream does not touch the one just opened.
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: .OutputFailed(1) })
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: gen, change: output("first", true, "stale\n") })
+    assert s.side_output.item == "first" && shell_output(s.side_timeline, 0).0 == "side\n"
+    s.side_action(.ClosePane)
+    assert s.side_output.item == "" && s.output.item == "tool"
+}
+
+test "a finished command's stored output replaces a tail that never got its last frame" {
+    let s = live_fixture(.Dark, true)?
+    s.timeline_action(false, .ToggleEntry { index: 2 })
+    s.receive(Notice { slot: 1, thread: "t", change: output("tool", true, "part\n") })
+    // The command ended and its row has no output to offer: the tail is all there is.
+    let bare = std.json.Cursor.new(r#"{"id":"tool","type":"command_execution","input":"echo sample","status":"completed"}"#)
+    for entry in timeline_records(bare, "") { s.receive(Notice { slot: 1, thread: "t", change: .Entry(entry.clone()) }) }
+    assert shell_output(s.timeline, 2) == ("part\n", false, true)
+    // The stream was cut before its last frame. The row now holds the whole output, and shows it.
+    let whole = std.json.Cursor.new(r#"{"id":"tool","type":"command_execution","input":"echo sample","status":"completed","output":"part\nrest\n"}"#)
+    for entry in timeline_records(whole, "") { s.receive(Notice { slot: 1, thread: "t", change: .Entry(entry.clone()) }) }
+    assert shell_output(s.timeline, 2) == ("part\nrest\n", false, true) && s.output.item == "tool"
+    // So does a new snapshot of the thread.
+    let again = transcript(std.json.Cursor.new(r#"{"projection":{"turnItems":[{"id":"tool","type":"command_execution","input":"echo sample","status":"failed","output":"part\nrest\nfailed\n"}]}}"#))?
+    s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(move again) })
+    assert shell_output(s.timeline, 0) == ("part\nrest\nfailed\n", false, true)
+
+    // The last frame did come: it is the whole output with its escapes taken out,
+    // so a row that arrives after it changes nothing.
+    s.receive(Notice { slot: 1, thread: "t", change: .Output { item: "tool", frame: OutputFrame { replace: true, text: "\u{1b}[32mall\u{1b}[0m\n", running: false, serial: 1 } } })
+    assert shell_output(s.timeline, 0) == ("all\n", false, true)
+    let raw = std.json.Cursor.new(r#"{"id":"tool","type":"command_execution","input":"echo sample","status":"completed","output":"\u001b[32mall\u001b[0m\n"}"#)
+    for entry in timeline_records(raw, "") { s.receive(Notice { slot: 1, thread: "t", change: .Entry(entry.clone()) }) }
+    assert shell_output(s.timeline, 0) == ("all\n", false, true)
+
+    // Asking for a reconnect lets go of the followed card. The worker drops the stream with the socket.
+    assert s.output.item == "tool"
+    s.reconnect(0, true)
+    assert s.output.item == "" && s.side_output.item == "" && shell_output(s.timeline, 0).2
+}
+
+// ---- The worker and a scripted server
+
+/// Like `wait_for`, for tests in which the link is meant to drop.
+priv fn settle(mut s: Live, out: std.sync.Channel<Notice>, ready: |Live| -> bool) needs { std.sys.Clock } {
+    let end = std.perf.now_ns() + 6_000_000_000
+    while !ready(s) {
+        assert std.perf.now_ns() < end
+        if out.try_recv() is .Ok(n) {
+            assert !(n.change is .Failed)
+            s.receive(move n)
+        } else { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    let _ = s.desk.sidebar.flush_reindex()
+}
+
+priv fn next_notice(out: std.sync.Channel<Notice>) -> Notice needs { std.sys.Clock } {
+    let end = std.perf.now_ns() + 6_000_000_000
+    loop {
+        if out.try_recv() is .Ok(n) { return n }
+        assert std.perf.now_ns() < end
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Any client frame: its opcode and its text.
+priv fn frame_any(fd: std.os.Fd) -> (u8, str) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let head = take_bytes(fd, 2)?
+    let n = (head.view_of()[1] & 127).to_u64()
+    if n == 126 { n = std.bytes.load_u16_be(take_bytes(fd, 2)?, 0).to_u64() }
+    let mask = take_bytes(fd, 4)?
+    let body = take_bytes(fd, n)?
+    for i in 0..n { body.set(i, body.view_of()[i] ^ mask.view_of()[i % 4]) }
+    (head.view_of()[0] & 15, body.to_str() ?? "")
+}
+
+priv fn request_id(request: str) -> u64 {
+    std.num.parse_u64(string_at(std.json.Cursor.new(request), "id")) ?? 0
+}
+
+priv fn mock_refuse(ws: std.os.Fd, request: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"${request_id(request)}\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[]}}")?
+}
+
+priv fn mock_chunk(ws: std.os.Fd, id: u64, values: str) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    frame_out(ws, "{\"_tag\":\"Chunk\",\"requestId\":\"$id\",\"values\":[$values]}")?
+    assert frame_in(ws)? == s2blood.net.ack(id)
+}
+
+/// The peer closes, as a restarted server or a dropped tunnel does.
+priv fn mock_drop(ws: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    std.sys.Net.send(ws, b"\x88\x02\x03\xe8")?
+    let _ = frame_in(ws, true)?
+}
+
+priv fn mock_discovery(listener: std.os.Fd, name: str) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /.well-known/t3/environment", "", "{\"environmentId\":\"$name\",\"orchestrationProtocolVersion\":2}")?
+}
+
+/// Answers what opening thread `t` asks for. Returns the thread stream's request ID.
+priv fn mock_open(listener: std.os.Fd, ws: std.os.Fd, token: str, projection: str) -> u64 needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /api/orchestration/threads/t?limit=50", token, "{\"projection\":$projection}")?
+    let stream = frame_in(ws)?
+    assert stream.contains("orchestration.subscribeThread") && stream.contains("\"threadId\":\"t\"")
+    let family = frame_in(ws)?
+    assert family.contains("orchestration.getThreadFamily")
+    mock_reply(ws, family, r#"{"threads":[{"id":"t"},{"id":"review","title":"Review","lineage":{"sideChat":true}}]}"#)?
+    if token == "writer" { assert frame_in(ws)?.contains("subscribeVcsStatus") }
+    request_id(stream)
+}
+
+/// One connection: the client opens thread `t`, then the peer closes.
+priv fn flaky_round(listener: std.os.Fd, projection: str) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    let ws = mock_connect(listener, "reader")?
+    defer std.sys.Net.close_quiet(move ws)
+    let _ = mock_open(listener, ws, "reader", projection)?
+    mock_drop(ws)?
+}
+
+priv fn flaky_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "reader")?
+    flaky_round(listener, r#"{"messages":[{"id":"before","role":"user","text":"Before"}]}"#)?
+    // The first automatic attempt gets through, and the thread is asked for again.
+    flaky_round(listener, r#"{"messages":[{"id":"after","role":"user","text":"After"}]}"#)?
+    // The session was revoked meanwhile: the next ticket is refused. No socket follows.
+    mock_http(listener, "POST /api/auth/websocket-ticket/rpc", "reader", "{}", 401)?
+}
+
+test "a dropped socket shows the banner, reconnects by itself and reopens the thread; a refused ticket stops it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        scope {
+            let server = fork { flaky_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: true, bearer: "reader" })
+            flush_jobs(mut s, jobs)
+            settle(mut s, out, { x => x.servers[0].view.link is .Online && x.servers[0].hydrated })
+            s.select_thread(0)
+            flush_jobs(mut s, jobs)
+            settle(mut s, out, { x => x.loaded && !(x.servers[0].view.link is .Online) })
+            assert s.timeline.entries[0].id == "before"
+            let .Some(down) = s.link_banner() else { assert false; return }
+            assert down.title == "Disconnected" && down.action is .Reconnect && s.servers[0].retry.reason is .Network
+            assert down.detail == "Example · retrying shortly (attempt 1 of 5)"
+            flush_jobs(mut s, jobs)
+            assert !(s.desk.page is .Settings)
+
+            // The window's turn starts the attempt once its wait is over, and not before.
+            assert !s.tick(900)
+            assert s.tick(1_300) && s.pending.len() == 1 && s.pending[0] is .Reconnect(_)
+            assert s.link_banner() is .Some(b) && b.title == "Reconnecting…"
+            flush_jobs(mut s, jobs)
+            settle(mut s, out, { x => x.servers[0].view.link is .Online })
+            // The attempt that got through still counts until the link has held.
+            assert s.link_banner() is .None && s.servers[0].retry.attempt == 1
+            assert s.pending.len() == 1 && s.pending[0] is .Open { thread: "t", .. }
+            flush_jobs(mut s, jobs)
+            settle(mut s, out, { x => !x.timeline.entries.is_empty() && x.timeline.entries[0].id == "after" })
+
+            // It drops again, and this time the server refuses the session.
+            settle(mut s, out, { x => x.servers[0].view.link is .Offline })
+            assert s.link_banner() is .Some(b) && b.detail == "Example · retrying shortly (attempt 2 of 5)"
+            assert s.tick(s.mono_ms + 3_000)
+            flush_jobs(mut s, jobs)
+            settle(mut s, out, { x => x.servers[0].view.link is .Offline && x.servers[0].retry.reason is .Unauthorized })
+            let .Some(refused) = s.link_banner() else { assert false; return }
+            assert refused.title == "Session expired or revoked. Pair again in Settings." && refused.action is .Settings
+            assert s.servers[0].retry.at_ms == 0 && !s.servers[0].retry.busy
+            for later in [5_000u64, 60_000u64, 86_400_000u64] { assert !s.tick(s.mono_ms + later) }
+            flush_jobs(mut s, jobs)
+            assert s.pending.is_empty()
+        }
+    }
+}
+
+/// Accepts a connection, then reads until the client closes. A live server
+/// answers each ping. A half-open one says nothing at all.
+priv fn quiet_server(listener: std.os.Fd, answer: bool) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "reader")?
+    let ws = mock_connect(listener, "reader")?
+    defer std.sys.Net.close_quiet(move ws)
+    loop {
+        let (op, text) = frame_any(ws)?
+        if op == 8 { return }
+        if answer && text == s2blood.net.ping() { frame_out(ws, "{\"_tag\":\"Pong\"}")? }
+    }
+}
+
+/// Runs one worker loop against `quiet_server` and watches for `watch_ns`.
+/// Returns why the link dropped, if it did, and how long after it came up.
+priv fn watch_link(configured: bool, answer: bool, pace: Liveness, watch_ns: u64) -> Option<(s2blood.net.Disconnect, u64)>
+    needs { s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move jobs)
+    let profile_jobs = std.sync.Channel.unbounded<ConfiguredJob>()
+    defer std.sync.Channel.release(move profile_jobs)
+    let out = std.sync.Channel.unbounded<Notice>()
+    defer std.sync.Channel.release(move out)
+    let spec = Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: true, bearer: "reader" }
+    let lost: Option<(s2blood.net.Disconnect, u64)> = .None
+    scope {
+        let server = fork { quiet_server(listener, answer)? }
+        let worker = fork {
+            if configured { configured_network(profile_jobs, out, "", "", pace) } else { network(jobs, out, pace) }
+        }
+        defer {
+            let _ = jobs.send(Job.Quit)
+            let _ = profile_jobs.send(.Wire(.Quit))
+            std.tasks.Task.join_ok(move worker)
+            assert std.tasks.Task.join(move server) is .Ok(_)
+        }
+        if configured { let _ = profile_jobs.send(.Wire(.Add { slot: 1, spec })) } else { let _ = jobs.send(Job.Add { slot: 1, spec }) }
+        let up: u64 = 0
+        let end = std.perf.now_ns() + 6_000_000_000
+        while lost is .None && (up == 0 || std.perf.now_ns() < up + watch_ns) {
+            assert std.perf.now_ns() < end
+            if out.try_recv() is .Ok(n) {
+                assert n.slot == 1 && !(n.change is .Failed | .Error)
+                if n.change is .Online { up = std.perf.now_ns() }
+                if n.change is .Offline(reason) { lost = .Some((reason, std.perf.now_ns() - up)) }
+            } else { std.sys.Clock.sleep(std.time.millis(2)) }
+        }
+    }
+    lost
+}
+
+test "a link that goes silent is dropped after its deadline by both worker loops, and one that answers stays up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pace = Liveness { ping_ns: 50_000_000, silence_ns: 700_000_000 }
+        // The server took the socket and then said nothing, not even to a ping.
+        for configured in [false, true] {
+            let .Some((reason, after)) = watch_link(configured, false, pace, 5_000_000_000)? else { assert false; return }
+            // The worker heard the server last just before it reported the link up.
+            assert reason is .Network && after >= pace.silence_ns / 2
+        }
+        // Pongs alone keep a link up for three deadlines with nothing else on it.
+        assert watch_link(false, true, pace, 3 * pace.silence_ns)? is .None
+        // The shipped pace: a ping every 20 seconds, 45 seconds of silence.
+        let shipped = Liveness {}
+        assert shipped.ping_ns == 20_000_000_000 && shipped.silence_ns == 45_000_000_000
+    }
+}
+
+priv fn refusing_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "writer")?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    let stream = mock_open(listener, ws, "writer", r#"{"thread":{"id":"t"},"messages":[{"id":"m","role":"user","text":"First"}]}"#)?
+    let refused = frame_in(ws)?
+    assert refused.contains("message.dispatch") && refused.contains("Refused") && refused.contains("start_immediately")
+    assert refused.contains("\"id\":\"pending-note\"")
+    mock_refuse(ws, refused)?
+    let queued = frame_in(ws)?
+    assert queued.contains("message.dispatch") && queued.contains("Later") && queued.contains("queue_after_active")
+    mock_refuse(ws, queued)?
+    let side = frame_in(ws)?
+    assert side.contains("orchestration.subscribeThread") && side.contains("review")
+    mock_chunk(ws, request_id(side), r#"{"kind":"snapshot","projection":{"messages":[{"role":"user","id":"q","text":"Check"}]}}"#)?
+    let reply = frame_in(ws)?
+    assert reply.contains("message.dispatch") && reply.contains("\"threadId\":\"review\"") && reply.contains("Side note")
+    mock_refuse(ws, reply)?
+    let sent = frame_in(ws)?
+    assert sent.contains("message.dispatch") && sent.contains("Delivered")
+    mock_reply(ws, sent, "{}")?
+    mock_chunk(ws, stream, r#"{"kind":"event","event":{"type":"message.updated","payload":{"role":"user","id":"done","text":"Delivered"}}}"#)?
+    // Nothing was sent a second time: the next frame is the client closing.
+    let _ = frame_in(ws, true)?
+}
+
+test "refused sends restore text and files to the main and side composers and uncount a queued one; a later send clears" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        let cmds = ui.Cmds.new<LiveMsg>()
+        scope {
+            let server = fork { refusing_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: false, bearer: "writer" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].view.link is .Online && !x.servers[0].providers.is_empty() })
+            update_live(mut s, sidebar_msg(.Open { thread: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.loaded && x.family_loaded })
+
+            // message.dispatch, refused by the server.
+            s.desk.composer.set_text("Refused")
+            s.desk.composer.uploaded(note())
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            assert s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty()
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.status != "" })
+            assert s.status == "Message could not be sent — draft restored."
+            assert s.desk.composer.text() == "Refused" && s.desk.composer.attachments().len == 1
+            assert s.desk.composer.attachments()[0].id == "pending-note"
+
+            // The same for a message queued behind a running turn.
+            s.desk.composer.set_text("")
+            let _ = s.desk.composer.take_attachments()
+            s.set_run(.Running, "run")
+            s.desk.composer.set_text("Later")
+            s.status = ""
+            update_live(mut s, composer_msg(.Queue), mut cmds)
+            assert s.desk.composer.queued == 1 && s.desk.composer.text() == ""
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.status != "" })
+            assert s.desk.composer.queued == 0 && s.desk.composer.text() == "Later"
+            assert s.status == "Message could not be sent — draft restored."
+
+            // And for a side chat, whose draft goes back to the side composer only.
+            s.set_run(.Idle, "")
+            update_live(mut s, inspector_msg(.Request(.OpenSideThread { thread_id: "review" })), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.side_loaded })
+            s.side_composer.set_text("Side note")
+            s.side_composer.uploaded(note())
+            s.status = ""
+            update_live(mut s, side_composer_msg(.Send), mut cmds)
+            assert s.side_composer.text() == ""
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.status != "" })
+            assert s.side_composer.text() == "Side note" && s.side_composer.attachments().len == 1
+            assert s.desk.composer.text() == "Later" && s.status == "Message could not be sent — draft restored."
+
+            // A send the server accepts leaves the composer empty and says nothing.
+            s.desk.composer.set_text("Delivered")
+            s.status = ""
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 2 })
+            assert s.timeline.entries[1].item is .UserMessage { text: "Delivered" }
+            assert s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty() && s.status == ""
+            assert s.side_composer.text() == "Side note"
+
+            // A reconnect queued behind one that got through finds the link up and leaves it alone.
+            let _ = jobs.send(Job.Reconnect(1))
+            std.sys.Clock.sleep(std.time.millis(80))
+            while out.try_recv() is .Ok(n) { assert !(n.change is .Online | .Offline | .Shell(_)) }
+        }
+    }
+}
+
+priv fn dropping_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "writer")?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    let first = frame_in(ws)?
+    assert first.contains("thread.create") && first.contains("\"projectId\":\"p\"")
+    mock_refuse(ws, first)?
+    let second = frame_in(ws)?
+    assert second.contains("thread.create")
+    let thread = string_at(std.json.Cursor.new(second).field("payload") ?? fail std.sys.io(.Invalid, "mock"), "threadId")
+    assert thread != ""
+    mock_reply(ws, second, "{}")?
+    let sent = frame_in(ws)?
+    assert sent.contains("message.dispatch") && sent.contains(thread) && sent.contains("Fresh") && sent.contains("pending-note")
+    // The socket goes with the message unanswered. The client must not send it again.
+    mock_drop(ws)?
+}
+
+test "a refused thread.create restores the draft; a socket lost mid-send says so and restores it too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        let cmds = ui.Cmds.new<LiveMsg>()
+        scope {
+            let server = fork { dropping_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: false, bearer: "writer" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].view.link is .Online && !x.servers[0].providers.is_empty() && x.project.id == "p" })
+
+            s.desk.composer.set_text("Fresh")
+            s.desk.composer.uploaded(note())
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            assert s.creating == 1 && s.desk.composer.text() == ""
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.creating == 0 })
+            assert s.status == "Message could not be sent — draft restored." && s.opened.slot == 0
+            assert s.desk.composer.text() == "Fresh" && s.desk.composer.attachments().len == 1
+
+            // The user sends it again. The thread is made, then the socket goes.
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            assert s.desk.composer.text() == ""
+            flush_jobs(mut s, jobs)
+            settle(mut s, out, { x => x.status == "Connection dropped while sending — check the thread before resending." })
+            assert s.desk.composer.text() == "Fresh" && s.desk.composer.attachments().len == 1
+            assert s.desk.composer.attachments()[0].id == "pending-note"
+            assert s.servers[0].view.link is .Offline && s.opened.id != "" && s.creating == 0
+            assert s.link_banner() is .Some(b) && b.title == "Disconnected"
+            flush_jobs(mut s, jobs)
+        }
+    }
+}
+
+priv fn flooded_server(listener: std.os.Fd, count: u64, drop: std.sync.Channel<bool>) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "writer")?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    let _ = mock_open(listener, ws, "writer", r#"{"thread":{"id":"t"}}"#)?
+    for i in 0..count { assert frame_in(ws)?.contains("\"text\":\"m$i\"") }
+    // Nothing more may arrive: a seventeenth message would fail the close check.
+    let _ = drop.recv() ?? return
+    mock_drop(ws)?
+}
+
+test "the worker keeps sixteen unanswered sends, refuses a seventeenth unsent, and returns the sixteen as uncertain when the socket goes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let drop = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move drop)
+        scope {
+            let server = fork { flooded_server(listener, 16, drop)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            let _ = jobs.send(Job.Add { slot: 1, spec: Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: false, bearer: "writer" } })
+            while !(next_notice(out).change is .Online) {}
+            let _ = jobs.send(Job.Open { slot: 1, thread: "t", root: "workspace" })
+            while !(next_notice(out).change is .Snapshot(_)) {}
+            // A send to a thread that is not the open one never reaches the socket.
+            let _ = jobs.send(Job.Write { slot: 1, thread: "other", mutation: .Send { submission: message("stray"), project: "", queue: true, interrupt: "" } })
+            let stray = loop {
+                let n = next_notice(out)
+                if n.change is .SendFailed { .. } { break n }
+            }
+            assert stray.change is .SendFailed { send, uncertain } && !uncertain && send.thread == "other" && send.queue && send.submission.text == "stray"
+            for i in 0..17 {
+                let _ = jobs.send(Job.Write { slot: 1, thread: "t", mutation: .Send { submission: message("m$i"), project: "", queue: i == 16, interrupt: "" } })
+            }
+            // The seventeenth comes straight back, unsent and certain of it. None of
+            // the sixteen on their way is given up to make room.
+            let full = loop {
+                let n = next_notice(out)
+                assert !(n.change is .Offline(_))
+                if n.change is .SendFailed { .. } { break n }
+            }
+            assert full.change is .SendFailed { send, uncertain } && !uncertain && send.thread == "t" && send.queue && send.submission.text == "m16"
+            let _ = drop.send(true)
+            let texts: Vec<str> = []
+            let offline = false
+            while texts.len() < 16 {
+                let n = next_notice(out)
+                if n.change is .Offline(reason) {
+                    assert reason is .Network && texts.is_empty()
+                    offline = true
+                }
+                if n.change is .SendFailed { send, uncertain } {
+                    // The link is reported down first, then the drafts come back.
+                    assert offline && uncertain && send.thread == "t" && send.parent == "" && !send.queue
+                    texts.push(send.submission.text.clone())
+                }
+            }
+            // Every one that went out returns, newest first, so a composer ends with the oldest on top.
+            for i in 0..16 { assert texts[i] == "m${15 - i}" }
+            std.sys.Clock.sleep(std.time.millis(60))
+            assert out.try_recv() is .Err(_)
+        }
+    }
+}
+
+/// Opens thread `t`, then hangs up without a closing frame.
+priv fn vanish_after_open(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "writer")?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    let _ = mock_open(listener, ws, "writer", r#"{"thread":{"id":"t"}}"#)?
+}
+
+/// Accepts one `thread.create`, then hangs up without a closing frame.
+priv fn vanish_after_create(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "writer")?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    let create = frame_in(ws)?
+    assert create.contains("thread.create")
+    mock_reply(ws, create, "{}")?
+}
+
+/// Hands the window's pending jobs to the worker's own entry point, on this thread.
+priv fn run_jobs(mut s: Live, mut m: s2blood.net.Manager, mut routes: Vec<Route>, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire, std.sys.Dns, std.sys.Fs } {
+    let queue = std.mem.take(mut s.pending)
+    for job in move queue { process_job(mut m, mut routes, move job, out) }
+}
+
+/// The notices so far that say a thread was made, a link went down or a send failed.
+priv fn link_notices(out: std.sync.Channel<Notice>, mut seen: Vec<Notice>) -> bool {
+    let down = false
+    while out.try_recv() is .Ok(n) {
+        assert !(n.change is .Error)
+        if n.change is .Offline(_) { down = true }
+        if n.change is .Created | .Offline(_) | .SendFailed { .. } { seen.push(move n) }
+    }
+    down
+}
+
+test "a socket that breaks under a write reports the link down before it returns the drafts as uncertain" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A send written to a socket the server has already left.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let gone = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move gone)
+        let s = live_fixture(.Dark, false)?
+        let cmds = ui.Cmds.new<LiveMsg>()
+        let seen: Vec<Notice> = []
+        scope {
+            let server = fork {
+                vanish_after_open(listener)?
+                let _ = gone.send(true)
+                let refused = mock_connect(listener, "writer")?
+                defer std.sys.Net.close_quiet(move refused)
+                mock_http(listener, "GET /api/orchestration/threads/t?limit=50", "writer", "{}", 403)?
+                let again = mock_connect(listener, "writer")?
+                std.sys.Net.close_quiet(move again)
+                let _ = gone.send(true)
+            }
+            defer { assert std.tasks.Task.join(move server) is .Ok(_) }
+            let m = s2blood.net.Manager.new()
+            defer m.close()
+            let routes: Vec<Route> = []
+            process_job(mut m, mut routes, .Add { slot: 1, spec: Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: false, bearer: "writer" } }, out)
+            process_job(mut m, mut routes, .Open { slot: 1, thread: "t", root: "workspace" }, out)
+            assert routes.len() == 1 && routes[0].thread == "t"
+            let _ = gone.recv()?
+            let _ = link_notices(out, mut seen)
+            assert seen.is_empty()
+            // No poll runs here, so only a write can find the socket gone. The first
+            // one after the hang-up may still be taken by the kernel.
+            let sent: u64 = 0
+            let down = false
+            while !down {
+                assert sent < 10
+                s.desk.composer.set_text("m$sent")
+                update_live(mut s, composer_msg(.Send), mut cmds)
+                assert s.pending.len() == 1
+                run_jobs(mut s, mut m, mut routes, out)
+                sent += 1
+                std.sys.Clock.sleep(std.time.millis(30))
+                down = link_notices(out, mut seen)
+            }
+            assert m.clients[0].state() is .Offline && routes[0].sends.is_empty()
+            // Down first, then every message that was written, each one uncertain.
+            assert seen.len() == sent + 1 && seen[0].change is .Offline(reason) && reason is .Network
+            for i in 0..sent {
+                assert seen[i + 1].change is .SendFailed { send, uncertain } && uncertain && send.submission.text == "m${sent - 1 - i}"
+            }
+            // A thread fetch the server refuses means the session is gone, and the link says so.
+            process_job(mut m, mut routes, .Reconnect(1), out)
+            process_job(mut m, mut routes, .Open { slot: 1, thread: "t", root: "workspace" }, out)
+            assert link_notices(out, mut seen) && seen[sent + 1].change is .Offline(reason) && reason is .Unauthorized
+            // A write that is not a send breaks the socket the same way, and no "Request failed" follows.
+            process_job(mut m, mut routes, .Reconnect(1), out)
+            let _ = gone.recv()?
+            for _ in 0..2 {
+                process_job(mut m, mut routes, .Write { slot: 1, thread: "t", mutation: .Pin(true) }, out)
+                std.sys.Clock.sleep(std.time.millis(30))
+            }
+            assert link_notices(out, mut seen) && m.clients[0].state() is .Offline
+        }
+        for n in move seen { s.receive(move n) }
+        assert s.status == "Connection dropped while sending — check the thread before resending."
+        assert s.desk.composer.text().starts_with("m0") && s.servers[0].view.link is .Offline
+
+        // The message that follows a finished thread.create, written to such a socket.
+        let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move second)
+        let t = live_fixture(.Dark, false)?
+        let later: Vec<Notice> = []
+        scope {
+            let server = fork {
+                vanish_after_create(second)?
+                let _ = gone.send(true)
+            }
+            defer { assert std.tasks.Task.join(move server) is .Ok(_) }
+            let m = s2blood.net.Manager.new()
+            defer m.close()
+            let routes: Vec<Route> = []
+            process_job(mut m, mut routes, .Add { slot: 1, spec: Connection { url: "http://localhost:${std.sys.Net.local_port(second)?}", label: "Example", read_only: false, bearer: "writer" } }, out)
+            while out.try_recv() is .Ok(_) {}
+            t.request(.NewThread { project: .Some(0) })
+            t.pending.clear()
+            t.desk.composer.set_text("Fresh")
+            t.desk.composer.uploaded(note())
+            update_live(mut t, composer_msg(.Send), mut cmds)
+            run_jobs(mut t, mut m, mut routes, out)
+            let _ = gone.recv()?
+            // A write the kernel still takes makes the server's side answer with a reset.
+            process_job(mut m, mut routes, .Write { slot: 1, thread: "elsewhere", mutation: .Pin(true) }, out)
+            std.sys.Clock.sleep(std.time.millis(40))
+            let pinged = std.sys.Clock.now()
+            let end = std.perf.now_ns() + 6_000_000_000
+            while !link_notices(out, mut later) {
+                assert std.perf.now_ns() < end
+                if !poll_routes(mut m, mut routes, Liveness {}, mut pinged, out) { std.sys.Clock.sleep(std.time.millis(2)) }
+            }
+            let _ = link_notices(out, mut later)
+        }
+        // The thread was made, the link went down, and only then did the draft come back.
+        assert later.len() == 3 && later[0].change is .Created
+        assert later[1].change is .Offline(reason) && reason is .Network
+        assert later[2].change is .SendFailed { send, uncertain } && uncertain && send.thread == later[0].thread && send.submission.text == "Fresh"
+        for n in move later { t.receive(move n) }
+        assert t.status == "Connection dropped while sending — check the thread before resending."
+        assert t.desk.composer.text() == "Fresh" && t.desk.composer.attachments().len == 1 && t.opened.id != ""
+    }
+}
+
+test "a token this machine cannot read is not a refused session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        scope {
+            let server = fork { mock_discovery(listener, "reader")? }
+            defer { assert std.tasks.Task.join(move server) is .Ok(_) }
+            let manager = s2blood.net.Manager.new()
+            defer manager.close()
+            let routes: Vec<Route> = []
+            let state = ConfiguredConnections {}
+            let url = "http://localhost:${std.sys.Net.local_port(listener)?}"
+            let row = SavedEnvironment { url: url.clone(), label: "Saved", read_only: true, token_file: "./missing-${receipt()?}.token" }
+            configured_job(mut manager, mut routes, mut state, .Wire(.Add {
+                slot: 1, spec: Connection { label: "Saved", url, read_only: true, saved: .Some(row) }
+            }), out, "")
+            assert routes.is_empty()
+            // The server was never asked, so it refused nothing. The banner offers Reconnect, not pairing.
+            let .Ok(n) = out.try_recv() else { assert false; return }
+            assert n.slot == 1 && n.change is .Offline(reason) && reason is .Protocol
+            let s = Live.new(.Dark, 0)
+            s.add(Connection { label: "Saved", url: "http://localhost", read_only: true })
+            s.receive(move n)
+            assert s.link_banner() is .Some(b) && b.title == "Disconnected" && b.action is .Reconnect
+        }
+    }
+}
+
+priv fn output_server(listener: std.os.Fd) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_discovery(listener, "reader")?
+    let ws = mock_connect(listener, "reader")?
+    defer std.sys.Net.close_quiet(move ws)
+    let command = r#"{"thread":{"id":"t"},"turnItems":[{"id":"cmd","type":"command_execution","command":"make","status":"running"}]}"#
+    let stream = mock_open(listener, ws, "reader", command)?
+    // Opening the card subscribes with exactly the thread and the item.
+    assert frame_in(ws)? == (s2blood.net.request(stream + 2, "orchestration.subscribeCommandOutput", r#"{"threadId":"t","itemId":"cmd"}"#) ?? "")
+    mock_chunk(ws, stream + 2, r#"{"kind":"replace","text":"building\n","truncated":false,"running":true}"#)?
+    mock_chunk(ws, stream + 2, r#"{"kind":"append","text":"linked\n","truncated":false,"running":true},{"kind":"append","text":"done\n","truncated":true,"running":true}"#)?
+    // Closing it interrupts that one stream.
+    assert frame_in(ws)? == s2blood.net.interrupt(stream + 2)
+    // Open again: the command has ended, so the stored output comes and the stream ends.
+    let stored = frame_in(ws)?
+    assert stored.contains("orchestration.subscribeCommandOutput")
+    mock_chunk(ws, request_id(stored), r#"{"kind":"replace","text":"stored output\n","truncated":false,"running":false}"#)?
+    mock_reply(ws, stored, "null")?
+    // The card is closed and opened a third time. The close interrupts the stream
+    // only if it got here before the stream's end reached the client.
+    let third = frame_in(ws)?
+    if third == s2blood.net.interrupt(request_id(stored)) { third = frame_in(ws)? }
+    assert third.contains("orchestration.subscribeCommandOutput") && third.contains("\"itemId\":\"cmd\"")
+    // Leaving the thread interrupts the thread's stream and the card's.
+    assert frame_in(ws)? == s2blood.net.interrupt(stream)
+    assert frame_in(ws)? == s2blood.net.interrupt(request_id(third))
+    // Back in the thread, with the card open, the link drops.
+    let _ = mock_open(listener, ws, "reader", command)?
+    let last = frame_in(ws)?
+    assert last.contains("orchestration.subscribeCommandOutput")
+    mock_chunk(ws, request_id(last), r#"{"kind":"replace","text":"again\n","truncated":false,"running":true}"#)?
+    mock_drop(ws)?
+}
+
+test "a read-only link streams command output into the expanded card and cancels on collapse, thread switch and drop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        let cmds = ui.Cmds.new<LiveMsg>()
+        scope {
+            let server = fork { output_server(listener)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: true, bearer: "reader" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].view.link is .Online && x.servers[0].hydrated })
+            s.select_thread(0)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.loaded && x.family_loaded })
+            assert s.servers[0].view.read_only && s.desk.composer.is_read_only() && shell_output(s.timeline, 0) == ("", false, false)
+
+            update_live(mut s, timeline_msg(.ToggleEntry { index: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => shell_output(x.timeline, 0).0 == "building\nlinked\ndone\n" })
+            // The last frame said the server had cut the start.
+            assert shell_output(s.timeline, 0) == ("building\nlinked\ndone\n", true, true)
+
+            update_live(mut s, timeline_msg(.ToggleEntry { index: 0 }), mut cmds)
+            assert s.output.item == "" && !shell_output(s.timeline, 0).2
+            update_live(mut s, timeline_msg(.ToggleEntry { index: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => shell_output(x.timeline, 0).0 == "stored output\n" })
+            assert shell_output(s.timeline, 0) == ("stored output\n", false, true)
+
+            update_live(mut s, timeline_msg(.ToggleEntry { index: 0 }), mut cmds)
+            update_live(mut s, timeline_msg(.ToggleEntry { index: 0 }), mut cmds)
+            assert s.output.item == "cmd"
+            s.request(.NewThread { project: .None })
+            assert s.output.item == ""
+            flush_jobs(mut s, jobs)
+
+            s.select_thread(0)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.loaded })
+            update_live(mut s, timeline_msg(.ToggleEntry { index: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => shell_output(x.timeline, 0).0 == "again\n" })
+            settle(mut s, out, { x => x.servers[0].view.link is .Offline })
+            // The card keeps what it had, and no stream is followed over a dead socket.
+            assert s.output.item == "" && shell_output(s.timeline, 0) == ("again\n", false, true)
+            flush_jobs(mut s, jobs)
+        }
+    }
+}

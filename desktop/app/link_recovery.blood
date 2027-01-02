@@ -1,0 +1,258 @@
+/// What the window does about a link that went down: a banner in the
+/// conversation, a few automatic reconnects, and drafts given back for messages
+/// that did not go out. Nothing here sends a message a second time.
+namespace s2blood.desktop
+
+/// Automatic reconnects for one server.
+struct Retry {
+    /// Automatic attempts made since the server was last online.
+    attempt: u64 = 0
+    /// When to retry: the monotonic millisecond the next one is due. Zero for none.
+    at_ms: u64 = 0
+    /// A connect or reconnect is with the worker and has not been answered.
+    busy: bool = false
+    /// Why the server last went down. A refused session is never retried.
+    reason: s2blood.net.Disconnect = .Network
+    /// When the link came up, in monotonic milliseconds. `.None` while it is down.
+    up_ms: Option<u64> = .None
+}
+
+/// The wait before each automatic attempt. After the last, reconnecting is up to the user.
+const RETRY_WAITS_MS: [u64; 5] = [1_000, 2_000, 5_000, 10_000, 30_000]
+/// How long a link must stay up before its attempts count from zero again. A
+/// server that takes the socket and drops it at once spends them instead.
+const RETRY_HEALTHY_MS: u64 = 10_000
+
+const SEND_FAILED: str = "Message could not be sent — draft restored."
+const SEND_UNCERTAIN: str = "Connection dropped while sending — check the thread before resending."
+const SESSION_REFUSED: str = "Session expired or revoked. Pair again in Settings."
+
+/// The wait before automatic attempt `attempt`, counted from zero, or `.None`
+/// once the attempts are spent. Up to a quarter is added from `salt`, so clients
+/// that lost a server together do not all return in the same instant.
+fn retry_wait_ms(attempt: u64, salt: u64) -> Option<u64> {
+    if attempt >= RETRY_WAITS_MS.len { return .None }
+    let base = RETRY_WAITS_MS[attempt]
+    // Three xorshift rounds spread the salt. Nothing about the wait is secret.
+    let x = salt | 1
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    .Some(base + x % (base / 4 + 1))
+}
+
+/// Asks the worker to reconnect server `i`, unless a connect is already on its
+/// way. One the user asked for renews the automatic attempts.
+fn Live.reconnect(mut s: Live, i: u64, manual: bool) {
+    if i >= s.servers.len() { return }
+    let slot = s.servers[i].slot
+    if manual { s.servers[i].retry.attempt = 0 } else { s.servers[i].retry.attempt += 1 }
+    s.servers[i].retry.at_ms = 0
+    if s.servers[i].retry.busy { return }
+    s.servers[i].retry.busy = true
+    s.servers[i].retry.up_ms = .None
+    if s.destination() == slot {
+        s.close_picker()
+        s.close_refs()
+    }
+    // The worker drops every stream of the old socket when it connects again.
+    if s.opened.slot == slot { s.forget_outputs() }
+    if slot == s.settings_slot { s.invalidate_pairing_requests() }
+    s.servers[i].view.link = .Reconnecting
+    s.desk.set_link(i, .Reconnecting)
+    s.clear_subscriptions(i)
+    s.sync_access()
+    s.sync_settings()
+    s.pending.push(.Reconnect(slot))
+}
+
+/// Called on every turn of the window loop with the monotonic clock. Starts
+/// the automatic reconnects that have come due. True when one started.
+fn Live.tick(mut s: Live, now_ms: u64) -> bool {
+    s.mono_ms = now_ms
+    let started = false
+    for i in 0..s.servers.len() {
+        let retry = s.servers[i].retry
+        if s.servers[i].view.link is .Online {
+            // A link that came up and held has earned its attempts back.
+            if retry.attempt != 0 && retry.up_ms is .Some(up) && now_ms >= up + RETRY_HEALTHY_MS { s.servers[i].retry.attempt = 0 }
+            continue
+        }
+        if retry.busy || retry.at_ms == 0 || now_ms < retry.at_ms { continue }
+        s.reconnect(i, false)
+        started = true
+    }
+    started
+}
+
+/// Server `i` is connected. Its attempts are not forgotten yet: `tick` does
+/// that once the link has held for `RETRY_HEALTHY_MS`.
+fn Live.link_up(mut s: Live, i: u64) {
+    s.servers[i].retry = Retry { attempt: s.servers[i].retry.attempt, up_ms: .Some(s.mono_ms) }
+}
+
+/// Server `i` went down for `reason`. Schedules the next automatic attempt,
+/// unless the server refused the session or the attempts are spent.
+fn Live.link_lost(mut s: Live, i: u64, reason: s2blood.net.Disconnect) {
+    s.servers[i].retry.busy = false
+    s.servers[i].retry.reason = reason
+    s.servers[i].retry.up_ms = .None
+    if reason is .Unauthorized {
+        s.servers[i].retry.at_ms = 0
+    } else if s.servers[i].retry.at_ms == 0 {
+        let attempt = s.servers[i].retry.attempt
+        let salt = s.mono_ms ^ (s.servers[i].slot << 32) ^ attempt
+        if retry_wait_ms(attempt, salt) is .Some(wait) { s.servers[i].retry.at_ms = s.mono_ms + wait }
+    }
+    // What became of a message outlasts a link going down again or being asked about.
+    if s.status == SEND_FAILED || s.status == SEND_UNCERTAIN { return }
+    // The banner speaks for the server the conversation belongs to.
+    s.status = if s.link_banner() is .Some(banner) && banner.environment == i { "" }
+        else if reason is .Unauthorized { "${s.servers[i].view.name}: session expired or revoked. Pair again in Settings." }
+        else { "${s.servers[i].view.name} disconnected. Reconnect in Settings." }
+}
+
+enum BannerAction {
+    /// A connect is on its way.
+    Waiting
+    Reconnect
+    /// Retrying cannot help: the session has to be paired again.
+    Settings
+}
+
+struct LinkBanner {
+    environment: u64
+    title: str
+    detail: str
+    action: BannerAction
+}
+
+/// The server the conversation belongs to, then the one the sidebar is
+/// filtered to, then the first that is down.
+priv fn Live.banner_server(s: Live) -> Option<u64> {
+    if s.index(s.destination()) is .Some(i) { return .Some(i) }
+    if s.desk.sidebar.environment() is .Some(i) && i < s.servers.len() { return .Some(i) }
+    for i in 0..s.servers.len() {
+        if !(s.servers[i].view.link is .Online) { return .Some(i) }
+    }
+    .None
+}
+
+/// What the conversation says about its server's link, for as long as it is down.
+fn Live.link_banner(s: Live) -> Option<LinkBanner> {
+    let i = s.banner_server()?
+    let server: view Server = s.servers[i]
+    let name = server.view.name.clone()
+    match server.view.link {
+        .Online => .None
+        .Reconnecting => .Some(LinkBanner {
+            environment: i, title: if server.hydrated { "Reconnecting…" } else { "Connecting…" }, detail: name, action: .Waiting
+        })
+        .Offline => {
+            if server.retry.reason is .Unauthorized {
+                return .Some(LinkBanner { environment: i, title: SESSION_REFUSED, detail: name, action: .Settings })
+            }
+            let detail = if server.retry.at_ms != 0 {
+                "$name · retrying shortly (attempt ${server.retry.attempt + 1} of ${RETRY_WAITS_MS.len})"
+            } else if server.retry.attempt >= RETRY_WAITS_MS.len {
+                "$name · automatic retries stopped"
+            } else { name }
+            .Some(LinkBanner { environment: i, title: "Disconnected", detail, action: .Reconnect })
+        }
+    }
+}
+
+priv fn banner_button(mut v: ui.View<LiveMsg>, banner: LinkBanner, p: s2blood.views.Colors) {
+    match banner.action {
+        // The same request the Settings card sends. It needs no open dialog.
+        .Reconnect => s2blood.views.button(mut v, "reconnect", "Reconnect", .Outline, true, p, settings_msg(.Reconnect { environment: banner.environment }))
+        .Waiting => s2blood.views.button(mut v, "reconnect", "Reconnect", .Outline, false, p, settings_msg(.Reconnect { environment: banner.environment }))
+        .Settings => s2blood.views.button(mut v, "settings", "Open Settings", .Outline, true, p, LiveMsg.OpenConnections)
+    }
+}
+
+/// Stays above the timeline until the link is back. On a narrow pane the words
+/// take the first line and the button the second.
+fn draw_link_banner(banner: LinkBanner, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f32) {
+    let card = v.style(ui.Style { bg: .Some(p.surface), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let title_font = ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM)
+    let detail_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let title = v.style(ui.Style { font: title_font, color: .Some(p.text) })
+    let quiet = v.style(ui.Style { font: detail_font, color: .Some(p.muted) })
+    let tone = if banner.action is .Settings { p.danger } else { p.warn }
+    let label = if banner.action is .Settings { "Open Settings" } else { "Reconnect" }
+    let button_w = v.measure_text(label, title_font) + 20.0
+    // The margins, the card's padding, the light and the gaps around it.
+    let inner = ui.nonneg_f32(width - 32.0 - 26.0 - 7.0 - 8.0)
+    let title_w = v.measure_text(banner.title, title_font)
+    let one_line = title_w + button_w + 8.0 <= inner
+    v.row("link", ui.Box { pad: ui.Insets { left: 16.0, right: 16.0, top: 8.0 } }) { mut v =>
+        v.col("banner", ui.Box { style: card, gap: 6.0 }) { mut v =>
+            v.describe_label("${banner.title} ${banner.detail}")
+            v.row("words", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                s2blood.views.dot(mut v, "light", 7.0, tone)
+                v.text("title", s2blood.views.fit_title(mut v, banner.title, title_font, inner), title)
+                if one_line {
+                    let room = inner - title_w - button_w - 16.0
+                    if room >= 48.0 { v.text("detail", s2blood.views.fit_title(mut v, banner.detail, detail_font, room), quiet) }
+                    v.space()
+                    banner_button(mut v, banner, p)
+                }
+            }
+            if !one_line {
+                v.row("more", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("detail", s2blood.views.fit_title(mut v, banner.detail, detail_font, ui.nonneg_f32(inner - button_w - 1.0)), quiet)
+                    v.space()
+                    banner_button(mut v, banner, p)
+                }
+            }
+        }
+    }
+}
+
+/// Adds an undelivered message to a saved draft, above what the draft holds.
+fn SavedDraft.recover(mut d: SavedDraft, text: str, move files: Vec<s2blood.views.composer.Attachment>) {
+    if d.text.trim() == "" { d.text = text.clone() } else if text != "" { d.text = "$text\n\n${d.text}" }
+    for file in move files {
+        if !d.files.any({ a => a.path == file.path && a.id == file.id }) { d.files.push(move file) }
+    }
+}
+
+priv fn Live.save_failed(mut s: Live, i: u64, id: str, move submission: s2blood.views.composer.Submission) {
+    let saved = s.servers[i].drafts.remove(id) ?? SavedDraft {}
+    if id.starts_with("project:") && saved.workspace.branch == "" && saved.workspace.worktree == "" {
+        saved.workspace = s2blood.views.composer.Workspace { branch: submission.branch.clone(), worktree: submission.worktree.clone() }
+    }
+    saved.recover(submission.text, move submission.attachments)
+    s.servers[i].drafts.insert(id.clone(), move saved)
+}
+
+/// A message did not go out, or may not have. Its text and files go back to the
+/// composer it came from when that is still showing its thread, and otherwise
+/// into that thread's saved draft. A message counted as queued leaves the count.
+fn Live.send_failed(mut s: Live, i: u64, move send: Outbound, uncertain: bool) {
+    let slot = s.servers[i].slot
+    // A message that may have arrived is the graver news. A plain refusal after it does not replace it.
+    if uncertain || s.status != SEND_UNCERTAIN { s.status = if uncertain { SEND_UNCERTAIN } else { SEND_FAILED } }
+    if send.thread == "" && s.creating == slot { s.creating = 0 }
+    let Outbound { thread, project, parent, queue, submission, .. } = move send
+    let beside = parent != "" && s.opened.slot == slot && s.opened.id == parent
+    if beside && s.binding.is_active() && s.binding.thread_id == thread {
+        if queue { s.side_composer.unqueue() }
+        s.side_composer.recover(submission.text, move submission.attachments)
+        return
+    }
+    if beside {
+        let saved = s.side_drafts.remove(thread) ?? SavedDraft {}
+        saved.recover(submission.text, move submission.attachments)
+        s.side_drafts.insert(thread, move saved)
+        return
+    }
+    // A side chat whose parent closed is a thread like any other. It may be
+    // the open one by now, promoted to the main pane, or it waits under its
+    // own name. Its queue count went with the side composer.
+    let counted = queue && parent == ""
+    let id = if thread == "" { "project:$project" } else { "thread:$thread" }
+    if s.draft.slot == slot && s.draft.id == id { s.desk.restore(move submission, counted) }
+    else { s.save_failed(i, id, move submission) }
+}
