@@ -416,10 +416,12 @@ fn valid_lead_id(id: str) -> bool {
 }
 
 /// Resolves the linked environment from the server-verified auth session, never from a
-/// caller-supplied display header. Matches cryptographically bound `environmentId` first,
-/// falling back to stripped `S2Code · ` / `T3 Code · ` session labels for legacy peers while
-/// rejecting ambiguous labels or missing bilateral links fail-closed. Never pins an inbound
-/// session to this host's outgoing link epoch so one-sided re-pairing does not fence the peer.
+/// caller-supplied display header or unauthenticated OAuth registration metadata. Matches
+/// server-verified `who.peer_env` or a durably persisted `peer_session_bindings` row first,
+/// falling back to stripped `S2Code · ` / `T3 Code · ` session labels from `auth_sessions`
+/// while rejecting ambiguous labels or missing bilateral links fail-closed. Persists
+/// `session_id -> environment_id` in SQLite without pinning to outgoing `linked_at`, so
+/// bindings survive restarts and one-sided re-pairing does not fence the peer.
 fn authenticated_peer(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { Denied } {
     let now = t3.core.now_iso()
     let session = t3.store.read_text("select json_object('label',client_label,'issuedAt',issued_at,'expiresAt',expires_at,'revokedAt',revoked_at,'subject',subject) from auth_sessions where session_id=?", [.Text(who.client.clone())])? catch {
@@ -432,46 +434,57 @@ fn authenticated_peer(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { D
         }
         s.str("label")
     } else { fail denied("This inbound peer session is not authenticated.") }
-    let rows = t3.orch.rows("select json_object('environmentId',environment_id,'label',label,'access',access,'linkedAt',linked_at,'secretName',secret_name,'expiresAt',iif(fenced=1,expires_at,linked_at)) from peer_environment_links", [])? catch {
+    let token_env = who.peer_env.trim().clone()
+    let sid = who.client.clone()
+    t3.store.tx({ db =>
+        let _ = db.exec("create table if not exists peer_session_bindings (session_id text primary key, environment_id text not null, bound_at text not null) without rowid", [])?
+        let persisted = t3.store.text(db, "select environment_id from peer_session_bindings where session_id=?", [.Text(sid.clone())])? ?? ""
+        if token_env.len > 0 && persisted.len > 0 && token_env != persisted {
+            fail denied("This inbound peer session is bound to another environment.")
+        }
+        let bound_env = if token_env.len > 0 { token_env.clone() } else { persisted.clone() }
+        let st = db.prepare("select json_object('environmentId',environment_id,'label',label,'access',access,'linkedAt',linked_at,'secretName',secret_name,'expiresAt',iif(fenced=1,expires_at,linked_at)) from peer_environment_links")?
+        defer st.finish()
+        let rows: Vec<t3.V> = []
+        let buf = std.bytes.Bytes.new()
+        while st.step()? {
+            buf.clear()
+            st.push_into(0, mut buf)
+            rows.push(t3.js_bytes(buf.view_of()))
+        }
+        let link = t3.js_null()
+        if bound_env.len > 0 {
+            for r in rows {
+                if r.str("expiresAt") <= now || r.str("access") == "read-only" || t3.mcp_http.rank(r.str("access")) < 0 { continue }
+                if r.str("environmentId") == bound_env { link = r.clone(); break }
+            }
+            if link.is_null() { fail denied("A live bilateral environment link is required.") }
+        } else {
+            let label = t3.peers_links.strip_prefix(raw_label).trim().clone()
+            if label.len == 0 { fail denied("The inbound peer session has no linked environment identity.") }
+            for r in rows {
+                if r.str("expiresAt") <= now || r.str("access") == "read-only" || t3.mcp_http.rank(r.str("access")) < 0 { continue }
+                if r.str("label") != label { continue }
+                if !link.is_null() { fail denied("Ambiguous bilateral link for the peer session.") }
+                link = r.clone()
+            }
+            if link.is_null() { fail denied("A live bilateral environment link is required.") }
+        }
+        let env_id = link.str("environmentId")
+        if persisted.len > 0 && persisted != env_id {
+            fail denied("This inbound peer session is bound to another environment.")
+        }
+        if persisted.len == 0 {
+            let _ = db.exec("insert into peer_session_bindings(session_id,environment_id,bound_at) values(?1,?2,?3) on conflict(session_id) do nothing",
+                [.Text(sid.clone()), .Text(env_id.clone()), .Text(now.clone())])?
+            let stored = t3.store.text(db, "select environment_id from peer_session_bindings where session_id=?", [.Text(sid.clone())])? ?? ""
+            if stored != env_id { fail denied("This inbound peer session is bound to another environment.") }
+        }
+        link.clone()
+    }) catch {
+        Denied { reason, detail } => fail no(reason, detail)
         t3.sqlite.SqlError { .. } => fail no("persistence_error", "Could not verify the peer link.")
     }
-    let bind_key = "lead:peer-session:${who.client}"
-    let prior_env = if t3.memory.Memory.get(bind_key) is .Some(bytes) {
-        t3.js_bytes(bytes.view_of()).str("environmentId")
-    } else { "" }
-    let token_env = who.peer_env.trim().clone()
-    if token_env.len > 0 && prior_env.len > 0 && token_env != prior_env {
-        fail denied("This inbound peer session is bound to another environment.")
-    }
-    let bound_env = if token_env.len > 0 { token_env } else { prior_env }
-    let link = t3.js_null()
-    if bound_env.len > 0 {
-        for r in rows {
-            if r.str("expiresAt") <= now || r.str("access") == "read-only" || t3.mcp_http.rank(r.str("access")) < 0 { continue }
-            if r.str("environmentId") == bound_env { link = r.clone(); break }
-        }
-        if link.is_null() { fail denied("A live bilateral environment link is required.") }
-    } else {
-        let label = t3.peers_links.strip_prefix(raw_label).trim().clone()
-        if label.len == 0 { fail denied("The inbound peer session has no linked environment identity.") }
-        for r in rows {
-            if r.str("expiresAt") <= now || r.str("access") == "read-only" || t3.mcp_http.rank(r.str("access")) < 0 { continue }
-            if r.str("label") != label { continue }
-            if !link.is_null() { fail denied("Ambiguous bilateral link for the peer session.") }
-            link = r.clone()
-        }
-        if link.is_null() { fail denied("A live bilateral environment link is required.") }
-    }
-    let env_id = link.str("environmentId")
-    if prior_env.len > 0 && prior_env != env_id {
-        fail denied("This inbound peer session is bound to another environment.")
-    }
-    if prior_env.len == 0 {
-        let b = t3.js("{}")
-        b.sets("environmentId", env_id)
-        t3.memory.Memory.put(bind_key, std.bytes.of_str(b.json()))
-    }
-    link.clone()
 }
 
 fn strictest(a: Modes, b: Modes) -> Modes fails { Denied } {
@@ -1105,6 +1118,8 @@ fn peer_call(env: str, tool: str, args: t3.V, runtime: str, interaction: str, ex
 }
 
 priv const MAX_BLOCKED_RETRIES: i64 = 12
+/// Positive allowlist for pre-admission peer auth/link refusals eligible for recovery retry.
+priv const RETRYABLE_BLOCKED_SQL: str = "last_error like 'Receiver refused supervisor wake: capability_denied: capability_denied:%'"
 
 fn blocked_backoff_ms(attempt: i64) -> i64 {
     let shift = if attempt <= 1 { 0 } else if attempt - 1 > 5 { 5 } else { attempt - 1 }
@@ -1121,9 +1136,9 @@ fn blocked_reply(code: str, message: str) -> bool {
         retryable_refusal(code, message)
 }
 
-/// Re-queues local wakes blocked on transient link/auth refusals to `env` when that
-/// peer link is created or re-paired. Never resets rows with a delivery receipt or
-/// mode-ceiling/invalid-request refusals.
+/// Re-queues local wakes blocked on proven transient pre-admission peer-auth/link refusals
+/// to `env` when that peer link is created or re-paired. Strictly requires `delivery_receipt_id is null`
+/// and matches only the positive retryable-refusal allowlist.
 pub fn peer_link_recovered(env: str) needs { t3.World } {
     if env.len == 0 { return }
     let now = t3.core.now_iso()
@@ -1133,15 +1148,13 @@ pub fn peer_link_recovered(env: str) needs { t3.World } {
               claimed_generation=null, claimed_target_environment_id=null,
               claimed_target_project_id=null, claimed_target_thread_id=null,
               claimed_peer_link_id=null, pending_retarget_json=null,
+              cancellation_kind=null, cancel_requested_at=null,
+              cancel_requested_generation=null, uncertain_replacement_generation=null,
               next_retry_at=null, last_error=null, attempt_count=0, updated_at=?1
             where admission_origin='local' and state='blocked'
               and delivery_receipt_id is null
               and claimed_target_environment_id=?2
-              and (last_error is null or (
-                last_error not like '%runtime_mode_escalation_denied%'
-                and last_error not like '%interaction_mode_escalation_denied%'
-                and last_error not like '%invalid_request%'
-              ))
+              and ${RETRYABLE_BLOCKED_SQL}
             """, [.Text(now.clone()), .Text(env.clone())])?
     }) catch { t3.sqlite.SqlError { .. } => {} }
 }
@@ -1205,15 +1218,22 @@ fn apply_deliver_reply(event: str, generation: i64, reply: Result<t3.V, t3.peers
                         """, [.Text(receipt), .Text(now), .Text(event.clone()), .Int(generation)])?
                 } else if status == "blocked" || status == "cancelled" {
                     if state == "dispatched" {
+                        let detail = v.str("detail")
+                        let err_msg = if detail.len > 0 { detail } else if status == "cancelled" { "Remote wake was cancelled." } else { "Receiver refused supervisor wake." }
                         let _ = db.exec("""
-                            update shuv_supervisor_deliveries set state='blocked', pending_retarget_json=null,
-                              next_retry_at=null, last_error=?, updated_at=?
-                            where event_key=? and admission_origin='local' and state='dispatched' and claimed_generation=?
-                            """, [.Text(v.str("detail")), .Text(now), .Text(event.clone()), .Int(generation)])?
+                            update shuv_supervisor_deliveries set state='blocked',
+                              delivery_receipt_id=coalesce(nullif(?5,''),delivery_receipt_id),
+                              pending_retarget_json=null, next_retry_at=null, last_error=?1, updated_at=?2
+                            where event_key=?3 and admission_origin='local' and state='dispatched' and claimed_generation=?4
+                            """, [.Text(err_msg), .Text(now), .Text(event.clone()), .Int(generation), .Text(receipt)])?
                     }
                 } else if status == "superseded" {
-                    let _ = db.exec("update shuv_supervisor_deliveries set last_error='Remote wake was superseded.', updated_at=? where event_key=? and admission_origin='local'",
-                        [.Text(now), .Text(event.clone())])?
+                    let _ = db.exec("""
+                        update shuv_supervisor_deliveries set
+                          delivery_receipt_id=coalesce(nullif(?3,''),delivery_receipt_id),
+                          last_error='Remote wake was superseded.', updated_at=?1
+                        where event_key=?2 and admission_origin='local'
+                        """, [.Text(now), .Text(event.clone()), .Text(receipt)])?
                 } else {
                     let _ = db.exec("update shuv_supervisor_deliveries set last_error='Remote admission unconfirmed.', updated_at=? where event_key=? and admission_origin='local'",
                         [.Text(now), .Text(event.clone())])?
@@ -1463,6 +1483,7 @@ fn promote_blocked() needs { t3.World } {
           and delivery_receipt_id is null
           and claimed_target_environment_id is not null and claimed_target_environment_id != ?1
           and next_retry_at is not null and next_retry_at <= ?2
+          and ${RETRYABLE_BLOCKED_SQL}
         order by rowid limit 32
         """, [.Text(here), .Text(now.clone())]) catch {
         t3.sqlite.SqlError { .. } => []
@@ -1476,9 +1497,12 @@ fn promote_blocked() needs { t3.World } {
                   claimed_generation=null, claimed_target_environment_id=null,
                   claimed_target_project_id=null, claimed_target_thread_id=null,
                   claimed_peer_link_id=null, pending_retarget_json=null,
-                  next_retry_at=null, updated_at=?1
+                  cancellation_kind=null, cancel_requested_at=null,
+                  cancel_requested_generation=null, uncertain_replacement_generation=null,
+                  next_retry_at=null, last_error=null, updated_at=?1
                 where event_key=?2 and admission_origin='local' and state='blocked'
                   and delivery_receipt_id is null
+                  and ${RETRYABLE_BLOCKED_SQL}
                 """, [.Text(now.clone()), .Text(r.str("event"))])?
         }) catch { t3.sqlite.SqlError { .. } => {} }
     }
