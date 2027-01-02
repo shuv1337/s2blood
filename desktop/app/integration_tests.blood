@@ -776,6 +776,22 @@ test "the keyboard returns to the composer when a thread opens, history is walke
             send_live(mut scene, mut s, mut sh, sidebar_msg(if forward { s2blood.views.sidebar.Msg.NavForward } else { s2blood.views.sidebar.Msg.NavBack }))
             assert s.opened.id == (if forward { "u" } else { "chat" }) && scene.focused() == main
         }
+        // Navigating to a thread from the supervision panel returns focus to the composer too.
+        let graph = supervision_snapshot(std.json.Cursor.new(r#"{"bindings":[
+            {"lead":{"homeEnvironmentId":"one","leadId":"ops"},"target":{"environmentId":"one","projectId":"p","threadId":"t"},"state":"active","role":"lead","generation":1}
+        ],"edges":[
+            {"parent":{"homeEnvironmentId":"one","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"u"}}
+        ]}"#), "one", "")?
+        s.servers[0].shell.environment = "one"
+        s.receive(Notice { slot: 1, change: .Supervision(move graph) })
+        s.desk.inspector_open = true
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let sup = frame.child("card").child("panel").child("inspector").child("body").child("supervision")
+        look_away(mut scene, mut s)
+        click_live(mut scene, mut s, sup.child("member-0"))
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.opened.id == "t" && scene.focused() == main
         // A read-only thread's composer is still where the keyboard goes.
         s.receive(Notice { slot: 1, change: .Offline(.Network) })
         scene.invalidate()

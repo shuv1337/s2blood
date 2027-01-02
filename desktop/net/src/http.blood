@@ -106,6 +106,16 @@ fn ready(fd: std.os.Fd, write: bool, until: u64) needs { std.sys.Poll } fails { 
     ready_fd(fd.borrow(), !write, write, until)?
 }
 
+/// Immediate non-blocking readiness check for an in-progress TCP connect.
+fn poll_connect_writable(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { Error } {
+    let poll = std.sys.Poll.open() catch { e => fail .Io(e.kind) }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable)) catch { e => fail .Io(e.kind) }
+    let events: Vec<std.sys.PollEvent> = []
+    let n = std.sys.Poll.wait(mut poll, mut events, .Some(0)) catch { e => fail .Io(e.kind) }
+    n != 0
+}
+
 priv fn tls_fail(err: tls.Error) -> Error {
     match err {
         tls.Error.Io { fault } => .Io(fault.kind)
@@ -149,9 +159,7 @@ fn dial_tcp(at: Endpoint, until: u64) -> std.os.Fd needs { SocketIo } fails { Er
     }
 }
 
-fn dial(at: Endpoint, until: u64) -> Conn needs { Transport } fails { Error } {
-    let fd = dial_tcp(at, until)?
-    if !at.tls { return .Plain(move fd) }
+fn begin_tls_handshake(at: Endpoint, move fd: std.os.Fd) -> tls.io.Handshake needs { Transport } fails { Error } {
     let sni = at.sni_host()
     let server_name = tls.ServerName.parse(sni) catch { _ => {
         std.sys.Net.close_quiet(move fd)
@@ -168,7 +176,13 @@ fn dial(at: Endpoint, until: u64) -> Conn needs { Transport } fails { Error } {
     let seed = [0u8; 32]
     for i in 0..32 { seed[i] = seed_bytes[i] }
     let cfg = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
-    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+    tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+}
+
+fn dial(at: Endpoint, until: u64) -> Conn needs { Transport } fails { Error } {
+    let fd = dial_tcp(at, until)?
+    if !at.tls { return .Plain(move fd) }
+    let hs = begin_tls_handshake(at, move fd)?
     loop (cur: tls.io.Handshake = move hs) {
         if std.perf.now_ns() >= until {
             cur.close()
@@ -271,6 +285,79 @@ fn flush(mut c: Conn, mut tx: std.bytes.Bytes, until: Option<u64>) -> bool needs
     }
 }
 
+priv fn flush_step_plain(fd: std.os.Fd, mut tx: std.bytes.Bytes, mut at: u64, limit: u64) -> bool needs { std.sys.Net } fails { Error } {
+    let sent: u64 = 0
+    let blocked = false
+    while at < tx.len() && sent < limit {
+        let take = std.num.min<u64>(limit - sent, tx.len() - at)
+        let n = std.sys.Net.send_vectored2(fd, tx.view_of()[at..at + take], b"") catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { blocked = true; break }
+            e => fail .Io(e.kind)
+        }
+        if n == 0 { fail .Disconnected }
+        at += n
+        sent += n
+    }
+    if at >= tx.len() { tx.clear(); at = 0 }
+    !blocked
+}
+
+priv fn flush_step_tls(move s: tls.io.Stream, mut tx: std.bytes.Bytes, mut at: u64, limit: u64) -> (tls.io.Stream, Result<bool, Error>) needs { std.sys.Net } {
+    let cur = move s
+    while cur.wants_write() {
+        match cur.flush() {
+            .Done => break
+            .Pending => return (cur, .Ok(false))
+            .Failed { error } => return (cur, .Err(tls_fail(error)))
+        }
+    }
+    if at >= tx.len() {
+        if tx.len() > 0 { tx.clear() }
+        at = 0
+        return (cur, .Ok(true))
+    }
+    let take = std.num.min<u64>(tx.len() - at, limit)
+    let (next, flow) = cur.write(tx.view_of()[at..at + take])
+    cur = move next
+    match flow {
+        .Moved { n } => {
+            if n == 0 { return (cur, .Err(.Disconnected)) }
+            at += n
+            if at >= tx.len() { tx.clear(); at = 0 }
+            while cur.wants_write() {
+                match cur.flush() {
+                    .Done => break
+                    .Pending => return (cur, .Ok(false))
+                    .Failed { error } => return (cur, .Err(tls_fail(error)))
+                }
+            }
+            (cur, .Ok(true))
+        }
+        .Blocked => (cur, .Ok(false))
+        .Ended => (cur, .Err(.Disconnected))
+        .Failed { error } => (cur, .Err(tls_fail(error)))
+    }
+}
+
+priv const UPLOAD_FLUSH_CHUNK: u64 = 256 << 10
+
+/// Non-blocking bounded write step. Advances `at` without shifting `tx` and returns false on backpressure.
+fn flush_step(mut c: Conn, mut tx: std.bytes.Bytes, mut at: u64, limit: u64 = UPLOAD_FLUSH_CHUNK) -> bool needs { std.sys.Net } fails { Error } {
+    let was = move c
+    match move was {
+        .Plain(fd) => {
+            let res = try flush_step_plain(fd, mut tx, mut at, limit)
+            c = .Plain(move fd)
+            res?
+        }
+        .Tls(s) => {
+            let (next, res) = flush_step_tls(move s, mut tx, mut at, limit)
+            c = .Tls(move next)
+            res?
+        }
+    }
+}
+
 fn receive_fd(fd: std.os.Fd, mut rx: std.bytes.Bytes, until: u64) -> bool needs { SocketIo } fails { Error } {
     loop {
         if std.perf.now_ns() >= until { fail .Io(.TimedOut) }
@@ -350,7 +437,7 @@ fn try_recv_conn(mut c: Conn, mut rx: std.bytes.Bytes) -> Option<u64> needs { st
                         break
                     }
                     .Failed { error } => {
-                        out = .Err(tls_fail(error))
+                        out = if total > 0 { .Ok(.Some(total)) } else { .Err(tls_fail(error)) }
                         break
                     }
                 }
@@ -378,6 +465,49 @@ fn line(mut c: Conn, mut rx: std.bytes.Bytes, until: u64) -> str needs { SocketI
 fn header(lines: Vec<(str, str)>, name: str) -> Option<str> {
     for (k, v) in lines { if k == name { return .Some(v.clone()) } }
     .None
+}
+
+/// Non-blocking parse of a complete HTTP/1.1 response head buffered in `rx`.
+/// Returns `.None` until `\r\n\r\n` has arrived.
+fn try_parse_head(mut rx: std.bytes.Bytes) -> Option<Response> fails { Error } {
+    let first = std.bytes.find(rx, 0, rx.len(), b"\r\n")
+    if first > MAX_HEAD { fail .Limit }
+    if first >= rx.len() { return .None }
+    let pos = first + 2
+    let size: u64 = 0
+    let body_start: u64 = 0
+    loop {
+        let end = std.bytes.find(rx, pos, rx.len(), b"\r\n")
+        if end >= rx.len() {
+            if rx.len() - pos > MAX_HEAD || size + (rx.len() - pos) > MAX_HEAD { fail .Limit }
+            return .None
+        }
+        if end == pos { body_start = end + 2; break }
+        size += (end - pos) + 2
+        if size > MAX_HEAD { fail .Limit }
+        pos = end + 2
+    }
+    let start = rx.to_str_range(0, first) ?? fail Error.Protocol
+    let words = std.text.split(start, " ")
+    if words.len() < 2 || words[0] != "HTTP/1.1" || words[1].len != 3 { fail .Protocol }
+    let status = std.num.parse_u64(words[1]) ?? fail Error.Protocol
+    if status < 100 || status > 599 { fail .Protocol }
+    let lines: Vec<(str, str)> = []
+    let cursor = first + 2
+    while cursor < body_start {
+        let end = std.bytes.find(rx, cursor, body_start, b"\r\n")
+        if end == cursor { break }
+        let s = rx.to_str_range(cursor, end) ?? fail Error.Protocol
+        let colon = std.bytes.find_byte(s, 0, s.len, ':')
+        if colon == 0 || colon == s.len { fail .Protocol }
+        let key = std.text.ascii_lower_str(std.text.from_utf8_lossy(std.bytes.of_str(s)[..colon]))
+        let value = std.text.from_utf8_lossy(std.bytes.of_str(s)[colon + 1..]).trim().clone()
+        if (key == "content-length" || key == "transfer-encoding" || key == "sec-websocket-accept") && header(lines, key) is .Some(_) { fail .Protocol }
+        lines.push((key, value))
+        cursor = end + 2
+    }
+    rx.consume(body_start)
+    .Some(Response { status: status.to_u16(), headers: lines, body: std.bytes.Bytes.new() })
 }
 
 priv fn parse_head(mut c: Conn, mut rx: std.bytes.Bytes, until: u64) -> Response needs { SocketIo } fails { Error } {

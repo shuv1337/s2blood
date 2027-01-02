@@ -47,6 +47,197 @@ fn upload_target(path: str) -> bool {
 // Match the web client's upload budget without extending ordinary RPCs.
 const UPLOAD_TIMEOUT_MS: u32 = 300_000
 
+/// Outcome of one non-blocking poll step for an active attachment upload.
+pub enum UploadPoll {
+    /// No active upload on this client.
+    Idle
+    /// Waiting on non-blocking socket readiness.
+    Waiting
+    /// Made progress without blocking; poll again promptly.
+    Progress
+    /// Upload completed with HTTP 204.
+    Done
+    /// Upload failed; the transfer socket is already closed.
+    Failed(Error)
+}
+
+priv enum UploadPhase {
+    Connecting(std.os.Fd)
+    Handshake(tls.io.Handshake)
+    Writing(Conn)
+    Reading(Conn)
+}
+
+linear struct UploadTransfer {
+    priv at: Endpoint
+    priv until: u64
+    priv phase: UploadPhase
+    priv head: std.bytes.Bytes
+    priv head_at: u64 = 0
+    priv body: std.bytes.Bytes
+    priv body_at: u64 = 0
+    priv rx: std.bytes.Bytes
+}
+
+priv fn abort_upload_phase(move phase: UploadPhase) needs { std.sys.Net } {
+    match move phase {
+        .Connecting(fd) => std.sys.Net.close_quiet(move fd)
+        .Handshake(hs) => hs.close()
+        .Writing(conn) => conn.abort()
+        .Reading(conn) => conn.abort()
+    }
+}
+
+fn UploadTransfer.abort(move u: UploadTransfer) needs { std.sys.Net } {
+    let UploadTransfer { phase, .. } = move u
+    abort_upload_phase(move phase)
+}
+
+fn UploadTransfer.step(move u: UploadTransfer, mut dst: Vec<UploadTransfer>) -> UploadPoll needs { Transport } {
+    let UploadTransfer { at, until, phase, head, head_at, body, body_at, rx } = move u
+    let cur = move phase
+    let moved = false
+    loop {
+        if std.perf.now_ns() >= until {
+            abort_upload_phase(move cur)
+            return .Failed(.Io(.TimedOut))
+        }
+        match move cur {
+            .Connecting(fd) => {
+                let is_ready = poll_connect_writable(fd) catch { e => {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Failed(e)
+                } }
+                if !is_ready {
+                    dst.push_linear(UploadTransfer { at, until, phase: .Connecting(move fd), head, head_at, body, body_at, rx })
+                    return .Waiting
+                }
+                if (try std.sys.Net.connect_finish(fd)) is .Err(e) {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Failed(.Io(e.kind))
+                }
+                if at.tls {
+                    let hs = begin_tls_handshake(at, move fd) catch { e => return .Failed(e) }
+                    cur = .Handshake(move hs)
+                } else {
+                    cur = .Writing(.Plain(move fd))
+                }
+                moved = true
+            }
+            .Handshake(hs) => {
+                let step = hs.advance() catch { err => return .Failed(tls_fail(err)) }
+                match move step {
+                    .Open { stream } => {
+                        cur = .Writing(.Tls(move stream))
+                        moved = true
+                    }
+                    .Waiting { hs: next } => {
+                        dst.push_linear(UploadTransfer { at, until, phase: .Handshake(move next), head, head_at, body, body_at, rx })
+                        return if moved { .Progress } else { .Waiting }
+                    }
+                }
+            }
+            .Writing(conn) => {
+                let progressed = false
+                if head_at < head.len() {
+                    match try flush_step(mut conn, mut head, mut head_at) {
+                        .Ok(ok) => {
+                            if !ok {
+                                dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, head_at, body, body_at, rx })
+                                return .Waiting
+                            }
+                            progressed = true
+                        }
+                        .Err(e) => { conn.abort(); return .Failed(e) }
+                    }
+                }
+                if head_at >= head.len() && (body_at < body.len() || conn.wants_write()) {
+                    match try flush_step(mut conn, mut body, mut body_at) {
+                        .Ok(ok) => {
+                            if !ok {
+                                dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, head_at, body, body_at, rx })
+                                return .Waiting
+                            }
+                            progressed = true
+                        }
+                        .Err(e) => { conn.abort(); return .Failed(e) }
+                    }
+                }
+                if head_at >= head.len() && body_at >= body.len() && !conn.wants_write() {
+                    cur = .Reading(move conn)
+                    moved = true
+                } else {
+                    dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, head_at, body, body_at, rx })
+                    return if progressed || moved { .Progress } else { .Waiting }
+                }
+            }
+            .Reading(conn) => {
+                let parsed = try_parse_head(mut rx) catch { e => { conn.abort(); return .Failed(e) } }
+                if parsed is .Some(reply) {
+                    conn.close()
+                    return if reply.status == 204 { .Done } else { .Failed(.Http(reply.status)) }
+                }
+                match try try_recv_conn(mut conn, mut rx) {
+                    .Ok(.Some(_)) => {
+                        let reply = try_parse_head(mut rx) catch { e => { conn.abort(); return .Failed(e) } }
+                        if reply is .Some(r) {
+                            conn.close()
+                            return if r.status == 204 { .Done } else { .Failed(.Http(r.status)) }
+                        }
+                        dst.push_linear(UploadTransfer { at, until, phase: .Reading(move conn), head, head_at, body, body_at, rx })
+                        return .Progress
+                    }
+                    .Ok(.None) => {
+                        dst.push_linear(UploadTransfer { at, until, phase: .Reading(move conn), head, head_at, body, body_at, rx })
+                        return if moved { .Progress } else { .Waiting }
+                    }
+                    .Err(.Disconnected) => {
+                        conn.abort()
+                        return .Failed(.Io(.UnexpectedEof))
+                    }
+                    .Err(e) => {
+                        conn.abort()
+                        return .Failed(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Start a non-blocking HTTP/HTTPS attachment POST that can be polled incrementally
+/// and aborted immediately by `cancel_upload`.
+pub fn Client.start_upload(mut c: Client, path: str, move bytes: std.bytes.Bytes, read_only: bool, timeout_ms: u32 = UPLOAD_TIMEOUT_MS) needs { Transport } fails { Error } {
+    if read_only { fail .Auth }
+    if !upload_target(path) || bytes.len() == 0 { fail .Protocol }
+    if c.upload.len_linear() != 0 { fail .Limit }
+    let until = deadline(timeout_ms)
+    if std.perf.now_ns() >= until { fail .Io(.TimedOut) }
+    let head = std.bytes.Bytes.new()
+    head.push_str("POST $path HTTP/1.1\r\nHost: ${c.at.authority()}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: ${bytes.len()}\r\n\r\n")
+    let start = std.sys.Net.connect_start(c.at.address) catch { e => fail .Io(e.kind) }
+    let phase = match move start {
+        .Connected { fd } => {
+            if c.at.tls { UploadPhase.Handshake(begin_tls_handshake(c.at, move fd)?) }
+            else { UploadPhase.Writing(.Plain(move fd)) }
+        }
+        .InProgress { fd } => UploadPhase.Connecting(move fd)
+    }
+    c.upload.push_linear(UploadTransfer { at: c.at.clone(), until, phase: move phase, head, body: move bytes, rx: std.bytes.Bytes.new() })
+}
+
+/// Advance any active upload transfer without blocking the caller.
+pub fn Client.poll_upload(mut c: Client) -> UploadPoll needs { Transport } {
+    let u = c.upload.pop_linear() catch { _ => return .Idle }
+    u.step(mut c.upload)
+}
+
+/// Abort and close any active attachment upload immediately.
+pub fn Client.cancel_upload(mut c: Client) needs { std.sys.Net } {
+    let u = c.upload.pop_linear() catch { _ => return }
+    u.abort()
+}
+
 /// Share a single deadline across connect, binary transfer and response.
 pub fn Client.upload(c: Client, path: str, move bytes: std.bytes.Bytes, read_only: bool) needs { Transport } fails { Error } {
     if read_only { fail .Auth }
@@ -130,6 +321,116 @@ test "upload can finish with an expired ordinary RPC budget" {
             bytes.push_str("sample")
             m.clients[0].upload("/api/attachments/upload/link.signed", move bytes, false)?
             assert (try m.clients[0].fetch_shell()) is .Err(.Io(.TimedOut))
+        }
+    }
+}
+
+test "non-blocking upload completes on 204 and aborts immediately on cancel_upload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let at = Endpoint { address: std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?) }
+        let m = Manager.new()
+        defer m.close()
+        m.clients.push_linear(Client { at, descriptor: "", bearer: "test", state: .Online,
+            router: Router { env: "test", pending: [] }, socket: Vec.new_linear<WebSocket>() })
+        let stalled = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move stalled)
+        let closed = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move closed)
+        scope {
+            let server = fork {
+                // First request: accept and stop reading mid-body to trigger real write backpressure.
+                ready(listener, false, deadline(4000))?
+                let fd1 = std.sys.Net.accept(listener) catch { e => fail Error.Io(e.kind) }
+                defer std.sys.Net.close_quiet(move fd1)
+                assert stalled.recv() ?? false
+                let got: u64 = 0
+                let drain = std.bytes.Bytes.new()
+                let until1 = deadline(4000)
+                while (try receive_fd(fd1, mut drain, until1)) is .Ok(true) {
+                    got += drain.len()
+                    drain.clear()
+                }
+                assert got < (12 << 20)
+                let _ = closed.send(true)
+
+                // Second request: multi-chunk (> 256 KiB) payload, answer 204 No Content.
+                ready(listener, false, deadline(4000))?
+                let fd2 = std.sys.Net.accept(listener) catch { e => fail Error.Io(e.kind) }
+                defer std.sys.Net.close_quiet(move fd2)
+                let req2 = std.bytes.Bytes.new()
+                let until2 = deadline(4000)
+                let want_body: u64 = 320 << 10
+                let header_end: u64 = 0
+                loop {
+                    if header_end == 0 {
+                        let sep = std.bytes.find(req2, 0, req2.len(), b"\r\n\r\n")
+                        if sep < req2.len() { header_end = sep + 4 }
+                    }
+                    if header_end != 0 && req2.len() >= header_end + want_body { break }
+                    ready(fd2, false, until2)?
+                    assert receive_fd(fd2, mut req2, until2)?
+                }
+                assert req2.len() == header_end + want_body
+                assert req2.view_of()[header_end] == 120u8 && req2.view_of()[req2.len() - 1] == 122u8
+                std.sys.Net.send(fd2, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n") catch { e => fail Error.Io(e.kind) }
+            }
+            defer { assert std.tasks.Task.join(move server) is .Ok(_) }
+
+            // 1. Mid-body backpressure: fill kernel buffers against an unread peer, verify
+            //    incremental <= 256 KiB chunking, then cancel_upload promptly mid-body.
+            let b1 = std.bytes.Bytes.new()
+            let blk = [120u8; 4096]
+            for _ in 0..3072 { b1.push_bytes(blk) }
+            let bp_len = b1.len()
+            m.clients[0].start_upload("/api/attachments/upload/slow.signed", move b1, false)?
+            let end = deadline(4000)
+            let prev_bp: u64 = 0
+            loop {
+                assert std.perf.now_ns() < end
+                let p = m.clients[0].poll_upload()
+                let cur = m.clients[0].upload[0].body_at
+                if cur > prev_bp { assert cur - prev_bp <= UPLOAD_FLUSH_CHUNK; prev_bp = cur }
+                if p is .Waiting && cur > 0 && cur < bp_len { break }
+                assert p is .Progress | .Waiting
+                if p is .Waiting { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            let t0 = std.perf.now_ns()
+            m.clients[0].cancel_upload()
+            assert m.clients[0].poll_upload() is .Idle
+            let _ = stalled.send(true)
+            assert closed.recv()?
+            assert std.perf.now_ns() - t0 < 2_000_000_000
+
+            // 2. Multi-chunk (> 256 KiB) upload: verify each writable poll advances <= 256 KiB and finishes 204.
+            let b2 = std.bytes.Bytes.new()
+            let want_body: u64 = 320 << 10
+            for i in 0..want_body { b2.push_byte(if i + 1 == want_body { 122u8 } else { 120u8 }) }
+            m.clients[0].start_upload("/api/attachments/upload/fast.signed", move b2, false)?
+            let end2 = deadline(4000)
+            let steps: u64 = 0
+            let prev_at: u64 = 0
+            let max_delta: u64 = 0
+            loop {
+                assert std.perf.now_ns() < end2
+                steps += 1
+                let p = m.clients[0].poll_upload()
+                let cur = if m.clients[0].upload.len_linear() == 1 { m.clients[0].upload[0].body_at } else { 0 }
+                if cur > prev_at {
+                    let delta = cur - prev_at
+                    assert delta <= UPLOAD_FLUSH_CHUNK
+                    if delta > max_delta { max_delta = delta }
+                    prev_at = cur
+                }
+                match p {
+                    .Done => break
+                    .Progress => {}
+                    .Waiting => std.sys.Clock.sleep(std.time.millis(2))
+                    _ => assert false
+                }
+            }
+            assert steps >= 2 && max_delta > 0 && max_delta <= UPLOAD_FLUSH_CHUNK && m.clients[0].poll_upload() is .Idle
         }
     }
 }
