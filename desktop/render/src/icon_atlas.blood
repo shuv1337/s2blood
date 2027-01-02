@@ -1,0 +1,916 @@
+/// Retina-aware SVG `IconAtlas` (`pkg/svg` -> `Window.upload_image`) for S2Blood desktop.
+///
+/// Rasterizes crisp anti-aliased 1x and 2x Retina RGBA8 vector icons on the CPU via `pkg/svg`
+/// and manages GPU texture slots within `pkg/ui`'s per-window `MAX_IMAGES = 256` limit using
+/// an explicit slot budget (`ICON_ATLAS_DEFAULT_BUDGET = 192`, clamped to `1..=256`) and LRU
+/// in-place `Window.replace_image` eviction.
+///
+/// Covers three icon families:
+/// 1. 24x24 1.5px-stroke Lucide shell icons (`LucideIcon`)
+/// 2. 16x16 colored S2Code Pierre file-type icons (`s2blood.tokens.PierreFileKind`, e.g. green Markdown `M`)
+/// 3. Authentic vector provider brand logos (`ProviderBrand`: Antigravity, Codex, Claude, OpenCode, Cursor)
+///
+/// Drawing helpers emit `v.image` + `v.decorative()` whenever a GPU texture is uploaded in
+/// `IconTable`, and fall back seamlessly to vector `v.canvas` strokes in pure-CPU headless tests.
+namespace s2blood.render
+
+/// Hard per-window uploaded texture ceiling in `pkg/ui` (`wgpu_linux.c`, `metal_mac.m`, `d3d12_win.c`).
+pub const WINDOW_MAX_IMAGES: u64 = 256u64
+
+/// Default `IconAtlas` slot budget, reserving 64 GPU texture slots for user attachments and previews.
+pub const ICON_ATLAS_DEFAULT_BUDGET: u64 = 192u64
+
+/// Inline `Copy` lookup table capacity exported onto `RenderPalette`, `Header`, `Composer`, and `Sidebar`.
+pub const ICON_TABLE_CAP: u64 = 96u64
+
+@derive(Copy, Eq, Show)
+pub enum IconScale {
+    Standard1x
+    Retina2x
+}
+
+pub fn IconScale.factor(s: IconScale) -> u32 {
+    match s {
+        .Standard1x => 1u32
+        .Retina2x => 2u32
+    }
+}
+
+/// Detects `Retina2x` vs `Standard1x` from a `ui.Window`'s physical backing size or UI scale.
+pub fn detect_window_icon_scale(sh: ui.Window, logical_w: f32) -> IconScale needs { ui.WindowHost } {
+    if !sh.is_open() { return .Standard1x }
+    let px = sh.pixel_size()
+    if px.w > 0u32 && std.f32.is_finite(logical_w) && logical_w > 0.0 {
+        if (px.w.to_f32() / logical_w) >= 1.5 { return .Retina2x }
+    }
+    if sh.ui_scale() >= 1.5 { .Retina2x } else { .Standard1x }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LucideIcon {
+    Sidebar
+    Inspector
+    Chat
+    Search
+    Filter
+    Compose
+    ArrowLeft
+    ArrowRight
+    ArrowUp
+    ChevronDown
+    ChevronRight
+    ChevronUp
+    CheckCircle
+    Spinner
+    Pin
+    GitBranch
+    GitPr
+    GitMerge
+    Folder
+    FileDiff
+    CalendarClock
+    Settings
+    Paperclip
+    Plus
+    Close
+    Refresh
+    Copy
+    Fork
+    Reply
+    Lock
+    Terminal
+    Sliders
+    Trash
+    Sparkles
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderBrand {
+    Antigravity
+    Codex
+    Claude
+    OpenCode
+    Cursor
+    Generic
+}
+
+@derive(Copy, Eq, Show)
+pub enum AtlasGlyph {
+    Lucide(LucideIcon)
+    PierreFile(s2blood.tokens.PierreFileKind)
+    Provider(ProviderBrand)
+}
+
+/// Classifies a provider ID or display name into its vector brand mark.
+pub fn provider_brand_for_id(raw: str) -> ProviderBrand {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if std.text.contains(lower, "antigravity") || std.text.contains(lower, "gemini") || std.text.contains(lower, "google") {
+        .Antigravity
+    } else if std.text.contains(lower, "codex") || std.text.contains(lower, "openai") || std.text.contains(lower, "gpt") {
+        .Codex
+    } else if std.text.contains(lower, "claude") || std.text.contains(lower, "anthropic") {
+        .Claude
+    } else if std.text.contains(lower, "opencode") {
+        .OpenCode
+    } else if std.text.contains(lower, "cursor") {
+        .Cursor
+    } else {
+        .Generic
+    }
+}
+
+/// Maps a file path or filename to its S2Code `PierreFileKind` (`PierreEntryIcon.tsx` / `fileTreeIcons.ts`).
+pub fn pierre_kind_for_path(path: str) -> s2blood.tokens.PierreFileKind {
+    let lower = std.text.ascii_lower_str(std.text.trim(path))
+    if lower.len() == 0u64 { return .Default }
+    let slash = 0u64
+    let i = 0u64
+    while i < lower.len() {
+        let b = std.text.byte(lower, i)
+        if b == 47u8 || b == 92u8 { slash = i + 1u64 }
+        i += 1u64
+    }
+    let base = lower[slash..lower.len()]
+    if base == ".gitignore" || base == ".gitattributes" || base == ".gitmodules" {
+        return .Git
+    }
+    if std.text.ends_with(base, ".md") || std.text.ends_with(base, ".mdx") || std.text.ends_with(base, ".mdfx") || std.text.ends_with(base, ".markdown") {
+        .Markdown
+    } else if std.text.ends_with(base, ".blood") || std.text.ends_with(base, ".bl") {
+        .Blood
+    } else if std.text.ends_with(base, ".rs") {
+        .Rust
+    } else if std.text.ends_with(base, ".ts") || std.text.ends_with(base, ".tsx") || std.text.ends_with(base, ".mts") || std.text.ends_with(base, ".cts") {
+        .TypeScript
+    } else if std.text.ends_with(base, ".js") || std.text.ends_with(base, ".jsx") || std.text.ends_with(base, ".mjs") || std.text.ends_with(base, ".cjs") {
+        .JavaScript
+    } else if std.text.ends_with(base, ".py") || std.text.ends_with(base, ".pyi") {
+        .Python
+    } else if std.text.ends_with(base, ".json") || std.text.ends_with(base, ".jsonc") || std.text.ends_with(base, ".jsonl") {
+        .Json
+    } else if std.text.ends_with(base, ".yaml") || std.text.ends_with(base, ".yml") {
+        .Yaml
+    } else if std.text.ends_with(base, ".toml") || std.text.ends_with(base, ".lock") || std.text.ends_with(base, ".ini") {
+        .Toml
+    } else if std.text.ends_with(base, ".sh") || std.text.ends_with(base, ".bash") || std.text.ends_with(base, ".zsh") || std.text.ends_with(base, ".fish") {
+        .Shell
+    } else if std.text.ends_with(base, ".css") || std.text.ends_with(base, ".scss") || std.text.ends_with(base, ".less") {
+        .Css
+    } else if std.text.ends_with(base, ".html") || std.text.ends_with(base, ".htm") || std.text.ends_with(base, ".vue") || std.text.ends_with(base, ".svelte") {
+        .Html
+    } else if std.text.ends_with(base, ".go") {
+        .Go
+    } else if std.text.ends_with(base, ".c") || std.text.ends_with(base, ".h") || std.text.ends_with(base, ".cc") || std.text.ends_with(base, ".cpp") || std.text.ends_with(base, ".hpp") {
+        .C
+    } else if std.text.ends_with(base, ".png") || std.text.ends_with(base, ".jpg") || std.text.ends_with(base, ".jpeg") || std.text.ends_with(base, ".webp") || std.text.ends_with(base, ".gif") || std.text.ends_with(base, ".svg") {
+        .Image
+    } else if std.text.ends_with(base, ".pdf") {
+        .Pdf
+    } else {
+        .Default
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key Encoding & Color Conversion
+// ---------------------------------------------------------------------------
+
+priv fn lucide_code(icon: LucideIcon) -> u64 {
+    match icon {
+        .Sidebar => 1, .Inspector => 2, .Chat => 3, .Search => 4, .Filter => 5,
+        .Compose => 6, .ArrowLeft => 7, .ArrowRight => 8, .ArrowUp => 9,
+        .ChevronDown => 10, .ChevronRight => 11, .ChevronUp => 12,
+        .CheckCircle => 13, .Spinner => 14, .Pin => 15, .GitBranch => 16,
+        .GitPr => 17, .GitMerge => 18, .Folder => 19, .FileDiff => 20,
+        .CalendarClock => 21, .Settings => 22, .Paperclip => 23, .Plus => 24,
+        .Close => 25, .Refresh => 26, .Copy => 27, .Fork => 28, .Reply => 29,
+        .Lock => 30, .Terminal => 31, .Sliders => 32, .Trash => 33, .Sparkles => 34,
+    }
+}
+
+priv fn pierre_code(kind: s2blood.tokens.PierreFileKind) -> u64 {
+    match kind {
+        .Markdown => 1, .Blood => 2, .Rust => 3, .TypeScript => 4, .JavaScript => 5,
+        .Python => 6, .Json => 7, .Yaml => 8, .Toml => 9, .Shell => 10,
+        .Css => 11, .Html => 12, .Go => 13, .C => 14, .Git => 15,
+        .Image => 16, .Pdf => 17, .Default => 18,
+    }
+}
+
+priv fn provider_code(brand: ProviderBrand) -> u64 {
+    match brand {
+        .Antigravity => 1, .Codex => 2, .Claude => 3,
+        .OpenCode => 4, .Cursor => 5, .Generic => 6,
+    }
+}
+
+priv fn glyph_code(glyph: AtlasGlyph) -> u64 {
+    match glyph {
+        .Lucide(ic) => (1u64 << 8) | lucide_code(ic)
+        .PierreFile(k) => (2u64 << 8) | pierre_code(k)
+        .Provider(b) => (3u64 << 8) | provider_code(b)
+    }
+}
+
+/// Quantizes logical icon point size + display scale into crisp physical pixel dimensions (`8..=128`).
+pub fn quantize_icon_px(size_pt: f32, scale: IconScale) -> u32 {
+    if !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return 16u32 }
+    let raw = std.f32.round(size_pt * scale.factor().to_f32())
+    let clamped = if raw < 8.0 { 8.0 } else if raw > 128.0 { 128.0 } else { raw }
+    clamped.to_u32()
+}
+
+@inline
+priv fn linear_f32_to_srgb_u8(ch: f32) -> u8 {
+    if !std.f32.is_finite(ch) || ch <= 0.0 { return 0u8 }
+    let c = ch.to_f64()
+    let enc = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+    let clamped = if enc <= 0.0 { 0.0 } else if enc >= 1.0 { 1.0 } else { enc }
+    std.f64.round(clamped * 255.0).to_u8()
+}
+
+/// Converts a linear `ui.Color` back into packed `0xRRGGBB` sRGB.
+pub fn color_to_rgb24(c: ui.Color) -> u32 {
+    let r = linear_f32_to_srgb_u8(c.r).to_u32()
+    let g = linear_f32_to_srgb_u8(c.g).to_u32()
+    let b = linear_f32_to_srgb_u8(c.b).to_u32()
+    (r << 16) | (g << 8) | b
+}
+
+priv fn effective_icon_rgb(glyph: AtlasGlyph, color_rgb: u32, theme: ui.tokens.Theme) -> u32 {
+    match glyph {
+        .PierreFile(kind) => s2blood.tokens.pierre_file_color(kind, theme) & 0xffffffu32
+        _ => color_rgb & 0xffffffu32
+    }
+}
+
+priv fn pack_atlas_key(glyph: AtlasGlyph, px: u32, rgb24: u32) -> u64 {
+    let g = glyph_code(glyph) & 0xffffu64
+    let p = (px.to_u64()) & 0xffffu64
+    let c = (rgb24.to_u64()) & 0xffffffu64
+    (g << 40) | (p << 24) | c
+}
+
+priv fn hex6(rgb: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for shift in [20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
+        let nib = ((rgb >> shift) & 0xfu32).to_u64()
+        out.push(digits[nib..nib + 1u64])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Heap `@derive(Copy)` Handle Table for Immutable `ui.View` Rendering
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct IconTable {
+    priv keys: [u64; 96] = [0u64; 96]
+    priv ids: [ui.ImageId; 96] = [ui.ImageId.none(); 96]
+    priv count: u64 = 0u64
+    pub scale: IconScale = .Standard1x
+}
+
+pub fn IconTable.empty() -> IconTable {
+    IconTable {}
+}
+
+pub fn IconTable.len(t: IconTable) -> u64 {
+    t.count
+}
+
+pub fn IconTable.lookup(t: IconTable, glyph: AtlasGlyph, size_pt: f32, color_rgb: u32, theme: ui.tokens.Theme) -> ui.ImageId {
+    if t.count == 0u64 { return ui.ImageId.none() }
+    let px = quantize_icon_px(size_pt, t.scale)
+    let rgb = effective_icon_rgb(glyph, color_rgb, theme)
+    let key = pack_atlas_key(glyph, px, rgb)
+    let n = std.num.min<u64>(t.count, ICON_TABLE_CAP)
+    for i in 0u64..n {
+        if t.keys[i] == key { return t.ids[i] }
+    }
+    ui.ImageId.none()
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood SVG 1.1 Vector Definitions (`pkg/svg` rasterizer inputs)
+// ---------------------------------------------------------------------------
+
+priv fn lucide_svg_body(icon: LucideIcon, hex: str, check_cutout_hex: str) -> str {
+    match icon {
+        .Sidebar => "<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><line x1=\"9\" y1=\"4\" x2=\"9\" y2=\"20\"/>"
+        .Inspector => "<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><line x1=\"15\" y1=\"4\" x2=\"15\" y2=\"20\"/>"
+        .Chat => "<path d=\"M21 15a3 3 0 0 1-3 3H8l-5 3V7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3z\"/>"
+        .Search => "<circle cx=\"11\" cy=\"11\" r=\"7\"/><line x1=\"20.5\" y1=\"20.5\" x2=\"16.05\" y2=\"16.05\"/>"
+        .Filter => "<polygon points=\"22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3\"/>"
+        .Compose => "<path d=\"M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7\"/><path d=\"M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z\"/>"
+        .ArrowLeft => "<line x1=\"19\" y1=\"12\" x2=\"5\" y2=\"12\"/><polyline points=\"12 19 5 12 12 5\"/>"
+        .ArrowRight => "<line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"/><polyline points=\"12 5 19 12 12 19\"/>"
+        .ArrowUp => "<line x1=\"12\" y1=\"19\" x2=\"12\" y2=\"5\"/><polyline points=\"5 12 12 5 19 12\"/>"
+        .ChevronDown => "<polyline points=\"6 9 12 15 18 9\"/>"
+        .ChevronRight => "<polyline points=\"9 18 15 12 9 6\"/>"
+        .ChevronUp => "<polyline points=\"18 15 12 9 6 15\"/>"
+        .CheckCircle => "<circle cx=\"12\" cy=\"12\" r=\"9.5\" fill=\"$hex\" stroke=\"none\"/><polyline points=\"7.5 12.2 10.6 15.3 16.6 9.1\" fill=\"none\" stroke=\"$check_cutout_hex\" stroke-width=\"2.4\"/>"
+        .Spinner => "<path d=\"M21 12a9 9 0 1 1-6.219-8.56\"/>"
+        .Pin => "<line x1=\"12\" y1=\"17\" x2=\"12\" y2=\"22\"/><path d=\"M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z\"/>"
+        .GitBranch => "<line x1=\"6\" y1=\"3\" x2=\"6\" y2=\"15\"/><circle cx=\"18\" cy=\"6\" r=\"3\"/><circle cx=\"6\" cy=\"18\" r=\"3\"/><path d=\"M18 9a9 9 0 0 1-9 9\"/>"
+        .GitPr => "<circle cx=\"18\" cy=\"18\" r=\"3\"/><circle cx=\"6\" cy=\"6\" r=\"3\"/><path d=\"M13 6h3a2 2 0 0 1 2 2v7\"/><line x1=\"6\" y1=\"9\" x2=\"6\" y2=\"21\"/>"
+        .GitMerge => "<circle cx=\"18\" cy=\"18\" r=\"3\"/><circle cx=\"6\" cy=\"6\" r=\"3\"/><path d=\"M6 21V9a9 9 0 0 0 9 9\"/>"
+        .Folder => "<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>"
+        .FileDiff => "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><line x1=\"12\" y1=\"10\" x2=\"12\" y2=\"14\"/><line x1=\"10\" y1=\"12\" x2=\"14\" y2=\"12\"/><line x1=\"10\" y1=\"17\" x2=\"14\" y2=\"17\"/>"
+        .CalendarClock => "<path d=\"M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5\"/><line x1=\"16\" y1=\"2\" x2=\"16\" y2=\"6\"/><line x1=\"8\" y1=\"2\" x2=\"8\" y2=\"6\"/><line x1=\"3\" y1=\"10\" x2=\"21\" y2=\"10\"/><circle cx=\"16\" cy=\"16\" r=\"5\"/><polyline points=\"16 14 16 16 17.6 17\"/>"
+        .Settings => "<circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z\"/>"
+        .Paperclip => "<path d=\"m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48\"/>"
+        .Plus => "<line x1=\"12\" y1=\"5\" x2=\"12\" y2=\"19\"/><line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"/>"
+        .Close => "<line x1=\"18\" y1=\"6\" x2=\"6\" y2=\"18\"/><line x1=\"6\" y1=\"6\" x2=\"18\" y2=\"18\"/>"
+        .Refresh => "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><polyline points=\"21 3 21 8 16 8\"/><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><polyline points=\"8 16 3 16 3 21\"/>"
+        .Copy => "<rect width=\"13\" height=\"13\" x=\"9\" y=\"9\" rx=\"2\" ry=\"2\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/>"
+        .Fork => "<circle cx=\"12\" cy=\"18\" r=\"3\"/><circle cx=\"6\" cy=\"6\" r=\"3\"/><circle cx=\"18\" cy=\"6\" r=\"3\"/><path d=\"M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9\"/><line x1=\"12\" y1=\"12\" x2=\"12\" y2=\"15\"/>"
+        .Reply => "<polyline points=\"9 17 4 12 9 7\"/><path d=\"M20 18v-2a4 4 0 0 0-4-4H4\"/>"
+        .Lock => "<rect width=\"18\" height=\"11\" x=\"3\" y=\"11\" rx=\"2\" ry=\"2\"/><path d=\"M7 11V7a5 5 0 0 1 10 0v4\"/>"
+        .Terminal => "<polyline points=\"4 17 10 11 4 5\"/><line x1=\"12\" y1=\"19\" x2=\"20\" y2=\"19\"/>"
+        .Sliders => "<line x1=\"4\" x2=\"10\" y1=\"6\" y2=\"6\"/><line x1=\"14\" x2=\"20\" y1=\"6\" y2=\"6\"/><circle cx=\"12\" cy=\"6\" r=\"2\"/><line x1=\"4\" x2=\"14\" y1=\"12\" y2=\"12\"/><line x1=\"18\" x2=\"20\" y1=\"12\" y2=\"12\"/><circle cx=\"16\" cy=\"12\" r=\"2\"/><line x1=\"4\" x2=\"8\" y1=\"18\" y2=\"18\"/><line x1=\"12\" x2=\"20\" y1=\"18\" y2=\"18\"/><circle cx=\"10\" cy=\"18\" r=\"2\"/>"
+        .Trash => "<path d=\"M3 6h18\"/><path d=\"M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6\"/><path d=\"M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2\"/>"
+        .Sparkles => "<path d=\"M12 3c.5 4.2 3.8 7.5 8 8-4.2.5-7.5 3.8-8 8-.5-4.2-3.8-7.5-8-8 4.2-.5 7.5-3.8 8-8Z\"/>"
+    }
+}
+
+priv fn pierre_svg_doc(kind: s2blood.tokens.PierreFileKind, hex: str) -> str {
+    let body = match kind {
+        // S2Code Pierre Markdown badge: rounded border + bold vector `M` + downward arrow.
+        .Markdown => "<rect x=\"1.2\" y=\"2.4\" width=\"13.6\" height=\"11.2\" rx=\"2.2\" fill=\"$hex\" fill-opacity=\"0.15\" stroke=\"$hex\" stroke-width=\"1.35\"/><path d=\"M3.6 10.7V5.3L5.9 8.1L8.2 5.3V10.7\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M11.4 5.4V10.5M9.7 8.8L11.4 10.6L13.1 8.8\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.45\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+        .Blood | .Rust => "<circle cx=\"8\" cy=\"8\" r=\"5.6\" fill=\"$hex\" fill-opacity=\"0.14\" stroke=\"$hex\" stroke-width=\"1.45\"/><circle cx=\"8\" cy=\"8\" r=\"2.2\" fill=\"$hex\"/><line x1=\"8\" y1=\"1.2\" x2=\"8\" y2=\"3.1\" stroke=\"$hex\" stroke-width=\"1.5\" stroke-linecap=\"round\"/><line x1=\"8\" y1=\"12.9\" x2=\"8\" y2=\"14.8\" stroke=\"$hex\" stroke-width=\"1.5\" stroke-linecap=\"round\"/><line x1=\"1.2\" y1=\"8\" x2=\"3.1\" y2=\"8\" stroke=\"$hex\" stroke-width=\"1.5\" stroke-linecap=\"round\"/><line x1=\"12.9\" y1=\"8\" x2=\"14.8\" y2=\"8\" stroke=\"$hex\" stroke-width=\"1.5\" stroke-linecap=\"round\"/>"
+        .TypeScript => "<rect x=\"1.5\" y=\"1.5\" width=\"13\" height=\"13\" rx=\"2.5\" fill=\"$hex\" fill-opacity=\"0.16\" stroke=\"$hex\" stroke-width=\"1.35\"/><path d=\"M3.6 5.4H7.6M5.6 5.4V11.2\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\"/><path d=\"M12.3 6.2C11.8 5.5 10.2 5.3 9.6 6.1C9.0 6.9 9.7 7.7 10.9 8.1C12.2 8.5 12.7 9.4 12.1 10.4C11.5 11.2 10.0 11.2 9.3 10.4\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.45\" stroke-linecap=\"round\"/>"
+        .JavaScript => "<rect x=\"1.5\" y=\"1.5\" width=\"13\" height=\"13\" rx=\"2.5\" fill=\"$hex\" fill-opacity=\"0.16\" stroke=\"$hex\" stroke-width=\"1.35\"/><path d=\"M6.8 5.3V9.6C6.8 10.7 5.9 11.2 4.9 11.0C4.3 10.9 4.0 10.5 3.8 10.0\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.5\" stroke-linecap=\"round\"/><path d=\"M12.3 6.2C11.8 5.5 10.3 5.3 9.7 6.1C9.1 6.9 9.8 7.7 11.0 8.1C12.2 8.5 12.7 9.4 12.1 10.4C11.5 11.2 10.0 11.2 9.3 10.4\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.45\" stroke-linecap=\"round\"/>"
+        .Python => "<path d=\"M5.2 2.2H10.2C11.3 2.2 12.0 3.0 12.0 4.1V6.8C12.0 7.6 11.4 8.0 10.6 8.0H5.4C4.2 8.0 3.4 8.8 3.4 10.0V11.8H2.4C1.8 11.8 1.5 10.8 1.5 9.2V6.2C1.5 5.0 2.3 4.4 3.6 4.4H5.2Z\" fill=\"$hex\" fill-opacity=\"0.22\" stroke=\"$hex\" stroke-width=\"1.3\"/><path d=\"M10.8 13.8H5.8C4.7 13.8 4.0 13.0 4.0 11.9V9.2C4.0 8.4 4.6 8.0 5.4 8.0H10.6C11.8 8.0 12.6 7.2 12.6 6.0V4.2H13.6C14.2 4.2 14.5 5.2 14.5 6.8V9.8C14.5 11.0 13.7 11.6 12.4 11.6H10.8Z\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.3\"/>"
+        .Json => "<path d=\"M5.6 2.6C4.2 2.6 3.7 3.2 3.7 4.4V6.3C3.7 7.2 3.1 7.8 2.1 8.0C3.1 8.2 3.7 8.8 3.7 9.7V11.6C3.7 12.8 4.2 13.4 5.6 13.4\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M10.4 2.6C11.8 2.6 12.3 3.2 12.3 4.4V6.3C12.3 7.2 12.9 7.8 13.9 8.0C12.9 8.2 12.3 8.8 12.3 9.7V11.6C12.3 12.8 11.8 13.4 10.4 13.4\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+        .Shell => "<rect x=\"1.5\" y=\"2.2\" width=\"13\" height=\"11.6\" rx=\"2.2\" fill=\"$hex\" fill-opacity=\"0.14\" stroke=\"$hex\" stroke-width=\"1.35\"/><polyline points=\"4.2 5.6 7.2 8.0 4.2 10.4\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><line x1=\"8.6\" y1=\"10.5\" x2=\"11.8\" y2=\"10.5\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\"/>"
+        .Html => "<polyline points=\"5.2 4.2 1.8 8.0 5.2 11.8\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><polyline points=\"10.8 4.2 14.2 8.0 10.8 11.8\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><line x1=\"9.1\" y1=\"3.2\" x2=\"6.9\" y2=\"12.8\" stroke=\"$hex\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>"
+        .Css => "<polygon points=\"3 2.2 13 2.2 12 12.2 8 14 4 12.2\" fill=\"$hex\" fill-opacity=\"0.15\" stroke=\"$hex\" stroke-width=\"1.35\" stroke-linejoin=\"round\"/><path d=\"M5.5 5.6H10.5L10.0 10.2L8.0 11.0L6.0 10.2\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+        .Yaml | .Toml => "<line x1=\"3\" y1=\"4\" x2=\"13\" y2=\"4\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\"/><line x1=\"5.5\" y1=\"8\" x2=\"13\" y2=\"8\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\"/><line x1=\"5.5\" y1=\"12\" x2=\"11\" y2=\"12\" stroke=\"$hex\" stroke-width=\"1.55\" stroke-linecap=\"round\"/><circle cx=\"3\" cy=\"8\" r=\"1.1\" fill=\"$hex\"/><circle cx=\"3\" cy=\"12\" r=\"1.1\" fill=\"$hex\"/>"
+        .Go => "<line x1=\"1.5\" y1=\"6.2\" x2=\"4.2\" y2=\"6.2\" stroke=\"$hex\" stroke-width=\"1.45\" stroke-linecap=\"round\"/><line x1=\"2.2\" y1=\"9.6\" x2=\"4.5\" y2=\"9.6\" stroke=\"$hex\" stroke-width=\"1.45\" stroke-linecap=\"round\"/><circle cx=\"9.8\" cy=\"8\" r=\"4.3\" fill=\"$hex\" fill-opacity=\"0.15\" stroke=\"$hex\" stroke-width=\"1.5\"/>"
+        .C => "<rect x=\"1.8\" y=\"1.8\" width=\"12.4\" height=\"12.4\" rx=\"2.6\" fill=\"$hex\" fill-opacity=\"0.15\" stroke=\"$hex\" stroke-width=\"1.35\"/><path d=\"M10.8 5.6A3.5 3.5 0 1 0 10.8 10.4\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.65\" stroke-linecap=\"round\"/>"
+        .Git => "<polygon points=\"8 1.4 14.6 8 8 14.6 1.4 8\" fill=\"$hex\" fill-opacity=\"0.16\" stroke=\"$hex\" stroke-width=\"1.35\" stroke-linejoin=\"round\"/><line x1=\"6.2\" y1=\"4.8\" x2=\"9.8\" y2=\"8.4\" stroke=\"$hex\" stroke-width=\"1.4\"/><circle cx=\"8\" cy=\"6.6\" r=\"1.2\" fill=\"$hex\"/><circle cx=\"9.8\" cy=\"8.4\" r=\"1.2\" fill=\"$hex\"/><circle cx=\"8\" cy=\"10.8\" r=\"1.2\" fill=\"$hex\"/>"
+        .Image => "<rect x=\"1.8\" y=\"2.4\" width=\"12.4\" height=\"11.2\" rx=\"2\" fill=\"$hex\" fill-opacity=\"0.14\" stroke=\"$hex\" stroke-width=\"1.35\"/><circle cx=\"5.4\" cy=\"6.0\" r=\"1.3\" fill=\"$hex\"/><polyline points=\"2.4 12.2 6.8 8.2 9.8 10.8 11.8 9.2 13.8 12.2\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.35\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+        .Pdf | .Default => "<path d=\"M9.5 1.8H4.2A1.6 1.6 0 0 0 2.6 3.4V12.6A1.6 1.6 0 0 0 4.2 14.2H11.8A1.6 1.6 0 0 0 13.4 12.6V5.7Z\" fill=\"$hex\" fill-opacity=\"0.12\" stroke=\"$hex\" stroke-width=\"1.35\" stroke-linejoin=\"round\"/><polyline points=\"9.4 1.9 9.4 5.8 13.3 5.8\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.35\" stroke-linejoin=\"round\"/><line x1=\"5.4\" y1=\"8.8\" x2=\"10.6\" y2=\"8.8\" stroke=\"$hex\" stroke-width=\"1.3\" stroke-linecap=\"round\"/><line x1=\"5.4\" y1=\"11.3\" x2=\"9.2\" y2=\"11.3\" stroke=\"$hex\" stroke-width=\"1.3\" stroke-linecap=\"round\"/>"
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\">$body</svg>"
+}
+
+priv fn provider_svg_doc(brand: ProviderBrand, hex: str) -> str {
+    let body = match brand {
+        // Antigravity / Gemini 4-point spark star
+        .Antigravity => "<path d=\"M12 2C12.45 7.55 16.45 11.55 22 12C16.45 12.45 12.45 16.45 12 22C11.55 16.45 7.55 12.45 2 12C7.55 11.55 11.55 7.55 12 2Z\" fill=\"$hex\" fill-opacity=\"0.22\" stroke=\"$hex\" stroke-width=\"1.65\" stroke-linejoin=\"round\"/>"
+        // Codex / OpenAI hexagonal blossom knot
+        .Codex => "<polygon points=\"12 2.4 20.3 7.2 20.3 16.8 12 21.6 3.7 16.8 3.7 7.2\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.65\" stroke-linejoin=\"round\"/><polygon points=\"12 6.6 16.7 9.3 16.7 14.7 12 17.4 7.3 14.7 7.3 9.3\" fill=\"$hex\" fill-opacity=\"0.2\" stroke=\"$hex\" stroke-width=\"1.45\" stroke-linejoin=\"round\"/><line x1=\"12\" y1=\"2.4\" x2=\"12\" y2=\"6.6\" stroke=\"$hex\" stroke-width=\"1.4\"/><line x1=\"20.3\" y1=\"7.2\" x2=\"16.7\" y2=\"9.3\" stroke=\"$hex\" stroke-width=\"1.4\"/><line x1=\"20.3\" y1=\"16.8\" x2=\"16.7\" y2=\"14.7\" stroke=\"$hex\" stroke-width=\"1.4\"/><line x1=\"12\" y1=\"21.6\" x2=\"12\" y2=\"17.4\" stroke=\"$hex\" stroke-width=\"1.4\"/><line x1=\"3.7\" y1=\"16.8\" x2=\"7.3\" y2=\"14.7\" stroke=\"$hex\" stroke-width=\"1.4\"/><line x1=\"3.7\" y1=\"7.2\" x2=\"7.3\" y2=\"9.3\" stroke=\"$hex\" stroke-width=\"1.4\"/>"
+        // Claude / Anthropic 10-ray warm starburst
+        .Claude => "<g stroke=\"$hex\" stroke-width=\"2.05\" stroke-linecap=\"round\"><line x1=\"12\" y1=\"2.5\" x2=\"12\" y2=\"21.5\"/><line x1=\"2.5\" y1=\"12\" x2=\"21.5\" y2=\"12\"/><line x1=\"5.3\" y1=\"5.3\" x2=\"18.7\" y2=\"18.7\"/><line x1=\"18.7\" y1=\"5.3\" x2=\"5.3\" y2=\"18.7\"/><line x1=\"8.3\" y1=\"3.2\" x2=\"15.7\" y2=\"20.8\" stroke-width=\"1.55\"/><line x1=\"3.2\" y1=\"15.7\" x2=\"20.8\" y2=\"8.3\" stroke-width=\"1.55\"/></g><circle cx=\"12\" cy=\"12\" r=\"2.4\" fill=\"$hex\"/>"
+        // OpenCode geometric bracket core
+        .OpenCode => "<path d=\"M8.5 4.5H4.5V19.5H8.5\" fill=\"none\" stroke=\"$hex\" stroke-width=\"2.0\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M15.5 4.5H19.5V19.5H15.5\" fill=\"none\" stroke=\"$hex\" stroke-width=\"2.0\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><rect x=\"9.2\" y=\"9.2\" width=\"5.6\" height=\"5.6\" rx=\"1.2\" fill=\"$hex\"/>"
+        // Cursor isometric cube & facet
+        .Cursor | .Generic => "<polygon points=\"12 2.5 20.5 7.3 20.5 16.7 12 21.5 3.5 16.7 3.5 7.3\" fill=\"$hex\" fill-opacity=\"0.14\" stroke=\"$hex\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/><polyline points=\"3.5 7.3 12 12.1 20.5 7.3\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/><line x1=\"12\" y1=\"12.1\" x2=\"12\" y2=\"21.5\" stroke=\"$hex\" stroke-width=\"1.6\"/>"
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">$body</svg>"
+}
+
+/// Builds the complete SVG 1.1 document string for `glyph` at `color_rgb` in `theme`.
+pub fn build_icon_svg(glyph: AtlasGlyph, color_rgb: u32, theme: ui.tokens.Theme) -> str {
+    let eff = effective_icon_rgb(glyph, color_rgb, theme)
+    let hex = hex6(eff)
+    match glyph {
+        .Lucide(icon) => {
+            let lum = s2blood.tokens.relative_luminance_hex(eff)
+            let cutout = if lum > 0.18 { "#0c1119" } else { "#ffffff" }
+            let body = lucide_svg_body(icon, hex, cutout)
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"$hex\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\">$body</svg>"
+        }
+        .PierreFile(kind) => pierre_svg_doc(kind, hex)
+        .Provider(brand) => provider_svg_doc(brand, hex)
+    }
+}
+
+pub struct RasterIcon {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// Rasterizes `glyph` via `pkg/svg` at `px x px` tightly packed straight RGBA8 pixels.
+pub fn rasterize_icon_svg(glyph: AtlasGlyph, px: u32, color_rgb: u32, theme: ui.tokens.Theme) -> Option<RasterIcon> {
+    let side = if px < 8u32 { 8u32 } else if px > 256u32 { 256u32 } else { px }
+    let doc = build_icon_svg(glyph, color_rgb, theme)
+    match try svg.render(std.bytes.of_str(doc), side.to_u64(), side.to_u64()) {
+        .Ok(surf) => .Some(RasterIcon {
+            width: surf.width.to_u32()
+            height: surf.height.to_u32()
+            pixels: move surf.pixels
+        })
+        .Err(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IconAtlas` Slot-Budgeted LRU Cache (`<= WINDOW_MAX_IMAGES = 256`)
+// ---------------------------------------------------------------------------
+
+struct AtlasSlot {
+    key: u64
+    glyph: AtlasGlyph
+    px: u32
+    rgb24: u32
+    width: u32
+    height: u32
+    rgba: Vec<u8>
+    image_id: ui.ImageId
+    last_used: u64
+}
+
+pub struct IconAtlas {
+    max_slots: u64 = ICON_ATLAS_DEFAULT_BUDGET
+    scale: IconScale = .Standard1x
+    synced_scale: Option<IconScale> = .None
+    synced_theme: Option<ui.tokens.Theme> = .None
+    synced_preset: s2blood.tokens.BuiltInThemeId = .S2Code
+    synced_host: u64 = 0u64
+    upload_failed: bool = false
+    clock: u64 = 0u64
+    slots: Vec<AtlasSlot> = []
+    pub raster_hits: u64 = 0u64
+    pub raster_misses: u64 = 0u64
+    pub gpu_uploads: u64 = 0u64
+    pub gpu_evictions: u64 = 0u64
+}
+
+pub fn IconAtlas.new() -> IconAtlas {
+    IconAtlas {}
+}
+
+/// Creates an `IconAtlas` with an explicit slot budget clamped to `1..=WINDOW_MAX_IMAGES` (`256`).
+pub fn IconAtlas.with_budget(budget: u64, scale: IconScale = .Standard1x) -> IconAtlas {
+    let clamped = if budget == 0u64 {
+        1u64
+    } else if budget > WINDOW_MAX_IMAGES {
+        WINDOW_MAX_IMAGES
+    } else {
+        budget
+    }
+    IconAtlas { max_slots: clamped, scale }
+}
+
+pub fn IconAtlas.budget(a: IconAtlas) -> u64 { a.max_slots }
+pub fn IconAtlas.scale(a: IconAtlas) -> IconScale { a.scale }
+pub fn IconAtlas.slot_count(a: IconAtlas) -> u64 { a.slots.len() }
+
+/// Count of live GPU `ui.ImageId` handles currently held by this atlas (`<= budget <= 256`).
+pub fn IconAtlas.uploaded_count(a: IconAtlas) -> u64 {
+    let n = 0u64
+    for s in a.slots {
+        if !s.image_id.is_none() { n += 1u64 }
+    }
+    n
+}
+
+pub fn IconAtlas.set_scale(mut a: IconAtlas, scale: IconScale) {
+    if a.scale != scale {
+        a.scale = scale
+        a.synced_scale = .None
+        a.synced_theme = .None
+    }
+}
+
+priv fn IconAtlas.find_slot_index(a: IconAtlas, key: u64) -> Option<u64> {
+    for i in 0u64..a.slots.len() {
+        if a.slots[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn IconAtlas.lru_victim_index(a: IconAtlas) -> u64 {
+    let best_i = 0u64
+    let best_tick = std.u64.MAX
+    for i in 0u64..a.slots.len() {
+        if a.slots[i].last_used < best_tick {
+            best_tick = a.slots[i].last_used
+            best_i = i
+        }
+    }
+    best_i
+}
+
+/// Rasterizes `glyph` on CPU (without requiring a `WindowHost`), respecting the LRU slot budget.
+/// Useful for deterministic cache/eviction testing and headless pre-rasterization.
+pub fn IconAtlas.ensure_rasterized(mut a: IconAtlas, glyph: AtlasGlyph, size_pt: f32, color_rgb: u32, theme: ui.tokens.Theme) -> bool {
+    let px = quantize_icon_px(size_pt, a.scale)
+    let rgb = effective_icon_rgb(glyph, color_rgb, theme)
+    let key = pack_atlas_key(glyph, px, rgb)
+    a.clock += 1u64
+    let tick = a.clock
+    if a.find_slot_index(key) is .Some(ix) {
+        a.slots[ix].last_used = tick
+        a.raster_hits += 1u64
+        return true
+    }
+    a.raster_misses += 1u64
+    let .Some(ras) = rasterize_icon_svg(glyph, px, rgb, theme) else { return false }
+    if a.slots.len() < a.max_slots {
+        a.slots.push(AtlasSlot {
+            key
+            glyph
+            px
+            rgb24: rgb
+            width: ras.width
+            height: ras.height
+            rgba: move ras.pixels
+            image_id: ui.ImageId.none()
+            last_used: tick
+        })
+    } else {
+        let victim = a.lru_victim_index()
+        a.gpu_evictions += 1u64
+        a.slots[victim] = AtlasSlot {
+            key
+            glyph
+            px
+            rgb24: rgb
+            width: ras.width
+            height: ras.height
+            rgba: move ras.pixels
+            image_id: ui.ImageId.none()
+            last_used: tick
+        }
+    }
+    true
+}
+
+/// Ensures `glyph` is rasterized via `pkg/svg` AND uploaded to `sh` via `Window.upload_image`
+/// (or recycled in-place via `Window.replace_image` when `slots.len() == max_slots`).
+pub fn IconAtlas.ensure_uploaded(mut a: IconAtlas, mut sh: ui.Window, glyph: AtlasGlyph, size_pt: f32, color_rgb: u32, theme: ui.tokens.Theme) -> ui.ImageId needs { ui.WindowHost } {
+    let px = quantize_icon_px(size_pt, a.scale)
+    let rgb = effective_icon_rgb(glyph, color_rgb, theme)
+    let key = pack_atlas_key(glyph, px, rgb)
+    a.clock += 1u64
+    let tick = a.clock
+    if a.find_slot_index(key) is .Some(ix) {
+        a.slots[ix].last_used = tick
+        a.raster_hits += 1u64
+        if a.slots[ix].image_id.is_none() && sh.is_open() {
+            let id = sh.upload_image(a.slots[ix].rgba.view_of(), a.slots[ix].width.to_u64(), a.slots[ix].height.to_u64())
+            if !id.is_none() {
+                a.slots[ix].image_id = id
+                a.gpu_uploads += 1u64
+            }
+        }
+        if a.slots[ix].image_id.is_none() { a.upload_failed = true }
+        return a.slots[ix].image_id
+    }
+
+    a.raster_misses += 1u64
+    let .Some(ras) = rasterize_icon_svg(glyph, px, rgb, theme) else { a.upload_failed = true; return ui.ImageId.none() }
+    if a.slots.len() < a.max_slots {
+        let uploaded = if sh.is_open() {
+            sh.upload_image(ras.pixels.view_of(), ras.width.to_u64(), ras.height.to_u64())
+        } else {
+            ui.ImageId.none()
+        }
+        if !uploaded.is_none() { a.gpu_uploads += 1u64 } else { a.upload_failed = true }
+        a.slots.push(AtlasSlot {
+            key
+            glyph
+            px
+            rgb24: rgb
+            width: ras.width
+            height: ras.height
+            rgba: move ras.pixels
+            image_id: uploaded
+            last_used: tick
+        })
+        uploaded
+    } else {
+        let victim = a.lru_victim_index()
+        let prev_id = a.slots[victim].image_id
+        a.gpu_evictions += 1u64
+        let replaced = if sh.is_open() {
+            if !prev_id.is_none() {
+                let r = sh.replace_image(prev_id, ras.pixels.view_of(), ras.width.to_u64(), ras.height.to_u64())
+                if r.is_none() {
+                    sh.release_image(prev_id)
+                }
+                r
+            } else {
+                sh.upload_image(ras.pixels.view_of(), ras.width.to_u64(), ras.height.to_u64())
+            }
+        } else {
+            ui.ImageId.none()
+        }
+        if !replaced.is_none() { a.gpu_uploads += 1u64 } else { a.upload_failed = true }
+        a.slots[victim] = AtlasSlot {
+            key
+            glyph
+            px
+            rgb24: rgb
+            width: ras.width
+            height: ras.height
+            rgba: move ras.pixels
+            image_id: replaced
+            last_used: tick
+        }
+        replaced
+    }
+}
+
+/// Releases all uploaded GPU textures from `sh` via `Window.release_image`.
+pub fn IconAtlas.release_all(mut a: IconAtlas, mut sh: ui.Window) needs { ui.WindowHost } {
+    for i in 0u64..a.slots.len() {
+        let id = a.slots[i].image_id
+        if !id.is_none() {
+            sh.release_image(id)
+            a.slots[i].image_id = ui.ImageId.none()
+        }
+    }
+    a.synced_scale = .None
+    a.synced_theme = .None
+    a.synced_host = 0u64
+}
+
+/// Exports the `ICON_TABLE_CAP` (`96`) most-recently-used (`last_used` descending) uploaded
+/// `ImageId` bindings into a zero-heap `@derive(Copy)` `IconTable`.
+pub fn IconAtlas.table(a: IconAtlas) -> IconTable {
+    let out = IconTable { scale: a.scale }
+    let top_ticks = [0u64; 96]
+    let n = 0u64
+    for i in 0u64..a.slots.len() {
+        let id = a.slots[i].image_id
+        if id.is_none() { continue }
+        let tick = a.slots[i].last_used
+        if n < ICON_TABLE_CAP {
+            let pos = n
+            while pos > 0u64 && top_ticks[pos - 1u64] < tick {
+                top_ticks[pos] = top_ticks[pos - 1u64]
+                out.keys[pos] = out.keys[pos - 1u64]
+                out.ids[pos] = out.ids[pos - 1u64]
+                pos -= 1u64
+            }
+            top_ticks[pos] = tick
+            out.keys[pos] = a.slots[i].key
+            out.ids[pos] = id
+            n += 1u64
+        } else if tick > top_ticks[ICON_TABLE_CAP - 1u64] {
+            let pos = ICON_TABLE_CAP - 1u64
+            while pos > 0u64 && top_ticks[pos - 1u64] < tick {
+                top_ticks[pos] = top_ticks[pos - 1u64]
+                out.keys[pos] = out.keys[pos - 1u64]
+                out.ids[pos] = out.ids[pos - 1u64]
+                pos -= 1u64
+            }
+            top_ticks[pos] = tick
+            out.keys[pos] = a.slots[i].key
+            out.ids[pos] = id
+        }
+    }
+    out.count = n
+    out
+}
+
+priv fn same_synced_theme(opt: Option<ui.tokens.Theme>, theme: ui.tokens.Theme) -> bool {
+    match opt {
+        .Some(.Dark) => theme is .Dark
+        .Some(.Light) => theme is .Light
+        .None => false
+    }
+}
+
+/// Prewarms and uploads the core S2Blood shell icon set (header toggles, sidebar controls,
+/// composer provider logos & controls, and colored Pierre file-type icons) for `theme` & `preset`.
+/// Returns `true` when the table changed and views should refresh their `IconTable` snapshot.
+pub fn IconAtlas.sync_shell(
+    mut a: IconAtlas,
+    mut sh: ui.Window,
+    theme: ui.tokens.Theme,
+    logical_w: f32,
+    preset: s2blood.tokens.BuiltInThemeId = .S2Code
+) -> bool needs { ui.WindowHost } {
+    let host = sh.host_handle()
+    if host == 0u64 || !sh.is_open() { return false }
+    let next_scale = detect_window_icon_scale(sh, logical_w)
+    if a.synced_host != 0u64 && a.synced_host != host {
+        for i in 0u64..a.slots.len() {
+            a.slots[i].image_id = ui.ImageId.none()
+        }
+        a.synced_scale = .None
+        a.synced_theme = .None
+    }
+    if a.synced_host == host && a.synced_scale == .Some(next_scale) && same_synced_theme(a.synced_theme, theme) && a.synced_preset == preset {
+        return false
+    }
+    a.scale = next_scale
+    a.upload_failed = false
+    let prev_uploads = a.gpu_uploads
+
+    let t = s2blood.tokens.S2Tokens.of_preset(preset, theme)
+
+    // 1. Colored Pierre file-type icons (`CHIP_ICON_PT = 12.0pt`)
+    for kind in [
+        s2blood.tokens.PierreFileKind.Markdown, .Blood, .Rust, .TypeScript, .JavaScript,
+        .Python, .Json, .Yaml, .Toml, .Shell, .Css, .Html, .Go, .C, .Git, .Image, .Pdf, .Default,
+    ] {
+        let _ = a.ensure_uploaded(mut sh, .PierreFile(kind), 12.0, 0u32, theme)
+    }
+
+    // 2. Authentic provider brand logos (`12.0pt` composer badge in `accent` and `text_faint`)
+    for brand in [ProviderBrand.Antigravity, .Codex, .Claude, .OpenCode, .Cursor] {
+        let _ = a.ensure_uploaded(mut sh, .Provider(brand), 12.0, t.accent, theme)
+        let _ = a.ensure_uploaded(mut sh, .Provider(brand), 12.0, t.text_faint, theme)
+    }
+
+    // 3. Header bar toggles (`15.0pt` active & muted) + checkout branch (`14.0pt` & `12.0pt`)
+    for ic in [LucideIcon.Sidebar, .Inspector, .Chat] {
+        let _ = a.ensure_uploaded(mut sh, .Lucide(ic), 15.0, t.text_primary, theme)
+        let _ = a.ensure_uploaded(mut sh, .Lucide(ic), 15.0, t.text_muted, theme)
+    }
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.GitBranch), 14.0, t.text_muted, theme)
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.GitBranch), 12.0, t.text_muted, theme)
+
+    // 4. Composer & Sidebar core toolbar icons
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.Paperclip), 15.0, t.text_muted, theme)
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.ChevronDown), 12.0, t.text_faint, theme)
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.ChevronUp), 12.0, t.text_faint, theme)
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.ChevronRight), 12.0, t.text_faint, theme)
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.Chat), 12.0, t.chip_thread_fg, theme)
+    let _ = a.ensure_uploaded(mut sh, .Lucide(.CheckCircle), 13.0, t.ok, theme)
+    for ic in [LucideIcon.Sidebar, .Compose, .Search, .Filter, .Settings, .ArrowLeft, .ArrowRight] {
+        let _ = a.ensure_uploaded(mut sh, .Lucide(ic), 15.0, t.text_muted, theme)
+        let _ = a.ensure_uploaded(mut sh, .Lucide(ic), 15.0, t.text_faint, theme)
+    }
+
+    let all_ok = !a.upload_failed
+    a.synced_host = host
+    if all_ok {
+        a.synced_scale = .Some(next_scale)
+        a.synced_theme = .Some(theme)
+        a.synced_preset = preset
+    } else {
+        a.synced_scale = .None
+        a.synced_theme = .None
+    }
+    all_ok || a.gpu_uploads > prev_uploads
+}
+
+// ---------------------------------------------------------------------------
+// Immediate-Mode `ui.View` Drawing Helpers (`v.image` + seamless `v.canvas` fallback)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn scaled_pt(s: f32, x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x * s, y * s)
+}
+
+priv fn paint_pierre_canvas(mut c: ui.canvas.Ctx, size: f32, kind: s2blood.tokens.PierreFileKind, ink: ui.Color) {
+    let s = size / 16.0
+    let st = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.15, 1.35 * s), ink, caps: ui.CAP_ROUND }
+    match kind {
+        .Markdown => {
+            c.line(scaled_pt(s, 2.0, 3.0), scaled_pt(s, 14.0, 3.0), st)
+            c.line(scaled_pt(s, 14.0, 3.0), scaled_pt(s, 14.0, 13.0), st)
+            c.line(scaled_pt(s, 14.0, 13.0), scaled_pt(s, 2.0, 13.0), st)
+            c.line(scaled_pt(s, 2.0, 13.0), scaled_pt(s, 2.0, 3.0), st)
+            c.line(scaled_pt(s, 4.0, 10.6), scaled_pt(s, 4.0, 5.4), st)
+            c.line(scaled_pt(s, 4.0, 5.4), scaled_pt(s, 6.1, 8.0), st)
+            c.line(scaled_pt(s, 6.1, 8.0), scaled_pt(s, 8.2, 5.4), st)
+            c.line(scaled_pt(s, 8.2, 5.4), scaled_pt(s, 8.2, 10.6), st)
+            c.line(scaled_pt(s, 11.3, 5.5), scaled_pt(s, 11.3, 10.5), st)
+            c.line(scaled_pt(s, 9.8, 8.9), scaled_pt(s, 11.3, 10.5), st)
+            c.line(scaled_pt(s, 12.8, 8.9), scaled_pt(s, 11.3, 10.5), st)
+        }
+        .Json => {
+            c.line(scaled_pt(s, 5.5, 3.0), scaled_pt(s, 3.8, 4.2), st)
+            c.line(scaled_pt(s, 3.8, 4.2), scaled_pt(s, 3.8, 7.0), st)
+            c.line(scaled_pt(s, 3.8, 7.0), scaled_pt(s, 2.2, 8.0), st)
+            c.line(scaled_pt(s, 2.2, 8.0), scaled_pt(s, 3.8, 9.0), st)
+            c.line(scaled_pt(s, 3.8, 9.0), scaled_pt(s, 3.8, 11.8), st)
+            c.line(scaled_pt(s, 3.8, 11.8), scaled_pt(s, 5.5, 13.0), st)
+            c.line(scaled_pt(s, 10.5, 3.0), scaled_pt(s, 12.2, 4.2), st)
+            c.line(scaled_pt(s, 12.2, 4.2), scaled_pt(s, 12.2, 7.0), st)
+            c.line(scaled_pt(s, 12.2, 7.0), scaled_pt(s, 13.8, 8.0), st)
+            c.line(scaled_pt(s, 13.8, 8.0), scaled_pt(s, 12.2, 9.0), st)
+            c.line(scaled_pt(s, 12.2, 9.0), scaled_pt(s, 12.2, 11.8), st)
+            c.line(scaled_pt(s, 12.2, 11.8), scaled_pt(s, 10.5, 13.0), st)
+        }
+        .Shell => {
+            c.line(scaled_pt(s, 3.5, 5.2), scaled_pt(s, 7.0, 8.0), st)
+            c.line(scaled_pt(s, 7.0, 8.0), scaled_pt(s, 3.5, 10.8), st)
+            c.line(scaled_pt(s, 8.6, 10.8), scaled_pt(s, 12.6, 10.8), st)
+        }
+        _ => {
+            c.line(scaled_pt(s, 9.4, 2.0), scaled_pt(s, 3.6, 2.0), st)
+            c.line(scaled_pt(s, 3.6, 2.0), scaled_pt(s, 3.6, 14.0), st)
+            c.line(scaled_pt(s, 3.6, 14.0), scaled_pt(s, 12.4, 14.0), st)
+            c.line(scaled_pt(s, 12.4, 14.0), scaled_pt(s, 12.4, 5.2), st)
+            c.line(scaled_pt(s, 12.4, 5.2), scaled_pt(s, 9.4, 2.0), st)
+            c.line(scaled_pt(s, 6.0, 8.8), scaled_pt(s, 10.0, 8.8), st)
+            c.line(scaled_pt(s, 6.0, 11.2), scaled_pt(s, 9.2, 11.2), st)
+        }
+    }
+}
+
+priv fn paint_provider_canvas(mut c: ui.canvas.Ctx, size: f32, brand: ProviderBrand, ink: ui.Color) {
+    let s = size / 24.0
+    let st = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.2, 1.6 * s), ink, caps: ui.CAP_ROUND }
+    match brand {
+        .Antigravity => {
+            c.quad_bezier(scaled_pt(s, 12.0, 2.2), scaled_pt(s, 12.6, 11.4), scaled_pt(s, 21.8, 12.0), st)
+            c.quad_bezier(scaled_pt(s, 21.8, 12.0), scaled_pt(s, 12.6, 12.6), scaled_pt(s, 12.0, 21.8), st)
+            c.quad_bezier(scaled_pt(s, 12.0, 21.8), scaled_pt(s, 11.4, 12.6), scaled_pt(s, 2.2, 12.0), st)
+            c.quad_bezier(scaled_pt(s, 2.2, 12.0), scaled_pt(s, 11.4, 11.4), scaled_pt(s, 12.0, 2.2), st)
+        }
+        .Codex => {
+            let pts: [(f32, f32); 7] = [(12.0, 2.5), (20.2, 7.2), (20.2, 16.8), (12.0, 21.5), (3.8, 16.8), (3.8, 7.2), (12.0, 2.5)]
+            for i in 1..pts.len() {
+                let (x0, y0) = pts[i - 1]
+                let (x1, y1) = pts[i]
+                c.line(scaled_pt(s, x0, y0), scaled_pt(s, x1, y1), st)
+            }
+            c.arc(scaled_pt(s, 12.0, 12.0), 4.2 * s, 0.0, std.f32.TAU, st)
+        }
+        .Claude => {
+            c.line(scaled_pt(s, 12.0, 2.6), scaled_pt(s, 12.0, 21.4), st)
+            c.line(scaled_pt(s, 2.6, 12.0), scaled_pt(s, 21.4, 12.0), st)
+            c.line(scaled_pt(s, 5.4, 5.4), scaled_pt(s, 18.6, 18.6), st)
+            c.line(scaled_pt(s, 18.6, 5.4), scaled_pt(s, 5.4, 18.6), st)
+        }
+        .OpenCode => {
+            c.line(scaled_pt(s, 8.5, 4.5), scaled_pt(s, 4.5, 4.5), st)
+            c.line(scaled_pt(s, 4.5, 4.5), scaled_pt(s, 4.5, 19.5), st)
+            c.line(scaled_pt(s, 4.5, 19.5), scaled_pt(s, 8.5, 19.5), st)
+            c.line(scaled_pt(s, 15.5, 4.5), scaled_pt(s, 19.5, 4.5), st)
+            c.line(scaled_pt(s, 19.5, 4.5), scaled_pt(s, 19.5, 19.5), st)
+            c.line(scaled_pt(s, 19.5, 19.5), scaled_pt(s, 15.5, 19.5), st)
+            c.arc(scaled_pt(s, 12.0, 12.0), 2.2 * s, 0.0, std.f32.TAU, st)
+        }
+        .Cursor | .Generic => {
+            let pts: [(f32, f32); 7] = [(12.0, 2.5), (20.5, 7.2), (20.5, 16.8), (12.0, 21.5), (3.5, 16.8), (3.5, 7.2), (12.0, 2.5)]
+            for i in 1..pts.len() {
+                let (x0, y0) = pts[i - 1]
+                let (x1, y1) = pts[i]
+                c.line(scaled_pt(s, x0, y0), scaled_pt(s, x1, y1), st)
+            }
+            c.line(scaled_pt(s, 3.5, 7.2), scaled_pt(s, 12.0, 12.0), st)
+            c.line(scaled_pt(s, 12.0, 12.0), scaled_pt(s, 20.5, 7.2), st)
+            c.line(scaled_pt(s, 12.0, 12.0), scaled_pt(s, 12.0, 21.5), st)
+        }
+    }
+}
+
+/// Draws a colored S2Code Pierre file-type icon (e.g. green Markdown `M` `#199f43` light / `#5ecc71` dark),
+/// sampling the uploaded 1x/2x `pkg/svg` texture from `icons` when available and falling back to colored vector canvas.
+pub fn draw_pierre_file_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: s2blood.tokens.PierreFileKind,
+    size: f32,
+    theme: ui.tokens.Theme,
+    icons: IconTable = IconTable.empty()
+) {
+    if !(size > 0.0) || !std.f32.is_finite(size) { return }
+    let img = icons.lookup(.PierreFile(kind), size, 0u32, theme)
+    if !img.is_none() {
+        v.image(key, ui.Size { w: size, h: size }, img)
+        v.decorative()
+        return
+    }
+    let hex = s2blood.tokens.pierre_file_color(kind, theme)
+    let ink = ui.Color.from_rgb(hex, 1.0)
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, _| {
+        paint_pierre_canvas(mut c, size, kind, ink)
+    })
+    v.decorative()
+}
+
+/// Draws an authentic vector provider brand logo (`Antigravity`, `Codex`, `Claude`, `OpenCode`, `Cursor`),
+/// sampling the uploaded 1x/2x `pkg/svg` texture from `icons` when available and falling back to vector canvas.
+pub fn draw_provider_logo<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    brand: ProviderBrand,
+    size: f32,
+    color: ui.Color,
+    theme: ui.tokens.Theme,
+    icons: IconTable = IconTable.empty()
+) {
+    if !(size > 0.0) || !std.f32.is_finite(size) { return }
+    let rgb = color_to_rgb24(color)
+    let img = icons.lookup(.Provider(brand), size, rgb, theme)
+    if !img.is_none() {
+        v.image(key, ui.Size { w: size, h: size }, img)
+        v.decorative()
+        return
+    }
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, _| {
+        paint_provider_canvas(mut c, size, brand, color)
+    })
+    v.decorative()
+}

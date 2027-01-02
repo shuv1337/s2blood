@@ -32,6 +32,17 @@ pub enum Scheme { System, Light, Dark }
 @derive(Copy, Eq, Show)
 pub enum Preset { S2Code, T3Chat, Grove, Ocean, Ember, Iris }
 
+pub fn Preset.to_token_id(preset: Preset) -> s2blood.tokens.BuiltInThemeId {
+    match preset {
+        .S2Code => .S2Code
+        .T3Chat => .T3Chat
+        .Grove => .Grove
+        .Ocean => .Ocean
+        .Ember => .Ember
+        .Iris => .Iris
+    }
+}
+
 @derive(Copy, Eq)
 pub struct Appearance {
     pub scheme: Scheme = .System
@@ -40,6 +51,7 @@ pub struct Appearance {
     pub opacity: u64 = 80
     pub ui_font: u64 = 0
     pub code_font: u64 = 0
+    pub reduce_motion: bool = false
 }
 
 /// Keep the rule's actual key and condition: both participate in server-side replacement.
@@ -110,6 +122,7 @@ pub enum PrefsMsg {
     Preset { preset: Preset }
     Contrast { percent: u64 }
     Opacity { percent: u64 }
+    ReduceMotion { enabled: bool }
     Filter { change: ui.FieldChange }
     Edit { index: u64 }
     TypeKey { change: ui.FieldChange }
@@ -229,6 +242,7 @@ pub fn Prefs.update(mut s: Prefs, move msg: PrefsMsg) -> PrefsIntent {
         .Preset { preset } => { s.appearance.preset = preset; .AppearanceChanged }
         .Contrast { percent } => { s.appearance.contrast = std.num.max(80u64, std.num.min(120u64, percent)); .AppearanceChanged }
         .Opacity { percent } => { s.appearance.opacity = std.num.max(40u64, std.num.min(100u64, percent)); .AppearanceChanged }
+        .ReduceMotion { enabled } => { s.appearance.reduce_motion = enabled; .AppearanceChanged }
         .Filter { change } => { let _ = s.search.apply_change(change); .None }
         .Edit { index } => {
             if s.read_only || index >= s.bindings.len() { return .None }
@@ -280,7 +294,7 @@ priv fn pref_select(s: Prefs, mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors,
 }
 
 pub fn draw_general(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
-    let p = colors(theme)
+    let p = colors_for(theme, s.appearance.preset)
     section_card(mut v, "notifications", "Notifications", p) { mut v =>
         pref_select(s, mut v, p, .Notifications, s.notifications, "Thread notifications", "Get system alerts when a thread finishes, fails, or needs your input.")
         s2blood.views.rule(mut v, "separator", p.border)
@@ -305,7 +319,7 @@ pub fn draw_general(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) 
 }
 
 pub fn draw_chat(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
-    let p = colors(theme)
+    let p = colors_for(theme, s.appearance.preset)
     section_card(mut v, "composer", "Composer", p) { mut v =>
         pref_select(s, mut v, p, .Send, s.send, "Send shortcut", "Choose when Enter sends a prompt or inserts a new line.")
         s2blood.views.rule(mut v, "separator", p.border)
@@ -321,7 +335,7 @@ pub fn draw_chat(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
 }
 
 pub fn draw_diffs(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
-    let p = colors(theme)
+    let p = colors_for(theme, s.appearance.preset)
     section_card(mut v, "diffs", "Diffs", p) { mut v =>
         pref_select(s, mut v, p, .Diff, s.diff, "Default diff view", "Show changes in one column or side by side.")
         s2blood.views.rule(mut v, "context-rule", p.border)
@@ -335,7 +349,7 @@ pub fn draw_diffs(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
 }
 
 pub fn draw_voice(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
-    let p = colors(theme)
+    let p = colors_for(theme, s.appearance.preset)
     section_card(mut v, "input", "Input", p) { mut v =>
         pref_switch(s, mut v, p, .Speech, "Speech-to-text", if s.audio_available {
             "Dictate prompts using the microphone."
@@ -349,7 +363,7 @@ pub fn draw_voice(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
 }
 
 pub fn draw_snapshots(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
-    let p = colors(theme)
+    let p = colors_for(theme, s.appearance.preset)
     section_card(mut v, "snapshots", "SnapShots", p) { mut v =>
         setting_row(mut v, "shortcut", "Global capture shortcut", if s.capture_available {
             "Capture a window from anywhere on this desktop."
@@ -408,7 +422,7 @@ priv fn binding_row(s: Prefs, mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors,
 }
 
 pub fn draw_keybindings(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
-    let p = colors(theme)
+    let p = colors_for(theme, s.appearance.preset)
     let needle = s.search.value.trim()
     let groups: Vec<str> = []
     for b in s.bindings {
@@ -550,7 +564,7 @@ priv fn preset_card(mut v: ui.View<PrefsMsg>, p: s2blood.views.Colors, current: 
 }
 
 pub fn draw_appearance(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Theme) {
-    let p = colors(theme)
+    let p = colors_for(theme, s.appearance.preset)
     let a = s.appearance
     v.col("scheme", ui.Box { gap: 12.0 }) { mut v =>
         appearance_heading(mut v, "Color scheme", p)
@@ -563,7 +577,7 @@ pub fn draw_appearance(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Them
     v.col("themes", ui.Box { gap: 9.0 }) { mut v =>
         appearance_heading(mut v, "Themes", p)
         v.row("first", ui.Box { gap: 9.0 }) { mut v =>
-            preset_card(mut v, p, a.preset, .S2Code, "S2Code", (0xffffff, 0xc3bff9), (0x383d65, 0x0f1012))
+            preset_card(mut v, p, a.preset, .S2Code, "S2Code", (0xb64e36, 0xfaf8f5), (0x1f2835, 0xd35c46))
             preset_card(mut v, p, a.preset, .T3Chat, "T3 Chat", (0xe63985, 0xfbe0ea), (0x310e29, 0x990346))
             preset_card(mut v, p, a.preset, .Grove, "Grove", (0x269164, 0xf1e3c8), (0x473a19, 0x52cf9b))
         }
@@ -576,11 +590,15 @@ pub fn draw_appearance(s: Prefs, mut v: ui.View<PrefsMsg>, theme: ui.tokens.Them
     section_card(mut v, "interface", "Interface", p) { mut v =>
         slider_row(mut v, "contrast", "Contrast", "Adjust the contrast of colors and borders across the interface.",
             a.contrast.to_f32(), "${a.contrast}%", ui.kit.SliderSpec { min: 80.0, max: 120.0, step: 1.0, width: 148.0 },
-            .Editable, theme) { next => PrefsMsg.Contrast { percent: next.to_u64() } }
+            .Editable, theme, p) { next => PrefsMsg.Contrast { percent: next.to_u64() } }
         s2blood.views.rule(mut v, "separator", p.border)
         slider_row(mut v, "opacity", "Glass opacity", "Higher values make menus, dialogs, and the composer more solid.",
             a.opacity.to_f32(), "${a.opacity}%", ui.kit.SliderSpec { min: 40.0, max: 100.0, step: 1.0, width: 148.0 },
-            .Editable, theme) { next => PrefsMsg.Opacity { percent: next.to_u64() } }
+            .Editable, theme, p) { next => PrefsMsg.Opacity { percent: next.to_u64() } }
+        s2blood.views.rule(mut v, "motion-rule", p.border)
+        setting_row(mut v, "reduce-motion", "Reduce motion", "Snap transitions and animations immediately across the window.", .Editable, p) { mut v =>
+            toggle_switch(mut v, "toggle", "Reduce motion", a.reduce_motion, .Editable, p, PrefsMsg.ReduceMotion { enabled: !a.reduce_motion })
+        }
     }
     section_card(mut v, "typography", "Typography", p) { mut v =>
         pref_select(s, mut v, p, .UIFont, a.ui_font, "UI font", "Use this font for menus, labels, and messages.")

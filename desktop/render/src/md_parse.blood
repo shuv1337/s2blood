@@ -9,6 +9,7 @@ namespace s2blood.render
 @derive(Copy)
 pub struct RenderPalette {
     pub theme: ui.tokens.Theme
+    pub icons: IconTable = IconTable {}
     pub canvas_bg: ui.Color
     pub surface_bg: ui.Color
     pub surface_alt_bg: ui.Color
@@ -52,7 +53,19 @@ priv fn rgb(hex: u32) -> ui.Color {
 }
 
 pub fn RenderPalette.for_theme(theme: ui.tokens.Theme) -> RenderPalette {
-    let t = s2blood.tokens.S2Tokens.of(theme)
+    RenderPalette.for_theme_and_preset(theme, .S2Code, IconTable {})
+}
+
+pub fn RenderPalette.for_theme_with_icons(theme: ui.tokens.Theme, icons: IconTable) -> RenderPalette {
+    RenderPalette.for_theme_and_preset(theme, .S2Code, icons)
+}
+
+pub fn RenderPalette.for_theme_and_preset(
+    theme: ui.tokens.Theme,
+    preset: s2blood.tokens.BuiltInThemeId,
+    icons: IconTable
+) -> RenderPalette {
+    let t = s2blood.tokens.S2Tokens.of_preset(preset, theme)
     // Syntax-only hues preserve distinctions beyond the shared semantic roles.
     let (type_name, key): (u32, u32) = match theme {
         .Dark => (0x7dcfff, 0x82aaff)
@@ -60,6 +73,7 @@ pub fn RenderPalette.for_theme(theme: ui.tokens.Theme) -> RenderPalette {
     }
     RenderPalette {
         theme
+        icons
         canvas_bg: rgb(t.canvas_bg)
         surface_bg: rgb(t.surface_bg)
         surface_alt_bg: rgb(t.surface_raised)
@@ -71,7 +85,7 @@ pub fn RenderPalette.for_theme(theme: ui.tokens.Theme) -> RenderPalette {
         text: rgb(t.text_primary)
         text_muted: rgb(t.text_muted)
         text_faint: rgb(t.text_faint)
-        accent: rgb(t.accent)
+        accent: rgb(t.accent_text)
         accent_hover: rgb(t.accent_hover)
         on_accent: rgb(t.on_accent)
         accent_soft: ui.Color.over_srgb(rgb(t.canvas_bg), rgb(t.accent), 0.08)
@@ -1433,11 +1447,11 @@ pub fn render_code_block<Msg: std.Storable>(
     })
     let lang_st = v.style(ui.Style {
         color: .Some(p.text_muted)
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(11.0, s2blood.tokens.FACE_SANS_MEDIUM)
     })
     let live_st = v.style(ui.Style {
         color: .Some(p.accent)
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(11.0, s2blood.tokens.FACE_SANS_MEDIUM)
     })
     let copy_btn_st = v.style(ui.Style {
         bg: .Some(if copied { p.ok_bg } else { p.surface_alt_bg })
@@ -1449,12 +1463,12 @@ pub fn render_code_block<Msg: std.Storable>(
     })
     let copy_txt_st = v.style(ui.Style {
         color: .Some(if copied { p.ok } else { p.text_muted })
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(11.0, s2blood.tokens.FACE_SANS_MEDIUM)
     })
     let body_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
     let gutter_st = v.style(ui.Style {
         color: .Some(p.text_faint)
-        font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO)
+        font: ui.Font.sized(11.5, s2blood.tokens.FACE_MONO_TABULAR)
     })
 
     let tok_lines = highlight_code(lang, code)
@@ -1485,7 +1499,7 @@ pub fn render_code_block<Msg: std.Storable>(
                     } else {
                         for ti in 0u64..toks.len() {
                             let tk = toks[ti]
-                            let face = if tk.kind == .Keyword { ui.FACE_SEMIBOLD } else { ui.FACE_MONO }
+                            let face = if tk.kind == .Keyword { s2blood.tokens.FACE_SANS_SEMIBOLD } else { s2blood.tokens.FACE_MONO_REGULAR }
                             let st = v.style(ui.Style {
                                 color: .Some(tk.kind.color(p))
                                 font: ui.Font.sized(12.0, face)
@@ -1519,7 +1533,7 @@ pub fn render_markdown_flow<Msg: std.Storable>(
     let bq_box_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 2.0) })
     let bullet_st = v.style(ui.Style {
         color: .Some(p.text_faint)
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(13.0, s2blood.tokens.FACE_SANS_MEDIUM)
     })
     let table_st = v.style(ui.Style {
         bg: .Some(p.surface_bg)
@@ -1539,17 +1553,17 @@ pub fn render_markdown_flow<Msg: std.Storable>(
     })
     let th_txt_st = v.style(ui.Style {
         color: .Some(p.text)
-        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(12.0, s2blood.tokens.FACE_SANS_SEMIBOLD)
     })
     let td_txt_st = v.style(ui.Style {
         color: .Some(p.text_muted)
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(12.5, s2blood.tokens.FACE_SANS_REGULAR)
     })
 
     let outer_w: ui.Sizing = if hug_single_line && doc.blocks.len() == 1u64 {
         match doc.blocks[0u64] {
             .Paragraph { spans } => {
-                if inline_spans_fit_single_row(mut v, spans, col_w, 13.5, ui.FACE_REGULAR) { .Hug } else { .Fill }
+                if inline_spans_fit_single_row(mut v, spans, col_w, 13.5, s2blood.tokens.FACE_SANS_REGULAR) { .Hug } else { .Fill }
             }
             _ => .Fill
         }
@@ -1568,10 +1582,10 @@ pub fn render_markdown_flow<Msg: std.Storable>(
                         else if level == 2u8 { 16.5 }
                         else if level == 3u8 { 14.5 }
                         else { 13.5 }
-                    draw_inline_flow(mut v, "h-${bi}", spans, col_w, p, sz, ui.FACE_SEMIBOLD, p.text, on_file_chip, on_thread_chip)
+                    draw_inline_flow(mut v, "h-${bi}", spans, col_w, p, sz, s2blood.tokens.FACE_SANS_SEMIBOLD, p.text, on_file_chip, on_thread_chip)
                 }
                 .Paragraph { spans } => {
-                    draw_inline_flow(mut v, "p-${bi}", spans, col_w, p, 13.5, ui.FACE_REGULAR, p.text, on_file_chip, on_thread_chip, outer_w is .Hug)
+                    draw_inline_flow(mut v, "p-${bi}", spans, col_w, p, 13.5, s2blood.tokens.FACE_SANS_REGULAR, p.text, on_file_chip, on_thread_chip, outer_w is .Hug)
                 }
                 .CodeBlock { lang, code, closed } => {
                     let is_copied = match copied_block {
@@ -1592,7 +1606,7 @@ pub fn render_markdown_flow<Msg: std.Storable>(
                                 v.row("marker", ui.Box { w: .Hug, h: .Fixed(list_row_h), align: .Center }) { mut v =>
                                     v.text("dot", "•", bullet_st)
                                 }
-                                draw_inline_flow(mut v, "item", item.spans, item_w, p, 13.5, ui.FACE_REGULAR, p.text, on_file_chip, on_thread_chip)
+                                draw_inline_flow(mut v, "item", item.spans, item_w, p, 13.5, s2blood.tokens.FACE_SANS_REGULAR, p.text, on_file_chip, on_thread_chip)
                             }
                         }
                     }
@@ -1608,7 +1622,7 @@ pub fn render_markdown_flow<Msg: std.Storable>(
                                 v.row("marker", ui.Box { w: .Hug, h: .Fixed(list_row_h), align: .Center }) { mut v =>
                                     v.text("num", "${item.number}.", bullet_st)
                                 }
-                                draw_inline_flow(mut v, "item", item.spans, item_w, p, 13.5, ui.FACE_REGULAR, p.text, on_file_chip, on_thread_chip)
+                                draw_inline_flow(mut v, "item", item.spans, item_w, p, 13.5, s2blood.tokens.FACE_SANS_REGULAR, p.text, on_file_chip, on_thread_chip)
                             }
                         }
                     }
@@ -1619,7 +1633,7 @@ pub fn render_markdown_flow<Msg: std.Storable>(
                         v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fill, min_h: 18.0, style: bq_bar_st })
                         v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: bq_box_st }) { mut v =>
                             for qi in 0u64..lines.len() {
-                                draw_inline_flow(mut v, "q-${qi}", lines[qi], bq_w, p, 13.0, ui.FACE_REGULAR, p.text_muted, on_file_chip, on_thread_chip)
+                                draw_inline_flow(mut v, "q-${qi}", lines[qi], bq_w, p, 13.0, s2blood.tokens.FACE_SANS_REGULAR, p.text_muted, on_file_chip, on_thread_chip)
                             }
                         }
                     }

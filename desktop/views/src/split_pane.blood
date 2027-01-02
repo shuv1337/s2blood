@@ -1,0 +1,251 @@
+/// Smooth draggable `SplitPane` divider primitive (`v.on_drag` + `PointerCursor.ResizeEW` / `ResizeNS`)
+/// for S2Blood desktop.
+///
+/// Supports:
+/// - Leading (`+dx` / `+dy`, e.g. Left Sidebar) and Trailing (`-dx` / `-dy`, e.g. Right Workspace) panes
+/// - Min / max width or height clamps bounded against dynamic viewport room
+/// - Drag-below-threshold collapse and drag-outwards uncollapse
+/// - `DragKind.Cancel` rollback to pre-drag width & collapse state
+/// - Double-click reset to responsive default width
+/// - Hover / active-drag `ui.PointerCursor` resolution (`ResizeEW` / `ResizeNS`)
+namespace s2blood.views
+
+@derive(Copy, Eq, Show)
+pub enum SplitAxis {
+    /// Divides left and right panes (vertical bar, `PointerCursor.ResizeEW`).
+    Horizontal
+    /// Divides top and bottom panes (horizontal bar, `PointerCursor.ResizeNS`).
+    Vertical
+}
+
+@derive(Copy, Eq, Show)
+pub enum SplitSide {
+    /// Pane sits before the splitter (left or top): positive pointer delta grows the pane.
+    Leading
+    /// Pane sits after the splitter (right or bottom): negative pointer delta grows the pane.
+    Trailing
+}
+
+@derive(Copy, Eq)
+pub struct SplitConfig {
+    pub axis: SplitAxis = .Horizontal
+    pub side: SplitSide = .Leading
+    pub default_size: f32 = 256.0
+    pub min_size: f32 = 200.0
+    pub max_size: f32 = 420.0
+    pub collapse_below: f32 = 120.0
+    pub can_collapse: bool = true
+    pub thickness: f32 = 1.0
+}
+
+/// Minimum interactive pointer hit target extent in points (`6pt` band centering a `1pt` hairline).
+pub const SPLIT_HIT_EXTENT: f32 = 6.0
+
+@derive(Copy, Eq)
+pub struct SplitState {
+    pub custom_size: Option<f32> = .None
+    pub collapsed: bool = false
+    pub dragging: bool = false
+    priv origin_size: f32 = 0.0
+    priv origin_custom_size: Option<f32> = .None
+    priv origin_collapsed: bool = false
+    priv moved: bool = false
+}
+
+pub fn SplitState.new() -> SplitState {
+    SplitState {}
+}
+
+pub fn SplitConfig.cursor(cfg: SplitConfig) -> ui.PointerCursor {
+    match cfg.axis {
+        .Horizontal => .ResizeEW
+        .Vertical => .ResizeNS
+    }
+}
+
+priv fn split_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { lo }
+    else if hi <= lo { lo }
+    else if v < lo { lo }
+    else if v > hi { hi }
+    else { v }
+}
+
+/// Resolves the effective pane extent in points given `responsive_default` and `max_avail`.
+pub fn SplitState.resolve(st: SplitState, cfg: SplitConfig, responsive_default: f32, max_avail: f32) -> f32 {
+    if st.collapsed { return 0.0 }
+    if !std.f32.is_finite(max_avail) || max_avail < cfg.min_size { return 0.0 }
+    let raw = match st.custom_size {
+        .Some(w) => w
+        .None => responsive_default
+    }
+    let hi = std.num.min<f32>(cfg.max_size, max_avail)
+    split_clamp(raw, cfg.min_size, hi)
+}
+
+/// Resets user-dragged custom size and uncollapses back to the responsive default.
+pub fn SplitState.reset(mut st: SplitState) {
+    st.custom_size = .None
+    st.collapsed = false
+    st.dragging = false
+    st.moved = false
+}
+
+/// Explicitly toggles or sets collapsed state while preserving any remembered `custom_size`.
+pub fn SplitState.set_collapsed(mut st: SplitState, collapsed: bool) {
+    st.collapsed = collapsed
+    st.dragging = false
+    st.moved = false
+}
+
+priv fn SplitState.capture_origin(mut st: SplitState, cfg: SplitConfig, rendered_size: f32) {
+    let base = if st.collapsed {
+        0.0
+    } else if std.f32.is_finite(rendered_size) && rendered_size > 0.0 {
+        rendered_size
+    } else {
+        match st.custom_size {
+            .Some(w) => w
+            .None => cfg.default_size
+        }
+    }
+    st.dragging = true
+    st.moved = false
+    st.origin_collapsed = st.collapsed
+    st.origin_custom_size = st.custom_size
+    st.origin_size = base
+}
+
+/// Processes a `ui.DragEvent` from `v.on_drag`, updating `custom_size`, `collapsed`, and `dragging`.
+/// Returns `true` when state changed.
+pub fn SplitState.on_drag(
+    mut st: SplitState,
+    ev: ui.DragEvent,
+    cfg: SplitConfig,
+    rendered_size: f32,
+    max_avail: f32
+) -> bool {
+    let cap_hi = if std.f32.is_finite(max_avail) && max_avail >= cfg.min_size {
+        std.num.min<f32>(cfg.max_size, max_avail)
+    } else {
+        cfg.min_size
+    }
+
+    match ev.kind {
+        .Start => {
+            st.capture_origin(cfg, rendered_size)
+            true
+        }
+        .Move | .End => {
+            if !st.dragging {
+                st.capture_origin(cfg, rendered_size)
+            }
+            let axis_delta = match cfg.axis {
+                .Horizontal => if std.f32.is_finite(ev.dx) { ev.dx } else { 0.0 }
+                .Vertical => if std.f32.is_finite(ev.dy) { ev.dy } else { 0.0 }
+            }
+            if axis_delta != 0.0 {
+                st.moved = true
+            }
+            if st.moved {
+                let signed_delta = match cfg.side {
+                    .Leading => axis_delta
+                    .Trailing => 0.0 - axis_delta
+                }
+                let proposed = st.origin_size + signed_delta
+                if cfg.can_collapse && proposed < cfg.collapse_below {
+                    st.collapsed = true
+                } else {
+                    st.collapsed = false
+                    st.custom_size = .Some(split_clamp(proposed, cfg.min_size, cap_hi))
+                }
+            }
+            if ev.kind is .End {
+                st.dragging = false
+                st.moved = false
+            }
+            true
+        }
+        .Cancel => {
+            if !st.dragging { return false }
+            st.dragging = false
+            st.moved = false
+            st.collapsed = st.origin_collapsed
+            st.custom_size = st.origin_custom_size
+            true
+        }
+    }
+}
+
+/// Resolves the pointer cursor (`ResizeEW` / `ResizeNS` / `Default`) for up to two splitters
+/// based on active drag state or `scene.hovered()`.
+pub fn resolve_split_cursor<Msg>(
+    scene: ui.Scene<Msg>,
+    first_id: ui.Id,
+    first_cfg: SplitConfig,
+    first_state: SplitState,
+    second_id: ui.Id,
+    second_cfg: SplitConfig,
+    second_state: SplitState
+) -> ui.PointerCursor {
+    if first_state.dragging { return first_cfg.cursor() }
+    if second_state.dragging { return second_cfg.cursor() }
+    let hov = scene.hovered()
+    if hov == first_id || hov == first_id.child("line") { return first_cfg.cursor() }
+    if hov == second_id || hov == second_id.child("line") { return second_cfg.cursor() }
+    .Default
+}
+
+/// Declares an interactive draggable splitter bar (`v.on_drag` + double-click reset + accent highlight)
+/// with at least a `6pt` hit target centering the visible hairline (`cfg.thickness`, default `1pt`).
+/// Focusable and labeled `"Resize pane"` with arrow-key ±16pt resize and `Enter`/double-click reset.
+pub fn draw_splitter<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    cfg: SplitConfig,
+    state: SplitState,
+    p: Colors,
+    on_drag: |ui.DragEvent| -> Option<Msg>,
+    on_reset: || -> Msg
+) {
+    let line = if std.f32.is_finite(cfg.thickness) && cfg.thickness > 0.0 { cfg.thickness } else { 1.0 }
+    let hit = std.num.max<f32>(SPLIT_HIT_EXTENT, line)
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), focus_for: v.scope_id().child(key) })
+    let line_st = v.style(ui.Style {
+        bg: .Some(if state.dragging { p.accent } else { p.border })
+        hover_bg: .Some(p.accent)
+        pressed_bg: .Some(p.accent)
+        inherit_hover: true
+    })
+    match cfg.axis {
+        .Horizontal => {
+            v.row(key, ui.Box { style: clear_st, w: .Fixed(hit), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.rect("line", ui.Box { style: line_st, w: .Fixed(line), h: .Fill })
+                v.decorative()
+            }
+        }
+        .Vertical => {
+            v.col(key, ui.Box { style: clear_st, w: .Fill, h: .Fixed(hit), align: .Center, justify: .Center }) { mut v =>
+                v.rect("line", ui.Box { style: line_st, w: .Fill, h: .Fixed(line) })
+                v.decorative()
+            }
+        }
+    }
+    if !state.dragging {
+        let (k_dec, k_inc, dx, dy) = match cfg.axis {
+            .Horizontal => (ui.KeyIn.Left, ui.KeyIn.Right, 16.0f32, 0.0f32)
+            .Vertical => (ui.KeyIn.Up, ui.KeyIn.Down, 0.0f32, 16.0f32)
+        }
+        if on_drag(ui.DragEvent { kind: .End, x: -dx, y: -dy, start_x: 0.0, start_y: 0.0, dx: -dx, dy: -dy, rect: ui.Rect.zero() }) is .Some(m) { v.on_key(k_dec, ui.Mods {}, move m) }
+        if on_drag(ui.DragEvent { kind: .End, x: dx, y: dy, start_x: 0.0, start_y: 0.0, dx, dy, rect: ui.Rect.zero() }) is .Some(m) { v.on_key(k_inc, ui.Mods {}, move m) }
+        v.on_key(.Enter, ui.Mods {}, on_reset())
+    }
+    v.on_drag(on_drag)
+    v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
+        .Down { button: .Left, clicks } => {
+            if clicks >= 2u32 { ui.Reply.Send(on_reset()) } else { ui.Reply.Pass }
+        }
+        _ => ui.Reply.Pass
+    })
+    v.describe_label("Resize pane")
+}

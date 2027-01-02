@@ -1,0 +1,234 @@
+namespace s2blood.views
+
+@derive(Copy, Eq, Show)
+priv enum OverlayProbeMsg {
+    Dismiss
+    Step(i32)
+    First
+    Last
+    Accept
+    Pick(u64)
+    UnderneathClicked
+}
+
+priv struct OverlayProbe {
+    theme: ui.tokens.Theme = .Dark
+    open: bool = true
+    kind: OverlayKind
+    nav: OverlayNav = OverlayNav {}
+    picked: Option<u64> = .None
+    dismissals: u64 = 0u64
+    underneath_clicks: u64 = 0u64
+}
+
+priv const PROBE_ITEMS: [str; 4] = [
+    "Antigravity · Neon",
+    "Codex · GPT-5.4",
+    "Claude · Opus 4.5",
+    "OpenCode · Default",
+]
+
+priv fn overlay_probe_draw(s: OverlayProbe, mut v: ui.View<OverlayProbeMsg>) {
+    let p = Colors.of(s.theme)
+    let bg = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("root", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+        v.col("base", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            button(mut v, "under", "Underneath button", .Outline, true, p, OverlayProbeMsg.UnderneathClicked)
+        }
+        if s.open {
+            draw_overlay_host(
+                mut v,
+                "menu",
+                OverlaySpec {
+                    kind: s.kind
+                    panel_size: ui.Size { w: 240.0, h: 164.0 }
+                    scrim: s.kind is .Modal
+                },
+                s.theme,
+                || OverlayProbeMsg.Dismiss,
+                |mut v, move _placed| {
+                    v.key(.Down, ui.Mods {}, OverlayProbeMsg.Step(1i32))
+                    v.key(.Up, ui.Mods {}, OverlayProbeMsg.Step(-1i32))
+                    v.key(.Home, ui.Mods {}, OverlayProbeMsg.First)
+                    v.key(.End, ui.Mods {}, OverlayProbeMsg.Last)
+                    v.key(.Enter, ui.Mods {}, OverlayProbeMsg.Accept)
+                    let head_st = ink(mut v, SMALL_PT, ui.FACE_SEMIBOLD, p.faint)
+                    v.col("content", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(8.0), gap: 4.0 }) { mut v =>
+                        v.text_box("heading", "SELECT MODEL", .Fill, .Fixed(18.0), head_st)
+                        for i in 0..PROBE_ITEMS.len() {
+                            let active = s.nav.active == i
+                            let row_st = v.style(ui.Style {
+                                font: ui.Font.aligned(TEXT_PT, ui.FACE_MEDIUM, .Left)
+                                text_trim: .Cap
+                                color: .Some(if active { p.text } else { p.muted })
+                                bg: .Some(if active { p.selected } else { ui.Color.clear() })
+                                hover_bg: .Some(if active { p.selected } else { p.hover })
+                                radius: 6.0
+                                pad: ui.Insets.xy(8.0, 0.0)
+                            })
+                            v.button_box("item-$i", PROBE_ITEMS[i], .Fill, .Fixed(28.0), row_st, OverlayProbeMsg.Pick(i))
+                        }
+                    }
+                }
+            )
+        }
+    }
+}
+
+priv fn overlay_probe_on(mut s: OverlayProbe, move msg: OverlayProbeMsg, move cmds: ui.Cmds<OverlayProbeMsg>) -> ui.Cmds<OverlayProbeMsg> {
+    let count = PROBE_ITEMS.len()
+    match msg {
+        .Dismiss => {
+            s.open = false
+            s.dismissals += 1u64
+        }
+        .Step(dir) => {
+            let _ = s.nav.step(dir, count)
+        }
+        .First => {
+            let _ = s.nav.handle_key(.Home, ui.Mods {}, count, PROBE_ITEMS)
+        }
+        .Last => {
+            let _ = s.nav.handle_key(.End, ui.Mods {}, count, PROBE_ITEMS)
+        }
+        .Accept => {
+            if s.nav.handle_key(.Enter, ui.Mods {}, count, PROBE_ITEMS) is .Activate(ix) {
+                s.picked = .Some(ix)
+                s.open = false
+            }
+        }
+        .Pick(ix) => {
+            s.nav.active = ix
+            s.picked = .Some(ix)
+            s.open = false
+        }
+        .UnderneathClicked => {
+            s.underneath_clicks += 1u64
+        }
+    }
+    cmds
+}
+
+test "place_overlay auto-flips across all 4 viewport edges and clamps oversized panels" {
+    let vp = ui.Rect.new(0.0, 0.0, 800.0, 600.0)
+    let panel = ui.Size { w: 240.0, h: 180.0 }
+
+    // 1. Bottom anchor near bottom flips cleanly to Top and clamps right overflow
+    let bottom_near_edge = place_overlay(
+        .Anchored { anchor: ui.Rect.new(660.0, 520.0, 120.0, 28.0), side: .Bottom, align: .Start, gap: 6.0 },
+        panel,
+        vp,
+        8.0
+    )
+    assert bottom_near_edge.flipped && bottom_near_edge.chosen_side is .Top
+    assert bottom_near_edge.rect.y == 520.0 - 6.0 - 180.0
+    assert bottom_near_edge.rect.right() == 800.0 - 8.0
+
+    // 2. Top anchor near top flips cleanly to Bottom
+    let top_near_edge = place_overlay(
+        .Anchored { anchor: ui.Rect.new(40.0, 18.0, 100.0, 28.0), side: .Top, align: .Start, gap: 6.0 },
+        panel,
+        vp,
+        8.0
+    )
+    assert top_near_edge.flipped && top_near_edge.chosen_side is .Bottom
+    assert top_near_edge.rect.y == 18.0 + 28.0 + 6.0
+
+    // 3. Right anchor near right edge flips cleanly to Left
+    let right_near_edge = place_overlay(
+        .Anchored { anchor: ui.Rect.new(680.0, 200.0, 80.0, 32.0), side: .Right, align: .Center, gap: 4.0 },
+        panel,
+        vp,
+        8.0
+    )
+    assert right_near_edge.flipped && right_near_edge.chosen_side is .Left
+    assert right_near_edge.rect.right() == 680.0 - 4.0
+
+    // 4. ContextMenu near bottom-right corner flips up-left to stay fully inside viewport
+    let ctx_corner = place_overlay(.ContextMenu { x: 740.0, y: 540.0 }, panel, vp, 8.0)
+    assert ctx_corner.flipped
+    assert ctx_corner.rect.x >= 8.0 && ctx_corner.rect.right() <= 792.0
+    assert ctx_corner.rect.y >= 8.0 && ctx_corner.rect.bottom() <= 592.0
+
+    // 5. Oversized Modal clamps strictly within viewport margins
+    let huge_modal = place_overlay(.Modal, ui.Size { w: 1200.0, h: 900.0 }, vp, 12.0)
+    assert huge_modal.rect.x == 12.0 && huge_modal.rect.y == 12.0
+    assert huge_modal.rect.w == 776.0 && huge_modal.rect.h == 576.0
+}
+
+test "OverlayNav handles Up/Down wrap, Home/End, Ctrl+N/P, Enter, Escape, and ASCII typeahead" {
+    let nav = OverlayNav.new(true)
+    assert nav.handle_key(.Down, ui.Mods {}, 4u64, PROBE_ITEMS) == .Highlight(1u64)
+    assert nav.handle_key(.Char { ch: 'n' }, ui.Mods { ctrl: true }, 4u64, PROBE_ITEMS) == .Highlight(2u64)
+    assert nav.handle_key(.End, ui.Mods {}, 4u64, PROBE_ITEMS) == .Highlight(3u64)
+    // Wrapping from last item -> 0
+    assert nav.handle_key(.Down, ui.Mods {}, 4u64, PROBE_ITEMS) == .Highlight(0u64)
+    // Wrapping backward from 0 -> 3
+    assert nav.handle_key(.Up, ui.Mods {}, 4u64, PROBE_ITEMS) == .Highlight(3u64)
+    assert nav.handle_key(.Home, ui.Mods {}, 4u64, PROBE_ITEMS) == .Highlight(0u64)
+
+    // Typeahead: 'c' cycles Codex (1), then Claude (2)
+    assert nav.handle_key(.Char { ch: 'c' }, ui.Mods {}, 4u64, PROBE_ITEMS) == .Highlight(1u64)
+    assert nav.handle_key(.Char { ch: 'C' }, ui.Mods {}, 4u64, PROBE_ITEMS) == .Highlight(2u64)
+    assert nav.handle_key(.Enter, ui.Mods {}, 4u64, PROBE_ITEMS) == .Activate(2u64)
+    assert nav.handle_key(.Escape, ui.Mods {}, 4u64, PROBE_ITEMS) == .Dismiss
+}
+
+test "OverlayHost dismisses on outside click and Escape, shields inside clicks, and passes lint in Dark and Light" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let anchor = ui.Rect.new(120.0, 40.0, 140.0, 28.0)
+        let app = OverlayProbe {
+            theme
+            kind: .Anchored { anchor, side: .Bottom, align: .Start, gap: 6.0 }
+        }
+        let sh = ui.Window.headless(theme)
+        let scene = ui.Scene.open<OverlayProbeMsg>(256, 800.0, 600.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_with(app, mut sh, ui.OutlineText {}, overlay_probe_draw)
+
+        // Layout and WCAG AA contrast lint clean
+        let findings = ui.lint_layout(scene, ui.LayoutLintConfig {
+            theme, viewport: ui.Rect.new(0.0, 0.0, 800.0, 600.0), check_viewport_read: true, check_text_below_6pt: true
+        })
+        ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut findings)
+        assert findings.len() == 0
+
+        let panel_id = ui.key("root").child("menu").child("positioner").child("panel")
+        let .Some(panel_r) = scene.rect_of(panel_id) else { assert false; return }
+        assert panel_r.x == 120.0 && panel_r.y == 74.0
+
+        // 1. Clicking non-interactive heading inside the panel does NOT dismiss the overlay
+        let .Some(head_r) = scene.rect_of(panel_id.child("content").child("heading")) else { assert false; return }
+        let hx = head_r.x + 8.0
+        let hy = head_r.y + head_r.h * 0.5
+        scene.input_with(mut app, .Down { x: hx, y: hy }, overlay_probe_draw, overlay_probe_on)
+        scene.input_with(mut app, .Up { x: hx, y: hy }, overlay_probe_draw, overlay_probe_on)
+        assert app.open && app.dismissals == 0u64
+
+        // 2. Clicking outside (including over the underneath button!) dismisses the overlay AND blocks underneath action
+        let .Some(under_r) = scene.rect_of(ui.key("root").child("base").child("under")) else { assert false; return }
+        let ux = under_r.x + 12.0
+        let uy = under_r.y + under_r.h * 0.5
+        scene.input_with(mut app, .Down { x: ux, y: uy }, overlay_probe_draw, overlay_probe_on)
+        scene.input_with(mut app, .Up { x: ux, y: uy }, overlay_probe_draw, overlay_probe_on)
+        assert !app.open && app.dismissals == 1u64 && app.underneath_clicks == 0u64
+
+        // 3. Re-open: keyboard navigation (Down -> Down -> Enter) picks item 2
+        app.open = true
+        scene.invalidate()
+        let _ = scene.step_with(app, mut sh, ui.OutlineText {}, overlay_probe_draw)
+        scene.input_with(mut app, .Key { key: .Down, mods: ui.Mods {} }, overlay_probe_draw, overlay_probe_on)
+        scene.input_with(mut app, .Key { key: .Down, mods: ui.Mods {} }, overlay_probe_draw, overlay_probe_on)
+        assert app.nav.active == 2u64
+        scene.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, overlay_probe_draw, overlay_probe_on)
+        assert !app.open && app.picked == .Some(2u64)
+
+        // 4. Re-open: Escape dismisses cleanly
+        app.open = true
+        scene.invalidate()
+        let _ = scene.step_with(app, mut sh, ui.OutlineText {}, overlay_probe_draw)
+        scene.input_with(mut app, .Key { key: .Escape, mods: ui.Mods {} }, overlay_probe_draw, overlay_probe_on)
+        assert !app.open && app.dismissals == 2u64
+    }
+}

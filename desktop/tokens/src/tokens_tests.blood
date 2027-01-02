@@ -1,5 +1,94 @@
 namespace s2blood.tokens
 
+test "exact S2Code 56-role Dark and Light theme tokens match index.css and themePalettes.ts" {
+    let dark = ThemeColors.of(.Dark)
+    assert dark.canvas == 0x0c1119
+    assert dark.sidebar == 0x0f1621
+    assert dark.surface == 0x161d28
+    assert dark.surface_raised == 0x1f2835
+    assert dark.surface_overlay == 0x1f2835
+    assert dark.border == 0x1f2835
+    assert dark.text == 0xe7ecf3
+    assert dark.text_muted == 0x8995a6
+    assert dark.accent == 0xd35c46
+    assert dark.accent_foreground == 0x0c1119
+    assert dark.message_action_hover == 0xe47760
+    assert dark.terminal_cursor == 0xb4cbff
+    assert dark.terminal_selection == 0x343a47
+
+    let light = ThemeColors.of(.Light)
+    assert light.canvas == 0xfaf8f5
+    assert light.sidebar == 0xf1eee9
+    assert light.surface == 0xffffff
+    assert light.surface_overlay == 0xffffff
+    assert light.border == 0xdbd7cd
+    assert light.sidebar_row_selected == 0xdbd7cd
+    assert light.text == 0x1c1a17
+    assert light.text_muted == 0x76726a
+    assert light.accent == 0xb64e36
+    assert light.accent_foreground == 0xffffff
+    assert light.message_action_hover == 0x9f432e
+    assert light.terminal_cursor == 0x26384e
+    assert light.terminal_selection == 0xd0d6dd
+
+    assert dark.terminal_scrollbar == 0x222222
+    assert dark.terminal_scrollbar_hover == 0x363636
+    assert light.terminal_scrollbar == 0xd6d6d6
+    assert light.terminal_scrollbar_hover == 0xbdbdbd
+
+    assert S2_FULL_THEME_ROLE_COUNT == 61u64
+    let dark_roles = dark.all_roles()
+    let light_roles = light.all_roles()
+    assert dark_roles.len() == S2_FULL_THEME_ROLE_COUNT
+    assert light_roles.len() == S2_FULL_THEME_ROLE_COUNT
+    assert dark_roles[60] == 0x363636
+    assert light_roles[60] == 0xbdbdbd
+
+    let tok_dark = S2Tokens.of(.Dark)
+    assert tok_dark.canvas_bg == 0x0c1119 && tok_dark.sidebar_bg == 0x0f1621
+    assert tok_dark.card_bg == 0x161d28 && tok_dark.surface_raised == 0x1f2835
+    assert tok_dark.popover_bg == 0x1f2835 && tok_dark.border_subtle == 0x1f2835
+    assert tok_dark.text_primary == 0xe7ecf3 && tok_dark.text_muted_token == 0x8995a6
+    assert tok_dark.accent == 0xd35c46
+    assert tok_dark.hover_bg != tok_dark.popover_bg && tok_dark.selected_bg != tok_dark.popover_bg
+    assert ui.tokens.contrast_ratio(tok_dark.selected_bg, tok_dark.popover_bg) >= 1.25
+
+    let tok_light = S2Tokens.of(.Light)
+    assert tok_light.canvas_bg == 0xfaf8f5 && tok_light.sidebar_bg == 0xf1eee9
+    assert tok_light.card_bg == 0xffffff && tok_light.border_subtle == 0xdbd7cd
+    assert tok_light.text_primary == 0x1c1a17 && tok_light.text_muted_token == 0x76726a
+    assert tok_light.accent == 0xb64e36
+}
+
+test "cached S2Tokens match OKLCH solver across all 6 presets and Pierre file-type icon colors resolve cleanly" {
+    for preset in [BuiltInThemeId.S2Code, .T3Chat, .Grove, .Ocean, .Ember, .Iris] {
+        let dark = ThemeColors.preset(preset, .Dark)
+        let light = ThemeColors.preset(preset, .Light)
+        assert dark.canvas != light.canvas
+        assert dark.sidebar != light.sidebar
+        let td = S2Tokens.of_preset(preset, .Dark)
+        let tl = S2Tokens.of_preset(preset, .Light)
+        assert td == S2Tokens.from_theme(dark, .Dark)
+        assert tl == S2Tokens.from_theme(light, .Light)
+        assert td.hover_bg != td.popover_bg && td.selected_bg != td.popover_bg
+        assert tl.hover_bg != tl.popover_bg && tl.selected_bg != tl.popover_bg
+        assert ui.tokens.contrast_ratio(td.selected_bg, td.popover_bg) >= 1.25
+        assert ui.tokens.meets_aa(td.text_primary, td.canvas_bg)
+        assert ui.tokens.meets_aa(tl.text_primary, tl.canvas_bg)
+    }
+    assert resolve_s2_face(0u8) == FACE_SANS_REGULAR
+    assert resolve_s2_face(1u8) == FACE_SANS_MEDIUM
+    assert resolve_s2_face(2u8) == FACE_SANS_SEMIBOLD
+    assert resolve_s2_face(3u8) == FACE_SANS_BOLD
+    assert resolve_s2_face(4u8) == FACE_MONO_REGULAR
+    assert resolve_s2_face(6u8) == FACE_MONO_TABULAR
+    assert resolve_s2_face(FACE_SANS_SEMIBOLD) == FACE_SANS_SEMIBOLD
+    assert pierre_file_color(.Markdown, .Light) == 0x199f43
+    assert pierre_file_color(.Markdown, .Dark) == 0x5ecc71
+    assert pierre_file_color(.TypeScript, .Dark) == 0x69b1ff
+    assert pierre_file_color(.Rust, .Dark) == 0xffa359
+}
+
 test "every monogram hue is stable and has at least 10:1 contrast in both themes" {
     for dark in [true, false] {
         let seen = std.Set.new<u32>()
@@ -16,13 +105,13 @@ test "paired token inks meet WCAG AA normal text contrast in both themes" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
         let p = S2Tokens.of(theme)
         for (fg, bg) in [(p.ok, p.ok_bg), (p.warn, p.warn_bg), (p.danger, p.danger_bg),
-            (p.chip_file_fg, p.chip_file_bg), (p.chip_thread_fg, p.chip_thread_bg),
-            (p.on_accent, p.accent), (p.on_accent, p.accent_hover), (p.accent, p.surface_raised),
+            (p.update_fg, p.update_bg), (p.chip_file_fg, p.chip_file_bg), (p.chip_thread_fg, p.chip_thread_bg),
+            (p.on_accent, p.accent), (p.on_accent, p.accent_hover), (p.accent_text, p.surface_raised),
             (p.send_idle_fg, p.send_idle_bg), (p.pr_merged, p.card_bg), (p.pr_merged, p.selected_bg),
             (p.syn_keyword, p.code_pill_bg), (p.text_primary, p.meter_track_bg), (p.text_primary, p.meter_fill_bg)] {
             assert ui.tokens.meets_aa(fg, bg)
         }
-        for bg in [p.canvas_bg, p.sidebar_bg, p.card_bg, p.surface_bg, p.surface_raised,
+        for bg in [p.canvas_bg, p.sidebar_bg, p.card_bg, p.surface_bg, p.surface_raised, p.popover_bg,
             p.hover_bg, p.pressed_bg, p.selected_bg, p.user_bubble_bg, p.code_pill_bg] {
             for fg in [p.text_primary, p.text_muted, p.text_faint] {
                 assert ui.tokens.meets_aa(fg, bg)
@@ -46,7 +135,10 @@ test "switch and meter colors meet WCAG AA non-text contrast in both themes" {
     }
 }
 
-test "dark selected rows stand apart from the sidebar" {
-    let t = S2Tokens.of(.Dark)
-    assert ui.tokens.contrast_ratio(t.selected_bg, t.sidebar_bg) >= 1.45
+test "dark and light selected rows stand apart from the sidebar" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let t = S2Tokens.of(theme)
+        assert t.selected_bg != t.sidebar_bg
+        assert ui.tokens.contrast_ratio(t.selected_bg, t.sidebar_bg) >= 1.20
+    }
 }

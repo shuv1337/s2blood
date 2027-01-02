@@ -413,7 +413,7 @@ priv fn lint_live(mut s: Live, w: f32, h: f32, label: str) -> u64 needs { ui.Win
     s.resize(w, h)
     let sh = ui.Window.headless(theme)
     defer sh.close()
-    let scene = ui.Scene.open<LiveMsg>(4096, w, h)
+    let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, w, h)
     defer scene.close()
     scene.prefer(.Instant)
     for _ in 0..3 {
@@ -541,7 +541,7 @@ test "live attachment panel and branch menu accept clicks and fit the conversati
         s.resize(1120.0, 760.0)
         let sh = ui.Window.headless(.Light)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -555,13 +555,104 @@ test "live attachment panel and branch menu accept clicks and fit the conversati
         assert lint_live(mut s, 1120.0, 760.0, "checkout") == 0
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
-        click_live(mut scene, mut s, main.child("branches").child("controls").child("back"))
+        let branches = ui.key("workbench").child("refs-overlay").child("positioner").child("panel").child("branches")
+        click_live(mut scene, mut s, branches.child("controls").child("back"))
         assert s.pending.len() == 2 && s.pending[1] is .Checkout { request, .. } && request.cursor == 0
+        s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page: page.clone() } })
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, branches.child("refs").child("ref-0"))
+        assert !s.show_refs && s.desk.composer.workspace.branch == "topic"
+
+        // Re-open floating OverlayHost branch picker and verify:
+        // (a) blocked rows are skipped on initial active & `StepRef`,
+        // (b) focusing `Close` and pressing `Enter` closes the picker instead of hijacking `AcceptRef`,
+        // (c) click-outside dismissal works.
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, main.child("header").child("checkout"))
+        let _ = try s.pending.pop()
+        // A non-root project (`at_root: false`) blocks non-current worktrees (`!ref.current && ref.tree != ""`).
+        let mixed_page = RefPage {
+            at_root: false
+            refs: [
+                RefChoice { name: "blocked-a", tree: "trees/a", current: false },
+                RefChoice { name: "topic", tree: "workspace", current: true },
+                RefChoice { name: "blocked-b", tree: "trees/b", current: false },
+                RefChoice { name: "main", tree: "", current: false },
+            ]
+        }
+        s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page: mixed_page } })
+        assert s.ref_nav.active == 1u64
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        press_live(mut scene, mut s, mut sh, .Down)
+        assert s.ref_nav.active == 3u64
+        press_live(mut scene, mut s, mut sh, .Down)
+        assert s.ref_nav.active == 1u64
+
+        // Focusing `Close` and pressing `Enter` closes the picker without enqueuing a branch switch!
+        let pending_before_close = s.pending.len()
+        let close_btn = branches.child("controls").child("close")
+        scene.input_with(mut s, .Focus { id: close_btn }, draw_live, scene_live_on)
+        press_live(mut scene, mut s, mut sh, .Enter)
+        assert !s.show_refs && s.pending.len() == pending_before_close
+
+        // Re-open and verify click-outside dismissal
+        click_live(mut scene, mut s, main.child("header").child("checkout"))
+        let _ = try s.pending.pop()
         s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page } })
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
-        click_live(mut scene, mut s, main.child("branches").child("refs").child("ref-0"))
-        assert !s.show_refs && s.desk.composer.workspace.branch == "topic"
+        assert s.show_refs
+        scene.input_with(mut s, .Down { x: 16.0, y: 700.0 }, draw_live, scene_live_on)
+        scene.input_with(mut s, .Up { x: 16.0, y: 700.0 }, draw_live, scene_live_on)
+        assert !s.show_refs
+
+        // Verify 6pt draggable sidebar SplitPane resizes live sidebar, stays mounted across drag-to-collapse,
+        // rolls back to `None` on `.Cancel`, and clamps cleanly at compact 1280x800 without hiding the sidebar!
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let sb_rule = ui.key("workbench").child("sidebar-split").child("sidebar-rule")
+        let .Some(sb_rect) = scene.rect_of(sb_rule) else { assert false; return }
+        assert sb_rect.w == 6.0
+        let start_sb_w = s.panes(s.width, s.height).sidebar_w
+        scene.input_with(mut s, .Down { x: sb_rect.x + 1.0, y: 200.0 }, draw_live, scene_live_on)
+        // Drag past collapse threshold (`x = 24`): splitter remains mounted while `dragging == true`!
+        scene.input_with(mut s, .Move { x: 24.0, y: 200.0 }, draw_live, scene_live_on)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.sidebar_split.dragging && s.sidebar_split.collapsed && s.desk.sidebar_open
+        assert scene.rect_of(sb_rule) is .Some(_)
+        // Cancel mid-collapse restores `custom_size == None` and uncollapses cleanly!
+        send_live(mut scene, mut s, mut sh, .DragSidebar(ui.DragEvent {
+            kind: .Cancel, x: 24.0, y: 200.0, start_x: sb_rect.x + 1.0, start_y: 200.0, dx: 24.0 - (sb_rect.x + 1.0), dy: 0.0, rect: sb_rect
+        }))
+        assert !s.sidebar_split.dragging && !s.sidebar_split.collapsed && s.sidebar_split.custom_size is .None
+        assert s.panes(s.width, s.height).sidebar_w == start_sb_w
+        // Now drag +48pt rightwards and release `.Up`!
+        scene.input_with(mut s, .Down { x: sb_rect.x + 1.0, y: 300.0 }, draw_live, scene_live_on)
+        scene.input_with(mut s, .Move { x: sb_rect.x + 49.0, y: 300.0 }, draw_live, scene_live_on)
+        scene.input_with(mut s, .Up { x: sb_rect.x + 49.0, y: 300.0 }, draw_live, scene_live_on)
+        assert !s.sidebar_split.dragging && s.panes(s.width, s.height).sidebar_w == start_sb_w + 48.0
+
+        // Compact 1280x800 with side pane open clamps oversized sidebar drag at 240pt instead of hiding it!
+        s.preview_side_chat()
+        s.resize(1280.0, 800.0)
+        send_live(mut scene, mut s, mut sh, .DragSidebar(ui.DragEvent {
+            kind: .Start, x: 240.0, y: 320.0, start_x: 240.0, start_y: 320.0, dx: 0.0, dy: 0.0, rect: sb_rect
+        }))
+        send_live(mut scene, mut s, mut sh, .DragSidebar(ui.DragEvent {
+            kind: .End, x: 400.0, y: 320.0, start_x: 240.0, start_y: 320.0, dx: 160.0, dy: 0.0, rect: sb_rect
+        }))
+        let compact_panes = s.panes(1280.0, 800.0)
+        assert compact_panes.sidebar_w == 240.0 && compact_panes.side_w == 408.0 && compact_panes.center_w == 630.0
+
+        s.side_open = false
+        let _ = s.side.close_tab(0)
+        s.sidebar_split.reset()
+        s.resize(1120.0, 760.0)
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
         let dock = main.child("dock").child("composer")
         let composer = dock.child("composer").child("composer")
         click_live(mut scene, mut s, composer.child("bar").child("attach"))
@@ -631,7 +722,7 @@ test "Escape and Cancel give up an upload that is on its way and return the keyb
         assert s.panes(s.width, s.height).side_w > 0.0 && s.side_allowed("chat")
         let sh = ui.Window.headless(.Dark)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -705,7 +796,7 @@ test "the keyboard returns to the composer when a thread opens, history is walke
         let s = two_composers(.Light)?
         let sh = ui.Window.headless(.Light)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -929,7 +1020,7 @@ test "a refused branch switch leaves the composer free and says what to do, with
             wait_for(mut s, out, { x => x.loaded && x.family_loaded })
             let sh = ui.Window.headless(.Dark)
             defer sh.close()
-            let scene = ui.Scene.open<LiveMsg>(4096, 960.0, 640.0)
+            let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, 960.0, 640.0)
             defer scene.close()
             scene.prefer(.Instant)
             // The five the server refuses, then the one it refuses after the branch has switched.
@@ -979,7 +1070,7 @@ test "draw_live inspector popover leaves header clicks and command shortcuts ava
         assert s.panes(s.width, s.height).inspector_mode is .Popover
         let sh = ui.Window.headless(.Dark)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -1040,7 +1131,7 @@ test "settings: footer, search, keyboard navigation and detail breadcrumbs share
         s.resize(960.0, 640.0)
         let sh = ui.Window.headless(.Light)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let root = ui.key("workbench")
@@ -1089,7 +1180,7 @@ test "settings: backdrop and Escape clear search before closing and never interr
         s.desk.composer.set_text("Unsent draft")
         let sh = ui.Window.headless(.Dark)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -1680,7 +1771,7 @@ test "lead supervision: archived and missing workers collapse into one count" {
         assert lint_live(mut s, 1440.0, 900.0, "collapsed workers") == 0
         let sh = ui.Window.headless(.Light)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -1723,7 +1814,7 @@ test "lead supervision: each local thread's row follows its run as the shell rep
         assert lint_live(mut s, 1440.0, 900.0, "supervision runs") == 0
         let sh = ui.Window.headless(.Dark)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -1759,7 +1850,7 @@ test "the Inspector tells a task list that is loading from one that is unavailab
         s.resize(1440.0, 900.0)
         let sh = ui.Window.headless(.Light)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let steps: [(u64, bool, bool, str); 7] = [
@@ -1837,7 +1928,7 @@ test "artifact cards open inert source or a checkout file on a read-only connect
             s.pending.clear()
             let sh = ui.Window.headless(theme)
             defer sh.close()
-            let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+            let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
             defer scene.close()
             scene.prefer(.Instant)
             let _ = scene.step_host_with(s, mut sh, draw_live)
@@ -1893,7 +1984,7 @@ test "lead supervision: active local bindings, worker navigation, live mode limi
         assert lint_live(mut s, 1440.0, 900.0, "lead supervision") == 0
         let sh = ui.Window.headless(.Light)
         defer sh.close()
-        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, s.width, s.height)
         defer scene.close()
         scene.prefer(.Instant)
         let frame = ui.key("workbench").child("frame")
@@ -2238,7 +2329,7 @@ test "settings: live launch arguments are replacement-only in the model and the 
         s.sync_settings()
         let doc = r#"{"providers":[{"instanceId":"a","launchArgs":"--auth-token fixture_auth"}],"settings":{"providerInstances":{"a":{"driver":"codex","config":{"launchArgs":"--access-token fixture_access"}},"b":{"driver":"codex","config":{"launchArgs":"fixture_positional"}}}}}"#
         s.apply_settings(settings_result(.Config, doc)?)
-        let scene = ui.Scene.open<LiveMsg>(4096, 1280.0, 800.0)
+        let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, 1280.0, 800.0)
         defer scene.close()
         let sh = ui.Window.headless(.Light)
         defer sh.close()
@@ -2445,7 +2536,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             assert s.desk.sidebar.threads()[0].run is .Running
             let sh = ui.Window.headless(.Dark)
             defer sh.close()
-            let scene = ui.Scene.open<LiveMsg>(4096, 1440.0, 900.0)
+            let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, 1440.0, 900.0)
             defer scene.close()
             s.desk.inspector_open = true
             let _ = scene.step_host_with(s, mut sh, draw_live)

@@ -7,6 +7,12 @@ pub struct PaneWant {
     pub side_pane: bool
     /// In compact layouts, keep the Side Pane full width if the sidebar would shrink it.
     pub prefer_side: bool
+    /// Optional user-dragged left sidebar width (`SplitPane`).
+    pub sidebar_width: Option<f32> = .None
+    /// Optional user-dragged right workspace width (`SplitPane`).
+    pub side_width: Option<f32> = .None
+    pub sidebar_collapsed: bool = false
+    pub side_collapsed: bool = false
 }
 
 @derive(Copy, Eq)
@@ -25,6 +31,17 @@ pub struct PaneLayout {
 
 priv const MIN_CENTER_W: f32 = 398.0
 priv const MIN_SIDE_W: f32 = 200.0
+pub const MIN_SIDEBAR_SPLIT_W: f32 = 180.0
+pub const MAX_SIDEBAR_SPLIT_W: f32 = 420.0
+pub const MAX_SIDE_SPLIT_W: f32 = 760.0
+
+priv fn clamp_pane_w(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { lo }
+    else if hi <= lo { lo }
+    else if v < lo { lo }
+    else if v > hi { hi }
+    else { v }
+}
 
 /// Resolve the inline row and Inspector overlay for a viewport. Vertical space does
 /// not affect horizontal allocation; the caller sizes and scrolls pane contents.
@@ -34,25 +51,56 @@ pub fn resolve_panes(vp_w: f32, _vp_h: f32, want: PaneWant) -> PaneLayout {
     let wide = eff_w >= 1360.0
     let compact = !wide && eff_w >= 1120.0
     let center_min: f32 = if compact { 630.0 } else { MIN_CENTER_W }
-    let full_side: f32 = 408.0
+    let side_active = want.side_pane && !want.side_collapsed
+    let target_side: f32 = match want.side_width {
+        .Some(custom) => clamp_pane_w(custom, MIN_SIDE_W, MAX_SIDE_SPLIT_W)
+        .None => 408.0
+    }
     let sidebar_w: f32 = 0.0
-    if want.sidebar {
-        sidebar_w = if wide {
-            if want.side_pane { 248.0 } else { 256.0 }
+    if want.sidebar && !want.sidebar_collapsed {
+        let default_sb = if wide {
+            if side_active { 248.0 } else { 256.0 }
         } else if compact { 216.0 } else { 204.0 }
 
-        let room_with_side = eff_w - full_side - sidebar_w - 2.0
-        if (want.side_pane && (!compact || want.prefer_side) && room_with_side < center_min)
-            || eff_w - sidebar_w - 1.0 < center_min {
-            sidebar_w = 0.0
+        match want.sidebar_width {
+            .Some(custom) => {
+                let solo_sb = eff_w - center_min - 1.0
+                let avail_sb = if side_active {
+                    let ideal_sb = eff_w - target_side - center_min - 2.0
+                    let flex_sb = eff_w - MIN_SIDE_W - center_min - 2.0
+                    if ideal_sb >= MIN_SIDEBAR_SPLIT_W {
+                        ideal_sb
+                    } else if flex_sb >= MIN_SIDEBAR_SPLIT_W {
+                        flex_sb
+                    } else {
+                        solo_sb
+                    }
+                } else {
+                    solo_sb
+                }
+                let sb_cap = std.num.min<f32>(MAX_SIDEBAR_SPLIT_W, avail_sb)
+                sidebar_w = if sb_cap < MIN_SIDEBAR_SPLIT_W {
+                    0.0
+                } else {
+                    clamp_pane_w(custom, MIN_SIDEBAR_SPLIT_W, sb_cap)
+                }
+            }
+            .None => {
+                sidebar_w = default_sb
+                let room_with_side = eff_w - target_side - sidebar_w - 2.0
+                if (side_active && (!compact || want.prefer_side) && room_with_side < center_min)
+                    || eff_w - sidebar_w - 1.0 < center_min {
+                    sidebar_w = 0.0
+                }
+            }
         }
     }
 
     let sidebar_divider: u64 = if sidebar_w > 0.0 { 1 } else { 0 }
     let room = eff_w - sidebar_w - sidebar_divider.to_f32()
     let side_room = room - center_min - 1.0
-    let side_w = if want.side_pane && side_room >= MIN_SIDE_W {
-        std.num.min<f32>(side_room, full_side)
+    let side_w = if side_active && side_room >= MIN_SIDE_W {
+        std.num.min<f32>(side_room, target_side)
     } else { 0.0 }
     let side_divider: u64 = if side_w > 0.0 { 1 } else { 0 }
     let inspector_w: f32 = if !want.inspector { 0.0 } else if wide && side_w > 0.0 { 272.0 } else { 280.0 }

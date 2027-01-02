@@ -137,11 +137,12 @@ pub fn fit_inline_text<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, max_w
 
 priv fn font_for_tone(tone: FlowTone, size_pt: f32, base_face: u8) -> ui.Font {
     let lh: f32 = size_pt * 1.38
+    let resolved_base = s2blood.tokens.resolve_s2_face(base_face)
     match tone {
-        .Plain | .Strike => ui.Font { line_height: lh, ..ui.Font.sized(size_pt, base_face) }
-        .Bold => ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_SEMIBOLD) }
+        .Plain | .Strike => ui.Font { line_height: lh, ..ui.Font.sized(size_pt, resolved_base) }
+        .Bold => ui.Font { line_height: lh, ..ui.Font.sized(size_pt, s2blood.tokens.FACE_SANS_SEMIBOLD) }
         .Italic => ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_LIGHT) }
-        .Link => ui.Font { line_height: lh, ..ui.Font.sized(size_pt, ui.FACE_MEDIUM) }
+        .Link => ui.Font { line_height: lh, ..ui.Font.sized(size_pt, s2blood.tokens.FACE_SANS_MEDIUM) }
     }
 }
 
@@ -248,9 +249,9 @@ pub fn inline_spans_fit_single_row<Msg>(
     let col_w = if std.f32.is_finite(avail_w) && avail_w > 0.0 { std.num.max<f32>(24.0, avail_w) } else { 96.0 }
     let budget_w = std.num.max<f32>(16.0, col_w - 6.0)
     let code_pt = std.num.max<f32>(11.0, size_pt - 1.5)
-    let code_font = ui.Font.sized(code_pt, ui.FACE_MONO)
+    let code_font = ui.Font.sized(code_pt, s2blood.tokens.FACE_MONO_REGULAR)
     let chip_pt = std.num.max<f32>(11.5, size_pt - 1.0)
-    let chip_font = ui.Font.sized(chip_pt, ui.FACE_MEDIUM)
+    let chip_font = ui.Font.sized(chip_pt, s2blood.tokens.FACE_SANS_MEDIUM)
     let file_fixed = FILE_CHIP_PAD_X * 2.0 + CHIP_ICON_PT + FILE_CHIP_GAP + 1.0
     let thread_fixed = THREAD_CHIP_PAD_X * 2.0 + CHIP_ICON_PT + THREAD_CHIP_GAP + 1.0
     let total_w: f32 = 0.0
@@ -294,9 +295,9 @@ pub fn draw_inline_flow<Msg: std.Storable>(
     let budget_w = std.num.max<f32>(16.0, col_w - 6.0)
 
     let code_pt = std.num.max<f32>(11.0, size_pt - 1.5)
-    let code_font = ui.Font.sized(code_pt, ui.FACE_MONO)
+    let code_font = ui.Font.sized(code_pt, s2blood.tokens.FACE_MONO_REGULAR)
     let chip_pt = std.num.max<f32>(11.5, size_pt - 1.0)
-    let chip_font = ui.Font.sized(chip_pt, ui.FACE_MEDIUM)
+    let chip_font = ui.Font.sized(chip_pt, s2blood.tokens.FACE_SANS_MEDIUM)
     let row_h = inline_flow_row_height(size_pt)
     let pill_h = std.num.max<f32>(15.0, row_h - 3.0)
 
@@ -551,6 +552,7 @@ pub fn draw_inline_flow<Msg: std.Storable>(
                             }
                         }
                         .FileChip { icon, label, path, line } => {
+                            let _ = icon
                             let maybe_msg = on_file_chip(path, line)
                             let st = if maybe_msg is .Some(_) { file_chip_btn_st } else { file_chip_idle_st }
                             v.row("s-${si}", ui.Box {
@@ -564,7 +566,7 @@ pub fn draw_inline_flow<Msg: std.Storable>(
                                 if move maybe_msg is .Some(msg) {
                                     v.on_click(move msg)
                                 }
-                                draw_render_icon(mut v, "g", icon, CHIP_ICON_PT, p.chip_file_fg)
+                                draw_pierre_file_icon(mut v, "g", pierre_kind_for_path(path), CHIP_ICON_PT, p.theme, p.icons)
                                 v.text("lbl", label, file_lbl_st)
                             }
                         }
@@ -582,7 +584,13 @@ pub fn draw_inline_flow<Msg: std.Storable>(
                                 if move maybe_msg is .Some(msg) {
                                     v.on_click(move msg)
                                 }
-                                draw_render_icon(mut v, "g", .Chat, CHIP_ICON_PT, p.chip_thread_fg)
+                                let chat_img = p.icons.lookup(.Lucide(.Chat), CHIP_ICON_PT, color_to_rgb24(p.chip_thread_fg), p.theme)
+                                if !chat_img.is_none() {
+                                    v.image("g", ui.Size { w: CHIP_ICON_PT, h: CHIP_ICON_PT }, chat_img)
+                                    v.decorative()
+                                } else {
+                                    draw_render_icon(mut v, "g", .Chat, CHIP_ICON_PT, p.chip_thread_fg)
+                                }
                                 v.text("lbl", label, thread_lbl_st)
                             }
                         }

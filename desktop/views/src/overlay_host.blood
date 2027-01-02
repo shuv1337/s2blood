@@ -1,0 +1,424 @@
+/// Reusable floating `OverlayHost` (`ui.Style { overlay: true }`) for popovers, pickers,
+/// right-click context menus, and modals in S2Blood desktop.
+///
+/// Provides:
+/// - Deterministic anchor, pointer, and modal placement (`place_overlay`) with auto-flip across
+///   viewport edges and strict viewport margin clamping.
+/// - Click-outside backdrop dismissal + interior click shield (so clicks on non-button padding
+///   inside the panel never leak through to the backdrop).
+/// - `Escape` dismissal and reusable `OverlayNav` keyboard navigation hooks (`Up`, `Down`,
+///   `Home`, `End`, `Enter`, and case-folded ASCII prefix typeahead).
+namespace s2blood.views
+
+@derive(Copy, Eq, Show)
+pub enum OverlaySide {
+    Bottom
+    Top
+    Right
+    Left
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayAlign {
+    Start
+    Center
+    End
+}
+
+@derive(Copy, Eq)
+pub enum OverlayKind {
+    Anchored {
+        anchor: ui.Rect
+        side: OverlaySide
+        align: OverlayAlign
+        gap: f32
+    }
+    ContextMenu {
+        x: f32
+        y: f32
+    }
+    Modal
+}
+
+@derive(Copy, Eq)
+pub struct OverlayPlacement {
+    pub rect: ui.Rect
+    pub chosen_side: OverlaySide
+    pub flipped: bool
+}
+
+priv fn safe_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo { lo }
+    else if v < lo { lo }
+    else if v > hi { hi }
+    else { v }
+}
+
+priv fn cross_axis_pos(anchor_pos: f32, anchor_span: f32, panel_span: f32, align: OverlayAlign) -> f32 {
+    match align {
+        .Start => anchor_pos
+        .Center => anchor_pos + (anchor_span - panel_span) * 0.5
+        .End => anchor_pos + anchor_span - panel_span
+    }
+}
+
+/// Computes the clamped floating `ui.Rect` for an anchored popover/picker, pointer context menu,
+/// or centered modal inside `viewport`, auto-flipping when the preferred side overflows.
+pub fn place_overlay(
+    kind: OverlayKind,
+    panel_size: ui.Size,
+    viewport: ui.Rect,
+    margin: f32 = 8.0
+) -> OverlayPlacement {
+    let vp_x = safe_f32(viewport.x, 0.0)
+    let vp_y = safe_f32(viewport.y, 0.0)
+    let vp_w = std.num.max<f32>(0.0, safe_f32(viewport.w, 0.0))
+    let vp_h = std.num.max<f32>(0.0, safe_f32(viewport.h, 0.0))
+    let m = clamp_f32(safe_f32(margin, 8.0), 0.0, std.num.min<f32>(vp_w, vp_h) * 0.5)
+
+    let min_x = vp_x + m
+    let min_y = vp_y + m
+    let max_w = std.num.max<f32>(0.0, vp_w - 2.0 * m)
+    let max_h = std.num.max<f32>(0.0, vp_h - 2.0 * m)
+
+    let req_w = std.num.max<f32>(0.0, safe_f32(panel_size.w, 0.0))
+    let req_h = std.num.max<f32>(0.0, safe_f32(panel_size.h, 0.0))
+    let w = std.num.min<f32>(req_w, max_w)
+    let h = std.num.min<f32>(req_h, max_h)
+
+    let max_x = vp_x + vp_w - m - w
+    let max_y = vp_y + vp_h - m - h
+
+    match kind {
+        .Modal => {
+            let cx = vp_x + (vp_w - w) * 0.5
+            let cy = vp_y + (vp_h - h) * 0.42
+            OverlayPlacement {
+                rect: ui.Rect.new(clamp_f32(cx, min_x, max_x), clamp_f32(cy, min_y, max_y), w, h)
+                chosen_side: .Bottom
+                flipped: false
+            }
+        }
+        .ContextMenu { x, y } => {
+            let px = safe_f32(x, min_x)
+            let py = safe_f32(y, min_y)
+            let flipped = false
+            let tx = if px + w > vp_x + vp_w - m && px - w >= min_x {
+                flipped = true
+                px - w
+            } else {
+                px
+            }
+            let ty = if py + h > vp_y + vp_h - m && py - h >= min_y {
+                flipped = true
+                py - h
+            } else {
+                py
+            }
+            OverlayPlacement {
+                rect: ui.Rect.new(clamp_f32(tx, min_x, max_x), clamp_f32(ty, min_y, max_y), w, h)
+                chosen_side: if ty < py { .Top } else { .Bottom }
+                flipped
+            }
+        }
+        .Anchored { anchor, side, align, gap } => {
+            let ax = safe_f32(anchor.x, min_x)
+            let ay = safe_f32(anchor.y, min_y)
+            let aw = std.num.max<f32>(0.0, safe_f32(anchor.w, 0.0))
+            let ah = std.num.max<f32>(0.0, safe_f32(anchor.h, 0.0))
+            let g = std.num.max<f32>(0.0, safe_f32(gap, 4.0))
+
+            let room_below = (vp_y + vp_h - m) - (ay + ah + g)
+            let room_above = (ay - g) - min_y
+            let room_right = (vp_x + vp_w - m) - (ax + aw + g)
+            let room_left = (ax - g) - min_x
+
+            let chosen = side
+            let flipped = false
+            match side {
+                .Bottom => {
+                    if h > room_below && room_above > room_below {
+                        chosen = .Top
+                        flipped = true
+                    }
+                }
+                .Top => {
+                    if h > room_above && room_below > room_above {
+                        chosen = .Bottom
+                        flipped = true
+                    }
+                }
+                .Right => {
+                    if w > room_right && room_left > room_right {
+                        chosen = .Left
+                        flipped = true
+                    }
+                }
+                .Left => {
+                    if w > room_left && room_right > room_left {
+                        chosen = .Right
+                        flipped = true
+                    }
+                }
+            }
+
+            let raw_x = match chosen {
+                .Bottom | .Top => cross_axis_pos(ax, aw, w, align)
+                .Right => ax + aw + g
+                .Left => ax - g - w
+            }
+            let raw_y = match chosen {
+                .Bottom => ay + ah + g
+                .Top => ay - g - h
+                .Right | .Left => cross_axis_pos(ay, ah, h, align)
+            }
+
+            OverlayPlacement {
+                rect: ui.Rect.new(clamp_f32(raw_x, min_x, max_x), clamp_f32(raw_y, min_y, max_y), w, h)
+                chosen_side: chosen
+                flipped
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard Navigation State & Hooks (`Up`, `Down`, `Home`, `End`, `Enter`, `Escape`, Typeahead)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum OverlayKeyOutcome {
+    Ignored
+    Dismiss
+    Highlight(u64)
+    Activate(u64)
+}
+
+@derive(Copy, Eq)
+pub struct OverlayNav {
+    pub active: u64 = 0u64
+    pub wrap: bool = true
+}
+
+pub fn OverlayNav.new(wrap: bool = true) -> OverlayNav {
+    OverlayNav { active: 0u64, wrap }
+}
+
+pub fn OverlayNav.clamp(mut nav: OverlayNav, count: u64) {
+    if count == 0u64 {
+        nav.active = 0u64
+    } else if nav.active >= count {
+        nav.active = count - 1u64
+    }
+}
+
+pub fn OverlayNav.step(mut nav: OverlayNav, delta: i32, count: u64) -> Option<u64> {
+    if count == 0u64 {
+        nav.active = 0u64
+        return .None
+    }
+    nav.clamp(count)
+    if delta > 0i32 {
+        let next = if nav.active + 1u64 < count {
+            nav.active + 1u64
+        } else if nav.wrap {
+            0u64
+        } else {
+            count - 1u64
+        }
+        nav.active = next
+        .Some(next)
+    } else if delta < 0i32 {
+        let prev = if nav.active > 0u64 {
+            nav.active - 1u64
+        } else if nav.wrap {
+            count - 1u64
+        } else {
+            0u64
+        }
+        nav.active = prev
+        .Some(prev)
+    } else {
+        .Some(nav.active)
+    }
+}
+
+priv fn starts_with_folded(label: str, prefix: str) -> bool {
+    let lb: [u8] = label.trim()
+    let pb: [u8] = prefix.trim()
+    if pb.len == 0 || pb.len > lb.len { return false }
+    for i in 0..pb.len {
+        if fold(lb[i]) != fold(pb[i]) { return false }
+    }
+    true
+}
+
+/// Case-folded ASCII prefix typeahead across `labels`, starting after `nav.active`.
+pub fn OverlayNav.handle_typeahead(mut nav: OverlayNav, query: str, labels: [str]) -> OverlayKeyOutcome {
+    let n = labels.len
+    if n == 0 || query.trim().is_empty() { return .Ignored }
+    nav.clamp(n)
+    for step in 1..=n {
+        let idx = (nav.active + step) % n
+        if starts_with_folded(labels[idx], query) {
+            nav.active = idx
+            return .Highlight(idx)
+        }
+    }
+    .Ignored
+}
+
+/// Evaluates one keyboard event for an open menu/picker/modal with `count` selectable items.
+pub fn OverlayNav.handle_key(
+    mut nav: OverlayNav,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    count: u64,
+    labels: [str] = []
+) -> OverlayKeyOutcome {
+    match key {
+        .Escape => .Dismiss
+        .Down => match nav.step(1i32, count) {
+            .Some(ix) => .Highlight(ix)
+            .None => .Ignored
+        }
+        .Up => match nav.step(-1i32, count) {
+            .Some(ix) => .Highlight(ix)
+            .None => .Ignored
+        }
+        .Tab => {
+            let dir: i32 = if mods.shift { -1i32 } else { 1i32 }
+            match nav.step(dir, count) {
+                .Some(ix) => .Highlight(ix)
+                .None => .Ignored
+            }
+        }
+        .Home | .PageUp => {
+            if count == 0u64 { .Ignored }
+            else { nav.active = 0u64; .Highlight(0u64) }
+        }
+        .End | .PageDown => {
+            if count == 0u64 { .Ignored }
+            else { nav.active = count - 1u64; .Highlight(nav.active) }
+        }
+        .Enter => {
+            if count == 0u64 { .Ignored }
+            else {
+                nav.clamp(count)
+                .Activate(nav.active)
+            }
+        }
+        .Char { ch } => {
+            if mods.ctrl && !mods.cmd && !mods.opt {
+                if ch == 'n' || ch == 'N' {
+                    return match nav.step(1i32, count) {
+                        .Some(ix) => .Highlight(ix)
+                        .None => .Ignored
+                    }
+                }
+                if ch == 'p' || ch == 'P' {
+                    return match nav.step(-1i32, count) {
+                        .Some(ix) => .Highlight(ix)
+                        .None => .Ignored
+                    }
+                }
+            }
+            if !mods.cmd && !mods.ctrl && !mods.opt && labels.len > 0 && ch >= 32u32 && ch < 127u32 {
+                let ascii: [u8; 1] = [ch.to_u8()]
+                let q = std.text.from_utf8_lossy(ascii)
+                return nav.handle_typeahead(q, labels)
+            }
+            .Ignored
+        }
+        _ => .Ignored
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative `OverlayHost` `ui.View` Wrapper
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct OverlaySpec {
+    pub kind: OverlayKind
+    pub panel_size: ui.Size
+    pub preset: s2blood.tokens.BuiltInThemeId = .S2Code
+    pub margin: f32 = 8.0
+    pub radius: f32 = 10.0
+    pub scrim: bool = false
+    pub hug_height: bool = true
+}
+
+/// Renders a floating overlay layer (`Style.overlay: true`) with:
+/// - Full-window click-outside dismissal (`"backdrop"`)
+/// - `Escape` key dismissal
+/// - Interior click shield (`"shield"`) so non-interactive padding inside `"panel"` never dismisses
+/// - Clamped / auto-flipped placement (`place_overlay`)
+pub fn draw_overlay_host<Msg: std.Storable>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: OverlaySpec,
+    theme: ui.tokens.Theme,
+    make_dismiss: || -> Msg,
+    body: |mut ui.View<Msg>, move OverlayPlacement|
+) {
+    let p = Colors.of_preset(theme, spec.preset)
+    let vp = ui.Rect.new(0.0, 0.0, v.vp().w, v.vp().h)
+    let placed = place_overlay(spec.kind, spec.panel_size, vp, spec.margin)
+
+    let host_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(if spec.scrim { p.scrim } else { ui.Color.clear() })
+    })
+    let clear_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero()
+    })
+    let pos_st = v.style(ui.Style {
+        pad: ui.Insets { left: placed.rect.x, top: placed.rect.y }
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.popover)
+        border: .Some(p.border_strong)
+        border_w: 1.0
+        radius: spec.radius
+        shadow_blur: 22.0
+        shadow_dy: 8.0
+        shadow_alpha: if theme is .Dark { 0.34 } else { 0.12 }
+        clip_children: true
+    })
+    let panel_h: ui.Sizing = if spec.hug_height { .Hug } else { .Fixed(placed.rect.h) }
+
+    v.stack(key, ui.Box { style: host_st, w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, make_dismiss())
+
+        v.rect("backdrop", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+        v.on_click(make_dismiss())
+        v.decorative()
+
+        v.row("positioner", ui.Box { style: pos_st, w: .Fill, h: .Fill, align: .Start, justify: .Start }) { mut v =>
+            v.stack("panel", ui.Box {
+                style: panel_st
+                w: .Fixed(placed.rect.w)
+                h: panel_h
+                max_h: placed.rect.h
+            }) { mut v =>
+                if spec.kind is .Modal {
+                    v.describe_dialog()
+                }
+                v.rect("shield", ui.Box { style: clear_st, w: .Fill, h: .Fill })
+                v.on_input_masked(ui.InputMask.of(.Down), |move _e| ui.Reply.Take)
+                v.decorative()
+
+                body(mut v, move placed)
+            }
+        }
+    }
+}

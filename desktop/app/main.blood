@@ -233,71 +233,6 @@ fn connections(opts: CliOptions, profile: DesktopProfile, dir: str) -> Vec<Conne
     all
 }
 
-/// Reactive `WindowSpec` syncing native Dark/Light OS window chrome, minimum window bounds,
-/// and motion preferences with `AppState`.
-pub fn desktop_window_spec(s: AppState) -> ui.app.WindowSpec {
-    ui.app.WindowSpec {
-        kind: .Standard {
-            initial_size: ui.Size { w: DEFAULT_WINDOW_WIDTH, h: DEFAULT_WINDOW_HEIGHT }
-            min: .Some(ui.Size { w: MIN_WINDOW_WIDTH, h: MIN_WINDOW_HEIGHT })
-        }
-        theme: s.theme.to_ui_theme()
-        motion: if s.settings.reduce_motion { .Instant } else { .Full }
-        capacity: 1024u64
-    }
-}
-
-pub fn declare_desktop_shell(s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "Blood Rune", desktop_window_spec(s))
-    sh.on_change({ info => .ViewportChanged { w: info.w, h: info.h } })
-}
-
-pub fn draw_desktop_window(_id: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
-    draw_chrome(s, mut v)
-}
-
-/// Runs the desktop window via `ui.app.Runner` so Dark/Light theme and motion settings update live.
-pub fn run_desktop_window(move state: AppState) -> u8 needs { ui.WindowHost } {
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer r.close()
-    let s = move state
-    while r.next(mut s, declare_desktop_shell, draw_desktop_window, update) {}
-    if r.has_open_error(ui.app.MAIN) {
-        2u8
-    } else {
-        0u8
-    }
-}
-
-/// Renders the 3-pane desktop shell offscreen via `SurfaceMode.Headless` at `Retina2x` scale and
-/// writes a PNG screenshot when a GPU window host is available.
-pub fn render_headless_shot(state: AppState, shot_path: str, width_pt: f32, height_pt: f32) -> u8 needs { ui.WindowHost } {
-    let mode = ui.SurfaceMode.Headless { scale: .Retina2x }
-    let sh = ui.Window.open(width_pt, height_pt, "Blood Rune", state.theme.to_ui_theme(), mode)
-    defer sh.close()
-    if !sh.is_open() {
-        return 2u8
-    }
-    let scene = ui.Scene.open<Msg>(1024u64, width_pt, height_pt)
-    defer scene.close()
-    scene.prefer(.Instant)
-
-    let k1 = scene.step_host_with(state, mut sh, draw_chrome)
-    if !(k1 is .Idle) {
-        let _ = sh.present_offscreen(mut scene, k1, false)
-    }
-    scene.invalidate()
-    let k2 = scene.step_host_with(state, mut sh, draw_chrome)
-    if !(k2 is .Idle) {
-        let _ = sh.present_offscreen(mut scene, k2, false)
-    }
-    if sh.screenshot(shot_path) {
-        0u8
-    } else {
-        1u8
-    }
-}
-
 pub fn main() -> u8 needs { std.sys.Host } {
     let argv = std.os.args()
     match parse_cli_args(argv.view_of()) {
@@ -322,41 +257,28 @@ pub fn main() -> u8 needs { std.sys.Host } {
             } }
             let theme = opts.theme_override ?? profile.prefs.theme
             provide { ui.WindowHost, std.tasks.PoolTasks } {
-                if !opts.demo || opts.side_chat || opts.settings_section is .Some(_) {
-                    let all = connections(opts, profile, dir) catch { _ => {
-                        std.sys.Stdio.eprintln("s2blood-desktop: invalid configuration, HTTP(S) URL or credential source")
-                        return 2u8
-                    } }
-                    if opts.headless_shot != "" {
-                        let size = opts.live_shot_size()
-                        let settings: Option<SettingsCapture> = match opts.settings_section {
-                            .Some(section) => .Some(SettingsCapture { section, demo: opts.demo })
-                            .None => .None
-                        }
-                        let rc = run_live_headless_shot(move all, theme.to_ui_theme(), opts.headless_shot, size.w, size.h, settings)
-                        if rc == 2u8 {
-                            std.sys.Stdio.eprintln("s2blood-desktop: headless GPU surface unavailable on this host build")
-                        } else if rc != 0u8 {
-                            std.sys.Stdio.eprintln("s2blood-desktop: failed to write screenshot")
-                        }
-                        return rc
-                    }
-                    return run_configured_live(move all, theme.to_ui_theme(), profile.prefs, dir, opts.ro_env_url)
-                }
-                let state = demo_state()
-                state.theme = theme
+                let all = connections(opts, profile, dir) catch { _ => {
+                    std.sys.Stdio.eprintln("s2blood-desktop: invalid configuration, HTTP(S) URL or credential source")
+                    return 2u8
+                } }
                 if opts.headless_shot != "" {
-                    let size = opts.shot_size()
-                    let rc = render_headless_shot(state, opts.headless_shot, size.w, size.h)
+                    let size = opts.live_shot_size()
+                    let settings: Option<SettingsCapture> = match opts.settings_section {
+                        .Some(section) => .Some(SettingsCapture { section, demo: opts.demo })
+                        .None => .None
+                    }
+                    let rc = run_live_headless_shot(move all, theme.to_ui_theme(), opts.headless_shot, size.w, size.h, settings, opts.demo)
                     if rc == 2u8 {
                         std.sys.Stdio.eprintln("s2blood-desktop: headless GPU surface unavailable on this host build")
                     } else if rc != 0u8 {
                         std.sys.Stdio.eprintln("s2blood-desktop: failed to write screenshot")
                     }
-                    rc
-                } else {
-                    run_desktop_window(move state)
+                    return rc
                 }
+                if opts.demo {
+                    return run_demo_live(theme.to_ui_theme())
+                }
+                run_configured_live(move all, theme.to_ui_theme(), profile.prefs, dir, opts.ro_env_url)
             }
         }
     }

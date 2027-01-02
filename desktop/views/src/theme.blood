@@ -30,15 +30,18 @@ pub struct Colors {
     pub bg: ui.Color
     /// The sidebar well, one step from `bg`.
     pub well: ui.Color
-    /// Cards and the composer.
+    /// Cards and light-mode composer.
     pub surface: ui.Color
-    /// The palette and picker, floating above the rest.
+    /// Raised surfaces (`--surface-raised`, dark composer).
     pub raised: ui.Color
+    /// Floating popovers, menus, and pickers (`--popover` / `surfaceOverlay`).
+    pub popover: ui.Color
     pub hover: ui.Color
     pub pressed: ui.Color
     /// The selected row.
     pub selected: ui.Color
     pub border: ui.Color
+    pub border_strong: ui.Color
     pub text: ui.Color
     pub muted: ui.Color
     pub faint: ui.Color
@@ -52,17 +55,19 @@ pub struct Colors {
     pub scrim: ui.Color
 }
 
-pub fn Colors.of(theme: ui.tokens.Theme) -> Colors {
-    let t = s2blood.tokens.S2Tokens.of(theme)
+pub fn Colors.of_preset(theme: ui.tokens.Theme, preset: s2blood.tokens.BuiltInThemeId) -> Colors {
+    let t = s2blood.tokens.S2Tokens.of_preset(preset, theme)
     Colors {
         bg: ui.Color.from_rgb(t.canvas_bg, 1.0)
         well: ui.Color.from_rgb(t.sidebar_bg, 1.0)
         surface: ui.Color.from_rgb(t.card_bg, 1.0)
         raised: ui.Color.from_rgb(t.surface_raised, 1.0)
+        popover: ui.Color.from_rgb(t.popover_bg, 1.0)
         hover: ui.Color.from_rgb(t.hover_bg, 1.0)
         pressed: ui.Color.from_rgb(t.pressed_bg, 1.0)
         selected: ui.Color.from_rgb(t.selected_bg, 1.0)
         border: ui.Color.from_rgb(t.border_subtle, 1.0)
+        border_strong: ui.Color.from_rgb(t.border_strong, 1.0)
         text: ui.Color.from_rgb(t.text_primary, 1.0)
         muted: ui.Color.from_rgb(t.text_muted, 1.0)
         faint: ui.Color.from_rgb(t.text_faint, 1.0)
@@ -73,8 +78,12 @@ pub fn Colors.of(theme: ui.tokens.Theme) -> Colors {
         warn: ui.Color.from_rgb(t.warn, 1.0)
         warn_bg: ui.Color.from_rgb(t.warn_bg, 1.0)
         danger: ui.Color.from_rgb(t.danger, 1.0)
-        scrim: if theme is .Dark { ui.Color.from_rgb(0x000000, 0.52) } else { ui.Color.from_rgb(t.text_primary, 0.28) }
+        scrim: if theme is .Dark { ui.Color.from_rgb(0x05080d, 0.62) } else { ui.Color.from_rgb(t.text_primary, 0.28) }
     }
+}
+
+pub fn Colors.of(theme: ui.tokens.Theme) -> Colors {
+    Colors.of_preset(theme, .S2Code)
 }
 
 /// The colour that says how an environment's link is doing.
@@ -94,22 +103,23 @@ pub fn Link.label(link: Link) -> str {
     }
 }
 
-/// A text style of `size` points in `face`, inked `color`.
+/// A text style of `size` points in `face` (mapped to registered S2Code `FACE_SANS_*` / `FACE_MONO_*` slots), inked `color`.
 pub fn ink<Msg>(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
-    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.style(ui.Style { font: ui.Font.sized(size, s2blood.tokens.resolve_s2_face(face)), color: .Some(color) })
 }
 
 /// Ellipsize a visible row without changing the title used for search or selection.
 pub fn fit_title<Msg>(mut v: ui.View<Msg>, title: str, font: ui.Font, width: f32) -> str {
-    if v.measure_text(title, font) <= width { return title.clone() }
-    let room = width - v.measure_text("…", font)
+    let resolved = ui.Font { face: s2blood.tokens.resolve_s2_face(font.face), ..font }
+    if v.measure_text(title, resolved) <= width { return title.clone() }
+    let room = width - v.measure_text("…", resolved)
     if room < 0.0 { return "" }
     let lo: u64 = 0
     let hi = title.len
     while lo < hi {
         let mid = (lo + hi + 1) / 2
         let end = title.floor_char_boundary(mid)
-        if v.measure_text(title[0..end], font) <= room { lo = mid } else { hi = mid - 1 }
+        if v.measure_text(title[0..end], resolved) <= room { lo = mid } else { hi = mid - 1 }
     }
     "${title[0..title.floor_char_boundary(lo)]}…"
 }
@@ -132,7 +142,7 @@ pub fn rule<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
 pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color) {
     let st = v.style(ui.Style { bg: .Some(bg), radius: 4.0, pad: ui.Insets.xy(5.0, 1.0) })
     v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
-        let text = ink(mut v, SMALL_PT, ui.FACE_MEDIUM, fg)
+        let text = ink(mut v, SMALL_PT, s2blood.tokens.FACE_SANS_MEDIUM, fg)
         v.text("label", label, text)
     }
 }
@@ -148,7 +158,7 @@ pub fn keycap<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Colors) {
         bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(5.0, 1.0)
     })
     v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
-        let text = ink(mut v, SMALL_PT, ui.FACE_MONO, p.muted)
+        let text = ink(mut v, SMALL_PT, s2blood.tokens.FACE_MONO_REGULAR, p.muted)
         v.text("label", label, text)
     }
 }
@@ -156,7 +166,7 @@ pub fn keycap<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Colors) {
 /// An upper-case section label, such as `ENVIRONMENTS`.
 pub fn caption<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Colors) {
     let st = v.style(ui.Style {
-        font: ui.Font { letter_spacing: 0.4, ..ui.Font.sized(10.5, ui.FACE_SEMIBOLD) }
+        font: ui.Font { letter_spacing: 0.4, ..ui.Font.sized(10.5, s2blood.tokens.FACE_SANS_SEMIBOLD) }
         color: .Some(p.faint)
     })
     v.text(key, label, st)
@@ -171,7 +181,7 @@ pub enum Tone { Quiet, Accent, Outline, Danger }
 pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enabled: bool, p: Colors, move msg: Msg) {
     let id = v.scope_id().child(key)
     let base = ui.Style {
-        font: ui.Font.aligned(TEXT_PT, ui.FACE_MEDIUM, .Center)
+        font: ui.Font.aligned(TEXT_PT, s2blood.tokens.FACE_SANS_MEDIUM, .Center)
         // Without the trim a label in a box this tall is laid out as wrapped text, from the top.
         text_trim: .Cap
         radius: 6.0
@@ -211,7 +221,20 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enable
     }
 }
 
-/// A square icon button with an accessible `label`. `symbol` is a system symbol name.
+priv fn symbol_to_s2_icon(symbol: str) -> S2Icon {
+    match symbol {
+        "xmark" => .Close
+        "chevron.right" => .ChevronRight
+        "chevron.down" => .ChevronDown
+        "chevron.up" => .ChevronUp
+        "plus" => .Plus
+        "magnifyingglass" => .Search
+        "gear" | "gearshape" => .Settings
+        _ => .Close
+    }
+}
+
+/// A square icon button with an accessible `label`, rendered as a crisp vector glyph (never `system_symbol`).
 pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, side: f32, p: Colors, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
         let id = v.scope_id().child("action")
@@ -221,10 +244,10 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
         })
         v.button_box("action", "", .Fill, .Fill, st, move msg)
         v.describe_label(label)
-        let inset = v.style(ui.Style { pad: ui.Insets.all((side - 14.0) * 0.5) })
+        let inset = v.style(ui.Style { pad: ui.Insets.all((side - 13.0) * 0.5) })
         v.col("glyph", ui.Box { style: inset, h: .Fill }) { mut v =>
             v.decorative()
-            v.system_symbol("icon", symbol, 14.0, 11.0, ui.FACE_MEDIUM, .Color { color: p.muted })
+            draw_icon(mut v, "icon", symbol_to_s2_icon(symbol), 13.0, p.muted)
         }
     }
 }
@@ -237,7 +260,7 @@ pub fn segments<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], choice: u64, 
             let on = i == choice
             let id = v.scope_id().child(labels[i])
             let base = ui.Style {
-                font: ui.Font.aligned(SMALL_PT, ui.FACE_MEDIUM, .Center)
+                font: ui.Font.aligned(SMALL_PT, s2blood.tokens.FACE_SANS_MEDIUM, .Center)
                 radius: 4.0
                 pad: ui.Insets.xy(8.0, 0.0)
                 bg: .Some(if on { p.selected } else { ui.Color.clear() })

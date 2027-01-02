@@ -381,6 +381,8 @@ priv const LINE_H: f32 = 20.0
 
 pub struct Composer {
     pub theme: ui.tokens.Theme = .Dark
+    pub preset: s2blood.tokens.BuiltInThemeId = .S2Code
+    pub icons: s2blood.render.IconTable = s2blood.render.IconTable.empty()
     /// The thread is in a read-only environment: nothing can be sent. Set with `set_read_only`.
     priv read_only: bool = false
     pub turn: Turn = .Idle
@@ -853,7 +855,7 @@ priv fn chips(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, room: f
     v.scroll("chips", ui.Box { h: .Fixed(h) }) { mut v =>
         let chip = v.style(ui.Style { bg: .Some(p.bg), border: .Some(p.border), border_w: 1.0, radius: 5.0, pad: ui.Insets { left: 7.0, right: 2.0 } })
         let text = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.muted)
-        let mark = s2blood.views.ink(mut v, 11.5, ui.FACE_MONO, p.accent)
+        let mark = s2blood.views.ink(mut v, 11.5, s2blood.tokens.FACE_MONO_REGULAR, ui.Color.from_rgb(s2blood.tokens.S2Tokens.of_preset(c.preset, c.theme).accent_text, 1.0))
         for i in 0..c.attachments.len() {
             let a = c.attachments[i]
             v.row_ix(i, ui.Box { style: chip, w: .Hug, h: .Fixed(22.0), gap: 3.0, align: .Center }) { mut v =>
@@ -873,7 +875,7 @@ priv fn chips(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, room: f
 
 priv fn editor(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     let pad = v.style(ui.Style { pad: ui.Insets { left: 2.0, right: 2.0, top: 2.0, bottom: 4.0 } })
-    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let font = ui.Font.sized(13.0, s2blood.tokens.FACE_SANS_REGULAR)
     let plain = v.style(ui.Style { font, color: .Some(p.text) })
     let ro_msg_st = v.style(ui.Style { font, color: .Some(p.muted) })
     let ro_sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
@@ -988,19 +990,12 @@ priv fn lock_icon(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
     v.decorative()
 }
 
-priv fn provider_glyph(mut v: ui.View<Msg>, key: str, color: ui.Color) {
-    v.canvas(key, ui.Size { w: 12.0, h: 12.0 }, |mut c, _| {
-        let st = ui.canvas.StrokeStyle { width: 1.3, ink: color, caps: ui.CAP_ROUND }
-        let p0 = ui.canvas.Pt.new(6.0, 1.2)
-        let p1 = ui.canvas.Pt.new(10.8, 6.0)
-        let p2 = ui.canvas.Pt.new(6.0, 10.8)
-        let p3 = ui.canvas.Pt.new(1.2, 6.0)
-        c.line(p0, p1, st)
-        c.line(p1, p2, st)
-        c.line(p2, p3, st)
-        c.line(p3, p0, st)
-    })
-    v.decorative()
+priv fn provider_glyph(c: Composer, mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let brand = match c.provider() {
+        .Some(pr) => s2blood.render.provider_brand_for_id("${pr.id} ${pr.name}")
+        .None => s2blood.render.ProviderBrand.Generic
+    }
+    s2blood.render.draw_provider_logo(mut v, key, brand, 12.0, color, c.theme, c.icons)
 }
 
 priv fn branch(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, text_room: f32, h: f32 = 24.0) {
@@ -1011,7 +1006,7 @@ priv fn branch(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, text_r
     } else {
         "${c.workspace.branch} · ${c.workspace.worktree}"
     }
-    let font = ui.Font.sized(11.5, ui.FACE_MONO)
+    let font = ui.Font.sized(11.5, s2blood.tokens.FACE_MONO_REGULAR)
     let icon = 12.0
     let gap = 4.0
     let fitted = s2blood.views.fit_title(mut v, raw, font, std.num.max<f32>(8.0, text_room - 32.0))
@@ -1035,7 +1030,7 @@ priv fn branch(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, text_r
     let lbl_st = v.style(ui.Style { font, text_trim: .Cap, color: .Some(p.muted) })
     v.row("branch", ui.Box { w: .Hug, h: .Fixed(h), gap: gap, align: .Center, style: st }) { mut v =>
         if !c.read_only { v.on_click(Msg.Branch) }
-        s2blood.views.draw_icon(mut v, "icon", .GitBranch, icon, p.muted)
+        s2blood.views.draw_icon_cached(mut v, "icon", .GitBranch, icon, p.muted, c.theme, c.icons)
         v.text("label", fitted, lbl_st)
     }
     v.describe_label(if c.workspace.worktree.is_empty() {
@@ -1061,8 +1056,8 @@ priv fn model_choice(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, 
     let chev_extra: f32 = if c.read_only { 0.0 } else { 17.0 }
     let glyph_extra: f32 = 17.0
     let text_budget = std.num.max<f32>(24.0, box_room - 16.0 - chev_extra - glyph_extra)
-    let main_font = ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM)
-    let eff_font = ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_REGULAR)
+    let main_font = ui.Font.sized(s2blood.views.TEXT_PT, s2blood.tokens.FACE_SANS_MEDIUM)
+    let eff_font = ui.Font.sized(s2blood.views.TEXT_PT, s2blood.tokens.FACE_SANS_REGULAR)
     let main_st = v.style(ui.Style {
         font: main_font
         color: .Some(if c.read_only { p.muted } else { p.text })
@@ -1089,7 +1084,7 @@ priv fn model_choice(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, 
             v.describe(if c.picking { ui.EXPANDED } else { 0u8 }, "")
         }
         v.describe_label(full)
-        provider_glyph(mut v, "provider", if c.read_only { p.faint } else { p.accent })
+        provider_glyph(c, mut v, "provider", if c.read_only { p.faint } else { p.accent })
 
         if !effort.is_empty() {
             let eff_w = v.measure_text(effort, eff_font)
@@ -1106,13 +1101,13 @@ priv fn model_choice(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, 
             v.text("model", fitted_main, main_st)
         }
         if !c.read_only {
-            s2blood.views.draw_icon(mut v, "chev", if c.picking { .ChevronUp } else { .ChevronDown }, 12.0, p.faint)
+            s2blood.views.draw_icon_cached(mut v, "chev", if c.picking { .ChevronUp } else { .ChevronDown }, 12.0, p.faint, c.theme, c.icons)
         }
     }
 }
 
 priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: bool, inner_w: f32) {
-    let t = s2blood.tokens.S2Tokens.of(c.theme)
+    let t = s2blood.tokens.S2Tokens.of_preset(c.preset, c.theme)
     let acts = c.actions()
     let show_queue = acts.queue is Ability.Enabled
     let show_interrupt = !(acts.interrupt is Ability.Hidden)
@@ -1220,7 +1215,7 @@ priv fn bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors, compact: 
             v.row("attach", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: attach_st }) { mut v =>
                 v.on_click(Msg.Attach)
                 v.describe_label("Attach file")
-                s2blood.views.draw_icon(mut v, "icon", .Paperclip, 15.0, p.muted)
+                s2blood.views.draw_icon_cached(mut v, "icon", .Paperclip, 15.0, p.muted, c.theme, c.icons)
             }
         }
         if show_branch {
@@ -1360,17 +1355,21 @@ priv fn read_only_bar(c: Composer, mut v: ui.View<Msg>, p: s2blood.views.Colors,
     }
 }
 
-/// Declares the floating rounded S2Code composer card (`radius: 14.0`, `pad: 12pt`):
-/// picker and mention popovers when open, attachment chips, draft editor, and single clean bottom toolbar.
+/// Declares the floating rounded S2Code composer card (`rounded-2xl` = `16.0pt`, `pad: 12pt`):
+/// Light uses `var(--card)` (`#ffffff`) with subtle 5% shadow; Dark uses `var(--surface-raised)` (`#1f2835`).
 pub fn draw(c: Composer, mut v: ui.View<Msg>, compact: bool = false, card_width: f32 = 0.0) {
-    let p = s2blood.views.Colors.of(c.theme)
+    let p = s2blood.views.Colors.of_preset(c.theme, c.preset)
+    let dark = c.theme is .Dark
     let room = if card_width > 0.0 { card_width - 26.0 } else { composer_inner_width(mut v, compact) }
     let card = v.style(ui.Style {
-        bg: .Some(p.surface)
-        border: .Some(p.border)
+        bg: .Some(if dark { p.raised } else { p.surface })
+        border: .Some(if dark { p.border_strong } else { p.border })
         border_w: 1.0
-        radius: 14.0
+        radius: 16.0
         pad: ui.Insets.all(12.0)
+        shadow_blur: if dark { 0.0 } else { 4.0 }
+        shadow_dy: if dark { 0.0 } else { 1.0 }
+        shadow_alpha: if dark { 0.0 } else { 0.05 }
         clip_children: true
     })
     let ro_room = if card_width > 0.0 { room } else { composer_inner_width(mut v, true) }

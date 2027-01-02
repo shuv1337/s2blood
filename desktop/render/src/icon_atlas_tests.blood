@@ -1,0 +1,188 @@
+namespace s2blood.render
+
+priv fn count_non_transparent_pixels(ras: RasterIcon) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i + 3u64 < ras.pixels.len() {
+        if ras.pixels[i + 3u64] > 0u8 { n += 1u64 }
+        i += 4u64
+    }
+    n
+}
+
+test "IconAtlas rasterizes crisp 1x and 2x Retina Lucide, Pierre Markdown M, and Provider SVGs via pkg/svg" {
+    // 1. Pierre green Markdown `M` (`#199f43` light / `#5ecc71` dark) at 1x (16px) and 2x Retina (32px)
+    let .Some(md_light_1x) = rasterize_icon_svg(.PierreFile(.Markdown), 16u32, 0u32, .Light) else { assert false; return }
+    let .Some(md_dark_2x) = rasterize_icon_svg(.PierreFile(.Markdown), 32u32, 0u32, .Dark) else { assert false; return }
+    assert md_light_1x.width == 16u32 && md_light_1x.height == 16u32 && md_light_1x.pixels.len() == 16u64 * 16u64 * 4u64
+    assert md_dark_2x.width == 32u32 && md_dark_2x.height == 32u32 && md_dark_2x.pixels.len() == 32u64 * 32u64 * 4u64
+    assert count_non_transparent_pixels(md_light_1x) > 40u64
+    assert count_non_transparent_pixels(md_dark_2x) > 160u64
+
+    // Verify green channel dominates red & blue on the rendered Pierre Markdown `M` pixels
+    let saw_green_light = false
+    let i = 0u64
+    while i + 3u64 < md_light_1x.pixels.len() {
+        let r = md_light_1x.pixels[i]
+        let g = md_light_1x.pixels[i + 1u64]
+        let b = md_light_1x.pixels[i + 2u64]
+        let a = md_light_1x.pixels[i + 3u64]
+        if a > 180u8 && g > r && g > b && g >= 130u8 {
+            saw_green_light = true
+            break
+        }
+        i += 4u64
+    }
+    assert saw_green_light
+
+    let saw_green_dark = false
+    let j = 0u64
+    while j + 3u64 < md_dark_2x.pixels.len() {
+        let r = md_dark_2x.pixels[j]
+        let g = md_dark_2x.pixels[j + 1u64]
+        let b = md_dark_2x.pixels[j + 2u64]
+        let a = md_dark_2x.pixels[j + 3u64]
+        if a > 180u8 && g > r && g > b && g >= 180u8 {
+            saw_green_dark = true
+            break
+        }
+        j += 4u64
+    }
+    assert saw_green_dark
+
+    // 2. Every provider brand logo rasterizes non-empty anti-aliased RGBA8 pixels
+    for brand in [ProviderBrand.Antigravity, .Codex, .Claude, .OpenCode, .Cursor] {
+        let .Some(ras) = rasterize_icon_svg(.Provider(brand), 32u32, 0xd35c46u32, .Dark) else { assert false; return }
+        assert ras.width == 32u32 && ras.height == 32u32
+        assert count_non_transparent_pixels(ras) > 64u64
+    }
+
+    // 3. Core Lucide shell icons rasterize cleanly at 1x (24px) and 2x (48px)
+    for ic in [
+        LucideIcon.Sidebar, .Inspector, .Chat, .Search, .Filter, .Compose,
+        .GitBranch, .GitPr, .GitMerge, .Folder, .FileDiff, .Settings,
+        .Paperclip, .Plus, .Close, .Copy, .Fork, .Reply, .CheckCircle,
+    ] {
+        let .Some(r1) = rasterize_icon_svg(.Lucide(ic), 24u32, 0xe7ecf3u32, .Dark) else { assert false; return }
+        let .Some(r2) = rasterize_icon_svg(.Lucide(ic), 48u32, 0x1c1a17u32, .Light) else { assert false; return }
+        assert count_non_transparent_pixels(r1) > 18u64
+        assert count_non_transparent_pixels(r2) > 60u64
+    }
+}
+
+test "IconAtlas enforces explicit MAX_IMAGES = 256 slot budget, caches hits, and evicts LRU slots" {
+    // Budget above 256 clamps strictly to WINDOW_MAX_IMAGES (256)
+    let clamped = IconAtlas.with_budget(999u64, .Retina2x)
+    assert clamped.budget() == WINDOW_MAX_IMAGES
+    assert IconAtlas.new().budget() == ICON_ATLAS_DEFAULT_BUDGET
+    assert ICON_ATLAS_DEFAULT_BUDGET < WINDOW_MAX_IMAGES
+
+    // Small 4-slot budget verifies cache hit tracking and deterministic LRU eviction
+    let atlas = IconAtlas.with_budget(4u64, .Retina2x)
+    assert atlas.ensure_rasterized(.Lucide(.Sidebar), 15.0, 0xe7ecf3u32, .Dark)
+    assert atlas.ensure_rasterized(.Lucide(.Inspector), 15.0, 0xe7ecf3u32, .Dark)
+    assert atlas.ensure_rasterized(.Lucide(.Chat), 15.0, 0xe7ecf3u32, .Dark)
+    assert atlas.ensure_rasterized(.PierreFile(.Markdown), 12.0, 0u32, .Dark)
+    assert atlas.slot_count() == 4u64
+    assert atlas.raster_misses == 4u64 && atlas.raster_hits == 0u64 && atlas.gpu_evictions == 0u64
+
+    // Repeat access is a cache hit (0 extra rasterizations, bumps Sidebar LRU recency)
+    assert atlas.ensure_rasterized(.Lucide(.Sidebar), 15.0, 0xe7ecf3u32, .Dark)
+    assert atlas.slot_count() == 4u64
+    assert atlas.raster_hits == 1u64 && atlas.raster_misses == 4u64
+
+    // Inserting a 5th distinct icon evicts the oldest (`Inspector`) without exceeding budget 4
+    assert atlas.ensure_rasterized(.Provider(.Antigravity), 12.0, 0xd35c46u32, .Dark)
+    assert atlas.slot_count() == 4u64
+    assert atlas.gpu_evictions == 1u64
+
+    // `Sidebar` stayed hot (still a cache hit!), while `Inspector` was evicted (misses on re-request)
+    assert atlas.ensure_rasterized(.Lucide(.Sidebar), 15.0, 0xe7ecf3u32, .Dark)
+    assert atlas.raster_hits == 2u64
+    assert atlas.ensure_rasterized(.Lucide(.Inspector), 15.0, 0xe7ecf3u32, .Dark)
+    assert atlas.slot_count() == 4u64
+    assert atlas.gpu_evictions == 2u64
+}
+
+test "pierre_kind_for_path and provider_brand_for_id classify S2Code file types and providers" {
+    assert pierre_kind_for_path("docs/RUNE-DESKTOP-ARCHITECTURE.md") is .Markdown
+    assert pierre_kind_for_path("notes.mdx") is .Markdown
+    assert pierre_kind_for_path("desktop/app/live.blood") is .Blood
+    assert pierre_kind_for_path("src/main.rs") is .Rust
+    assert pierre_kind_for_path("apps/web/src/App.tsx") is .TypeScript
+    assert pierre_kind_for_path("scripts/build.mjs") is .JavaScript
+    assert pierre_kind_for_path("tools/check.py") is .Python
+    assert pierre_kind_for_path("package.json") is .Json
+    assert pierre_kind_for_path(".github/workflows/ci.yml") is .Yaml
+    assert pierre_kind_for_path("Cargo.toml") is .Toml
+    assert pierre_kind_for_path("desktop/build.sh") is .Shell
+    assert pierre_kind_for_path("apps/web/src/index.css") is .Css
+    assert pierre_kind_for_path(".gitignore") is .Git
+    assert pierre_kind_for_path("wave1-demo-dark.png") is .Image
+
+    assert provider_brand_for_id("antigravity") is .Antigravity
+    assert provider_brand_for_id("Gemini Neon") is .Antigravity
+    assert provider_brand_for_id("codex") is .Codex
+    assert provider_brand_for_id("claudeAgent") is .Claude
+    assert provider_brand_for_id("opencode") is .OpenCode
+    assert provider_brand_for_id("cursor") is .Cursor
+}
+
+priv fn mock_image_id(seed: u64) -> ui.ImageId {
+    let slot_n = ((seed % 64u64) + 1u64).to_u32()
+    match ui.ExternalSlot.new(slot_n) {
+        .Some(slot) => ui.ImageId.external(slot)
+        .None => ui.ImageId.none()
+    }
+}
+
+test "IconAtlas.table() exports MRU slots across Dark->Light->Dark toggles and ensure_rasterized clears evicted image_id" {
+    // 1. Simulate > ICON_TABLE_CAP (96) uploaded slots across Dark -> Light -> Dark re-touch
+    let atlas = IconAtlas.with_budget(192u64, .Retina2x)
+
+    // Seed 52 Dark icons first (slots 0..52, starting with Markdown at index 0 & Antigravity at index 1)
+    assert atlas.ensure_rasterized(.PierreFile(.Markdown), 12.0, 0u32, .Dark)
+    assert atlas.ensure_rasterized(.Provider(.Antigravity), 12.0, 0xd35c46u32, .Dark)
+    for step in 0u32..50u32 {
+        assert atlas.ensure_rasterized(.Lucide(.Sidebar), 14.0, 0x100000u32 + step, .Dark)
+    }
+    let md_id = mock_image_id(0u64)
+    let ag_id = mock_image_id(1u64)
+    for i in 0u64..atlas.slots.len() {
+        atlas.slots[i].image_id = mock_image_id(i)
+    }
+
+    // Switch to Light: insert 64 new Light icons (total 116 uploaded slots > ICON_TABLE_CAP = 96!)
+    for step in 0u32..64u32 {
+        assert atlas.ensure_rasterized(.Lucide(.Inspector), 14.0, 0x200000u32 + step, .Light)
+    }
+    for i in 52u64..atlas.slots.len() {
+        atlas.slots[i].image_id = mock_image_id(i)
+    }
+    assert atlas.slot_count() == 116u64 && atlas.uploaded_count() == 116u64
+
+    // Switch back to Dark: touch early slots 0 (`Markdown`) and 1 (`Antigravity`) so their `last_used` becomes MRU!
+    assert atlas.ensure_rasterized(.PierreFile(.Markdown), 12.0, 0u32, .Dark)
+    assert atlas.ensure_rasterized(.Provider(.Antigravity), 12.0, 0xd35c46u32, .Dark)
+
+    // `atlas.table()` MUST export the 96 most-recently-used slots — including slot 0 (`Markdown`) & slot 1 (`Antigravity`)!
+    let tbl = atlas.table()
+    assert tbl.len() == ICON_TABLE_CAP
+    assert tbl.lookup(.PierreFile(.Markdown), 12.0, 0u32, .Dark) == md_id
+    assert tbl.lookup(.Provider(.Antigravity), 12.0, 0xd35c46u32, .Dark) == ag_id
+
+    // 2. CPU-only `ensure_rasterized` eviction MUST NOT preserve an evicted victim's old GPU `image_id`!
+    let tiny = IconAtlas.with_budget(2u64, .Retina2x)
+    assert tiny.ensure_rasterized(.Lucide(.Sidebar), 15.0, 0xe7ecf3u32, .Dark)
+    assert tiny.ensure_rasterized(.Lucide(.Chat), 15.0, 0xe7ecf3u32, .Dark)
+    let chat_id = mock_image_id(9u64)
+    tiny.slots[0].image_id = mock_image_id(8u64)
+    tiny.slots[1].image_id = chat_id
+    // Touch slot 1 (`Chat`), making slot 0 (`Sidebar`) the LRU victim, then rasterize `Settings` on CPU:
+    assert tiny.ensure_rasterized(.Lucide(.Chat), 15.0, 0xe7ecf3u32, .Dark)
+    assert tiny.ensure_rasterized(.Lucide(.Settings), 15.0, 0xe7ecf3u32, .Dark)
+    assert tiny.uploaded_count() == 1u64
+    let tiny_tbl = tiny.table()
+    assert tiny_tbl.lookup(.Lucide(.Settings), 15.0, 0xe7ecf3u32, .Dark).is_none()
+    assert tiny_tbl.lookup(.Lucide(.Chat), 15.0, 0xe7ecf3u32, .Dark) == chat_id
+}

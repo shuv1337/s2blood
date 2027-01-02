@@ -244,6 +244,8 @@ priv struct Key { group: u64, newest: u64, thread: u64 }
 
 pub struct Sidebar {
     pub theme: ui.tokens.Theme = .Dark
+    pub preset: s2blood.tokens.BuiltInThemeId = .S2Code
+    pub icons: s2blood.render.IconTable = s2blood.render.IconTable.empty()
     pub width: f32 = 288.0
     /// Unix seconds now, for the row timestamps.
     pub now_s: u64 = 0
@@ -844,12 +846,12 @@ priv struct Looks {
     merged: ui.Color
 }
 
-priv fn small_digits() -> ui.Font { ui.Font { tabular_digits: true, ..ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_REGULAR) } }
-priv fn label_font() -> ui.Font { ui.Font.sized(s2blood.views.SMALL_PT, ui.FACE_MEDIUM) }
-priv fn name_font() -> ui.Font { ui.Font.sized(s2blood.views.TEXT_PT, ui.FACE_MEDIUM) }
+priv fn small_digits() -> ui.Font { ui.Font { tabular_digits: true, ..ui.Font.sized(s2blood.views.SMALL_PT, s2blood.tokens.FACE_SANS_REGULAR) } }
+priv fn label_font() -> ui.Font { ui.Font.sized(s2blood.views.SMALL_PT, s2blood.tokens.FACE_SANS_MEDIUM) }
+priv fn name_font() -> ui.Font { ui.Font.sized(s2blood.views.TEXT_PT, s2blood.tokens.FACE_SANS_MEDIUM) }
 
-priv fn looks(mut v: ui.View<Msg>, theme: ui.tokens.Theme, p: s2blood.views.Colors) -> Looks {
-    let t = s2blood.tokens.S2Tokens.of(theme)
+priv fn looks(mut v: ui.View<Msg>, theme: ui.tokens.Theme, preset: s2blood.tokens.BuiltInThemeId, p: s2blood.views.Colors) -> Looks {
+    let t = s2blood.tokens.S2Tokens.of_preset(preset, theme)
     let text = s2blood.views.TEXT_PT
     let ok = ui.Color.from_rgb(t.ok, 1.0)
     let merged = ui.Color.from_rgb(t.pr_merged, 1.0)
@@ -862,8 +864,8 @@ priv fn looks(mut v: ui.View<Msg>, theme: ui.tokens.Theme, p: s2blood.views.Colo
         guide: v.style(ui.Style { bg: .Some(p.border) })
         label: v.style(ui.Style { font: label_font(), color: .Some(p.faint) })
         name: v.style(ui.Style { font: name_font(), color: .Some(p.muted) })
-        title: v.style(ui.Style { font: ui.Font.sized(text, ui.FACE_REGULAR), color: .Some(p.muted) })
-        fresh: v.style(ui.Style { font: ui.Font.sized(text, ui.FACE_MEDIUM), color: .Some(p.text) })
+        title: v.style(ui.Style { font: ui.Font.sized(text, s2blood.tokens.FACE_SANS_REGULAR), color: .Some(p.muted) })
+        fresh: v.style(ui.Style { font: ui.Font.sized(text, s2blood.tokens.FACE_SANS_MEDIUM), color: .Some(p.text) })
         count: v.style(ui.Style { font: small_digits(), color: .Some(p.faint) })
         time: v.style(ui.Style { font: ui.Font { align: .Right, ..small_digits() }, color: .Some(p.faint) })
         linked: v.style(ui.Style { font: small_digits(), color: .Some(merged) })
@@ -915,9 +917,9 @@ priv fn action(mut v: ui.View<Msg>, key: str, label: str, icon: s2blood.views.S2
     tile(mut v, key, "action", label, icon, 22.0, 13.0, false, p, .Some(move msg))
 }
 
-priv fn chevron(mut v: ui.View<Msg>, open: bool, p: s2blood.views.Colors) {
+priv fn chevron(m: Sidebar, mut v: ui.View<Msg>, open: bool, p: s2blood.views.Colors) {
     let icon: s2blood.views.S2Icon = if open { .ChevronDown } else { .ChevronRight }
-    s2blood.views.draw_icon(mut v, "fold", icon, MARK, p.faint)
+    s2blood.views.draw_icon_cached(mut v, "fold", icon, MARK, p.faint, m.theme, m.icons)
 }
 
 /// The head of Working, or of the Inbox when `section` is one of its sections. The Inbox is
@@ -931,7 +933,7 @@ priv fn section_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, count: u6
         v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
             v.text_box("label", if inbox { "Inbox" } else { section.label() }, .Fill, .Fixed(14.0), k.label)
             if !inbox { v.text("count", s2blood.views.grouped(count), k.count) }
-            if !inbox || !open { chevron(mut v, open, p) }
+            if !inbox || !open { chevron(m, mut v, open, p) }
         }
     }
 }
@@ -943,7 +945,7 @@ priv fn group_row(m: Sidebar, mut v: ui.View<Msg>, group: u64, count: u64, p: s2
         v.on_click(Msg.ToggleGroup { group })
         v.describe(if open { ui.EXPANDED } else { 0u8 }, if g.unfinished == 0 { "all done" } else { "" })
         v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
-            chevron(mut v, open, p)
+            chevron(m, mut v, open, p)
             let prs = if g.prs > 0 { s2blood.views.grouped(g.prs) } else { "" }
             let tally = if g.unfinished == 0 { "" } else { s2blood.views.grouped(count) }
             // Row insets, the chevron and the gaps around what follows the name.
@@ -974,7 +976,7 @@ priv fn project_row(m: Sidebar, mut v: ui.View<Msg>, section: Section, project: 
         v.on_click(Msg.ToggleProject { section, project })
         v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
         v.row("in", ui.Box { style: k.lead, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
-            chevron(mut v, open && count > 0, p)
+            chevron(m, mut v, open && count > 0, p)
             let tally = s2blood.views.grouped(count)
             let room = m.width - 2.0 * LIST_PAD - 2.0 * INSET - 24.0 - v.measure_text(tally, small_digits())
             v.text_box("name", s2blood.views.fit_title(mut v, pr.name, name_font(), room), .Fill, .Fixed(16.0), k.name)
@@ -1116,7 +1118,7 @@ priv fn list(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
     let pad = v.style(ui.Style { pad: ui.Insets { left: LIST_PAD, right: LIST_PAD } })
     v.stack("rows", ui.Box { style: pad, h: .Fill }) { mut v =>
         let w = m.window()
-        let k = looks(mut v, m.theme, p)
+        let k = looks(mut v, m.theme, m.preset, p)
         let at = ui.ListAt { first: w.first, end: w.end, anchor: w.anchor, top: w.top, sticky: .None, count: m.rows.len() }
         v.list("list", ui.Box { h: .Fill }, at) { mut v =>
             for i in w.first..w.end {
@@ -1150,7 +1152,7 @@ priv fn drawer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
         v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
         v.text_box("label", "Settled", .Fill, .Fixed(14.0), v.style(ui.Style { font: label_font(), color: .Some(p.faint) }))
         v.text("count", s2blood.views.grouped(m.settled_total()), v.style(ui.Style { font: small_digits(), color: .Some(p.faint) }))
-        chevron(mut v, open, p)
+        chevron(m, mut v, open, p)
     }
 }
 
@@ -1161,7 +1163,7 @@ priv fn footer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
             tool(mut v, "settings", if m.settings_attention { "Settings, needs attention" } else { "Settings" }, .Settings, 24.0, 17.0, false, p, .Some(Msg.Settings))
             if m.settings_attention {
                 v.row("badge", ui.Box { justify: .End }) { mut v =>
-                    s2blood.views.dot(mut v, "attention", 7.0, ui.Color.from_rgb(0xff9900, 1.0))
+                    s2blood.views.dot(mut v, "attention", 7.0, p.warn)
                 }
             }
         }
@@ -1181,7 +1183,7 @@ priv fn footer(m: Sidebar, mut v: ui.View<Msg>, p: s2blood.views.Colors) {
 /// Declares the sidebar: the brand bar, search, the virtual list, the Settled drawer and the
 /// footer. Nothing is ruled off: the footer sits on the same well as the list.
 pub fn draw(m: Sidebar, mut v: ui.View<Msg>) {
-    let p = s2blood.views.Colors.of(m.theme)
+    let p = s2blood.views.Colors.of_preset(m.theme, m.preset)
     let well = v.style(ui.Style { bg: .Some(p.well) })
     v.col("sidebar", ui.Box { style: well, w: .Fixed(m.width), h: .Fill }) { mut v =>
         top(m, mut v, p)
