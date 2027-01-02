@@ -472,7 +472,7 @@ test "a delivery warning stays with the draft it is about, and a later message g
         assert s.delivery() == .Some(.Failed) && s.desk.composer.text() == "New work"
         s.select_thread(1)
         assert s.delivery() is .None
-        s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+        s.receive(Notice { slot: 1, thread: "made", change: .Created("p", again + 1) })
         s.request(.NewThread { project: .Some(0) })
         assert s.delivery() is .None && s.desk.composer.text() == "New work"
         // The warning and its serial threshold moved to the created thread: an older `.Sent`
@@ -572,7 +572,7 @@ test "a created thread owns what its composer holds from then on" {
     s.desk.composer.set_text("Fresh")
     update_live(mut s, composer_msg(.Send), mut cmds)
     assert s.creating == 1 && s.draft.id == "project:p"
-    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p", 1) })
     assert s.opened.id == "made" && s.draft.id == "thread:made"
     // The message to the new thread failed after the thread itself was made.
     s.receive(failed(Outbound { thread: "made", submission: message("Fresh") }, true))
@@ -603,7 +603,7 @@ test "a thread made after the user moved to another project leaves that project'
     // The create is still out when the user turns to the other project.
     update_live(mut s, .NextProject, mut cmds)
     assert s.project.id == "q" && s.desk.composer.text() == "Other project" && s.draft.id == "project:q"
-    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p", 1) })
     assert s.opened.id == "made" && s.draft.id == "project:q" && s.desk.composer.text() == "Other project"
     // The new thread opens empty, and the other project still has its draft.
     s.receive(Notice { slot: 1, change: .Row(LiveRow { id: "made", project: "p", active: "", view: s2blood.views.sidebar.Thread { title: "Fresh" } }) })
@@ -612,7 +612,7 @@ test "a thread made after the user moved to another project leaves that project'
     assert s.desk.composer.text() == "Other project"
     // A second create is out from q when a late answer for one from p arrives. It does not take q's composer.
     update_live(mut s, composer_msg(.Send), mut cmds)
-    s.receive(Notice { slot: 1, thread: "late", change: .Created("p") })
+    s.receive(Notice { slot: 1, thread: "late", change: .Created("p", 1) })
     assert s.creating == 1 && s.opened.id == "late" && s.draft.id == "project:q"
 }
 
@@ -1300,7 +1300,7 @@ priv fn link_notices(out: std.sync.Channel<Notice>, mut seen: Vec<Notice>) -> bo
     while out.try_recv() is .Ok(n) {
         assert !(n.change is .Error)
         if n.change is .Offline(_) { down = true }
-        if n.change is .Created | .Offline(_) | .SendFailed { .. } { seen.push(move n) }
+        if n.change is .Created(_, _) | .Offline(_) | .SendFailed { .. } { seen.push(move n) }
     }
     down
 }
@@ -1410,7 +1410,7 @@ test "a socket that breaks under a write reports the link down before it returns
             let _ = link_notices(out, mut later)
         }
         // The thread was made, the link went down, and only then did the draft come back.
-        assert later.len() == 3 && later[0].change is .Created
+        assert later.len() == 3 && later[0].change is .Created(_, _)
         assert later[1].change is .Offline(reason) && reason is .Network
         assert later[2].change is .SendFailed { send, uncertain } && uncertain && send.thread == later[0].thread && send.submission.text == "Fresh"
         for n in move later { t.receive(move n) }
@@ -1574,7 +1574,7 @@ test "a project delivery warning carries across Created until message.dispatch i
     // User retries: thread.create succeeds, emitting `.Created` before `message.dispatch` completes.
     update_live(mut s, composer_msg(.Send), mut cmds)
     assert s.sends == 2 && s.creating == 1 && s.delivery() == .Some(.Uncertain)
-    s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+    s.receive(Notice { slot: 1, thread: "made", change: .Created("p", 2) })
     assert s.opened.id == "made" && s.draft.id == "thread:made"
     // The warning stays attached to the new thread, not dropped on `.Created`, and project is clear.
     assert s.delivery() == .Some(.Uncertain)
@@ -1631,6 +1631,31 @@ test "a project delivery warning carries across Created until message.dispatch i
             assert live.servers[0].undelivered.lookup("thread:${live.opened.id}") is .Some(w) && w.kind == .Uncertain
         }
     }
+
+    // Concurrent creates on the same project: create #1 (serial 2) is in flight, user starts
+    // create #2 (serial 3) which fails first -> late `.Created` from create #1 must NOT steal
+    // create #2's newer warning from `project:p`.
+    let r = live_fixture(.Dark, false)?
+    r.sends = 1
+    r.request(.NewThread { project: .Some(0) })
+    r.desk.composer.set_text("First create")
+    update_live(mut r, composer_msg(.Send), mut cmds)
+    assert r.sends == 2 && r.creating == 1
+    // Navigate away and back so a second create can start while #1 is still unanswered.
+    r.select_thread(0)
+    r.request(.NewThread { project: .Some(0) })
+    r.desk.composer.set_text("Second create")
+    update_live(mut r, composer_msg(.Send), mut cmds)
+    assert r.sends == 3 && r.creating == 1
+    // Create #2 fails first, setting a project warning with after == 3.
+    r.receive(failed(Outbound { thread: "", project: "p", serial: 3, submission: message("Second create") }, false))
+    assert r.delivery() == .Some(.Failed)
+    assert r.servers[0].undelivered.lookup("project:p") is .Some(w2) && w2.after == 3
+    // Late `.Created` for create #1 (serial 2) arrives: serial 2 <= after 3, so project:p keeps its warning.
+    r.receive(Notice { slot: 1, thread: "first-made", change: .Created("p", 2) })
+    assert r.delivery() == .Some(.Failed)
+    assert r.servers[0].undelivered.lookup("project:p") is .Some(still) && still.after == 3
+    assert r.servers[0].undelivered.lookup("thread:first-made") is .None
 }
 
 test "a late side-chat refusal restores into the visible side composer after switching its parent thread" {
@@ -1669,6 +1694,16 @@ test "a late side-chat refusal restores into the visible side composer after swi
     s.receive(Notice { slot: 2, change: .SendFailed { send: other_server, uncertain: false } })
     assert s.side_composer.text() == "Late side draft"
     assert s.servers[1].drafts.lookup("thread:chat") is .Some(d) && d.text == "Other server"
+
+    // Disconnect bumps binding.generation via `.Offline` before `.SendFailed` arrives:
+    // side_composer.queued must still clear to 0 while the draft and Uncertain warning restore.
+    let d = two_composers(.Dark)?
+    let d_gen = d.binding.generation
+    d.side_composer.queued = 1
+    d.receive(Notice { slot: 1, change: .Offline(.Network) })
+    assert d.binding.generation != d_gen && d.side_composer.queued == 0
+    d.receive(failed(Outbound { thread: "chat", parent: "t", side_gen: d_gen, queue: true, submission: message("Dropped queued") }, true))
+    assert d.side_composer.queued == 0 && d.side_composer.text() == "Dropped queued" && d.side_delivery() == .Some(.Uncertain)
 }
 
 priv fn stalled_upload_server(listener: std.os.Fd, stalled: std.sync.Channel<bool>, closed: std.sync.Channel<bool>) needs { s2blood.net.Transport } fails { std.sys.IoError } {

@@ -242,9 +242,12 @@ priv fn Live.warn_undelivered(mut s: Live, i: u64, id: str, uncertain: bool) {
     s.servers[i].undelivered.insert(id.clone(), Undelivered { kind: if graver { .Uncertain } else { .Failed }, after: s.sends })
 }
 
-/// Moves a draft's delivery warning onto `to`, keeping the graver kind and higher threshold
-/// if `to` already has one.
-fn Live.carry_undelivered(mut s: Live, i: u64, from: str, to: str) {
+/// Moves a draft's delivery warning onto `to` if send `serial` was made after the warning
+/// (so a late `.Created` from an earlier attempt cannot take a newer failed send's warning).
+/// Keeps the graver kind and higher threshold if `to` already has one.
+fn Live.carry_undelivered(mut s: Live, i: u64, from: str, to: str, serial: u64) {
+    let .Some(existing_from) = s.servers[i].undelivered.lookup(from) else { return }
+    if serial <= existing_from.after { return }
     let warning = s.servers[i].undelivered.remove(from) ?? return
     if to == "" { return }
     if s.servers[i].undelivered.remove(to) is .Some(existing) {

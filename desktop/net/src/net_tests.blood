@@ -834,3 +834,137 @@ test "received counts every byte read: a pong, half a frame and its text" {
         }
     }
 }
+
+priv fn tls_upload_server(
+    listener: std.os.Fd,
+    leaf_der: Vec<u8>,
+    leaf_key: [u8; 32],
+    port: u16,
+    stalled: std.sync.Channel<bool>,
+    closed: std.sync.Channel<bool>,
+) needs { Transport } fails { Error } {
+    let srv_key = tls.ServerKey.p256(leaf_key) catch { _ => fail Error.Protocol }
+    let server = tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [leaf_der.clone()], key: move srv_key, names: ["connect.example.test"] }],
+        fallback: .None,
+        alpn: ["http/1.1"],
+    }) catch { _ => fail Error.Protocol }
+    defer server.close()
+
+    // 1. Multi-chunk (> 256 KiB) TLS 1.3 upload: send HTTP 204 then close without close_notify
+    //    (exercising both multi-chunk TLS cursor writes and try_recv_conn trailing-record handling).
+    let s1 = tls_accept_stream(listener, server)?
+    let conn1 = Conn.Tls(move s1)
+    {
+        defer conn1.abort()
+        let req1 = tls_incoming(mut conn1)?
+        let want_len: u64 = 320 << 10
+        assert req1.starts_with("POST /api/attachments/upload/tls-ok.signed HTTP/1.1\r\n")
+        assert req1.contains("\r\nHost: connect.example.test:$port\r\n")
+        assert req1.contains("\r\nContent-Length: $want_len\r\n") && !req1.contains("Authorization:")
+        assert req1.ends_with("xyz")
+        tls_send_all(mut conn1, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")?
+    }
+
+    // 2. Stalled TLS 1.3 upload: read POST, stall without 204, observe prompt abort on cancel_upload.
+    let s2 = tls_accept_stream(listener, server)?
+    let conn2 = Conn.Tls(move s2)
+    defer conn2.abort()
+    let req2 = tls_incoming(mut conn2)?
+    assert req2.starts_with("POST /api/attachments/upload/tls-stall.signed HTTP/1.1\r\n")
+    assert req2.ends_with("\r\n\r\ntls-stall")
+    let _ = stalled.send(true)
+    let drain = std.bytes.Bytes.new()
+    let gone = try receive(mut conn2, mut drain, deadline(4000))
+    assert gone is .Ok(false) | .Err(_)
+    let _ = closed.send(true)
+}
+
+test "non-blocking upload completes over TLS 1.3 across multiple chunks and aborts promptly on cancel_upload" {
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 0 },
+        not_after: std.time.Timestamp { ns: 4_102_444_800_000_000_000 },
+    }
+    let ca_key = [3u8; 32]
+    let leaf_key = [4u8; 32]
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Upload Test Root CA",
+        key: ca_key,
+        serial: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        "connect.example.test",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+    )?
+
+    provide { TlsTestLive } {
+        std.sys.TlsRoots.Test.set_der([ca_der])
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let tls_at = Endpoint {
+            address: std.sys.SocketAddr.localhost(port),
+            host: "connect.example.test",
+            port,
+            tls: true,
+            timeout_ms: 4000,
+        }
+        let m = Manager.new()
+        defer m.close()
+        m.clients.push_linear(Client {
+            at: tls_at, descriptor: "", bearer: "tls-tok", state: .Online,
+            router: Router { env: "tls-upload", pending: [] }, socket: Vec.new_linear<WebSocket>(),
+        })
+        let stalled = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move stalled)
+        let closed = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move closed)
+        scope {
+            let server_leaf = leaf_der.clone()
+            let t = fork { tls_upload_server(l, server_leaf, leaf_key, port, stalled, closed)? }
+            defer { assert std.tasks.Task.join(move t) is .Ok(_) }
+
+            // 1. Multi-chunk TLS 1.3 upload completes with HTTP 204.
+            let body = std.bytes.Bytes.new()
+            let want_len: u64 = 320 << 10
+            for _ in 0..want_len - 3 { body.push_byte(97u8) }
+            body.push_str("xyz")
+            m.clients[0].start_upload("/api/attachments/upload/tls-ok.signed", move body, false)?
+            let end1 = deadline(4000)
+            let steps: u64 = 0
+            loop {
+                assert std.perf.now_ns() < end1
+                steps += 1
+                match m.clients[0].poll_upload() {
+                    .Done => break
+                    .Progress => {}
+                    .Waiting => std.sys.Clock.sleep(std.time.millis(2))
+                    _ => assert false
+                }
+            }
+            assert steps >= 2 && m.clients[0].poll_upload() is .Idle
+
+            // 2. Stalled TLS 1.3 upload aborts promptly on cancel_upload.
+            let body2 = std.bytes.Bytes.new()
+            body2.push_str("tls-stall")
+            m.clients[0].start_upload("/api/attachments/upload/tls-stall.signed", move body2, false)?
+            let end2 = deadline(4000)
+            while stalled.try_recv() is .Err(_) {
+                assert std.perf.now_ns() < end2
+                let p = m.clients[0].poll_upload()
+                assert p is .Progress | .Waiting
+                if p is .Waiting { std.sys.Clock.sleep(std.time.millis(2)) }
+            }
+            let t0 = std.perf.now_ns()
+            m.clients[0].cancel_upload()
+            assert m.clients[0].poll_upload() is .Idle
+            assert closed.recv()?
+            assert std.perf.now_ns() - t0 < 2_000_000_000
+        }
+    }
+}

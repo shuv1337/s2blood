@@ -73,7 +73,9 @@ linear struct UploadTransfer {
     priv until: u64
     priv phase: UploadPhase
     priv head: std.bytes.Bytes
+    priv head_at: u64 = 0
     priv body: std.bytes.Bytes
+    priv body_at: u64 = 0
     priv rx: std.bytes.Bytes
 }
 
@@ -92,7 +94,7 @@ fn UploadTransfer.abort(move u: UploadTransfer) needs { std.sys.Net } {
 }
 
 fn UploadTransfer.step(move u: UploadTransfer, mut dst: Vec<UploadTransfer>) -> UploadPoll needs { Transport } {
-    let UploadTransfer { at, until, phase, head, body, rx } = move u
+    let UploadTransfer { at, until, phase, head, head_at, body, body_at, rx } = move u
     let cur = move phase
     let moved = false
     loop {
@@ -107,7 +109,7 @@ fn UploadTransfer.step(move u: UploadTransfer, mut dst: Vec<UploadTransfer>) -> 
                     return .Failed(e)
                 } }
                 if !is_ready {
-                    dst.push_linear(UploadTransfer { at, until, phase: .Connecting(move fd), head, body, rx })
+                    dst.push_linear(UploadTransfer { at, until, phase: .Connecting(move fd), head, head_at, body, body_at, rx })
                     return .Waiting
                 }
                 if (try std.sys.Net.connect_finish(fd)) is .Err(e) {
@@ -130,18 +132,18 @@ fn UploadTransfer.step(move u: UploadTransfer, mut dst: Vec<UploadTransfer>) -> 
                         moved = true
                     }
                     .Waiting { hs: next } => {
-                        dst.push_linear(UploadTransfer { at, until, phase: .Handshake(move next), head, body, rx })
+                        dst.push_linear(UploadTransfer { at, until, phase: .Handshake(move next), head, head_at, body, body_at, rx })
                         return if moved { .Progress } else { .Waiting }
                     }
                 }
             }
             .Writing(conn) => {
                 let progressed = false
-                if head.len() > 0 {
-                    match try flush_step(mut conn, mut head) {
+                if head_at < head.len() {
+                    match try flush_step(mut conn, mut head, mut head_at) {
                         .Ok(ok) => {
                             if !ok {
-                                dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, body, rx })
+                                dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, head_at, body, body_at, rx })
                                 return .Waiting
                             }
                             progressed = true
@@ -149,11 +151,11 @@ fn UploadTransfer.step(move u: UploadTransfer, mut dst: Vec<UploadTransfer>) -> 
                         .Err(e) => { conn.abort(); return .Failed(e) }
                     }
                 }
-                if head.len() == 0 && (body.len() > 0 || conn.wants_write()) {
-                    match try flush_step(mut conn, mut body) {
+                if head_at >= head.len() && (body_at < body.len() || conn.wants_write()) {
+                    match try flush_step(mut conn, mut body, mut body_at) {
                         .Ok(ok) => {
                             if !ok {
-                                dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, body, rx })
+                                dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, head_at, body, body_at, rx })
                                 return .Waiting
                             }
                             progressed = true
@@ -161,11 +163,11 @@ fn UploadTransfer.step(move u: UploadTransfer, mut dst: Vec<UploadTransfer>) -> 
                         .Err(e) => { conn.abort(); return .Failed(e) }
                     }
                 }
-                if head.len() == 0 && body.len() == 0 && !conn.wants_write() {
+                if head_at >= head.len() && body_at >= body.len() && !conn.wants_write() {
                     cur = .Reading(move conn)
                     moved = true
                 } else {
-                    dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, body, rx })
+                    dst.push_linear(UploadTransfer { at, until, phase: .Writing(move conn), head, head_at, body, body_at, rx })
                     return if progressed || moved { .Progress } else { .Waiting }
                 }
             }
@@ -182,11 +184,11 @@ fn UploadTransfer.step(move u: UploadTransfer, mut dst: Vec<UploadTransfer>) -> 
                             conn.close()
                             return if r.status == 204 { .Done } else { .Failed(.Http(r.status)) }
                         }
-                        dst.push_linear(UploadTransfer { at, until, phase: .Reading(move conn), head, body, rx })
+                        dst.push_linear(UploadTransfer { at, until, phase: .Reading(move conn), head, head_at, body, body_at, rx })
                         return .Progress
                     }
                     .Ok(.None) => {
-                        dst.push_linear(UploadTransfer { at, until, phase: .Reading(move conn), head, body, rx })
+                        dst.push_linear(UploadTransfer { at, until, phase: .Reading(move conn), head, head_at, body, body_at, rx })
                         return if moved { .Progress } else { .Waiting }
                     }
                     .Err(.Disconnected) => {
@@ -355,16 +357,25 @@ test "non-blocking upload completes on 204 and aborts immediately on cancel_uplo
                 assert gone is .Ok(false) | .Err(_)
                 let _ = closed.send(true)
 
-                // Second request: answer 204 No Content.
+                // Second request: multi-chunk (> 256 KiB) payload, answer 204 No Content.
                 ready(listener, false, deadline(4000))?
                 let fd2 = std.sys.Net.accept(listener) catch { e => fail Error.Io(e.kind) }
                 defer std.sys.Net.close_quiet(move fd2)
                 let req2 = std.bytes.Bytes.new()
                 let until2 = deadline(4000)
-                while !(req2.to_str() ?? "").ends_with("\r\n\r\nsecond") {
+                let want_body: u64 = 320 << 10
+                let header_end: u64 = 0
+                loop {
+                    if header_end == 0 {
+                        let sep = std.bytes.find(req2, 0, req2.len(), b"\r\n\r\n")
+                        if sep < req2.len() { header_end = sep + 4 }
+                    }
+                    if header_end != 0 && req2.len() >= header_end + want_body { break }
                     ready(fd2, false, until2)?
                     assert receive_fd(fd2, mut req2, until2)?
                 }
+                assert req2.len() == header_end + want_body
+                assert req2.view_of()[header_end] == 120u8 && req2.view_of()[req2.len() - 1] == 122u8
                 std.sys.Net.send(fd2, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n") catch { e => fail Error.Io(e.kind) }
             }
             defer { assert std.tasks.Task.join(move server) is .Ok(_) }
@@ -386,13 +397,16 @@ test "non-blocking upload completes on 204 and aborts immediately on cancel_uplo
             assert closed.recv()?
             assert std.perf.now_ns() - t0 < 2_000_000_000
 
-            // Next upload succeeds cleanly with HTTP 204.
+            // Next upload (> 256 KiB, multi-chunk) succeeds cleanly with HTTP 204.
             let b2 = std.bytes.Bytes.new()
-            b2.push_str("second")
+            let want_body: u64 = 320 << 10
+            for i in 0..want_body { b2.push_byte(if i + 1 == want_body { 122u8 } else { 120u8 }) }
             m.clients[0].start_upload("/api/attachments/upload/fast.signed", move b2, false)?
             let end2 = deadline(4000)
+            let steps: u64 = 0
             loop {
                 assert std.perf.now_ns() < end2
+                steps += 1
                 match m.clients[0].poll_upload() {
                     .Done => break
                     .Progress => {}
@@ -400,7 +414,7 @@ test "non-blocking upload completes on 204 and aborts immediately on cancel_uplo
                     _ => assert false
                 }
             }
-            assert m.clients[0].poll_upload() is .Idle
+            assert steps >= 2 && m.clients[0].poll_upload() is .Idle
         }
     }
 }

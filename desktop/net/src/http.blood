@@ -182,23 +182,7 @@ fn begin_tls_handshake(at: Endpoint, move fd: std.os.Fd) -> tls.io.Handshake nee
 fn dial(at: Endpoint, until: u64) -> Conn needs { Transport } fails { Error } {
     let fd = dial_tcp(at, until)?
     if !at.tls { return .Plain(move fd) }
-    let sni = at.sni_host()
-    let server_name = tls.ServerName.parse(sni) catch { _ => {
-        std.sys.Net.close_quiet(move fd)
-        fail Error.Environment
-    } }
-    let roots = tls.TrustStore.system() catch { err => {
-        std.sys.Net.close_quiet(move fd)
-        fail tls_fail(err)
-    } }
-    let seed_bytes = std.sys.Random.bytes(32) ?? {
-        std.sys.Net.close_quiet(move fd)
-        fail Error.Random
-    }
-    let seed = [0u8; 32]
-    for i in 0..32 { seed[i] = seed_bytes[i] }
-    let cfg = tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }
-    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+    let hs = begin_tls_handshake(at, move fd)?
     loop (cur: tls.io.Handshake = move hs) {
         if std.perf.now_ns() >= until {
             cur.close()
@@ -301,23 +285,24 @@ fn flush(mut c: Conn, mut tx: std.bytes.Bytes, until: Option<u64>) -> bool needs
     }
 }
 
-priv fn flush_step_plain(fd: std.os.Fd, mut tx: std.bytes.Bytes, limit: u64) -> bool needs { std.sys.Net } fails { Error } {
-    let at: u64 = 0
-    let cap = std.num.min<u64>(tx.len(), limit)
+priv fn flush_step_plain(fd: std.os.Fd, mut tx: std.bytes.Bytes, mut at: u64, limit: u64) -> bool needs { std.sys.Net } fails { Error } {
+    let sent: u64 = 0
     let blocked = false
-    while at < cap {
-        let n = std.sys.Net.send_from(fd, tx, at) catch {
+    while at < tx.len() && sent < limit {
+        let take = std.num.min<u64>(limit - sent, tx.len() - at)
+        let n = std.sys.Net.send_vectored2(fd, tx.view_of()[at..at + take], b"") catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { blocked = true; break }
             e => fail .Io(e.kind)
         }
         if n == 0 { fail .Disconnected }
         at += n
+        sent += n
     }
-    if at >= tx.len() { tx.clear() } else if at > 0 { tx.consume(at) }
+    if at >= tx.len() { tx.clear(); at = 0 }
     !blocked
 }
 
-priv fn flush_step_tls(move s: tls.io.Stream, mut tx: std.bytes.Bytes, limit: u64) -> (tls.io.Stream, Result<bool, Error>) needs { std.sys.Net } {
+priv fn flush_step_tls(move s: tls.io.Stream, mut tx: std.bytes.Bytes, mut at: u64, limit: u64) -> (tls.io.Stream, Result<bool, Error>) needs { std.sys.Net } {
     let cur = move s
     while cur.wants_write() {
         match cur.flush() {
@@ -326,13 +311,19 @@ priv fn flush_step_tls(move s: tls.io.Stream, mut tx: std.bytes.Bytes, limit: u6
             .Failed { error } => return (cur, .Err(tls_fail(error)))
         }
     }
-    if tx.len() == 0 { return (cur, .Ok(true)) }
-    let take = std.num.min<u64>(tx.len(), limit)
-    let (next, flow) = cur.write(tx.view_of()[..take])
+    if at >= tx.len() {
+        if tx.len() > 0 { tx.clear() }
+        at = 0
+        return (cur, .Ok(true))
+    }
+    let take = std.num.min<u64>(tx.len() - at, limit)
+    let (next, flow) = cur.write(tx.view_of()[at..at + take])
     cur = move next
     match flow {
         .Moved { n } => {
-            if !consume_tls_moved(mut tx, n) { return (cur, .Err(.Disconnected)) }
+            if n == 0 { return (cur, .Err(.Disconnected)) }
+            at += n
+            if at >= tx.len() { tx.clear(); at = 0 }
             while cur.wants_write() {
                 match cur.flush() {
                     .Done => break
@@ -350,17 +341,17 @@ priv fn flush_step_tls(move s: tls.io.Stream, mut tx: std.bytes.Bytes, limit: u6
 
 priv const UPLOAD_FLUSH_CHUNK: u64 = 256 << 10
 
-/// Non-blocking bounded write step. Returns false on socket backpressure.
-fn flush_step(mut c: Conn, mut tx: std.bytes.Bytes, limit: u64 = UPLOAD_FLUSH_CHUNK) -> bool needs { std.sys.Net } fails { Error } {
+/// Non-blocking bounded write step. Advances `at` without shifting `tx` and returns false on backpressure.
+fn flush_step(mut c: Conn, mut tx: std.bytes.Bytes, mut at: u64, limit: u64 = UPLOAD_FLUSH_CHUNK) -> bool needs { std.sys.Net } fails { Error } {
     let was = move c
     match move was {
         .Plain(fd) => {
-            let res = try flush_step_plain(fd, mut tx, limit)
+            let res = try flush_step_plain(fd, mut tx, mut at, limit)
             c = .Plain(move fd)
             res?
         }
         .Tls(s) => {
-            let (next, res) = flush_step_tls(move s, mut tx, limit)
+            let (next, res) = flush_step_tls(move s, mut tx, mut at, limit)
             c = .Tls(move next)
             res?
         }
@@ -446,7 +437,7 @@ fn try_recv_conn(mut c: Conn, mut rx: std.bytes.Bytes) -> Option<u64> needs { st
                         break
                     }
                     .Failed { error } => {
-                        out = .Err(tls_fail(error))
+                        out = if total > 0 { .Ok(.Some(total)) } else { .Err(tls_fail(error)) }
                         break
                     }
                 }
