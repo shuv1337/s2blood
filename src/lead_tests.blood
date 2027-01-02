@@ -1393,13 +1393,13 @@ test "two-host acceptance F-1b: S2Code prefix, durable SQLite session binding, u
             // Negative OAuth test 1: client-supplied peer_environment_id at /oauth/mcp/register MUST be ignored.
             // A peer approved as "T3 Code · Host T3" claiming peer_environment_id="peer-s2" cannot impersonate peer-s2!
             let spoof_client = oauth_peer_session("T3 Code · Host T3", "peer-s2")?
-            assert spoof_client.peer && spoof_client.peer_env == ""
-            let c_oauth_spoof = t3.tools.Caller { client: spoof_client.id.clone(), linked: true, peer_env: spoof_client.peer_env.clone(), label: spoof_client.label.clone(), access: spoof_client.access.clone(), runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            assert spoof_client.peer
+            let c_oauth_spoof = t3.tools.Caller { client: spoof_client.id.clone(), linked: true, label: spoof_client.label.clone(), access: spoof_client.access.clone(), runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
             assert err_code(wake_outcome(c_oauth_spoof, "t3_lead_wake_deliver", deliver_args(wake_of("peer-s2", "w1", "completion", "r-oauth-spoof", "terminal", "spoof s2"), "target", 1))?) == "capability_denied"
             // Negative OAuth test 2: client-supplied peer_environment_id cannot bypass ambiguous-label rejection either!
             let ambig_oauth = oauth_peer_session("T3 Code · DupLabel", "peer-bound")?
-            assert ambig_oauth.peer && ambig_oauth.peer_env == ""
-            let c_ambig_oauth = t3.tools.Caller { client: ambig_oauth.id.clone(), linked: true, peer_env: ambig_oauth.peer_env.clone(), label: ambig_oauth.label.clone(), access: ambig_oauth.access.clone(), runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            assert ambig_oauth.peer
+            let c_ambig_oauth = t3.tools.Caller { client: ambig_oauth.id.clone(), linked: true, label: ambig_oauth.label.clone(), access: ambig_oauth.access.clone(), runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
             assert err_code(wake_outcome(c_ambig_oauth, "t3_lead_wake_deliver", deliver_args(wake_of("peer-bound", "w1", "completion", "r-oauth-ambig", "terminal", "spoof ambig"), "target", 1))?) == "capability_denied"
             // 1. S2Code · <label> accepted when bilateral non-read-only link exists, and persisted durably in SQLite.
             let c_s2 = t3.tools.Caller { client: "sess-s2", linked: true, label: "S2Code · Host S2", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
@@ -1413,17 +1413,15 @@ test "two-host acceptance F-1b: S2Code prefix, durable SQLite session binding, u
             // 3. Empty label rejected fail-closed.
             let c_empty = t3.tools.Caller { client: "sess-empty", linked: true, label: "S2Code · ", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
             assert err_code(wake_outcome(c_empty, "t3_lead_wake_deliver", deliver_args(wake_of("peer-s2", "w1", "completion", "r-empty", "terminal", "empty"), "target", 1))?) == "capability_denied"
-            // 4. Ambiguous label rejected for unbound legacy session; server-verified peer_env (never from /oauth/register) still resolves.
+            // 4. Ambiguous label rejected fail-closed; a legacy token carrying a `peid` claim is ignored completely.
             let c_ambig = t3.tools.Caller { client: "sess-ambig", linked: true, label: "S2Code · DupLabel", access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
             assert err_code(wake_outcome(c_ambig, "t3_lead_wake_deliver", deliver_args(wake_of("peer-bound", "w1", "completion", "r-ambig", "terminal", "ambig"), "target", 1))?) == "capability_denied"
-            let server_issued = t3.auth.issue_mcp("T3 Code · BoundPeer", "full-access", true, t3.auth.Client {}, t3.auth.revocations(), .Some("peer-bound"))?
-            let .Some(sv_req) = http_req("POST", "/mcp", "application/json", "{}", "Authorization: Bearer ${server_issued.token}\r\n") else { assert false; return }
-            let sv_client = t3.auth.authenticate_mcp(sv_req)?
-            assert sv_client.peer && sv_client.peer_env == "peer-bound"
-            let c_bound = t3.tools.Caller { client: sv_client.id.clone(), linked: true, peer_env: sv_client.peer_env.clone(), label: sv_client.label.clone(), access: "full-access", runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
-            let r_bound = wake_outcome(c_bound, "t3_lead_wake_deliver", deliver_args(wake_of("peer-bound", "w1", "completion", "r-bound", "terminal", "bound ok"), "target", 1))?
-            assert r_bound.bool("ok") && r_bound.str("value.status") == "queued"
-            assert err_code(wake_outcome(c_bound, "t3_lead_wake_deliver", deliver_args(wake_of("peer-s2", "w1", "completion", "r-spoof", "terminal", "spoof"), "target", 1))?) == "capability_denied"
+            let legacy_peid_tok = t3.auth.seal(key.view_of(), std.bytes.of_str("{\"v\":1,\"kind\":\"session\",\"sid\":\"sess-ambig\",\"sub\":\"mcp-client\",\"scopes\":[\"orchestration:read\",\"orchestration:operate\"],\"method\":\"bearer-access-token\",\"rtc\":\"full-access\",\"plk\":1,\"peid\":\"peer-bound\",\"iat\":${t3.core.now_ms()},\"exp\":${t3.core.now_ms() + 3_600_000}}"))
+            let .Some(lp_req) = http_req("POST", "/mcp", "application/json", "{}", "Authorization: Bearer $legacy_peid_tok\r\n") else { assert false; return }
+            let lp_client = t3.auth.authenticate_mcp(lp_req)?
+            let c_peid = t3.tools.Caller { client: lp_client.id.clone(), linked: lp_client.peer, label: lp_client.label.clone(), access: lp_client.access.clone(), runtime: "full-access", interaction: "default", capabilities: ["orchestration"], links: true }
+            assert err_code(wake_outcome(c_peid, "t3_lead_wake_deliver", deliver_args(wake_of("peer-bound", "w1", "completion", "r-peid-ambig", "terminal", "peid ignored"), "target", 1))?) == "capability_denied"
+            assert err_code(wake_outcome(c_peid, "t3_lead_wake_deliver", deliver_args(wake_of("peer-s2", "w1", "completion", "r-peid-spoof", "terminal", "peid spoof"), "target", 1))?) == "capability_denied"
             // 5. Durable SQLite binding survives a simulated restart (fresh Memory) AND survives one-sided re-pair,
             // while still blocking impersonation after label swaps!
             t3.store.tx { db =>
@@ -1478,15 +1476,8 @@ test "two-host acceptance F-2: blocked wakes recover on link repair or backoff w
                 }
                 t3.settings.write_secret("peer-link-test", .Some("fake-token"))?
                 put_link("remote-b", "Remote B", "full-access", "http://127.0.0.1:$port", "peer-link-test")?
-                create("w1")?
-                create("w2")?
-                create("w3")?
-                create("w4")?
-                create("w5")?
-                create("w6")?
-                create("w7")?
                 let _ = run_cli("bind --lead l --role lead --environment remote-b --thread remote-lead --project p-remote")?
-                for w in ["w1", "w2", "w3", "w4", "w5", "w6", "w7"] { let _ = run_cli("adopt --parent l --thread $w --project p")? }
+                for w in ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"] { create(w)?; let _ = run_cli("adopt --parent l --thread $w --project p")? }
                 // 1. Transient capability_denied parks as blocked with retry scheduled; peer_link_recovered clears stale cancel fields and delivers once.
                 t3.memory.Memory.put("test:refuse-deliver", "capability_denied")
                 completed("w1", "run-1", "completed")?
@@ -1572,6 +1563,19 @@ test "two-host acceptance F-2: blocked wakes recover on link repair or backoff w
                     let row = t3.orch.row("select json_object('state',state,'receipt',delivery_receipt_id) from shuv_supervisor_deliveries where event_key=?", [.Text(ev.clone())])?
                     assert row.str("state") == "blocked" && !row.has("receipt")
                 }
+                // 6. R3 I2: lost initial reply (unknown outcome) -> later reconcile capability_denied stays dispatched (never blocked/requeued).
+                t3.memory.Memory.put("test:drop-deliver", "1")
+                completed("w8", "run-8", "completed")?
+                let ev8 = "[\"supervisor-wake\",\"e\",\"w8\",\"completion\",\"run-8\",\"terminal\"]"
+                drain()
+                let _ = t3.memory.Memory.remove("test:drop-deliver")
+                t3.memory.Memory.put("test:refuse-deliver", "capability_denied")
+                drain()
+                let _ = t3.memory.Memory.remove("test:refuse-deliver")
+                let unk8 = t3.orch.row("select json_object('state',state,'err',last_error) from shuv_supervisor_deliveries where event_key=?", [.Text(ev8.clone())])?
+                assert unk8.str("state") == "dispatched" && unk8.str("err").contains("unknown")
+                peer_link_recovered("remote-b")
+                assert t3.orch.row("select json_object('state',state) from shuv_supervisor_deliveries where event_key=?", [.Text(ev8.clone())])?.str("state") == "dispatched"
             }
         }
     }
@@ -1674,6 +1678,12 @@ test "two-host acceptance D-1: t3_thread_send refuses reused clientRequestId wit
             assert mismatch.str("error.message").contains("clientRequestId req-d1 was already used for a different message, so this message was not sent")
             assert t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id='send-target'", [])? == 1
             assert t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id='send-target'", [])? == 1
+            // R3 I4: even after raw orchestration_events are pruned, projection fallback still enforces replay text matching and fails closed if missing.
+            t3.store.tx { db => let _ = db.exec("delete from orchestration_events where event_type='message.updated'", [])? }?
+            assert invoke(caller, "t3_thread_send", r#"{"threadId":"send-target","message":"first payload","clientRequestId":"req-d1"}"#)?.str("runId") == first.str("runId")
+            assert err_code(wake_outcome(caller, "t3_thread_send", t3.js(r#"{"threadId":"send-target","message":"pruned mismatch","clientRequestId":"req-d1"}"#))?) == "invalid_request"
+            t3.store.tx { db => let _ = db.exec("delete from orchestration_v2_projection_messages where thread_id='send-target'", [])? }?
+            assert err_code(wake_outcome(caller, "t3_thread_send", t3.js(r#"{"threadId":"send-target","message":"first payload","clientRequestId":"req-d1"}"#))?) == "invalid_request"
         }
     }
 }

@@ -87,11 +87,11 @@ pub fn send(who: t3.tools.Caller, t: t3.V, s: Send) -> Result<t3.V, t3.tools.Ans
         })
     }
     if dispatched.replayed && s.client_request_id.len > 0 {
-        // The key alone names the send, so a replay under it would drop a different message unseen.
-        // Compare with what the first send stored, not the message a user may since have edited;
-        // with its events pruned, the replay stands.
+        // Compare with the stored message event first, falling back to the durable message
+        // projection when raw events were pruned, and fail closed if neither exists.
         let stored = t3.orch.row("select payload_json from orchestration_events where command_id = ?1 and event_type = 'message.updated' and json_extract(payload_json, '$.id') = ?2 order by sequence limit 1", [.Text(s.command.clone()), .Text(s.message.clone())])?
-        if !stored.is_null() && stored.str("text") != s.text {
+        if stored.is_null() { stored = t3.orch.one("messages", "message_id", s.message)? }
+        if stored.is_null() || stored.str("text") != s.text {
             return .Err(no("invalid_request", "clientRequestId ${s.client_request_id} was already used for a different message, so this message was not sent. Use a new clientRequestId."))
         }
     }

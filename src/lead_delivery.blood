@@ -416,12 +416,10 @@ fn valid_lead_id(id: str) -> bool {
 }
 
 /// Resolves the linked environment from the server-verified auth session, never from a
-/// caller-supplied display header or unauthenticated OAuth registration metadata. Matches
-/// server-verified `who.peer_env` or a durably persisted `peer_session_bindings` row first,
-/// falling back to stripped `S2Code · ` / `T3 Code · ` session labels from `auth_sessions`
-/// while rejecting ambiguous labels or missing bilateral links fail-closed. Persists
-/// `session_id -> environment_id` in SQLite without pinning to outgoing `linked_at`, so
-/// bindings survive restarts and one-sided re-pairing does not fence the peer.
+/// caller-supplied display header, OAuth registration metadata, or token `peid` claim.
+/// Matches a durably persisted `peer_session_bindings` row first, falling back to stripped
+/// `S2Code · ` / `T3 Code · ` session labels from `auth_sessions` while rejecting ambiguous
+/// labels or missing bilateral links fail-closed.
 fn authenticated_peer(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { Denied } {
     let now = t3.core.now_iso()
     let session = t3.store.read_text("select json_object('label',client_label,'issuedAt',issued_at,'expiresAt',expires_at,'revokedAt',revoked_at,'subject',subject) from auth_sessions where session_id=?", [.Text(who.client.clone())])? catch {
@@ -434,15 +432,10 @@ fn authenticated_peer(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { D
         }
         s.str("label")
     } else { fail denied("This inbound peer session is not authenticated.") }
-    let token_env = who.peer_env.trim().clone()
     let sid = who.client.clone()
     t3.store.tx({ db =>
         let _ = db.exec("create table if not exists peer_session_bindings (session_id text primary key, environment_id text not null, bound_at text not null) without rowid", [])?
         let persisted = t3.store.text(db, "select environment_id from peer_session_bindings where session_id=?", [.Text(sid.clone())])? ?? ""
-        if token_env.len > 0 && persisted.len > 0 && token_env != persisted {
-            fail denied("This inbound peer session is bound to another environment.")
-        }
-        let bound_env = if token_env.len > 0 { token_env.clone() } else { persisted.clone() }
         let st = db.prepare("select json_object('environmentId',environment_id,'label',label,'access',access,'linkedAt',linked_at,'secretName',secret_name,'expiresAt',iif(fenced=1,expires_at,linked_at)) from peer_environment_links")?
         defer st.finish()
         let rows: Vec<t3.V> = []
@@ -453,10 +446,10 @@ fn authenticated_peer(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { D
             rows.push(t3.js_bytes(buf.view_of()))
         }
         let link = t3.js_null()
-        if bound_env.len > 0 {
+        if persisted.len > 0 {
             for r in rows {
                 if r.str("expiresAt") <= now || r.str("access") == "read-only" || t3.mcp_http.rank(r.str("access")) < 0 { continue }
-                if r.str("environmentId") == bound_env { link = r.clone(); break }
+                if r.str("environmentId") == persisted { link = r.clone(); break }
             }
             if link.is_null() { fail denied("A live bilateral environment link is required.") }
         } else {
@@ -1188,7 +1181,7 @@ fn reset_source_pending(db: t3.sqlite.Db, event: str, now: str, last_error: str)
     }
 }
 
-fn apply_deliver_reply(event: str, generation: i64, reply: Result<t3.V, t3.peers_client.Refused>) needs { t3.World } fails { t3.sqlite.SqlError } {
+fn apply_deliver_reply(event: str, generation: i64, reply: Result<t3.V, t3.peers_client.Refused>, initial_dispatch: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
     t3.store.tx({ db =>
         let row = row_json(db, event)?
         if row.is_null() || row.str("admissionOrigin") != "local" || row.int("claimedGeneration") != generation { return }
@@ -1241,7 +1234,7 @@ fn apply_deliver_reply(event: str, generation: i64, reply: Result<t3.V, t3.peers
             }
             .Err(e) => {
                 if state == "dispatched" {
-                    if row.str("deliveryReceipt").len == 0 && blocked_reply(e.code, e.message) {
+                    if initial_dispatch && row.str("deliveryReceipt").len == 0 && row.str("lastError").len == 0 && blocked_reply(e.code, e.message) {
                         let retry_at: t3.sqlite.Val = if retryable_refusal(e.code, e.message) && row.int("attemptCount") < MAX_BLOCKED_RETRIES {
                             .Text(t3.core.iso(t3.core.now_ms() + blocked_backoff_ms(row.int("attemptCount"))))
                         } else { .Null }
@@ -1410,7 +1403,7 @@ fn reconcile_remote(event: str) needs { t3.World } fails { t3.sqlite.SqlError, D
     args.sets("requiredRuntimeMode", required_runtime)
     args.sets("requiredInteractionMode", required_interaction)
     let result = peer_call(env, "t3_lead_wake_deliver", args, info.str("runtime"), info.str("interaction"), info.str("identity"))
-    apply_deliver_reply(event, generation, result)?
+    apply_deliver_reply(event, generation, result, false)?
 }
 
 fn send_one(event: str) needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
@@ -1459,7 +1452,7 @@ fn send_one(event: str) needs { t3.World } fails { t3.sqlite.SqlError, Denied } 
         args.sets("requiredRuntimeMode", rt)
         args.sets("requiredInteractionMode", it)
         let result = peer_call(env, "t3_lead_wake_deliver", args, info.str("runtime"), info.str("interaction"), info.str("identity"))
-        apply_deliver_reply(event, generation, result)?
+        apply_deliver_reply(event, generation, result, true)?
         return
     }
     let digest = "${t3.shape.digest(t3.js_str(event).raw)}:g${b.int("generation")}:a1"
@@ -1477,14 +1470,20 @@ fn promote_blocked() needs { t3.World } {
     let here = t3.core.Cfg.get().environment_id
     let now = t3.core.now_iso()
     let blocked_rows = t3.orch.rows("""
-        select json_object('event',event_key,'env',claimed_target_environment_id)
-        from shuv_supervisor_deliveries
-        where admission_origin='local' and state='blocked'
-          and delivery_receipt_id is null
-          and claimed_target_environment_id is not null and claimed_target_environment_id != ?1
-          and next_retry_at is not null and next_retry_at <= ?2
+        select json_object('event',d.event_key,'env',d.claimed_target_environment_id)
+        from shuv_supervisor_deliveries d
+        where d.admission_origin='local' and d.state='blocked'
+          and d.delivery_receipt_id is null
+          and d.claimed_target_environment_id is not null and d.claimed_target_environment_id != ?1
+          and d.next_retry_at is not null and d.next_retry_at <= ?2
+          and exists (
+            select 1 from peer_environment_links l
+            where l.environment_id = d.claimed_target_environment_id
+              and l.fenced = 1 and l.expires_at > ?2
+              and l.access in ('approval-required','auto-accept-edits','auto','full-access')
+          )
           and ${RETRYABLE_BLOCKED_SQL}
-        order by rowid limit 32
+        order by d.rowid limit 32
         """, [.Text(here), .Text(now.clone())]) catch {
         t3.sqlite.SqlError { .. } => []
     }
