@@ -90,9 +90,13 @@ struct Live {
     ref_serial: u64 = 0
     ref_cursor: u64 = 0
     refs: RefPage = RefPage {}
+    ref_nav: s2blood.views.OverlayNav = s2blood.views.OverlayNav.new(true)
     show_refs: bool = false
     loading_refs: bool = false
     changing_ref: bool = false
+    sidebar_split: s2blood.views.SplitState = s2blood.views.SplitState.new()
+    side_split: s2blood.views.SplitState = s2blood.views.SplitState.new()
+    active_cursor: ui.PointerCursor = .Default
     choice: ModelChoice = ModelChoice {}
     creating: u64 = 0
     creating_serial: u64 = 0
@@ -110,6 +114,8 @@ struct Live {
     configured_mcp: Vec<McpServerRow> = []
     discovered_mcp: Vec<McpServerRow> = []
     disabled_mcp: Vec<str> = []
+    atlas: s2blood.render.IconAtlas = s2blood.render.IconAtlas.new()
+    fonts_ready: bool = false
     status: str = ""
     copy: str = ""
 }
@@ -132,8 +138,36 @@ enum LiveMsg {
     ListRefs(u64)
     PickRef(u64)
     CloseRefs
+    StepRef(i32)
+    AcceptRef
+    DragSidebar(ui.DragEvent)
+    ResetSidebarSplit
+    DragSidePane(ui.DragEvent)
+    ResetSideSplit
     /// Settings at Environments, where a refused session is paired again.
     OpenConnections
+}
+
+const SIDEBAR_SPLIT_CFG: s2blood.views.SplitConfig = s2blood.views.SplitConfig {
+    axis: .Horizontal
+    side: .Leading
+    default_size: 256.0
+    min_size: MIN_SIDEBAR_SPLIT_W
+    max_size: MAX_SIDEBAR_SPLIT_W
+    collapse_below: 112.0
+    can_collapse: true
+    thickness: 1.0
+}
+
+const SIDE_SPLIT_CFG: s2blood.views.SplitConfig = s2blood.views.SplitConfig {
+    axis: .Horizontal
+    side: .Trailing
+    default_size: 408.0
+    min_size: 200.0
+    max_size: MAX_SIDE_SPLIT_W
+    collapse_below: 128.0
+    can_collapse: true
+    thickness: 1.0
 }
 
 fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
@@ -152,8 +186,16 @@ fn Live.new(theme: ui.tokens.Theme, now: u64) -> Live {
 
 fn Live.panes(s: Live, w: f32, h: f32) -> PaneLayout {
     let thread = s.opened.slot != 0
-    resolve_panes(w, h, PaneWant { sidebar: s.desk.sidebar_open, inspector: thread && s.desk.inspector_open,
-        side_pane: thread && s.side_open, prefer_side: true })
+    resolve_panes(w, h, PaneWant {
+        sidebar: s.desk.sidebar_open
+        inspector: thread && s.desk.inspector_open
+        side_pane: thread && s.side_open
+        prefer_side: true
+        sidebar_width: s.sidebar_split.custom_size
+        side_width: s.side_split.custom_size
+        sidebar_collapsed: s.sidebar_split.collapsed
+        side_collapsed: s.side_split.collapsed
+    })
 }
 
 // The pane resolver reserves a point for an inline divider. Use it as
@@ -175,6 +217,12 @@ fn Live.layout(mut s: Live) {
     s.side.theme = s.desk.theme()
     s.inspector.theme = s.desk.theme()
     s.side_composer.theme = s.desk.theme()
+    let tbl = s.atlas.table()
+    s.timeline.icons = tbl
+    s.side_timeline.icons = tbl
+    s.desk.composer.icons = tbl
+    s.side_composer.icons = tbl
+    s.desk.sidebar.icons = tbl
 }
 
 fn Live.resize(mut s: Live, w: f32, h: f32) {
@@ -281,6 +329,7 @@ fn Live.list_refs(mut s: Live, cursor: u64) {
     if s.panes(s.width, s.height).inspector_mode is .Popover { s.desk.inspector_open = false }
     s.ref_serial += 1
     s.ref_cursor = cursor
+    s.ref_nav.active = 0u64
     s.show_refs = true
     s.loading_refs = true
     s.pending.push(.Checkout { slot: s.destination(), thread: s.opened.id.clone(),
@@ -534,9 +583,11 @@ fn set_snapshot(mut timeline: s2blood.render.TimelineState, move entries: Vec<s2
     if locked { for j in 0..entries.len() { lock_card(mut entries[j]) } }
     let width = timeline.content_w
     let now_s = timeline.now_s
+    let icons = timeline.icons
     timeline = s2blood.render.TimelineState.from_entries(move entries, timeline.theme, timeline.viewport_h)
     timeline.read_only = locked
     timeline.now_s = now_s
+    timeline.icons = icons
     timeline.set_content_width(width)
 }
 
@@ -692,6 +743,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             if n.slot != s.destination() || serial != s.ref_serial || !s.writable(n.slot) { return }
             s.loading_refs = false
             s.refs = move page
+            s.ref_nav.active = 0u64
         }
         .CheckoutFailed { serial, reason } => {
             if n.slot != s.destination() || serial != s.ref_serial { return }
@@ -1024,6 +1076,45 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
         .ListRefs(cursor) => s.list_refs(cursor)
         .PickRef(i) => s.pick_ref(i)
         .CloseRefs => { if !s.changing_ref { s.close_refs() } }
+        .StepRef(dir) => {
+            if s.show_refs && !s.loading_refs && !s.changing_ref {
+                let _ = s.ref_nav.step(dir, s.refs.refs.len())
+            }
+        }
+        .AcceptRef => {
+            if s.show_refs && !s.loading_refs && !s.changing_ref && !s.refs.refs.is_empty() {
+                s.ref_nav.clamp(s.refs.refs.len())
+                let ix = s.ref_nav.active
+                s.pick_ref(ix)
+            }
+        }
+        .DragSidebar(ev) => {
+            let cur_w = s.panes(s.width, s.height).sidebar_w
+            let max_room = std.num.max<f32>(MIN_SIDEBAR_SPLIT_W, s.width - 399.0)
+            let _ = s.sidebar_split.on_drag(ev, SIDEBAR_SPLIT_CFG, cur_w, max_room)
+            if s.sidebar_split.collapsed && ev.kind is .End {
+                s.desk.sidebar_open = false
+                s.sidebar_split.collapsed = false
+            }
+        }
+        .ResetSidebarSplit => {
+            s.sidebar_split.reset()
+            s.desk.sidebar_open = true
+        }
+        .DragSidePane(ev) => {
+            let cur_layout = s.panes(s.width, s.height)
+            let sb_used = cur_layout.sidebar_w + (if cur_layout.sidebar_w > 0.0 { 1.0 } else { 0.0 })
+            let max_room = std.num.max<f32>(200.0, s.width - sb_used - 399.0)
+            let _ = s.side_split.on_drag(ev, SIDE_SPLIT_CFG, cur_layout.side_w, max_room)
+            if s.side_split.collapsed && ev.kind is .End {
+                s.side_open = false
+                s.side_split.collapsed = false
+                s.bind_side()
+            }
+        }
+        .ResetSideSplit => {
+            s.side_split.reset()
+        }
         .OpenConnections => {
             s.desk.open_settings(.Environments)
             s.sync_settings()
@@ -1042,7 +1133,9 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
                 }
             }
             let before = s.desk.sidebar.environment()
+            let was_sb = s.desk.sidebar_open
             s2blood.views.workbench.update(mut s.desk, move m, mut cmds)
+            if s.desk.sidebar_open && !was_sb { s.sidebar_split.set_collapsed(false) }
             if was_access && !(s.desk.page is .Settings && s.desk.settings.section is .Access) {
                 s.invalidate_pairing_requests()
             }
@@ -1062,10 +1155,16 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
         .Side(m) => s.side_action(move m)
         .ToggleSide => {
             if s.side.is_empty() && !s.inspector.side_chats.is_empty() {
+                s.side_split.set_collapsed(false)
                 let id = s.inspector.side_chats[0].thread_id.clone()
                 s.open_chat(id)
             } else {
-                s.side_open = !s.side_open
+                if s.side_split.collapsed {
+                    s.side_split.set_collapsed(false)
+                    s.side_open = true
+                } else {
+                    s.side_open = !s.side_open
+                }
                 s.bind_side()
             }
         }
@@ -1114,6 +1213,7 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
         h.inspector_open = s.desk.inspector_open
         h.side_chat_open = s.side_open
         h.checkout = checkout_label(s.desk.composer.workspace)
+        h.icons = s.atlas.table()
         draw_conversation_header(mut v, h, s.desk.theme(), width, command_msg(.ToggleInspector), LiveMsg.ToggleSide,
             if s.can_checkout() { .Some(LiveMsg.ListRefs(0)) } else { .None })
     } else {
@@ -1133,7 +1233,6 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
             s2blood.views.button(mut v, "settings", "Settings", .Quiet, true, p, command_msg(.Settings))
         }
     }
-    if s.show_refs && s.writable(s.destination()) { draw_refs(s, mut v, p, width) }
     if s.link_banner() is .Some(banner) { draw_link_banner(banner, mut v, p, width) }
     if s.status != "" {
         // A sentence the pane is too narrow for wraps. Run past the edge, it would lose what to do.
@@ -1200,7 +1299,15 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
         v.row("frame", ui.Box.fill()) { mut v =>
             if layout.sidebar_w > 0.0 {
                 v.scope("sidebar", sidebar_msg) { mut v => s2blood.views.sidebar.draw(s.desk.sidebar, mut v) }
-                pane_rule(mut v, "sidebar-rule", p)
+                s2blood.views.draw_splitter(
+                    mut v,
+                    "sidebar-rule",
+                    SIDEBAR_SPLIT_CFG,
+                    s.sidebar_split,
+                    p,
+                    { ev => .Some(LiveMsg.DragSidebar(ev)) },
+                    { => LiveMsg.ResetSidebarSplit }
+                )
             }
             v.col("main", ui.Box.fill()) { mut v =>
                 draw_conversation(s, mut v, p, layout.center_w)
@@ -1209,7 +1316,15 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
                 draw_inspector(s, mut v, layout.inspector_w)
             }
             if layout.side_w > 0.0 {
-                pane_rule(mut v, "side-rule", p)
+                s2blood.views.draw_splitter(
+                    mut v,
+                    "side-rule",
+                    SIDE_SPLIT_CFG,
+                    s.side_split,
+                    p,
+                    { ev => .Some(LiveMsg.DragSidePane(ev)) },
+                    { => LiveMsg.ResetSideSplit }
+                )
                 v.col("side", ui.Box { w: .Fixed(layout.side_w), h: .Fill }) { mut v =>
                     if s.side.active_tab() is .Some(.SideChat { thread_id: "", .. }) { draw_side_preview(s, mut v, p, layout.side_w) }
                     else { draw_side(s, mut v, p, layout.side_w) }
@@ -1222,6 +1337,9 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
                 draw_inspector(s, mut v, layout.inspector_w, true)
             }
         }
+        if s.show_refs && s.writable(s.destination()) {
+            draw_refs_overlay(s, mut v, p, layout)
+        }
         if s.desk.page is .Settings {
             let environment = s.desk.settings_environment()
             v.scope("settings", settings_msg) { mut v => s2blood.views.settings.draw(s.desk.settings, mut v, .Some(environment)) }
@@ -1231,15 +1349,19 @@ fn draw_live(s: Live, mut v: ui.View<LiveMsg>) {
     }
 }
 
-fn live_shell(s: Live, mut sh: ui.app.Shell<ui.app.Main, LiveMsg>) {
-    sh.window_with(ui.app.MAIN, "Blood Rune", ui.app.WindowSpec {
+pub fn live_window_spec(s: Live) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.Size { w: DEFAULT_WINDOW_WIDTH, h: DEFAULT_WINDOW_HEIGHT }
             min: .Some(ui.Size { w: MIN_WINDOW_WIDTH, h: MIN_WINDOW_HEIGHT })
         }
         theme: s.desk.theme()
-        capacity: 4096
-    })
+        capacity: LIVE_SCENE_CAP
+    }
+}
+
+fn live_shell(s: Live, mut sh: ui.app.Shell<ui.app.Main, LiveMsg>) {
+    sh.window_with(ui.app.MAIN, "Blood Rune", live_window_spec(s))
     sh.on_change({ info => .Resize { w: info.w, h: info.h } })
 }
 
@@ -1301,6 +1423,59 @@ fn Live.open_first(mut s: Live) -> bool {
     false
 }
 
+fn sync_live_cursor(mut s: Live, scene: ui.Scene<LiveMsg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    let frame = ui.key("workbench").child("frame")
+    let next = s2blood.views.resolve_split_cursor(
+        scene,
+        frame.child("sidebar-rule"),
+        SIDEBAR_SPLIT_CFG,
+        s.sidebar_split,
+        frame.child("side-rule"),
+        SIDE_SPLIT_CFG,
+        s.side_split
+    )
+    if next != s.active_cursor && sh.is_open() {
+        let _ = sh.set_cursor(next)
+        s.active_cursor = next
+    }
+}
+
+fn prepare_live_host(mut s: Live, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.fonts_ready && sh.is_open() {
+        let _ = register_s2_fonts(mut sh)
+        s.fonts_ready = true
+    }
+    if s.atlas.sync_shell(mut sh, s.desk.theme(), s.width) {
+        s.layout()
+    }
+}
+
+fn run_demo_live(theme: ui.tokens.Theme) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env } {
+    let runner = ui.app.Runner.open<ui.app.Main, LiveMsg>()
+    defer runner.close()
+    runner.set_idle_wait_ms(24)
+    let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    s.home = std.sys.home_dir() ?? ""
+    s.demo_shot()
+    while runner.next(mut s, live_shell, live_draw, update_live) {
+        let dirty = false
+        if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+            if move runner.take_slot(ix) is .Some(win) {
+                prepare_live_host(mut s, mut win.sh)
+                sync_live_cursor(mut s, win.session.scene, mut win.sh)
+                if measure_live(mut s, win.session.scene) { dirty = true }
+                if reveal_settings(mut s, mut win.session.scene) { dirty = true }
+                if s.copy != "" { let _ = win.sh.clipboard_write(s.copy); s.copy = "" }
+                runner.restore_slot(ix, move win)
+            }
+        }
+        let _ = s.desk.sidebar.flush_reindex()
+        s.pending.clear()
+        if dirty { runner.invalidate_all(); runner.wake_now() }
+    }
+    if runner.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
+}
+
 fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env } {
     let runner = ui.app.Runner.open<ui.app.Main, LiveMsg>()
     defer runner.close()
@@ -1316,6 +1491,8 @@ fn live_window(move all: Vec<Connection>, theme: ui.tokens.Theme, jobs: std.sync
         let dirty = s.tick(std.sys.Clock.now() / 1_000_000)
         if runner.find_slot(ui.app.MAIN) is .Some(ix) {
             if move runner.take_slot(ix) is .Some(win) {
+                prepare_live_host(mut s, mut win.sh)
+                sync_live_cursor(mut s, win.session.scene, mut win.sh)
                 if measure_live(mut s, win.session.scene) { dirty = true }
                 if reveal_settings(mut s, mut win.session.scene) { dirty = true }
                 if s.copy != "" { let _ = win.sh.clipboard_write(s.copy); s.copy = "" }
@@ -1361,15 +1538,26 @@ fn Live.preview_side_chat(mut s: Live) {
     s.layout()
 }
 
-// Offline four-pane shots use the same live views without connecting a server.
+// Offline `--demo` workspace and four-pane shots share the single `Live` shell without connecting a server.
 fn Live.demo_shot(mut s: Live) {
     let panel = s2blood.views.inspector.Inspector {
-        host: "Demo"
+        host: "Local Studio"
         tasks_loaded: true
-        providers: [s2blood.views.inspector.Provider { id: "demo", label: "Codex", meters: [
-            s2blood.views.inspector.Meter { label: "Session", remaining: 94.0 },
-            s2blood.views.inspector.Meter { label: "Weekly", remaining: 81.0 }
-        ] }]
+        changes: .Some(s2blood.views.inspector.Changes {
+            branch: "s2/desktop-1to1-wave1-foundation"
+            base: "s2code-compat"
+            insertions: 342
+            deletions: 186
+        })
+        providers: [
+            s2blood.views.inspector.Provider { id: "codex", label: "Codex", meters: [
+                s2blood.views.inspector.Meter { label: "Session", remaining: 94.0 },
+                s2blood.views.inspector.Meter { label: "Weekly", remaining: 81.0 },
+            ] },
+            s2blood.views.inspector.Provider { id: "claude", label: "Claude", meters: [
+                s2blood.views.inspector.Meter { label: "Session", remaining: 88.0 },
+            ] },
+        ]
     }
     for i in 0..6 {
         panel.automations.push(s2blood.views.inspector.Automation {
@@ -1379,32 +1567,114 @@ fn Live.demo_shot(mut s: Live) {
             last_run: "Dec 31, 2026, 9:00 AM PST"
         })
     }
+    let providers: Vec<s2blood.views.composer.Provider> = [
+        s2blood.views.composer.Provider {
+            id: "antigravity"
+            name: "Antigravity"
+            models: [s2blood.views.composer.Model {
+                id: "neon"
+                name: "Neon"
+                effort_id: "effort"
+                efforts: ["Low", "Medium", "High"]
+            }]
+        },
+        s2blood.views.composer.Provider {
+            id: "codex"
+            name: "Codex"
+            models: [s2blood.views.composer.Model {
+                id: "gpt-5.4"
+                name: "GPT-5.4"
+                effort_id: "reasoningEffort"
+                efforts: ["Medium", "High"]
+            }]
+        },
+    ]
     let shell = LiveShell {
-        projects: [LiveProject { id: "sample", name: "Sample project", root: "", scripts: [] }]
-        rows: [LiveRow { id: "review", project: "sample", active: "", view: s2blood.views.sidebar.Thread { title: "Review changes", run: .Done, pinned: true } }]
+        projects: [
+            LiveProject { id: "s2blood", name: "s2blood", root: "/workspace/s2blood", scripts: [] },
+            LiveProject { id: "s2code", name: "s2code", root: "/workspace/s2code", scripts: [] },
+        ]
+        rows: [
+            LiveRow { id: "wave1", project: "s2blood", active: "", view: s2blood.views.sidebar.Thread {
+                title: "Wave 1: S2Code 1:1 Desktop Foundation"
+                run: .Done
+                pinned: true
+                updated_s: if s.now_s > 180 { s.now_s - 180 } else { 0 }
+            } },
+            LiveRow { id: "rpc", project: "s2blood", active: "", view: s2blood.views.sidebar.Thread {
+                title: "Verify Effect RPC v2 transport fences"
+                run: .Done
+                updated_s: if s.now_s > 1800 { s.now_s - 1800 } else { 0 }
+            } },
+            LiveRow { id: "palette", project: "s2code", active: "", view: s2blood.views.sidebar.Thread {
+                title: "Extract 56-role themePalettes tokens"
+                run: .Done
+                settled: true
+                updated_s: if s.now_s > 7200 { s.now_s - 7200 } else { 0 }
+            } },
+        ]
     }
-    s.servers.push(Server { slot: 1, view: s2blood.views.Environment { name: "Demo", read_only: true }, shell, panel, tasks_loaded: true })
+    s.servers.push(Server {
+        slot: 1
+        view: s2blood.views.Environment { name: "Local Studio", url: "https://studio.example.test", link: .Online, read_only: false }
+        shell
+        providers
+        panel
+        hydrated: true
+        quotas_loaded: true
+        tasks_loaded: true
+    })
     s.reindex()
     s.desk.settings.prefs.bindings = s2blood.views.settings.default_bindings()
-    s.desk.settings.agents.set_providers([s2blood.views.settings.ProviderInstance {
-        instance_id: "demo", driver: "codex", display_name: "Codex", status_summary: "Offline demo"
-    }])
-    s.desk.settings.connections.host_name = "Demo"
-    s.desk.settings.code.set_projects([s2blood.views.settings.ProjectConfigItem { id: "sample", name: "Sample project" }])
+    s.desk.settings.agents.set_providers([
+        s2blood.views.settings.ProviderInstance {
+            instance_id: "antigravity", driver: "antigravity", display_name: "Antigravity", status_summary: "Ready · 3 models"
+        },
+        s2blood.views.settings.ProviderInstance {
+            instance_id: "codex", driver: "codex", display_name: "Codex", status_summary: "Ready · 2 models"
+        },
+    ])
+    s.desk.settings.connections.host_name = "Local Studio"
+    s.desk.settings.code.set_projects([
+        s2blood.views.settings.ProjectConfigItem { id: "s2blood", name: "s2blood" },
+        s2blood.views.settings.ProjectConfigItem { id: "s2code", name: "s2code" },
+    ])
     s.settings_tasks(0)
     s.desk.settings.agents.inspected_task = "0"
     let _ = s.open_first()
     s.pending.clear()
-    s.receive(Notice { slot: 1, thread: "review", change: .Snapshot(Transcript {
-        context_meter: .Some(ContextMeter { used_tokens: 24000, max_tokens: 475000 })
+    s.receive(Notice { slot: 1, thread: "wave1", change: .Snapshot(Transcript {
+        context_meter: .Some(ContextMeter { used_tokens: 38400, max_tokens: 475000 })
+        choice: ModelChoice { provider: "antigravity", model: "neon", effort: "Medium" }
+        workspace: s2blood.views.composer.Workspace {
+            branch: "s2/desktop-1to1-wave1-foundation"
+            thread_modes: "Full access · Default"
+        }
         entries: [
-            s2blood.render.TimelineEntry { id: "question", item: .UserMessage { text: "What changed in the latest review?" } },
-            s2blood.render.TimelineEntry { id: "answer", item: .AssistantMessage { text: "The review is complete. The sidebar shows finished threads, and the inspector lists scheduled checks and provider limits." } }
+            s2blood.render.TimelineEntry { id: "question", item: .UserMessage {
+                text: "Unify `--demo` and connected mode onto `Live`, port exact 56-role S2Code tokens, and wire `pkg/svg` icons, `OverlayHost`, and draggable `SplitPane`."
+            } },
+            s2blood.render.TimelineEntry { id: "check", item: .ToolCall { call: s2blood.render.ToolCallCard {
+                title: "./desktop/build.sh check --frozen && ./desktop/build.sh test --frozen"
+                status: .Succeeded
+                duration_ms: 1840
+                kind: .CommandExecution {
+                    command: "./desktop/build.sh check --frozen && ./desktop/build.sh test --frozen"
+                    cwd: "/workspace/s2blood"
+                    exit_code: .Some(0)
+                    stdout: "ok: check\nok: test"
+                    stderr: ""
+                }
+            } } },
+            s2blood.render.TimelineEntry { id: "answer", item: .AssistantMessage {
+                text: "Wave 1 foundation is active on the unified `Live` shell (`scene_cap = 16384`).\n\nReviewed [RUNE-DESKTOP-ARCHITECTURE.md](docs/RUNE-DESKTOP-ARCHITECTURE.md) and updated [tokens.blood](desktop/tokens/src/tokens.blood) with the exact 56-role S2Code Dark (`#0c1119` / `#0f1621` / `#161d28` / `#1f2835` / `#d35c46`) and Light (`#faf8f5` / `#f1eee9` / `#ffffff` / `#dbd7cd` / `#b64e36`) palettes.\n\n```blood\nlet tc = s2blood.tokens.ThemeColors.of(theme)\nlet tokens = s2blood.tokens.S2Tokens.from_theme(tc, theme)\n```"
+                model_label: "Neon Medium"
+            } },
         ]
     }) })
 }
 
-fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, signed_width: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>, settings: Option<SettingsCapture>) -> u8 needs { ui.WindowHost, std.sys.Clock } {
+fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_path: str, signed_width: f32, height_pt: f32, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>, settings: Option<SettingsCapture>, demo: bool = false) -> u8 needs { ui.WindowHost, std.sys.Clock } {
     // Decode CliOptions.live_shot_size before passing dimensions to the UI.
     let four_panes = signed_width < 0.0
     let width_pt = std.f32.abs(signed_width)
@@ -1412,16 +1682,17 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
     let sh = ui.Window.open(width_pt, height_pt, "Blood Rune", theme, mode)
     defer sh.close()
     if !sh.is_open() { return 2u8 }
-    let scene = ui.Scene.open<LiveMsg>(4096u64, width_pt, height_pt)
+    let scene = ui.Scene.open<LiveMsg>(LIVE_SCENE_CAP, width_pt, height_pt)
     defer scene.close()
     scene.prefer(.Instant)
 
     let s = Live.new(theme, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    prepare_live_host(mut s, mut sh)
     let expected = all.len()
     s.desk.inspector_open = width_pt >= 1360.0
     s.resize(width_pt, height_pt)
     if expected == 0 {
-        if four_panes || settings is .Some(SettingsCapture { demo: true, .. }) { s.demo_shot() }
+        if demo || four_panes || settings is .Some(SettingsCapture { demo: true, .. }) { s.demo_shot() }
         else { s.desk.open_settings(.Environments) }
     }
     for spec in move all { s.add(move spec) }
@@ -1455,6 +1726,7 @@ fn live_headless_shot(move all: Vec<Connection>, theme: ui.tokens.Theme, shot_pa
 
     if four_panes { s.preview_side_chat() }
     if settings is .Some(capture) { s.desk.open_settings(capture.section) }
+    prepare_live_host(mut s, mut sh)
     for _ in 0..4 {
         scene.invalidate()
         let k = scene.step_host_with(s, mut sh, draw_live)

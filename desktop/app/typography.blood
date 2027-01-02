@@ -1,0 +1,57 @@
+/// S2Code typography registration (`Window.font` + `Window.font_features`) for Inter and SF Mono,
+/// with clean system sans/mono fallbacks when preferred font files or families are absent on a host.
+namespace s2blood.desktop
+
+@derive(Eq)
+pub struct FontRegistration {
+    pub sans_family: str = ""
+    pub mono_family: str = ""
+    pub sans_registered: bool = false
+    pub mono_registered: bool = false
+    pub tabular_features: bool = false
+}
+
+priv fn bind_first_available_face(mut sh: ui.Window, face: u8, weight: u8, candidates: [str]) -> str needs { ui.WindowHost } {
+    for candidate in candidates {
+        if sh.font(face, candidate, weight) {
+            return candidate.clone()
+        }
+    }
+    ""
+}
+
+/// Registers S2Code's sans (`Inter Variable` / `Inter` -> system sans fallback) and monospace
+/// (`SF Mono` -> `JetBrains Mono` -> `Liberation Mono` -> system mono fallback) into `FACE_USER`+
+/// slots on `sh`, configuring OpenType tabular numerals (`tnum`) where supported by the host shaper.
+pub fn register_s2_fonts(mut sh: ui.Window) -> FontRegistration needs { ui.WindowHost } {
+    let sans_reg = bind_first_available_face(mut sh, s2blood.tokens.FACE_SANS_REGULAR, 0u8, s2blood.tokens.SANS_FONT_CANDIDATES)
+    let has_sans = sans_reg != ""
+    if has_sans {
+        let _ = sh.font(s2blood.tokens.FACE_SANS_MEDIUM, sans_reg, 1u8)
+            || bind_first_available_face(mut sh, s2blood.tokens.FACE_SANS_MEDIUM, 1u8, s2blood.tokens.SANS_FONT_CANDIDATES) != ""
+        let _ = sh.font(s2blood.tokens.FACE_SANS_SEMIBOLD, sans_reg, 2u8)
+            || bind_first_available_face(mut sh, s2blood.tokens.FACE_SANS_SEMIBOLD, 2u8, s2blood.tokens.SANS_FONT_CANDIDATES) != ""
+        let _ = sh.font(s2blood.tokens.FACE_SANS_BOLD, sans_reg, 3u8)
+            || bind_first_available_face(mut sh, s2blood.tokens.FACE_SANS_BOLD, 3u8, s2blood.tokens.SANS_FONT_CANDIDATES) != ""
+        let _ = sh.font_features(s2blood.tokens.FACE_SANS_REGULAR, "cv02,cv03,cv04,cv11")
+    }
+
+    let mono_reg = bind_first_available_face(mut sh, s2blood.tokens.FACE_MONO_REGULAR, 0u8, s2blood.tokens.MONO_FONT_CANDIDATES)
+    let has_mono = mono_reg != ""
+    let tabular = if has_mono {
+        let _ = sh.font(s2blood.tokens.FACE_MONO_TABULAR, mono_reg, 0u8)
+            || bind_first_available_face(mut sh, s2blood.tokens.FACE_MONO_TABULAR, 0u8, s2blood.tokens.MONO_FONT_CANDIDATES) != ""
+        sh.font_features(s2blood.tokens.FACE_MONO_TABULAR, "tnum")
+    } else {
+        false
+    }
+    let _ = sh.font_features(ui.FACE_TABULAR_MONO, "tnum")
+
+    FontRegistration {
+        sans_family: move sans_reg
+        mono_family: move mono_reg
+        sans_registered: has_sans
+        mono_registered: has_mono
+        tabular_features: tabular
+    }
+}

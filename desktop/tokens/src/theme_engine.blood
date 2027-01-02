@@ -1,0 +1,679 @@
+/// Exact 60-role S2Code theme palette engine (56 core app roles + 4 terminal cursor/selection/scroll
+/// roles from `packages/shared/src/themePalettes.ts`), OKLCH gamut mapper & WCAG contrast solver,
+/// built-in tinted themes (`grove`, `ocean`, `ember`, `iris`), context-chip accents, Pierre
+/// file-type icon colors, and S2Code typography face slot definitions.
+namespace s2blood.tokens
+
+// ---------------------------------------------------------------------------
+// Typography face slots (`Window.font` user slots `ui.FACE_USER` = 16+)
+// ---------------------------------------------------------------------------
+
+pub const FACE_SANS_REGULAR: u8 = 16u8
+pub const FACE_SANS_MEDIUM: u8 = 17u8
+pub const FACE_SANS_SEMIBOLD: u8 = 18u8
+pub const FACE_SANS_BOLD: u8 = 19u8
+pub const FACE_MONO_REGULAR: u8 = 20u8
+pub const FACE_MONO_TABULAR: u8 = 21u8
+
+pub const DEFAULT_INTERFACE_FONT_PT: f32 = 16.0
+pub const DEFAULT_PROMPT_FONT_PT: f32 = 14.0
+pub const DEFAULT_CODE_FONT_PT: f32 = 13.0
+
+/// Priority-ordered sans-serif candidates (`--font-sans` in S2Code `index.css`).
+pub const SANS_FONT_CANDIDATES: [str; 8] = [
+    "Inter Variable",
+    "Inter",
+    "SF Pro Text",
+    "Segoe UI",
+    "Noto Sans",
+    "Liberation Sans",
+    "DejaVu Sans",
+    "sans-serif",
+]
+
+/// Priority-ordered monospace candidates (`--font-mono` in S2Code `index.css`).
+pub const MONO_FONT_CANDIDATES: [str; 8] = [
+    "SF Mono",
+    "SFMono-Regular",
+    "JetBrains Mono",
+    "Menlo",
+    "Consolas",
+    "Liberation Mono",
+    "DejaVu Sans Mono",
+    "monospace",
+]
+
+// ---------------------------------------------------------------------------
+// OKLCH <-> sRGB conversion & contrast lightness solver (`themeColors.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct Oklch {
+    pub l: f64
+    pub c: f64
+    pub h: f64
+}
+
+@inline
+priv fn srgb_byte_to_linear(channel: u8) -> f64 {
+    let c = channel.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+@inline
+priv fn linear_to_srgb_byte(channel: f64) -> u8 {
+    if !std.f64.is_finite(channel) || channel <= 0.0 { return 0u8 }
+    let c = if channel <= 0.0031308 {
+        channel * 12.92
+    } else {
+        1.055 * std.f64.pow(channel, 1.0 / 2.4) - 0.055
+    }
+    let clamped = if c <= 0.0 { 0.0 } else if c >= 1.0 { 1.0 } else { c }
+    std.f64.round(clamped * 255.0).to_u8()
+}
+
+@inline
+priv fn cbrt_signed(x: f64) -> f64 {
+    if x == 0.0 || !std.f64.is_finite(x) { 0.0 }
+    else if x < 0.0 { -std.f64.pow(-x, 1.0 / 3.0) }
+    else { std.f64.pow(x, 1.0 / 3.0) }
+}
+
+/// Converts packed `0xRRGGBB` sRGB into perceptual OKLCH `(L, C, h_deg)`.
+pub fn rgb_to_oklch(hex: u32) -> Oklch {
+    let r = srgb_byte_to_linear(((hex >> 16) & 0xff).to_u8())
+    let g = srgb_byte_to_linear(((hex >> 8) & 0xff).to_u8())
+    let b = srgb_byte_to_linear((hex & 0xff).to_u8())
+    let l_cone = cbrt_signed(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m_cone = cbrt_signed(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s_cone = cbrt_signed(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    let l = 0.2104542553 * l_cone + 0.7936177850 * m_cone - 0.0040720468 * s_cone
+    let a = 1.9779984951 * l_cone - 2.4285922050 * m_cone + 0.4505937099 * s_cone
+    let bb = 0.0259040371 * l_cone + 0.7827717662 * m_cone - 0.8086757660 * s_cone
+    let chroma = std.f64.sqrt(a * a + bb * bb)
+    let hue = (std.f64.atan2(bb, a) * 180.0) / std.f64.PI
+    Oklch { l, c: chroma, h: if hue < 0.0 { hue + 360.0 } else { hue } }
+}
+
+priv fn oklch_to_linear_unclamped(c: Oklch) -> (f64, f64, f64) {
+    let hr = (c.h * std.f64.PI) / 180.0
+    let a = c.c * std.f64.cos(hr)
+    let bb = c.c * std.f64.sin(hr)
+    let l1 = c.l + 0.3963377774 * a + 0.2158037573 * bb
+    let m1 = c.l - 0.1055613458 * a - 0.0638541728 * bb
+    let s1 = c.l - 0.0894841775 * a - 1.2914855480 * bb
+    let l = l1 * l1 * l1
+    let m = m1 * m1 * m1
+    let s = s1 * s1 * s1
+    (
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    )
+}
+
+priv fn oklch_in_srgb_gamut(c: Oklch) -> bool {
+    let (r, g, b) = oklch_to_linear_unclamped(c)
+    r >= -0.0001 && r <= 1.0001 && g >= -0.0001 && g <= 1.0001 && b >= -0.0001 && b <= 1.0001
+}
+
+/// Binary-searches chroma into the sRGB gamut while preserving lightness and hue, then packs `0xRRGGBB`.
+pub fn oklch_to_srgb(color: Oklch) -> u32 {
+    let mapped = if oklch_in_srgb_gamut(color) {
+        color
+    } else {
+        let lo = 0.0
+        let hi = if color.c > 0.0 { color.c } else { 0.0 }
+        for _ in 0..22 {
+            let mid = (lo + hi) * 0.5
+            if oklch_in_srgb_gamut(Oklch { l: color.l, c: mid, h: color.h }) {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        Oklch { l: color.l, c: lo, h: color.h }
+    }
+    let (rf, gf, bf) = oklch_to_linear_unclamped(mapped)
+    let r = linear_to_srgb_byte(rf).to_u32()
+    let g = linear_to_srgb_byte(gf).to_u32()
+    let b = linear_to_srgb_byte(bf).to_u32()
+    (r << 16) | (g << 8) | b
+}
+
+pub fn relative_luminance_hex(hex: u32) -> f64 {
+    let r = srgb_byte_to_linear(((hex >> 16) & 0xff).to_u8())
+    let g = srgb_byte_to_linear(((hex >> 8) & 0xff).to_u8())
+    let b = srgb_byte_to_linear((hex & 0xff).to_u8())
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn min_contrast_against(hex: u32, surfaces: [u32]) -> f64 {
+    if surfaces.len() == 0 { return 21.0 }
+    let worst = 21.0
+    for s in surfaces {
+        let ratio = ui.tokens.contrast_ratio(hex & 0xffffff, s & 0xffffff).to_f64()
+        if ratio < worst { worst = ratio }
+    }
+    worst
+}
+
+/// Port of S2Code's `solveOklchLightness` / `readableThemeColorOn`: moves only OKLCH lightness `L`
+/// when `color` fails `min_contrast` against `surfaces`, preserving hue and chroma.
+pub fn readable_on_surfaces(color: u32, surfaces: [u32], min_contrast: f64) -> u32 {
+    if surfaces.len() == 0 || min_contrast_against(color, surfaces) >= min_contrast {
+        return color & 0xffffff
+    }
+    let avg_lum = 0.0
+    for s in surfaces { avg_lum += relative_luminance_hex(s) }
+    avg_lum = avg_lum / surfaces.len().to_f64()
+    let lighter = avg_lum < 0.179
+    let base = rgb_to_oklch(color)
+    let lo = if lighter { base.l } else { 0.0 }
+    let hi = if lighter { 1.0 } else { base.l }
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5
+        let candidate = oklch_to_srgb(Oklch { l: mid, c: base.c, h: base.h })
+        if min_contrast_against(candidate, surfaces) >= min_contrast {
+            if lighter { hi = mid } else { lo = mid }
+        } else {
+            if lighter { lo = mid } else { hi = mid }
+        }
+    }
+    let solved_l = if lighter { hi } else { lo }
+    oklch_to_srgb(Oklch { l: solved_l, c: base.c, h: base.h })
+}
+
+// ---------------------------------------------------------------------------
+// Complete S2Code ThemeColors schema (all 56 app roles + 4 terminal sub-roles)
+// ---------------------------------------------------------------------------
+
+pub const S2_CORE_THEME_ROLE_COUNT: u64 = 56u64
+pub const S2_FULL_THEME_ROLE_COUNT: u64 = 60u64
+
+@derive(Copy, Eq, Show)
+pub enum BuiltInThemeId {
+    S2Code
+    Grove
+    Ocean
+    Ember
+    Iris
+}
+
+@derive(Copy, Eq)
+pub struct ThemeColors {
+    pub canvas: u32
+    pub chrome: u32
+    pub toolbar: u32
+    pub toolbar_foreground: u32
+    pub toolbar_border: u32
+    pub toolbar_control: u32
+    pub toolbar_control_foreground: u32
+    pub toolbar_control_hover: u32
+    pub surface: u32
+    pub surface_raised: u32
+    pub surface_overlay: u32
+    pub text: u32
+    pub text_muted: u32
+    pub border: u32
+    pub input: u32
+    pub focus: u32
+    pub accent: u32
+    pub accent_foreground: u32
+    pub secondary: u32
+    pub secondary_foreground: u32
+    pub muted: u32
+    pub muted_foreground: u32
+    pub placeholder: u32
+    pub secondary_label: u32
+    pub icon_muted: u32
+    pub error: u32
+    pub error_foreground: u32
+    pub error_surface: u32
+    pub warning: u32
+    pub warning_foreground: u32
+    pub warning_surface: u32
+    pub update: u32
+    pub update_foreground: u32
+    pub update_surface: u32
+    pub accent_surface: u32
+    pub accent_surface_foreground: u32
+    pub message_surface: u32
+    pub message_foreground: u32
+    pub message_action: u32
+    pub message_action_foreground: u32
+    pub message_action_hover: u32
+    pub code_background: u32
+    pub code_foreground: u32
+    pub search_match_background: u32
+    pub search_match_foreground: u32
+    pub search_match_active_background: u32
+    pub search_match_active_foreground: u32
+    pub sidebar: u32
+    pub sidebar_foreground: u32
+    pub sidebar_muted_foreground: u32
+    pub sidebar_control_surface: u32
+    pub sidebar_row_hover: u32
+    pub sidebar_row_active: u32
+    pub sidebar_row_selected: u32
+    pub sidebar_border: u32
+    pub terminal_background: u32
+    pub terminal_foreground: u32
+    pub terminal_cursor: u32
+    pub terminal_selection: u32
+    pub terminal_scrollbar: u32
+    pub terminal_scrollbar_hover: u32
+}
+
+/// Exact S2Code Dark palette (`T3_CODE_DARK_THEME_COLORS` + `index.css:1517-1575`).
+pub fn s2code_dark_theme_colors() -> ThemeColors {
+    ThemeColors {
+        canvas: 0x0c1119
+        chrome: 0x0c1119
+        toolbar: 0x0c1119
+        toolbar_foreground: 0xe7ecf3
+        toolbar_border: 0x1f2835
+        toolbar_control: 0x161d28
+        toolbar_control_foreground: 0xe7ecf3
+        toolbar_control_hover: 0x1f2835
+        surface: 0x161d28
+        surface_raised: 0x1f2835
+        surface_overlay: 0x1f2835
+        text: 0xe7ecf3
+        text_muted: 0x8995a6
+        border: 0x1f2835
+        input: 0x1f2835
+        focus: 0xd35c46
+        accent: 0xd35c46
+        accent_foreground: 0x0c1119
+        secondary: 0x161d28
+        secondary_foreground: 0xe7ecf3
+        muted: 0x161d28
+        muted_foreground: 0x8995a6
+        placeholder: 0x8995a6
+        secondary_label: 0x8995a6
+        icon_muted: 0x8995a6
+        error: 0xfb414a
+        error_foreground: 0xff6467
+        error_surface: 0x301214
+        warning: 0xfe9a00
+        warning_foreground: 0xffb900
+        warning_surface: 0x312108
+        update: 0x346bf1
+        update_foreground: 0x51a2ff
+        update_surface: 0x121b34
+        accent_surface: 0x1f2835
+        accent_surface_foreground: 0xe7ecf3
+        message_surface: 0x161d28
+        message_foreground: 0xe7ecf3
+        message_action: 0xd35c46
+        message_action_foreground: 0x0c1119
+        message_action_hover: 0xe47760
+        code_background: 0x161d28
+        code_foreground: 0xe7ecf3
+        search_match_background: 0x8c6c1f
+        search_match_foreground: 0xf5f5f5
+        search_match_active_background: 0xeea52b
+        search_match_active_foreground: 0x21180a
+        sidebar: 0x0f1621
+        sidebar_foreground: 0xe7ecf3
+        sidebar_muted_foreground: 0x8995a6
+        sidebar_control_surface: 0x161d28
+        sidebar_row_hover: 0x161d28
+        sidebar_row_active: 0x1f2835
+        sidebar_row_selected: 0x1f2835
+        sidebar_border: 0x1f2835
+        terminal_background: 0x0c1119
+        terminal_foreground: 0xe7ecf3
+        terminal_cursor: 0xb4cbff
+        terminal_selection: 0x343a47
+        terminal_scrollbar: 0x222222
+        terminal_scrollbar_hover: 0x363636
+    }
+}
+
+/// Exact S2Code Light palette (`T3_CODE_LIGHT_THEME_COLORS` + `index.css:1502-1556`).
+pub fn s2code_light_theme_colors() -> ThemeColors {
+    ThemeColors {
+        canvas: 0xfaf8f5
+        chrome: 0xfaf8f5
+        toolbar: 0xfaf8f5
+        toolbar_foreground: 0x1c1a17
+        toolbar_border: 0xdbd7cd
+        toolbar_control: 0xffffff
+        toolbar_control_foreground: 0x1c1a17
+        toolbar_control_hover: 0xf1eee9
+        surface: 0xffffff
+        surface_raised: 0xfbf9f7
+        surface_overlay: 0xffffff
+        text: 0x1c1a17
+        text_muted: 0x76726a
+        border: 0xdbd7cd
+        input: 0xdbd7cd
+        focus: 0xb64e36
+        accent: 0xb64e36
+        accent_foreground: 0xffffff
+        secondary: 0xf1eee9
+        secondary_foreground: 0x1c1a17
+        muted: 0xf1eee9
+        muted_foreground: 0x76726a
+        placeholder: 0x76726a
+        secondary_label: 0x76726a
+        icon_muted: 0x76726a
+        error: 0xfb2c36
+        error_foreground: 0xc10007
+        error_surface: 0xfcebec
+        warning: 0xfe9a00
+        warning_foreground: 0xbb4d00
+        warning_surface: 0xfcf4e8
+        update: 0x1b4ed8
+        update_foreground: 0x1b4ed8
+        update_surface: 0xe0e6f7
+        accent_surface: 0xdbd7cd
+        accent_surface_foreground: 0x1c1a17
+        message_surface: 0xebebed
+        message_foreground: 0x1c1a17
+        message_action: 0xb64e36
+        message_action_foreground: 0xffffff
+        message_action_hover: 0x9f432e
+        code_background: 0xffffff
+        code_foreground: 0x1c1a17
+        search_match_background: 0xffde8b
+        search_match_foreground: 0x21180a
+        search_match_active_background: 0xeea52b
+        search_match_active_foreground: 0x21180a
+        sidebar: 0xf1eee9
+        sidebar_foreground: 0x1c1a17
+        sidebar_muted_foreground: 0x76726a
+        sidebar_control_surface: 0xfaf8f5
+        sidebar_row_hover: 0xfaf8f5
+        sidebar_row_active: 0xffffff
+        sidebar_row_selected: 0xdbd7cd
+        sidebar_border: 0xdbd7cd
+        terminal_background: 0xfaf8f5
+        terminal_foreground: 0x1c1a17
+        terminal_cursor: 0x26384e
+        terminal_selection: 0xd0d6dd
+        terminal_scrollbar: 0xd6d6d6
+        terminal_scrollbar_hover: 0xbdbdbd
+    }
+}
+
+pub fn ThemeColors.of(theme: ui.tokens.Theme) -> ThemeColors {
+    match theme {
+        .Dark => s2code_dark_theme_colors()
+        .Light => s2code_light_theme_colors()
+    }
+}
+
+priv fn tinted_preset(hue: f64, action_hue: f64, dark: bool) -> ThemeColors {
+    if dark {
+        let canvas = oklch_to_srgb(Oklch { l: 0.246, c: 0.023, h: hue })
+        let text = oklch_to_srgb(Oklch { l: 0.990, c: 0.008, h: 325.64 })
+        let ctrl = oklch_to_srgb(Oklch { l: 0.362, c: 0.046, h: hue })
+        let ctrl_hover = oklch_to_srgb(Oklch { l: 0.416, c: 0.056, h: hue })
+        let text_muted = oklch_to_srgb(Oklch { l: 0.658, c: 0.010, h: hue })
+        let accent = oklch_to_srgb(Oklch { l: 0.760, c: 0.128, h: hue })
+        let accent_fg = oklch_to_srgb(Oklch { l: 0.222, c: 0.035, h: 328.98 })
+        ThemeColors {
+            canvas
+            chrome: canvas
+            toolbar: canvas
+            toolbar_foreground: text
+            toolbar_border: oklch_to_srgb(Oklch { l: 0.442, c: 0.062, h: hue })
+            toolbar_control: ctrl
+            toolbar_control_foreground: text
+            toolbar_control_hover: ctrl_hover
+            surface: canvas
+            surface_raised: oklch_to_srgb(Oklch { l: 0.352, c: 0.019, h: hue })
+            surface_overlay: oklch_to_srgb(Oklch { l: 0.402, c: 0.017, h: hue })
+            text
+            text_muted
+            border: oklch_to_srgb(Oklch { l: 0.440, c: 0.043, h: hue })
+            input: oklch_to_srgb(Oklch { l: 0.502, c: 0.049, h: hue })
+            focus: accent
+            accent
+            accent_foreground: accent_fg
+            secondary: ctrl
+            secondary_foreground: text
+            muted: oklch_to_srgb(Oklch { l: 0.322, c: 0.039, h: hue })
+            muted_foreground: oklch_to_srgb(Oklch { l: 0.695, c: 0.015, h: hue })
+            placeholder: oklch_to_srgb(Oklch { l: 0.725, c: 0.009, h: hue })
+            secondary_label: text_muted
+            icon_muted: text_muted
+            error: oklch_to_srgb(Oklch { l: 0.655, c: 0.221, h: 23.47 })
+            error_foreground: oklch_to_srgb(Oklch { l: 0.703, c: 0.189, h: 22.23 })
+            error_surface: oklch_to_srgb(Oklch { l: 0.306, c: 0.042, h: 24.0 })
+            warning: oklch_to_srgb(Oklch { l: 0.772, c: 0.173, h: 65.37 })
+            warning_foreground: oklch_to_srgb(Oklch { l: 0.829, c: 0.171, h: 81.04 })
+            warning_surface: oklch_to_srgb(Oklch { l: 0.335, c: 0.042, h: 80.0 })
+            update: accent
+            update_foreground: oklch_to_srgb(Oklch { l: 0.840, c: 0.084, h: hue })
+            update_surface: oklch_to_srgb(Oklch { l: 0.426, c: 0.059, h: hue })
+            accent_surface: ctrl_hover
+            accent_surface_foreground: text
+            message_surface: oklch_to_srgb(Oklch { l: 0.448, c: 0.064, h: hue })
+            message_foreground: text
+            message_action: oklch_to_srgb(Oklch { l: 0.785, c: 0.125, h: action_hue })
+            message_action_foreground: accent_fg
+            message_action_hover: oklch_to_srgb(Oklch { l: 0.812, c: 0.112, h: action_hue })
+            code_background: oklch_to_srgb(Oklch { l: 0.299, c: 0.021, h: hue })
+            code_foreground: text
+            search_match_background: oklch_to_srgb(Oklch { l: 0.550, c: 0.100, h: 85.0 })
+            search_match_foreground: 0xf5f5f5
+            search_match_active_background: oklch_to_srgb(Oklch { l: 0.774, c: 0.152, h: 74.33 })
+            search_match_active_foreground: 0x21180a
+            sidebar: oklch_to_srgb(Oklch { l: 0.292, c: 0.034, h: hue })
+            sidebar_foreground: text
+            sidebar_muted_foreground: oklch_to_srgb(Oklch { l: 0.692, c: 0.014, h: hue })
+            sidebar_control_surface: oklch_to_srgb(Oklch { l: 0.418, c: 0.026, h: hue })
+            sidebar_row_hover: oklch_to_srgb(Oklch { l: 0.356, c: 0.045, h: hue })
+            sidebar_row_active: oklch_to_srgb(Oklch { l: 0.396, c: 0.053, h: hue })
+            sidebar_row_selected: oklch_to_srgb(Oklch { l: 0.416, c: 0.056, h: hue })
+            sidebar_border: oklch_to_srgb(Oklch { l: 0.558, c: 0.019, h: hue })
+            terminal_background: canvas
+            terminal_foreground: text
+            terminal_cursor: accent
+            terminal_selection: oklch_to_srgb(Oklch { l: 0.442, c: 0.062, h: hue })
+            terminal_scrollbar: oklch_to_srgb(Oklch { l: 0.587, c: 0.012, h: hue })
+            terminal_scrollbar_hover: oklch_to_srgb(Oklch { l: 0.682, c: 0.010, h: hue })
+        }
+    } else {
+        let canvas = oklch_to_srgb(Oklch { l: 0.975, c: 0.004, h: hue })
+        let text = oklch_to_srgb(Oklch { l: 0.222, c: 0.035, h: 328.98 })
+        let ctrl = oklch_to_srgb(Oklch { l: 0.940, c: 0.013, h: hue })
+        let ctrl_hover = oklch_to_srgb(Oklch { l: 0.914, c: 0.020, h: hue })
+        let text_muted = oklch_to_srgb(Oklch { l: 0.542, c: 0.017, h: 326.0 })
+        let accent = oklch_to_srgb(Oklch { l: 0.535, c: 0.128, h: hue })
+        let accent_fg = oklch_to_srgb(Oklch { l: 0.990, c: 0.008, h: 325.64 })
+        ThemeColors {
+            canvas
+            chrome: canvas
+            toolbar: canvas
+            toolbar_foreground: text
+            toolbar_border: ctrl_hover
+            toolbar_control: ctrl
+            toolbar_control_foreground: text
+            toolbar_control_hover: ctrl_hover
+            surface: canvas
+            surface_raised: oklch_to_srgb(Oklch { l: 0.952, c: 0.004, h: hue })
+            surface_overlay: oklch_to_srgb(Oklch { l: 0.935, c: 0.004, h: hue })
+            text
+            text_muted
+            border: oklch_to_srgb(Oklch { l: 0.868, c: 0.014, h: hue })
+            input: oklch_to_srgb(Oklch { l: 0.833, c: 0.018, h: hue })
+            focus: accent
+            accent
+            accent_foreground: accent_fg
+            secondary: ctrl
+            secondary_foreground: text
+            muted: oklch_to_srgb(Oklch { l: 0.949, c: 0.011, h: hue })
+            muted_foreground: oklch_to_srgb(Oklch { l: 0.529, c: 0.018, h: 322.0 })
+            placeholder: oklch_to_srgb(Oklch { l: 0.531, c: 0.018, h: 326.0 })
+            secondary_label: text_muted
+            icon_muted: text_muted
+            error: oklch_to_srgb(Oklch { l: 0.638, c: 0.237, h: 25.44 })
+            error_foreground: oklch_to_srgb(Oklch { l: 0.509, c: 0.209, h: 28.51 })
+            error_surface: oklch_to_srgb(Oklch { l: 0.939, c: 0.017, h: 16.0 })
+            warning: oklch_to_srgb(Oklch { l: 0.772, c: 0.173, h: 65.37 })
+            warning_foreground: oklch_to_srgb(Oklch { l: 0.547, c: 0.156, h: 45.36 })
+            warning_surface: oklch_to_srgb(Oklch { l: 0.955, c: 0.018, h: 80.0 })
+            update: accent
+            update_foreground: oklch_to_srgb(Oklch { l: 0.396, c: 0.091, h: hue })
+            update_surface: oklch_to_srgb(Oklch { l: 0.905, c: 0.023, h: hue })
+            accent_surface: ctrl_hover
+            accent_surface_foreground: text
+            message_surface: oklch_to_srgb(Oklch { l: 0.896, c: 0.025, h: hue })
+            message_foreground: text
+            message_action: oklch_to_srgb(Oklch { l: 0.515, c: 0.135, h: action_hue })
+            message_action_foreground: accent_fg
+            message_action_hover: oklch_to_srgb(Oklch { l: 0.471, c: 0.122, h: action_hue })
+            code_background: oklch_to_srgb(Oklch { l: 0.958, c: 0.004, h: hue })
+            code_foreground: text
+            search_match_background: oklch_to_srgb(Oklch { l: 0.915, c: 0.110, h: 85.0 })
+            search_match_foreground: 0x21180a
+            search_match_active_background: oklch_to_srgb(Oklch { l: 0.774, c: 0.152, h: 74.33 })
+            search_match_active_foreground: 0x21180a
+            sidebar: ctrl
+            sidebar_foreground: text
+            sidebar_muted_foreground: oklch_to_srgb(Oklch { l: 0.518, c: 0.018, h: 320.0 })
+            sidebar_control_surface: oklch_to_srgb(Oklch { l: 0.889, c: 0.012, h: hue })
+            sidebar_row_hover: oklch_to_srgb(Oklch { l: 0.891, c: 0.026, h: hue })
+            sidebar_row_active: oklch_to_srgb(Oklch { l: 0.859, c: 0.035, h: hue })
+            sidebar_row_selected: oklch_to_srgb(Oklch { l: 0.842, c: 0.040, h: hue })
+            sidebar_border: oklch_to_srgb(Oklch { l: 0.863, c: 0.012, h: hue })
+            terminal_background: canvas
+            terminal_foreground: text
+            terminal_cursor: accent
+            terminal_selection: oklch_to_srgb(Oklch { l: 0.896, c: 0.025, h: hue })
+            terminal_scrollbar: oklch_to_srgb(Oklch { l: 0.826, c: 0.005, h: 310.0 })
+            terminal_scrollbar_hover: oklch_to_srgb(Oklch { l: 0.757, c: 0.008, h: 318.0 })
+        }
+    }
+}
+
+/// Resolves any of S2Code's 5 built-in theme presets (`s2code`, `grove`, `ocean`, `ember`, `iris`)
+/// for `theme` (`Dark` or `Light`).
+pub fn ThemeColors.preset(id: BuiltInThemeId, theme: ui.tokens.Theme) -> ThemeColors {
+    let dark = theme is .Dark
+    match id {
+        .S2Code => ThemeColors.of(theme)
+        .Grove => tinted_preset(160.0, 80.0, dark)
+        .Ocean => tinted_preset(245.0, 200.5, dark)
+        .Ember => tinted_preset(48.0, 26.5, dark)
+        .Iris => tinted_preset(295.0, 339.0, dark)
+    }
+}
+
+/// Returns all 60 role values in canonical `THEME_COLOR_ROLES` order (`themePalettes.ts:34-91`).
+pub fn ThemeColors.all_roles(tc: ThemeColors) -> [u32; 60] {
+    [
+        tc.canvas, tc.chrome, tc.toolbar, tc.toolbar_foreground, tc.toolbar_border,
+        tc.toolbar_control, tc.toolbar_control_foreground, tc.toolbar_control_hover,
+        tc.surface, tc.surface_raised, tc.surface_overlay, tc.text, tc.text_muted,
+        tc.border, tc.input, tc.focus, tc.accent, tc.accent_foreground,
+        tc.secondary, tc.secondary_foreground, tc.muted, tc.muted_foreground,
+        tc.placeholder, tc.secondary_label, tc.icon_muted,
+        tc.error, tc.error_foreground, tc.error_surface,
+        tc.warning, tc.warning_foreground, tc.warning_surface,
+        tc.update, tc.update_foreground, tc.update_surface,
+        tc.accent_surface, tc.accent_surface_foreground,
+        tc.message_surface, tc.message_foreground,
+        tc.message_action, tc.message_action_foreground, tc.message_action_hover,
+        tc.code_background, tc.code_foreground,
+        tc.search_match_background, tc.search_match_foreground,
+        tc.search_match_active_background, tc.search_match_active_foreground,
+        tc.sidebar, tc.sidebar_foreground, tc.sidebar_muted_foreground,
+        tc.sidebar_control_surface, tc.sidebar_row_hover, tc.sidebar_row_active,
+        tc.sidebar_row_selected, tc.sidebar_border,
+        tc.terminal_background, tc.terminal_foreground, tc.terminal_cursor,
+        tc.terminal_selection, tc.terminal_scrollbar,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Context Chip Accents (`contextChipAccents.ts`) & Pierre File-Type Colors (`PierreEntryIcon.tsx`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ContextChipKind {
+    File
+    Image
+    Mention
+    Thread
+    Terminal
+    Environment
+    Skill
+    PullRequest
+    PrOpen
+    PrMerged
+    PrClosed
+    PrDraft
+    ReviewComment
+    Citation
+    Model
+}
+
+pub fn context_chip_accent(kind: ContextChipKind, surface: u32) -> u32 {
+    let base = match kind {
+        .File | .Image => Oklch { l: 0.62, c: 0.136, h: 237.0 }
+        .Mention => Oklch { l: 0.62, c: 0.110, h: 215.0 }
+        .Thread => Oklch { l: 0.62, c: 0.120, h: 190.0 }
+        .Terminal | .PrOpen => Oklch { l: 0.62, c: 0.134, h: 163.0 }
+        .Environment => Oklch { l: 0.62, c: 0.110, h: 145.0 }
+        .Skill => Oklch { l: 0.62, c: 0.160, h: 322.0 }
+        .PullRequest => Oklch { l: 0.62, c: 0.160, h: 277.0 }
+        .PrMerged | .ReviewComment => Oklch { l: 0.62, c: 0.160, h: 292.0 }
+        .PrClosed => Oklch { l: 0.62, c: 0.160, h: 16.0 }
+        .PrDraft => Oklch { l: 0.62, c: 0.020, h: 259.0 }
+        .Citation => Oklch { l: 0.62, c: 0.160, h: 259.0 }
+        .Model => Oklch { l: 0.62, c: 0.130, h: 105.0 }
+    }
+    readable_on_surfaces(oklch_to_srgb(base), [surface], 4.5)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PierreFileKind {
+    Markdown
+    Blood
+    Rust
+    TypeScript
+    JavaScript
+    Python
+    Json
+    Yaml
+    Toml
+    Shell
+    Css
+    Html
+    Go
+    C
+    Git
+    Image
+    Pdf
+    Default
+}
+
+/// Exact `[light, dark]` hex pair from `PierreEntryIcon.tsx:7-60` (e.g. Markdown `#199f43` / `#5ecc71`).
+pub fn pierre_file_color(kind: PierreFileKind, theme: ui.tokens.Theme) -> u32 {
+    let (light, dark) = match kind {
+        .Markdown | .Shell => (0x199f43u32, 0x5ecc71u32)
+        .Blood | .Rust | .Json | .Html => (0xd47628u32, 0xffa359u32)
+        .TypeScript | .Python | .C => (0x1a85d4u32, 0x69b1ffu32)
+        .JavaScript => (0xd5a910u32, 0xffd452u32)
+        .Yaml | .Pdf => (0xd52c36u32, 0xff6762u32)
+        .Css => (0x693acfu32, 0x9d6afbu32)
+        .Go => (0x1ca1c7u32, 0x68cdf2u32)
+        .Git => (0xff8c5bu32, 0xd5512fu32)
+        .Image => (0xd32a61u32, 0xff678du32)
+        .Toml | .Default => (0x84848au32, 0xadadb1u32)
+    }
+    match theme {
+        .Light => light
+        .Dark => dark
+    }
+}

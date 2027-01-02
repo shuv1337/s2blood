@@ -1,0 +1,169 @@
+namespace s2blood.views
+
+@derive(Copy, Eq)
+priv enum SplitProbeMsg {
+    DragLeft(ui.DragEvent)
+    ResetLeft
+    DragRight(ui.DragEvent)
+    ResetRight
+}
+
+priv const LEFT_TEST_CFG: SplitConfig = SplitConfig {
+    axis: .Horizontal
+    side: .Leading
+    default_size: 240.0
+    min_size: 180.0
+    max_size: 380.0
+    collapse_below: 110.0
+    can_collapse: true
+    thickness: 4.0
+}
+
+priv const RIGHT_TEST_CFG: SplitConfig = SplitConfig {
+    axis: .Horizontal
+    side: .Trailing
+    default_size: 360.0
+    min_size: 220.0
+    max_size: 520.0
+    collapse_below: 130.0
+    can_collapse: true
+    thickness: 4.0
+}
+
+priv struct SplitProbe {
+    theme: ui.tokens.Theme = .Dark
+    left: SplitState = SplitState.new()
+    right: SplitState = SplitState.new()
+}
+
+priv fn SplitProbe.left_w(s: SplitProbe) -> f32 {
+    s.left.resolve(LEFT_TEST_CFG, 240.0, 420.0)
+}
+
+priv fn SplitProbe.right_w(s: SplitProbe) -> f32 {
+    s.right.resolve(RIGHT_TEST_CFG, 360.0, 560.0)
+}
+
+priv fn split_probe_draw(s: SplitProbe, mut v: ui.View<SplitProbeMsg>) {
+    let p = Colors.of(s.theme)
+    let bg = v.style(ui.Style { bg: .Some(p.bg) })
+    let well = v.style(ui.Style { bg: .Some(p.well) })
+    let card = v.style(ui.Style { bg: .Some(p.surface) })
+    let lw = s.left_w()
+    let rw = s.right_w()
+    v.row("shell", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+        if lw > 0.0 {
+            v.col("left", ui.Box { style: well, w: .Fixed(lw), h: .Fill }) { _ => {} }
+        }
+        draw_splitter(
+            mut v,
+            "left-split",
+            LEFT_TEST_CFG,
+            s.left,
+            p,
+            { ev => .Some(SplitProbeMsg.DragLeft(ev)) },
+            { => SplitProbeMsg.ResetLeft }
+        )
+        v.col("center", ui.Box { style: card, w: .Fill, h: .Fill }) { _ => {} }
+        draw_splitter(
+            mut v,
+            "right-split",
+            RIGHT_TEST_CFG,
+            s.right,
+            p,
+            { ev => .Some(SplitProbeMsg.DragRight(ev)) },
+            { => SplitProbeMsg.ResetRight }
+        )
+        if rw > 0.0 {
+            v.col("right", ui.Box { style: well, w: .Fixed(rw), h: .Fill }) { _ => {} }
+        }
+    }
+}
+
+priv fn split_probe_on(mut s: SplitProbe, move msg: SplitProbeMsg, move cmds: ui.Cmds<SplitProbeMsg>) -> ui.Cmds<SplitProbeMsg> {
+    let lw = s.left_w()
+    let rw = s.right_w()
+    match msg {
+        .DragLeft(ev) => { let _ = s.left.on_drag(ev, LEFT_TEST_CFG, lw, 420.0) }
+        .ResetLeft => s.left.reset()
+        .DragRight(ev) => { let _ = s.right.on_drag(ev, RIGHT_TEST_CFG, rw, 560.0) }
+        .ResetRight => s.right.reset()
+    }
+    cmds
+}
+
+test "SplitState enforces min/max clamps, trailing sign inversion, drag-to-collapse, and Cancel rollback" {
+    let r = ui.Rect.new(240.0, 0.0, 4.0, 800.0)
+    let st = SplitState.new()
+    assert st.resolve(LEFT_TEST_CFG, 240.0, 420.0) == 240.0
+
+    // 1. Leading drag +90pt widens from 240 -> 330; +200pt clamps at max_size (380)
+    let _ = st.on_drag(ui.DragEvent { kind: .Start, x: 240.0, y: 100.0, start_x: 240.0, start_y: 100.0, dx: 0.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 240.0, 420.0)
+    assert st.dragging
+    let _ = st.on_drag(ui.DragEvent { kind: .Move, x: 330.0, y: 100.0, start_x: 240.0, start_y: 100.0, dx: 90.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 240.0, 420.0)
+    assert st.resolve(LEFT_TEST_CFG, 240.0, 420.0) == 330.0
+    let _ = st.on_drag(ui.DragEvent { kind: .Move, x: 500.0, y: 100.0, start_x: 240.0, start_y: 100.0, dx: 260.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 330.0, 420.0)
+    assert st.resolve(LEFT_TEST_CFG, 240.0, 420.0) == 380.0
+    let _ = st.on_drag(ui.DragEvent { kind: .End, x: 500.0, y: 100.0, start_x: 240.0, start_y: 100.0, dx: 260.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 380.0, 420.0)
+    assert !st.dragging && st.custom_size == .Some(380.0)
+
+    // 2. Dragging below `min_size` (180) clamps at 180 until crossing `collapse_below` (110), then collapses!
+    let _ = st.on_drag(ui.DragEvent { kind: .Start, x: 380.0, y: 100.0, start_x: 380.0, start_y: 100.0, dx: 0.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 380.0, 420.0)
+    let _ = st.on_drag(ui.DragEvent { kind: .Move, x: 140.0, y: 100.0, start_x: 380.0, start_y: 100.0, dx: -240.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 380.0, 420.0)
+    assert !st.collapsed && st.resolve(LEFT_TEST_CFG, 240.0, 420.0) == 180.0
+    let _ = st.on_drag(ui.DragEvent { kind: .Move, x: 60.0, y: 100.0, start_x: 380.0, start_y: 100.0, dx: -320.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 180.0, 420.0)
+    assert st.collapsed && st.resolve(LEFT_TEST_CFG, 240.0, 420.0) == 0.0
+
+    // 3. Cancel rolls back to pre-drag width (380) and uncollapses!
+    let _ = st.on_drag(ui.DragEvent { kind: .Cancel, x: 60.0, y: 100.0, start_x: 380.0, start_y: 100.0, dx: -320.0, dy: 0.0, rect: r }, LEFT_TEST_CFG, 0.0, 420.0)
+    assert !st.dragging && !st.collapsed && st.resolve(LEFT_TEST_CFG, 240.0, 420.0) == 380.0
+
+    // 4. Trailing pane (`Right` workspace): negative `dx` (-80pt leftward) WIDENS from 360 -> 440
+    let right = SplitState.new()
+    let _ = right.on_drag(ui.DragEvent { kind: .Start, x: 840.0, y: 100.0, start_x: 840.0, start_y: 100.0, dx: 0.0, dy: 0.0, rect: r }, RIGHT_TEST_CFG, 360.0, 560.0)
+    let _ = right.on_drag(ui.DragEvent { kind: .End, x: 760.0, y: 100.0, start_x: 840.0, start_y: 100.0, dx: -80.0, dy: 0.0, rect: r }, RIGHT_TEST_CFG, 360.0, 560.0)
+    assert right.resolve(RIGHT_TEST_CFG, 360.0, 560.0) == 440.0
+    right.reset()
+    assert right.custom_size is .None && right.resolve(RIGHT_TEST_CFG, 360.0, 560.0) == 360.0
+}
+
+test "draw_splitter dispatches Scene pointer drags, resolves ResizeEW hover/drag cursor, and resets" {
+    let app = SplitProbe {}
+    let sh = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<SplitProbeMsg>(128, 1200.0, 720.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, split_probe_draw)
+
+    let left_id = ui.key("shell").child("left-split")
+    let right_id = ui.key("shell").child("right-split")
+    let .Some(lr) = scene.rect_of(left_id) else { assert false; return }
+    assert lr.x == 240.0 && lr.w == 4.0
+
+    // Hover over left splitter resolves `PointerCursor.ResizeEW`
+    let cx = lr.x + 2.0
+    let cy = 200.0
+    scene.input_with(mut app, .Move { x: cx, y: cy }, split_probe_draw, split_probe_on)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, split_probe_draw)
+    assert resolve_split_cursor(scene, left_id, LEFT_TEST_CFG, app.left, right_id, RIGHT_TEST_CFG, app.right) is .ResizeEW
+
+    // Pointer drag +60pt right widens left pane to 300pt; cursor stays ResizeEW mid-drag even off-rail
+    scene.input_with(mut app, .Down { x: cx, y: cy }, split_probe_draw, split_probe_on)
+    scene.input_with(mut app, .Move { x: cx + 60.0, y: cy }, split_probe_draw, split_probe_on)
+    assert app.left.dragging && app.left_w() == 300.0
+    assert resolve_split_cursor(scene, left_id, LEFT_TEST_CFG, app.left, right_id, RIGHT_TEST_CFG, app.right) is .ResizeEW
+    scene.input_with(mut app, .Up { x: cx + 60.0, y: cy }, split_probe_draw, split_probe_on)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, split_probe_draw)
+    assert !app.left.dragging && app.left_w() == 300.0
+    let .Some(left_pane) = scene.rect_of(ui.key("shell").child("left")) else { assert false; return }
+    assert left_pane.w == 300.0
+
+    // Pointer drag right splitter -70pt leftward widens right pane from 360 -> 430pt
+    let .Some(rr) = scene.rect_of(right_id) else { assert false; return }
+    let rx = rr.x + 2.0
+    scene.input_with(mut app, .Down { x: rx, y: cy }, split_probe_draw, split_probe_on)
+    scene.input_with(mut app, .Move { x: rx - 70.0, y: cy }, split_probe_draw, split_probe_on)
+    scene.input_with(mut app, .Up { x: rx - 70.0, y: cy }, split_probe_draw, split_probe_on)
+    let _ = scene.step_with(app, mut sh, ui.OutlineText {}, split_probe_draw)
+    assert app.right_w() == 430.0
+}
