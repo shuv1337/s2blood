@@ -534,6 +534,59 @@ test "composer: a running turn offers Queue, Interrupt and Stop" {
     assert app.last == s2blood.views.composer.Intent.Stop
 }
 
+test "composer: Ctrl/Cmd+Enter stops a running turn when nothing is written, and only then" {
+    let app = desk()
+    app.c.turn = .Running
+    let w = ui.Scene.open<s2blood.views.composer.Msg>(256, 760.0, 320.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+    let chord = ui.Mods { cmd: true }
+    w.input_with(mut app, .Focus { id: line_id() }, desk_draw, desk_on)
+
+    // Nothing written: there is no message to interrupt with, so the keys stop the turn.
+    assert w.rect_of(bar_id("interrupt")) is .None
+    press(mut w, mut app, mut sh, .Enter, chord)
+    assert app.last == s2blood.views.composer.Intent.Stop
+    // Spaces and empty lines are nothing written too.
+    app.c.set_text("  \n ")
+    assert s2blood.views.composer.update(mut app.c, .Interrupt) == s2blood.views.composer.Intent.Stop
+    app.c.set_text("")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, desk_draw)
+
+    // With text the same keys interrupt with it, as before.
+    type_text(mut w, mut app, mut sh, "do this instead")
+    press(mut w, mut app, mut sh, .Enter, chord)
+    let s2blood.views.composer.Intent.Interrupt { submission } = app.last else { assert false; return }
+    assert submission.text == "do this instead" && app.c.text() == ""
+
+    // A draft that cannot go yet keeps both the turn and the draft.
+    app.c.set_text("wait for the file")
+    app.c.busy = true
+    assert s2blood.views.composer.update(mut app.c, .Interrupt) == s2blood.views.composer.Intent.None
+    assert app.c.text() == "wait for the file"
+    app.c.busy = false
+    app.c.set_text("")
+    app.c.uploaded(s2blood.views.composer.Attachment { kind: .File, path: "notes.txt", id: "pending-note" })
+    app.c.busy = true
+    assert s2blood.views.composer.update(mut app.c, .Interrupt) == s2blood.views.composer.Intent.None
+    assert app.c.attachments().len == 1
+
+    // An idle composer has no turn to stop, and a read-only one stops nothing.
+    let idle = desk()
+    assert s2blood.views.composer.update(mut idle.c, .Interrupt) == s2blood.views.composer.Intent.None
+    let locked = desk()
+    locked.c.turn = .Running
+    locked.c.set_read_only(true)
+    let _ = w.step_with(locked, mut sh, ui.OutlineText {}, desk_draw)
+    w.input_with(mut locked, .Focus { id: line_id() }, desk_draw, desk_on)
+    press(mut w, mut locked, mut sh, .Enter, chord)
+    assert locked.last == s2blood.views.composer.Intent.None
+    assert s2blood.views.composer.update(mut locked.c, .Interrupt) == s2blood.views.composer.Intent.None
+    locked.c.set_text("cannot send this")
+    assert s2blood.views.composer.update(mut locked.c, .Interrupt) == s2blood.views.composer.Intent.None
+    assert locked.c.text() == "cannot send this"
+}
+
 test "composer: a read-only environment shows the badge and sends nothing" {
     let app = desk()
     app.c.set_text("cannot send this")

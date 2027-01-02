@@ -58,7 +58,7 @@ enum Change {
     Uploaded { serial: u64, result: Result<s2blood.views.composer.Attachment, str> }
     Refs { serial: u64, page: RefPage }
     CheckoutDone { serial: u64, branch: str, tree: str }
-    CheckoutFailed(u64)
+    CheckoutFailed { serial: u64, reason: CheckoutFailure }
     Snapshot(Transcript)
     Entry(s2blood.render.TimelineEntry)
     Delta { id: str, offset: u64, chunk: str, done: bool }
@@ -91,6 +91,55 @@ struct CheckoutRequest {
     switch_ref: bool = false
 }
 struct CheckoutCall { key: s2blood.net.Key, request: CheckoutRequest }
+
+/// Why a Git request did not go through, as far as the window is told. What the server says
+/// about it names paths and remotes and can hold credentials, so that stays with the worker.
+/// Only one of these names crosses to the window, which has a fixed sentence for each.
+@derive(Copy, Eq, Show)
+enum CheckoutFailure {
+    /// Work in the checkout that is not committed would be overwritten.
+    LocalChanges
+    /// The branch is checked out in another worktree.
+    InUse
+    /// The branch is not there any more.
+    NotFound
+    /// A running turn holds the checkout.
+    Busy
+    /// The connection may only read.
+    ReadOnly
+    /// The request was made for a checkout the thread has since left.
+    Stale
+    Other
+}
+
+/// The most of a refusal the worker reads. Git can name every file that is in the way.
+priv const CHECKOUT_CAUSE_LIMIT: u64 = 65_536
+
+priv fn cause_failure(cause: std.json.Cursor) -> CheckoutFailure fails { std.json.Bad } {
+    let items = cause
+    while items.next_elem()? is .Some(item) {
+        if string_at(item, "_tag") != "Fail" { continue }
+        let error = item.field("error")?
+        // `reason` is the server's own reading of Git's output. `detail` is its sentence for the
+        // person, or from another server Git's output as it came.
+        let reason = string_at(error, "reason")
+        let said = std.text.ascii_lower_str("${string_at(error, "detail")}\n${string_at(error, "message")}")
+        if reason == "branch_checked_out_in_worktree" || said.contains("already used by worktree")
+            || said.contains("already checked out at") || said.contains("checked out in another worktree") { return .InUse }
+        if said.contains("would be overwritten") || said.contains("commit your changes or stash them")
+            || said.contains("resolve your current index first") { return .LocalChanges }
+        if said.contains("still working in this checkout") { return .Busy }
+        if reason == "ref_not_found" || said.contains("did not match any") || said.contains("invalid reference")
+            || said.contains("not a valid object name") { return .NotFound }
+    }
+    .Other
+}
+
+/// Names the failure in the `cause` of a refused Git request. Nothing of the cause is kept.
+fn checkout_failure(cause: str) -> CheckoutFailure {
+    if cause.len > CHECKOUT_CAUSE_LIMIT { return .Other }
+    cause_failure(std.json.Cursor.new(cause)) ?? .Other
+}
 
 struct Route {
     slot: u64
@@ -506,7 +555,11 @@ fn route_event(mut c: s2blood.net.Client, mut r: Route, e: s2blood.net.Event, ou
         let .Some(call) = std.mem.replace(mut r.checkout, .None) else { return }
         let serial = call.request.serial
         let ok: Option<()> = try checkout_result(mut c, mut r, move call.request, e, out)
-        if ok is .None { notify(out, r, .CheckoutFailed(serial), true) }
+        if ok is .None {
+            // Only a refusal says why. A reply that could not be used has no cause to read.
+            let reason = if e.kind is .Failure { checkout_failure(e.json) } else { CheckoutFailure.Other }
+            notify(out, r, .CheckoutFailed { serial, reason }, true)
+        }
         return
     }
     if r.upload is .Some(pending) && pending.key == e.key {
@@ -661,8 +714,9 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
         match move job {
             .Checkout { thread, request, .. } => {
                 let serial = request.serial
-                if (try request_checkout(mut m.clients[ix], mut routes[i], thread, move request)) is .Err(_) {
-                    notify(out, routes[i], .CheckoutFailed(serial))
+                if (try request_checkout(mut m.clients[ix], mut routes[i], thread, move request)) is .Err(e) {
+                    let reason = if routes[i].read_only { CheckoutFailure.ReadOnly } else if e is .Stale { CheckoutFailure.Stale } else { CheckoutFailure.Other }
+                    notify(out, routes[i], .CheckoutFailed { serial, reason })
                 }
             }
             .Upload { thread, side_gen, path, serial, .. } => {
@@ -769,7 +823,7 @@ fn network(jobs: std.sync.Channel<Job>, out: std.sync.Channel<Notice>, pace: Liv
     }
 }
 
-fn run_live(move all: Vec<Connection>, theme: ui.tokens.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Fs } {
+fn run_live(move all: Vec<Connection>, theme: ui.tokens.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, s2blood.net.Wire, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs } {
     let jobs = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move jobs)
     let out = std.sync.Channel.unbounded<Notice>()

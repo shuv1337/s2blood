@@ -43,7 +43,15 @@ pub struct Provider {
 
 pub struct Script { pub id: str, pub title: str }
 
-pub struct SupervisionRow { pub slot: u64, pub thread_id: str, pub title: str, pub role: str, pub current: bool = false }
+pub struct SupervisionRow {
+    pub slot: u64
+    pub thread_id: str
+    pub title: str
+    pub role: str
+    pub current: bool = false
+    /// Where the thread's latest turn stands. Unknown for a thread this environment does not hold.
+    pub run: Option<s2blood.views.sidebar.Run> = .None
+}
 
 pub struct SupervisionView {
     pub available: bool = false
@@ -67,6 +75,10 @@ pub struct Inspector {
     pub scripts: Vec<Script> = []
     pub changes: Option<Changes> = .None
     pub automations: Vec<Automation> = []
+    /// Whether the task list has arrived. Until then an empty list is not yet "no tasks".
+    pub tasks_loaded: bool = false
+    /// The server would not give the task list.
+    pub tasks_failed: bool = false
     pub supervision: SupervisionView = SupervisionView {}
     pub supervision_open: bool = true
     pub supervision_page: u64 = 0
@@ -254,7 +266,13 @@ priv fn automations(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Token
         }
         icon_action(mut v, "manage", "Open scheduled tasks", .Sliders, true, t, .Request(.OpenScheduledTasks))
     }
-    if m.automations.is_empty() { label(mut v, "empty", "No scheduled tasks", width, t.text_muted); return }
+    if m.automations.is_empty() {
+        if m.tasks_loaded && !m.tasks_failed { label(mut v, "empty", "No scheduled tasks", width, t.text_muted); return }
+        // A sentence: it wraps like the supervision notices, where a label would be cut short.
+        let hint = if m.tasks_failed { "Scheduled tasks unavailable. Reconnect to retry." } else { "Loading scheduled tasks…" }
+        v.text_box("empty", hint, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, rgb(t.text_muted)))
+        return
+    }
     v.col("automations-scroll", ui.Box { h: .Fixed(TASK_ROW * count.to_f32()) }) { mut v =>
         for i in first..first + count {
             let a = m.automations[i]
@@ -318,34 +336,74 @@ priv fn disclosure(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, 
 
 priv const SUPERVISION_PAGE: u64 = 4
 
+priv fn run_word(run: s2blood.views.sidebar.Run) -> str {
+    match run {
+        .Running => "Running"
+        .Waiting => "Waiting"
+        .Failed => "Failed"
+        .Done => "Done"
+        .Idle => "Idle"
+    }
+}
+
+/// A running turn is green and a failed one red. One that waits on a person stands out from the rest.
+priv fn run_ink(t: s2blood.tokens.S2Tokens, run: s2blood.views.sidebar.Run) -> u32 {
+    match run {
+        .Running => t.ok
+        .Failed => t.danger
+        .Waiting => t.text_primary
+        .Done | .Idle => t.text_muted
+    }
+}
+
+/// Workers whose thread is archived or gone are counted here, with or without rows above.
+priv fn unavailable(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, count: u64) {
+    if count > 0 { label(mut v, "unavailable", "+ $count archived/unavailable", width, t.text_muted, true) }
+}
+
 priv fn supervision(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32) {
     let panel: view SupervisionView = m.supervision
     disclosure(mut v, t, width, "Lead supervision", m.supervision_open, !panel.rows.is_empty(), .ToggleSupervision)
     if panel.rows.is_empty() {
-        let hint = if panel.failed { "Supervision unavailable. Reconnect to retry." }
-            else if panel.loading { "Loading supervision…" } else { "No active leads or supervised workers." }
-        v.text_box("empty", hint, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, rgb(t.text_muted)))
+        // "None" would be wrong while the count below says there are some.
+        if panel.failed || panel.loading || panel.unavailable == 0 {
+            let hint = if panel.failed { "Supervision unavailable. Reconnect to retry." }
+                else if panel.loading { "Loading supervision…" } else { "No active leads or supervised workers." }
+            v.text_box("empty", hint, .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, rgb(t.text_muted)))
+        }
+        unavailable(mut v, t, width, panel.unavailable)
         return
     }
     if panel.badge != "" {
         v.text_box("role", panel.badge, .Fill, .Hug, s2blood.views.ink(mut v, 12.5, ui.FACE_MEDIUM, rgb(t.text_primary)))
         label(mut v, "ceiling", panel.ceiling, width, t.text_muted, true)
     }
-    if !m.supervision_open { return }
+    if !m.supervision_open {
+        unavailable(mut v, t, width, panel.unavailable)
+        return
+    }
     let last = (panel.rows.len() - 1) / SUPERVISION_PAGE
     let page = std.num.min(last, m.supervision_page)
     let first = page * SUPERVISION_PAGE
     let end = std.num.min(panel.rows.len(), first + SUPERVISION_PAGE)
+    let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
     for i in first..end {
         let entry = panel.rows[i]
         let enabled = entry.slot != 0 && !entry.current
         let key = "member-$i"
         let b = row(mut v, key, t, enabled)
+        let status = if entry.run is .Some(run) { run_word(run) } else { "" }
+        let name = if status == "" { "${entry.title}, ${entry.role}" } else { "${entry.title}, ${entry.role}, $status" }
+        // The names give way to the status and its gap, as they do to the chevron.
+        let room = width - 24.0 - (if status == "" { 0.0 } else { v.measure_text(status, font) + 8.0 })
         v.row(key, ui.Box { h: .Fixed(42.0), ..b }) { mut v =>
-            action(mut v, enabled, "${entry.title}, ${entry.role}", .Request(.OpenSupervisionThread { slot: entry.slot, thread_id: entry.thread_id.clone() }))
+            action(mut v, enabled, name, .Request(.OpenSupervisionThread { slot: entry.slot, thread_id: entry.thread_id.clone() }))
             v.col("details", ui.Box { w: .Fill }) { mut v =>
-                label(mut v, "title", entry.title, width - 24.0, if enabled { t.text_primary } else { t.text_muted })
-                label(mut v, "role", entry.role, width - 24.0, t.text_muted, true)
+                label(mut v, "title", entry.title, room, if enabled { t.text_primary } else { t.text_muted })
+                label(mut v, "role", entry.role, room, t.text_muted, true)
+            }
+            if entry.run is .Some(run) {
+                v.text("status", status, v.style(ui.Style { font, color: .Some(rgb(run_ink(t, run))) }))
             }
             if enabled { symbol(mut v, .ChevronRight, t.text_muted) }
         }
@@ -357,7 +415,7 @@ priv fn supervision(m: Inspector, mut v: ui.View<Msg>, t: s2blood.tokens.S2Token
             icon_action(mut v, "next", "Next threads", .ArrowRight, page < last, t, .SupervisionPage(page + 1))
         }
     }
-    if panel.unavailable > 0 { label(mut v, "unavailable", "+ ${panel.unavailable} archived/unavailable", width, t.text_muted, true) }
+    unavailable(mut v, t, width, panel.unavailable)
 }
 
 priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, title: str, open: bool, threads: Vec<Thread>, move toggle: Msg) {
@@ -369,13 +427,7 @@ priv fn family(mut v: ui.View<Msg>, t: s2blood.tokens.S2Tokens, width: f32, titl
         v.row(key, entry) { mut v =>
             action(mut v, true, thread.title, .Request(.OpenSideThread { thread_id: thread.thread_id.clone() }))
             symbol(mut v, .Chat, t.text_muted)
-            let status = match thread.run {
-                .Running => "Running"
-                .Waiting => "Waiting"
-                .Failed => "Failed"
-                .Done => "Done"
-                .Idle => "Idle"
-            }
+            let status = run_word(thread.run)
             let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
             label(mut v, "title", thread.title, width - 32.0 - v.measure_text(status, font), t.text_primary)
             let ink = v.style(ui.Style { font, color: .Some(rgb(if thread.run is .Running { t.ok } else { t.text_muted })) })

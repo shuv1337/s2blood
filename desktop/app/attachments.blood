@@ -14,6 +14,35 @@ struct FilePicker {
     error: str = ""
 }
 
+/// The composer the picker was opened from.
+fn FilePicker.origin(p: FilePicker) -> Focus { if p.side_gen == 0 { .Composer } else { .SideComposer } }
+
+/// The path a person meant by what they typed, pasted or dropped into the field: without the
+/// white space and the quotes a shell or a file manager puts around it, a `file://` address
+/// as the local path it names, and a leading `~/` under `home`. This only says which file is
+/// asked for. The worker still checks the file it opens.
+fn attachment_path(typed: str, home: str) -> str {
+    let path = typed.trim().clone()
+    let quoted = path.len >= 2 && ((path.starts_with("\"") && path.ends_with("\"")) || (path.starts_with("'") && path.ends_with("'")))
+    // Spaces inside the quotes are the file's own.
+    if quoted { path = path[1..path.len - 1].clone() }
+    if path.starts_with("file://") {
+        let rest = path[7..path.len].clone()
+        // `file://localhost/tmp/a` and `file:///tmp/a` are the same file. Another host's is not local.
+        if rest.starts_with("localhost/") { rest = rest[9..rest.len].clone() }
+        if rest.starts_with("/") {
+            // Escapes are undone only in an address. One that is not well formed stays as written.
+            let plain = ""
+            path = if (try std.url.decode_segment(rest, mut plain)) is .Ok(_) { move plain } else { move rest }
+        }
+    }
+    if path.starts_with("~/") && home != "" {
+        let base = if home.ends_with("/") { home[0..home.len - 1].clone() } else { home.clone() }
+        path = "$base${path[1..path.len]}"
+    }
+    path
+}
+
 fn file_mime(name: str) -> str {
     let parts = std.text.split(std.text.ascii_lower_str(name), ".")
     if parts.len() < 2 { return "application/octet-stream" }
@@ -121,8 +150,9 @@ fn Live.upload_file(mut s: Live) {
     let side = picker.side_gen != 0
     if side && (picker.side_gen != s.binding.generation || !s.side_allowed(s.binding.thread_id)) { return }
     s.upload_serial += 1
+    // The field keeps what was typed, so a path that fails can be corrected as it was written.
     s.pending.push(.Upload { slot: s.destination(), thread: if side { s.binding.thread_id.clone() } else { s.opened.id.clone() },
-        side_gen: picker.side_gen, path: picker.path.clone(), serial: s.upload_serial })
+        side_gen: picker.side_gen, path: attachment_path(picker.path, s.home), serial: s.upload_serial })
     s.picker = .Some(FilePicker { pending: true, error: "", ..picker })
     if side { s.side_composer.busy = true } else { s.desk.composer.busy = true }
 }
@@ -132,10 +162,16 @@ fn draw_file_picker(picker: FilePicker, mut v: ui.View<LiveMsg>, p: s2blood.view
         radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
     let hint = s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted)
     v.col("attachment", ui.Box { gap: 6.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        // Escape leaves the picker at any point, and gives up an upload that is on its way.
+        v.key(.Escape, ui.Mods {}, LiveMsg.CancelUpload)
         if picker.pending {
-            v.text("progress", "Uploading attachment…", hint)
+            v.row("progress", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text("label", "Uploading attachment…", hint)
+                // Cancel stays where it was while the path was being typed.
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                s2blood.views.button(mut v, "cancel", "Cancel", .Quiet, true, p, .CancelUpload)
+            }
         } else {
-            v.key(.Escape, ui.Mods {}, LiveMsg.CancelUpload)
             v.row("input", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 v.field("path", if picker.side_gen == 0 { "Local file path" } else { "File path for side chat" }, picker.path,
                     ui.FieldSpec { h: .Fixed(30.0), style: field }) { move text => LiveMsg.FilePath(move text) }

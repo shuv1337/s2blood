@@ -104,10 +104,12 @@ not load or update the desktop profile.
 
 - Open a thread from the sidebar or the search palette (Ctrl/Cmd+K).
   For a new thread, choose a project with its **+** button or cycle writable
-  projects in the header. The first send creates the thread.
+  projects in the header. The first send creates the thread. Opening a thread,
+  or going back or forward, puts the keyboard in its composer.
 - Enter sends or queues, Shift+Enter adds a line, and Ctrl/Cmd+Enter interrupts
-  an active run before sending. Choose runtime and interaction modes when
-  creating a thread. Existing threads display their server modes.
+  an active run before sending. With nothing written, Ctrl/Cmd+Enter stops the
+  run. Choose runtime and interaction modes when creating a thread. Existing
+  threads display their server modes.
 - A message that could not be sent returns to its composer with its
   attachments, above anything written since. If you have moved to another
   thread, it waits in that thread's draft. A message that was counted as queued
@@ -117,9 +119,11 @@ not load or update the desktop profile.
   message a second time by itself. A connection carries sixteen unanswered
   messages at most, and one more comes straight back.
 - Attach a local file from the main or side composer. Enter its path and choose
-  **Upload** (10 MiB for images, 50 MiB for other files). Switching side tabs
-  keeps the text and completed uploads with each chat while the parent thread
-  stays open. Switching away cancels an unfinished upload.
+  **Upload** (10 MiB for images, 50 MiB for other files). A pasted path may be
+  quoted, start with `~/` or be a `file://` address. While the file uploads you
+  can keep writing the message, and **Cancel** or Escape gives the upload up.
+  Switching side tabs keeps the text and completed uploads with each chat while
+  the parent thread stays open. Switching away cancels an unfinished upload.
 - Respond to approvals and answer single-choice, multi-select or free-text
   questions. Multi-select cards show selection limits. At the maximum
   (`maxItems`), deselect an option before choosing another.
@@ -133,6 +137,10 @@ not load or update the desktop profile.
   **Use worktree** for an existing checkout. Switching worktrees requires a
   project at the repository root. Switch before creating a thread or while
   the open thread is idle. The active file preview reloads in the new checkout.
+  When Git refuses, the status line says what to do: commit or stash local
+  changes, use the worktree that holds the branch, wait for a thread that is
+  working in the checkout, or reopen the menu. It never shows the server's
+  paths, remotes or Git output.
 - Back and Forward follow thread visits across environments. Ctrl/Cmd+I
   toggles the inspector, which opens by default at 1360 points or wider.
   Select **Changes** for the latest turn diff, or open a related conversation
@@ -149,11 +157,14 @@ not load or update the desktop profile.
   role, and the inspector shows the mode ceiling from the thread, its supervisors
   and server policy. Remote bindings open only on an existing connection, and
   a read-only connection can only link to another read-only connection.
-  Archived or unavailable workers are counted below the list.
+  Each thread on this environment shows whether its run is running, waiting,
+  failed, done or idle. Archived or unavailable workers are counted below the
+  list, also when it is folded.
   Supervision itself is read-only, including on writable connections.
 - **Fork** starts a side chat from the latest stable point. **Add to chat**
-  inserts a conversation link into the main draft. Read-only connections skip
-  VCS and diff requests and disable composers, runtime responses and mutations.
+  inserts a conversation link into the main draft and puts the keyboard there.
+  Read-only connections skip VCS and diff requests and disable composers,
+  runtime responses and mutations.
 - `--light` and `--dark` select the initial theme. `--demo` opens the offline
   sample. With live endpoints, `--headless-shot` opens the first non-archived
   main thread and, on wide screens, its first available side chat. Captures include live data.
@@ -177,7 +188,9 @@ Open **Settings → Scheduled tasks** or use the sliders beside **Scheduled
 tasks** in the inspector. The list follows the selected environment and shows
 each task's schedule, enabled state and last run. **Details** shows the full
 prompt and next run when available. Run timestamps use Pacific time; recurring
-wall-clock schedules show the server's time zone.
+wall-clock schedules show the server's time zone. Until the list arrives the
+inspector reads "Loading scheduled tasks…", and "Scheduled tasks unavailable.
+Reconnect to retry." when the server refuses it.
 
 On writable connections, choose **Pause**, **Resume** or **Run now**.
 Already-running tasks and webhooks cannot be triggered manually. To remove
