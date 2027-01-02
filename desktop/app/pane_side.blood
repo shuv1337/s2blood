@@ -27,7 +27,10 @@ fn Live.bind_side(mut s: Live, reconnect: bool = false) {
         s.side_output = OutputView {}
         s.side_timeline = s2blood.render.TimelineState.new(s.desk.theme(), s.height)
         s.side_composer = s2blood.views.composer.Composer.new(s.servers[i].providers.clone())
-        if s.side_drafts.remove(thread) is .Some(saved) {
+        let saved = s.side_drafts.remove(thread) ?? SavedDraft {}
+        // What outlived an earlier visit to the parent waits under the side chat's own name.
+        if thread != "" && s.servers[i].drafts.remove("thread:$thread") is .Some(kept) { saved.recover(kept.text, move kept.files) }
+        if saved.text != "" || !saved.files.is_empty() {
             s.side_composer.set_text(saved.text)
             s.side_composer.restore_attachments(move saved.files)
         }
@@ -144,7 +147,8 @@ fn Live.compose_side(mut s: Live, move msg: s2blood.views.composer.Msg) {
                 return
             }
             if queue { s.side_composer.queued += 1 }
-            s.write_side(.Send { submission: move submission, project: "", queue, interrupt: if interrupt { s.side_run.clone() } else { "" } })
+            s.sends += 1
+            s.write_side(.Send { submission: move submission, project: "", queue, interrupt: if interrupt { s.side_run.clone() } else { "" }, serial: s.sends })
         }
         .Stop => s.write_side(.Stop)
         .Attach | .Branch => s.status = "File attachment and branch changes are unavailable."
@@ -255,6 +259,7 @@ fn draw_side(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, width: f
         .Some(_) => {
             v.scope("timeline", side_timeline_msg) { mut v => s2blood.render.draw_timeline(s.side_timeline, mut v) }
             v.col("dock", ui.Box { pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
+                if s.side_delivery() is .Some(warning) { draw_delivery(warning, mut v, p) }
                 v.scope("composer", side_composer_msg) { mut v => s2blood.views.composer.draw(s.side_composer, mut v, true, width - 24.0) }
             }
         }

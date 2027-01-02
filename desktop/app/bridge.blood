@@ -3,7 +3,7 @@
 namespace s2blood.desktop
 
 enum Mutation {
-    Send { submission: s2blood.views.composer.Submission, project: str, queue: bool, interrupt: str }
+    Send { submission: s2blood.views.composer.Submission, project: str, queue: bool, interrupt: str, serial: u64 = 0 }
     Stop
     Pin(bool)
     Settle(bool)
@@ -42,6 +42,8 @@ enum Change {
     /// A message did not go out. `uncertain` when the socket went before the
     /// server answered: it may have arrived all the same.
     SendFailed { send: Outbound, uncertain: bool }
+    /// A message to `thread` went out: the server took its dispatch, or showed the message.
+    Sent { thread: str, serial: u64 }
     Shell(LiveShell)
     Row(LiveRow)
     Deleted(str)
@@ -336,7 +338,7 @@ fn request_diff(mut c: s2blood.net.Client, mut r: Route, turns: u64) needs { s2b
 fn open_thread(mut c: s2blood.net.Client, mut r: Route, thread: str, root: str, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     let body = c.fetch_thread(thread)?
     let data = transcript(std.json.Cursor.new(body)) catch { _ => fail s2blood.net.Error.Protocol }
-    for entry in data.entries { r.confirm_send(entry.id) }
+    for entry in data.entries { r.confirm_send(entry.id, out) }
     r.thread = thread.clone()
     r.stream = .Some(c.subscribe_thread(thread)?)
     r.cwd = if data.workspace.worktree != "" { data.workspace.worktree.clone() } else { root.clone() }
@@ -440,9 +442,9 @@ fn write_action(mut c: s2blood.net.Client, mut r: Route, thread: str, side_gen: 
                 _ => fail .Protocol
             }
         }
-        .Send { submission, project, queue, interrupt } => {
+        .Send { submission, project, queue, interrupt, serial } => {
             let send = Outbound { thread: thread.clone(), project, parent: if side_gen != 0 { r.thread.clone() } else { "" },
-                side_gen, queue, submission: move submission }
+                side_gen, queue, serial, submission: move submission }
             begin_send(mut c, mut r, id, move send, interrupt)?
         }
         .Stop => { let _ = c.stop_thread(id, thread)? }
@@ -457,7 +459,7 @@ fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out
     match string_at(v, "kind") {
         "snapshot" => {
             let data = transcript(v)?
-            for entry in data.entries { r.confirm_send(entry.id) }
+            for entry in data.entries { r.confirm_send(entry.id, out) }
             notify(out, r, .Snapshot(move data), true, side)
         }
         "text-delta" => notify(out, r, .Delta { id: string_at(v, "id"), offset: v.u64_or("offset", std.u64.MAX)?,
@@ -488,7 +490,7 @@ fn thread_event(mut c: s2blood.net.Client, mut r: Route, v: std.json.Cursor, out
                     let fallback = match string_at(e, "type") { "message.updated" => "message", "plan.updated" => "proposed_plan", _ => "" }
                     let entries = timeline_records(p, fallback)
                     for entry in move entries {
-                        r.confirm_send(entry.id)
+                        r.confirm_send(entry.id, out)
                         notify(out, r, .Entry(move entry), true, side)
                     }
                 }
@@ -783,9 +785,9 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
             }
             .Write { thread, mutation, side_gen, .. } => {
                 // A send that never reached the server hands its draft back at once.
-                let draft: Option<Outbound> = if mutation is .Send { submission, project, queue, .. } {
+                let draft: Option<Outbound> = if mutation is .Send { submission, project, queue, serial, .. } {
                     .Some(Outbound { thread: thread.clone(), project: project.clone(), parent: if side_gen != 0 { routes[i].thread.clone() } else { "" },
-                        side_gen, queue, submission: submission.clone() })
+                        side_gen, queue, serial, submission: submission.clone() })
                 } else { .None }
                 let online = m.clients[ix].state() is .Online
                 if (try write_action(mut m.clients[ix], mut routes[i], thread, side_gen, move mutation)) is .Err(e) {

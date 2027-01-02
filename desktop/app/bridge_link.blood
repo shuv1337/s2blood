@@ -20,6 +20,8 @@ struct Outbound {
     parent: str = ""
     side_gen: u64 = 0
     queue: bool = false
+    /// The window's number for this send, so the answer to a later one is told from an earlier one's.
+    serial: u64 = 0
     submission: s2blood.views.composer.Submission
 }
 
@@ -49,6 +51,11 @@ priv const MAX_PENDING_SENDS: u64 = 16
 
 fn send_failed(out: std.sync.Channel<Notice>, slot: u64, move send: Outbound, uncertain: bool) {
     let _ = out.send(Notice { slot, change: .SendFailed { send: move send, uncertain } })
+}
+
+/// The message went out. What the window says about an earlier one from the same draft is over.
+priv fn sent(out: std.sync.Channel<Notice>, slot: u64, send: Outbound) {
+    let _ = out.send(Notice { slot, change: .Sent { thread: send.thread.clone(), serial: send.serial } })
 }
 
 priv fn dispatch_send(mut c: s2blood.net.Client, mut r: Route, move send: Outbound) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
@@ -102,7 +109,8 @@ fn send_event(mut c: s2blood.net.Client, mut r: Route, move pending: PendingSend
         return
     }
     match move stage {
-        .Dispatch(_) | .Broken => {}
+        .Dispatch(_) => sent(out, r.slot, send)
+        .Broken => {}
         .Create(thread) => {
             send.thread = thread
             let _ = out.send(Notice { slot: r.slot, thread: send.thread.clone(), change: .Created(send.project.clone()) })
@@ -119,11 +127,13 @@ fn send_event(mut c: s2blood.net.Client, mut r: Route, move pending: PendingSend
     }
 }
 
-/// The server showed this message, so its draft is no longer needed.
-fn Route.confirm_send(mut r: Route, message: str) {
+/// The server showed this message, so its draft is no longer needed. The
+/// answer to its dispatch may come after, and then finds nothing waiting.
+fn Route.confirm_send(mut r: Route, message: str, out: std.sync.Channel<Notice>) {
     for i in 0..r.sends.len() {
         if r.sends[i].stage is .Dispatch(id) && id == message {
-            let _ = try r.sends.remove(i)
+            let pending = r.sends.remove(i) ?? return
+            sent(out, r.slot, pending.send)
             return
         }
     }

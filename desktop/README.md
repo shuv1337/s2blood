@@ -112,12 +112,17 @@ not load or update the desktop profile.
   threads display their server modes.
 - A message that could not be sent returns to its composer with its
   attachments, above anything written since. If you have moved to another
-  thread, it waits in that thread's draft. A message that was counted as queued
-  leaves the count. When the connection drops before the server answers, the
-  status line reads "Connection dropped while sending — check the thread before
-  resending.", because the message may have arrived. The desktop never sends a
-  message a second time by itself. A connection carries sixteen unanswered
-  messages at most, and one more comes straight back.
+  thread, it waits in that thread's draft. A side chat's message waits with the
+  side chat, also when you open another thread before the side chat again. A
+  message that was counted as queued leaves the count. A warning stands above
+  the composer the message returned to, and only there: "Message could not be
+  sent — draft restored.", or "Connection dropped while sending — check the
+  thread before resending." when the connection dropped before the server
+  answered, because the message may have arrived. It stays through other
+  threads and reconnects, and ends when a later message from that draft goes
+  out or you empty the draft. The desktop never sends a message a second time
+  by itself. A connection carries sixteen unanswered messages at most, and one
+  more comes straight back.
 - Attach a local file from the main or side composer. Enter its path and choose
   **Upload** (10 MiB for images, 50 MiB for other files). A pasted path may be
   quoted, start with `~/` or be a `file://` address. While the file uploads you

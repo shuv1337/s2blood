@@ -104,8 +104,6 @@ fn Live.link_lost(mut s: Live, i: u64, reason: s2blood.net.Disconnect) {
         let salt = s.mono_ms ^ (s.servers[i].slot << 32) ^ attempt
         if retry_wait_ms(attempt, salt) is .Some(wait) { s.servers[i].retry.at_ms = s.mono_ms + wait }
     }
-    // What became of a message outlasts a link going down again or being asked about.
-    if s.status == SEND_FAILED || s.status == SEND_UNCERTAIN { return }
     // The banner speaks for the server the conversation belongs to.
     s.status = if s.link_banner() is .Some(banner) && banner.environment == i { "" }
         else if reason is .Unauthorized { "${s.servers[i].view.name}: session expired or revoked. Pair again in Settings." }
@@ -210,6 +208,114 @@ fn draw_link_banner(banner: LinkBanner, mut v: ui.View<LiveMsg>, p: s2blood.view
     }
 }
 
+/// What became of a message that was given back to its draft.
+@derive(Copy, Eq, Show)
+enum Delivery {
+    /// It did not go out.
+    Failed
+    /// The link went before the server answered, so it may have arrived.
+    Uncertain
+}
+
+fn Delivery.words(d: Delivery) -> str {
+    match d {
+        .Failed => SEND_FAILED
+        .Uncertain => SEND_UNCERTAIN
+    }
+}
+
+/// A warning kept with the draft it is about, on whichever thread is open.
+@derive(Copy)
+struct Undelivered {
+    kind: Delivery
+    /// The number of the last send the window had made when the message came back. Only a
+    /// later send going out ends the warning: one that was already on its way says nothing
+    /// about the draft that was given back.
+    after: u64
+}
+
+/// Says what became of a message with the draft it went back to. One that may have arrived
+/// is the graver news, and a plain refusal after it does not replace it.
+priv fn Live.warn_undelivered(mut s: Live, i: u64, id: str, uncertain: bool) {
+    let graver = uncertain || (s.servers[i].undelivered.lookup(id) is .Some(old) && old.kind is .Uncertain)
+    let _ = s.servers[i].undelivered.remove(id)
+    s.servers[i].undelivered.insert(id.clone(), Undelivered { kind: if graver { .Uncertain } else { .Failed }, after: s.sends })
+}
+
+/// Send `serial` from the draft `id` went out. It ends that draft's warning if it was made after the warning.
+fn Live.delivered(mut s: Live, i: u64, id: str, serial: u64) {
+    if s.servers[i].undelivered.lookup(id) is .Some(warning) && serial > warning.after { let _ = s.servers[i].undelivered.remove(id) }
+}
+
+/// The warning for the draft in the main composer.
+fn Live.delivery(s: Live) -> Option<Delivery> {
+    let i = s.index(s.draft.slot)?
+    .Some(s.servers[i].undelivered.lookup(s.draft.id)?.kind)
+}
+
+/// The warning for the side chat whose composer is showing.
+fn Live.side_delivery(s: Live) -> Option<Delivery> {
+    if !s.binding.is_active() { return .None }
+    let i = s.index(s.binding.slot)?
+    .Some(s.servers[i].undelivered.lookup("thread:${s.binding.thread_id}")?.kind)
+}
+
+/// What the composers held before a message was handled.
+struct Written {
+    sends: u64
+    main: Target
+    main_full: bool
+    side: str
+    side_full: bool
+}
+
+fn Live.written(s: Live) -> Written {
+    let side = if s.binding.is_active() { s.binding.thread_id.clone() } else { "" }
+    Written { sends: s.sends, main: s.draft.clone(), main_full: s.desk.composer.has_content(), side_full: side != "" && s.side_composer.has_content(), side }
+}
+
+/// A draft the person has emptied by hand leaves nothing to warn about. One that was sent,
+/// or put away with its thread, keeps its warning.
+fn Live.settle_delivery(mut s: Live, before: Written) {
+    if s.sends != before.sends { return }
+    if before.main_full && s.draft == before.main && !s.desk.composer.has_content() && s.index(s.draft.slot) is .Some(i) {
+        let _ = s.servers[i].undelivered.remove(s.draft.id)
+    }
+    if before.side_full && s.binding.is_active() && s.binding.thread_id == before.side && !s.side_composer.has_content()
+        && s.index(s.binding.slot) is .Some(i) {
+        let _ = s.servers[i].undelivered.remove("thread:${before.side}")
+    }
+}
+
+/// Stands above the composer whose draft it is about, until a later message from that draft goes out.
+fn draw_delivery(warning: Delivery, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors) {
+    v.row("delivery", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        s2blood.views.dot(mut v, "light", 7.0, p.warn)
+        v.text_box("words", warning.words(), .Fill, .Hug, s2blood.views.ink(mut v, 12.0, ui.FACE_REGULAR, p.muted))
+    }
+}
+
+/// Leaving a thread closes its side chats. What was written in them, or given back to them,
+/// waits under each side chat's own name like any thread's draft. It is there when the chat
+/// is opened again, beside its parent or on its own.
+fn Live.park_side_drafts(mut s: Live) {
+    let i = s.index(s.opened.slot) ?? return
+    if s.binding.is_active() {
+        let text = s.side_composer.text()
+        let files = s.side_composer.take_attachments()
+        if text != "" || !files.is_empty() { s.side_drafts.insert(s.binding.thread_id.clone(), SavedDraft { text, files: move files }) }
+    }
+    let threads: Vec<str> = []
+    for thread in s.side_drafts.keys_view() { threads.push(thread.clone()) }
+    for thread in threads {
+        let draft = s.side_drafts.remove(thread) ?? continue
+        let id = "thread:$thread"
+        let saved = s.servers[i].drafts.remove(id) ?? SavedDraft {}
+        saved.recover(draft.text, move draft.files)
+        s.servers[i].drafts.insert(id, move saved)
+    }
+}
+
 /// Adds an undelivered message to a saved draft, above what the draft holds.
 fn SavedDraft.recover(mut d: SavedDraft, text: str, move files: Vec<s2blood.views.composer.Attachment>) {
     if d.text.trim() == "" { d.text = text.clone() } else if text != "" { d.text = "$text\n\n${d.text}" }
@@ -229,13 +335,14 @@ priv fn Live.save_failed(mut s: Live, i: u64, id: str, move submission: s2blood.
 
 /// A message did not go out, or may not have. Its text and files go back to the
 /// composer it came from when that is still showing its thread, and otherwise
-/// into that thread's saved draft. A message counted as queued leaves the count.
+/// into that thread's saved draft. The warning goes with them, so it shows where
+/// the draft does and nowhere else. A message counted as queued leaves the count.
 fn Live.send_failed(mut s: Live, i: u64, move send: Outbound, uncertain: bool) {
     let slot = s.servers[i].slot
-    // A message that may have arrived is the graver news. A plain refusal after it does not replace it.
-    if uncertain || s.status != SEND_UNCERTAIN { s.status = if uncertain { SEND_UNCERTAIN } else { SEND_FAILED } }
     if send.thread == "" && s.creating == slot { s.creating = 0 }
     let Outbound { thread, project, parent, queue, submission, .. } = move send
+    let id = if thread == "" { "project:$project" } else { "thread:$thread" }
+    s.warn_undelivered(i, id, uncertain)
     let beside = parent != "" && s.opened.slot == slot && s.opened.id == parent
     if beside && s.binding.is_active() && s.binding.thread_id == thread {
         if queue { s.side_composer.unqueue() }
@@ -252,7 +359,6 @@ fn Live.send_failed(mut s: Live, i: u64, move send: Outbound, uncertain: bool) {
     // the open one by now, promoted to the main pane, or it waits under its
     // own name. Its queue count went with the side composer.
     let counted = queue && parent == ""
-    let id = if thread == "" { "project:$project" } else { "thread:$thread" }
     if s.draft.slot == slot && s.draft.id == id { s.desk.restore(move submission, counted) }
     else { s.save_failed(i, id, move submission) }
 }

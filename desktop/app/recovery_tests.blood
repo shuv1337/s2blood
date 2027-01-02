@@ -235,20 +235,20 @@ test "an undelivered message returns to its composer, or waits in its thread's d
     s.receive(failed(Outbound { thread: "t", queue: true, submission: sent.clone() }, false))
     assert s.desk.composer.text() == "Not sent" && s.desk.composer.attachments().len == 1
     assert s.desk.composer.attachments()[0].id == "pending-note"
-    assert s.desk.composer.queued == 1 && s.status == "Message could not be sent — draft restored."
+    assert s.desk.composer.queued == 1 && s.delivery() == .Some(.Failed) && s.status == ""
     // Written since: both stay, the undelivered one first, and the file is not doubled.
     s.desk.composer.set_text("Newer")
     s.receive(failed(Outbound { thread: "t", submission: sent.clone() }, true))
     assert s.desk.composer.text() == "Not sent\n\nNewer" && s.desk.composer.attachments().len == 1
     assert s.desk.composer.queued == 1
-    assert s.status == "Connection dropped while sending — check the thread before resending."
-    // The link going down again, or the worker repeating that it is down, leaves those words.
+    assert s.delivery() == .Some(.Uncertain) && s.status == ""
+    // The link going down again, or the worker repeating that it is down, leaves the warning.
     s.receive(Notice { slot: 1, change: .Offline(.Network) })
-    assert s.status == "Connection dropped while sending — check the thread before resending."
-    // Nor does reconnecting wipe them, or a plain refusal that comes after.
+    assert s.delivery() == .Some(.Uncertain)
+    // Nor does reconnecting wipe it, or a plain refusal that comes after.
     s.receive(Notice { slot: 1, change: .Online })
     s.receive(failed(Outbound { thread: "t", submission: message("Later") }, false))
-    assert s.status == "Connection dropped while sending — check the thread before resending."
+    assert s.delivery() == .Some(.Uncertain)
 
     // Another page is showing: the message waits in the thread's saved draft.
     s.desk.composer.set_text("")
@@ -257,8 +257,11 @@ test "an undelivered message returns to its composer, or waits in its thread's d
     s.receive(failed(Outbound { thread: "t", submission: sent.clone() }, false))
     assert s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty()
     s.receive(failed(Outbound { thread: "t", submission: message("Second") }, false))
+    // The warning waits with the draft: the page that is showing has none of its own.
+    assert s.delivery() is .None && s.status == ""
     s.select_thread(0)
     assert s.desk.composer.text() == "Second\n\nNot sent" && s.desk.composer.attachments().len == 1
+    assert s.delivery() == .Some(.Uncertain)
 
     // A thread that was never created gives the message back to its project, with its checkout.
     let fresh = message("New work")
@@ -269,12 +272,12 @@ test "an undelivered message returns to its composer, or waits in its thread's d
     assert s.creating == 0 && s.desk.composer.text() == "Second\n\nNot sent"
     s.request(.NewThread { project: .Some(0) })
     assert s.desk.composer.text() == "New work" && s.desk.composer.workspace.branch == "review"
-    assert s.desk.composer.workspace.worktree == "trees/review"
+    assert s.desk.composer.workspace.worktree == "trees/review" && s.delivery() == .Some(.Failed)
     // On the new-thread page itself it returns straight to the composer.
     s.desk.composer.set_text("")
     s.creating = 1
     s.receive(failed(Outbound { thread: "", project: "p", submission: fresh }, true))
-    assert s.creating == 0 && s.desk.composer.text() == "New work"
+    assert s.creating == 0 && s.desk.composer.text() == "New work" && s.delivery() == .Some(.Uncertain)
     // Nothing above asked the worker to send anything again.
     for job in s.pending { assert !(job is .Write { .. }) }
 }
@@ -291,7 +294,8 @@ test "an undelivered side-chat message returns to its tab, its parent's drafts o
     s.desk.composer.set_text("Main draft")
     s.receive(failed(send, false))
     assert s.side_composer.text() == "Side note" && s.side_composer.attachments().len == 1 && s.side_composer.queued == 0
-    assert s.desk.composer.text() == "Main draft" && s.status == "Message could not be sent — draft restored."
+    // The warning is the side chat's: the thread beside it sent nothing that failed.
+    assert s.desk.composer.text() == "Main draft" && s.side_delivery() == .Some(.Failed) && s.delivery() is .None && s.status == ""
     // The notice is not fenced by the side generation: a later tab still gets its draft.
     s.side_composer.set_text("")
     let _ = s.side_composer.take_attachments()
@@ -302,10 +306,12 @@ test "an undelivered side-chat message returns to its tab, its parent's drafts o
     s.side_open = true
     s.bind_side()
     assert s.side_composer.text() == "Side note" && s.side_composer.attachments().len == 1
-    // The parent closed: a side chat is a thread too, so the draft waits under its own name.
+    // The parent closed: a side chat is a thread too, so what its composer held waits under
+    // its own name. A message that comes back then joins it there.
     s.request(.NewThread { project: .Some(0) })
+    assert s.servers[0].drafts.lookup("thread:chat") is .Some(d) && d.text == "Side note" && d.files.len() == 1
     s.receive(failed(send, false))
-    assert s.servers[0].drafts.lookup("thread:chat") is .Some(d) && d.text == "Side note"
+    assert s.servers[0].drafts.lookup("thread:chat") is .Some(d) && d.text == "Side note\n\nSide note" && d.files.len() == 1
     assert s.desk.composer.text() == ""
 
     // The side chat was promoted and is the open thread now: its message returns to
@@ -323,6 +329,208 @@ test "an undelivered side-chat message returns to its tab, its parent's drafts o
     s.request(.NewThread { project: .Some(0) })
     s.receive(failed(promoted, false))
     assert s.side_drafts.lookup("t") is .None && s.servers[0].drafts.lookup("thread:t") is .Some(d) && d.text == "From the side"
+}
+
+test "a side chat's recovered draft outlives a switch of the main thread, with its file and its warning" {
+    let s = two_composers(.Dark)?
+    let sent = message("Side note")
+    sent.attachments.push(note())
+    let send = Outbound { thread: "chat", parent: "t", side_gen: s.binding.generation, submission: sent }
+    // The pane closed before the answer came, so the parent's side drafts hold the only copy.
+    s.side_action(.ClosePane)
+    s.receive(failed(send, true))
+    assert s.side_drafts.lookup("chat") is .Some(d) && d.text == "Side note" && d.files.len() == 1
+    assert s.side_delivery() is .None && s.delivery() is .None
+
+    // Another thread is opened before the pane is. The draft now waits under the side chat's own name.
+    s.select_thread(1)
+    assert s.opened.id == "u" && s.side_drafts.lookup("chat") is .None
+    assert s.servers[0].drafts.lookup("thread:chat") is .Some(d) && d.text == "Side note" && d.files.len() == 1 && d.files[0].id == "pending-note"
+    assert s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty() && s.delivery() is .None
+
+    // Back on its parent, the side chat opens with the message, its file and its warning.
+    s.select_thread(0)
+    s.open_chat("chat")
+    assert s.side_composer.text() == "Side note" && s.side_composer.attachments().len == 1
+    assert s.side_composer.attachments()[0].id == "pending-note" && s.side_delivery() == .Some(.Uncertain)
+    assert s.servers[0].drafts.lookup("thread:chat") is .None && s.delivery() is .None
+
+    // Written on and left in the open pane: what the side composer holds goes with the chat too,
+    // and is there beside another parent.
+    s.side_composer.set_text("Side note, revised")
+    s.select_thread(1)
+    assert !s.side_open && s.desk.composer.text() == ""
+    s.open_chat("chat")
+    assert s.side_composer.text() == "Side note, revised" && s.side_composer.attachments().len == 1
+    assert s.side_delivery() == .Some(.Uncertain)
+
+    // A refusal that comes while no thread holds the chat joins what waits, and the file is not doubled.
+    s.request(.NewThread { project: .Some(0) })
+    s.receive(failed(send, false))
+    assert s.servers[0].drafts.lookup("thread:chat") is .Some(d) && d.text == "Side note\n\nSide note, revised" && d.files.len() == 1
+    // Opened on its own, the chat has all of it in the main composer.
+    s.select_thread(2)
+    assert s.opened.id == "chat" && s.desk.composer.text() == "Side note\n\nSide note, revised"
+    assert s.desk.composer.attachments().len == 1 && s.delivery() == .Some(.Uncertain)
+    // Nothing above asked the worker to send anything again.
+    for job in s.pending { assert !(job is .Write { .. }) }
+}
+
+/// The main pane's warning, and the side pane's.
+priv fn delivery_ids() -> (ui.Id, ui.Id) {
+    let frame = ui.key("workbench").child("frame")
+    (frame.child("main").child("dock").child("composer").child("delivery"),
+        frame.child("side").child("side-pane").child("body").child("dock").child("delivery"))
+}
+
+test "a delivery warning stays with the draft it is about, and a later message going out ends it" {
+    provide { ui.WindowHost } {
+        assert Delivery.Failed.words() == "Message could not be sent — draft restored."
+        assert Delivery.Uncertain.words() == "Connection dropped while sending — check the thread before resending."
+        let s = two_composers(.Dark)?
+        s.side_action(.ClosePane)
+        s.pending.clear()
+        let cmds = ui.Cmds.new<LiveMsg>()
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let (main, _) = delivery_ids()
+
+        // Thread A sends. The person is on thread B when the refusal comes.
+        s.desk.composer.set_text("For A")
+        update_live(mut s, composer_msg(.Send), mut cmds)
+        assert s.pending.len() == 1 && s.pending[0] is .Write { thread: "t", mutation: .Send { serial: 1, .. }, .. }
+        s.select_thread(1)
+        s.receive(failed(Outbound { thread: "t", serial: 1, submission: message("For A") }, false))
+        // B says nothing of it: not above its composer, and not in the status line.
+        assert s.opened.id == "u" && s.delivery() is .None && s.status == "Opening thread…" && s.desk.composer.text() == ""
+        s.receive(Notice { slot: 1, thread: "u", change: .Snapshot(Transcript {}) })
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.delivery() is .None && s.status == "" && scene.rect_of(main) is .None
+        assert !std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("could not be sent")
+
+        // Opening A shows it above the composer its draft came back to. A's snapshot, the link
+        // going down and coming back, and a visit to B all leave it there.
+        s.select_thread(0)
+        assert s.desk.composer.text() == "For A" && s.delivery() == .Some(.Failed)
+        s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(Transcript {}) })
+        s.receive(Notice { slot: 1, change: .Offline(.Network) })
+        s.receive(Notice { slot: 1, change: .Online })
+        s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(Transcript {}) })
+        s.select_thread(1)
+        assert s.delivery() is .None
+        s.select_thread(0)
+        s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(Transcript {}) })
+        assert s.delivery() == .Some(.Failed) && s.status == "" && s.desk.composer.text() == "For A"
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let .Some(warning) = scene.rect_of(main) else { assert false; return }
+        let .Some(composer) = scene.rect_of(ui.key("workbench").child("frame").child("main").child("dock").child("composer").child("composer").child("composer")) else { assert false; return }
+        assert warning.y + warning.h <= composer.y && warning.x >= composer.x && warning.x + warning.w <= composer.x + composer.w
+        assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("Message could not be sent — draft restored.")
+
+        // Sent again. The warning stays while the message is on its way.
+        s.pending.clear()
+        update_live(mut s, composer_msg(.Send), mut cmds)
+        let again = s.sends
+        assert again == 2 && s.desk.composer.text() == "" && s.delivery() == .Some(.Failed)
+        assert s.pending[0] is .Write { thread: "t", mutation: .Send { serial: 2, .. }, .. }
+        // A message that was already on its way says nothing about the one that came back,
+        // and neither does one to another thread.
+        s.receive(Notice { slot: 1, change: .Sent { thread: "t", serial: 1 } })
+        s.receive(Notice { slot: 1, change: .Sent { thread: "u", serial: again } })
+        assert s.delivery() == .Some(.Failed)
+        // The second send goes out while B is open. A's warning is gone by itself.
+        s.select_thread(1)
+        s.receive(Notice { slot: 1, change: .Sent { thread: "t", serial: again } })
+        assert s.servers[0].undelivered.len() == 0
+        s.select_thread(0)
+        s.receive(Notice { slot: 1, thread: "t", change: .Snapshot(Transcript {}) })
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.delivery() is .None && scene.rect_of(main) is .None
+
+        // A message that may have arrived is the graver news, and a refusal after it does not replace it.
+        let file_only = message("")
+        file_only.attachments.push(note())
+        s.receive(failed(Outbound { thread: "t", serial: again, submission: file_only.clone() }, false))
+        s.receive(failed(Outbound { thread: "t", serial: again, submission: file_only.clone() }, true))
+        s.receive(failed(Outbound { thread: "t", serial: again, submission: file_only }, false))
+        assert s.delivery() == .Some(.Uncertain) && s.desk.composer.attachments().len == 1
+        // Something else done in the window leaves it. Emptying the draft by hand ends it.
+        update_live(mut s, command_msg(.ToggleInspector), mut cmds)
+        assert s.delivery() == .Some(.Uncertain)
+        update_live(mut s, composer_msg(.Detach { attachment: 0 }), mut cmds)
+        assert s.desk.composer.attachments().is_empty() && s.delivery() is .None
+
+        // A draft that could not start its thread keeps the warning on the project's new-thread
+        // page, until a thread is made from it.
+        s.request(.NewThread { project: .Some(0) })
+        s.receive(failed(Outbound { thread: "", project: "p", submission: message("New work") }, false))
+        assert s.delivery() == .Some(.Failed) && s.desk.composer.text() == "New work"
+        s.select_thread(1)
+        assert s.delivery() is .None
+        s.receive(Notice { slot: 1, thread: "made", change: .Created("p") })
+        s.request(.NewThread { project: .Some(0) })
+        assert s.delivery() is .None && s.desk.composer.text() == "New work"
+        // A warning goes with its thread when the thread is deleted.
+        s.receive(failed(Outbound { thread: "u", submission: message("For B") }, true))
+        assert s.servers[0].undelivered.len() == 1
+        s.receive(Notice { slot: 1, change: .Deleted("u") })
+        assert s.servers[0].undelivered.len() == 0
+    }
+}
+
+test "a side chat's delivery warning stands above the side composer, and both warnings pass layout and contrast" {
+    provide { ui.WindowHost } {
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            let s = two_composers(theme)?
+            let cmds = ui.Cmds.new<LiveMsg>()
+            let (main, side) = delivery_ids()
+            let only_file = message("")
+            only_file.attachments.push(note())
+            s.receive(failed(Outbound { thread: "chat", parent: "t", side_gen: s.binding.generation, submission: only_file }, false))
+            assert s.side_delivery() == .Some(.Failed) && s.delivery() is .None && s.side_composer.attachments().len == 1
+            let sh = ui.Window.headless(theme)
+            defer sh.close()
+            let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            let .Some(warning) = scene.rect_of(side) else { assert false; return }
+            let .Some(composer) = scene.rect_of(Focus.SideComposer.id()) else { assert false; return }
+            assert scene.rect_of(main) is .None && warning.y + warning.h <= composer.y
+
+            // The thread beside it gets its own, and the narrow window wraps both.
+            s.receive(failed(Outbound { thread: "t", submission: message("For the thread") }, true))
+            assert s.delivery() == .Some(.Uncertain) && s.side_delivery() == .Some(.Failed)
+            for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] { assert lint_live(mut s, w, h, "delivery warnings") == 0 }
+            s.resize(1440.0, 900.0)
+            scene.invalidate()
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            assert scene.rect_of(main) is .Some(_) && scene.rect_of(side) is .Some(_)
+
+            // Another tab's composer has no warning. The chat's own is back when its tab is.
+            s.open_chat("u")
+            assert s.side_delivery() is .None
+            s.open_chat("chat")
+            assert s.side_delivery() == .Some(.Failed) && s.side_composer.attachments().len == 1
+            // The side draft emptied by hand ends the side warning and leaves the thread's.
+            update_live(mut s, side_composer_msg(.Detach { attachment: 0 }), mut cmds)
+            assert s.side_composer.attachments().is_empty() && s.side_delivery() is .None && s.delivery() == .Some(.Uncertain)
+            // A side message that goes out ends the side chat's warning wherever it is kept.
+            s.receive(failed(Outbound { thread: "chat", parent: "t", side_gen: s.binding.generation, submission: message("Side") }, false))
+            s.side_composer.set_text("Side, again")
+            update_live(mut s, side_composer_msg(.Send), mut cmds)
+            assert s.side_delivery() == .Some(.Failed) && s.pending[s.pending.len() - 1] is .Write { thread: "chat", mutation: .Send { serial, .. }, .. } && serial == s.sends
+            s.side_action(.ClosePane)
+            s.receive(Notice { slot: 1, change: .Sent { thread: "chat", serial: s.sends } })
+            s.open_chat("chat")
+            assert s.side_delivery() is .None && s.delivery() == .Some(.Uncertain)
+        }
+    }
 }
 
 test "a request the window turns away gives the message back and uncounts a queued one" {
@@ -807,6 +1015,15 @@ priv fn refusing_server(listener: std.os.Fd) needs { s2blood.net.Transport } fai
     assert sent.contains("message.dispatch") && sent.contains("Delivered")
     mock_reply(ws, sent, "{}")?
     mock_chunk(ws, stream, r#"{"kind":"event","event":{"type":"message.updated","payload":{"role":"user","id":"done","text":"Delivered"}}}"#)?
+    let again = frame_in(ws)?
+    assert again.contains("message.dispatch") && again.contains("Again")
+    mock_refuse(ws, again)?
+    // The thread shows the next one before its dispatch is answered, and the answer never comes.
+    let shown = frame_in(ws)?
+    assert shown.contains("message.dispatch") && shown.contains("Again")
+    let id = string_at(std.json.Cursor.new(shown).field("payload") ?? fail std.sys.io(.Invalid, "mock"), "messageId")
+    assert id != ""
+    mock_chunk(ws, stream, "{\"kind\":\"event\",\"event\":{\"type\":\"message.updated\",\"payload\":{\"role\":\"user\",\"id\":\"$id\",\"text\":\"Again\"}}}")?
     // Nothing was sent a second time: the next frame is the client closing.
     let _ = frame_in(ws, true)?
 }
@@ -842,8 +1059,8 @@ test "refused sends restore text and files to the main and side composers and un
             update_live(mut s, composer_msg(.Send), mut cmds)
             assert s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty()
             flush_jobs(mut s, jobs)
-            wait_for(mut s, out, { x => x.status != "" })
-            assert s.status == "Message could not be sent — draft restored."
+            wait_for(mut s, out, { x => x.delivery() is .Some(_) })
+            assert s.delivery() == .Some(.Failed) && s.status == ""
             assert s.desk.composer.text() == "Refused" && s.desk.composer.attachments().len == 1
             assert s.desk.composer.attachments()[0].id == "pending-note"
 
@@ -852,13 +1069,12 @@ test "refused sends restore text and files to the main and side composers and un
             let _ = s.desk.composer.take_attachments()
             s.set_run(.Running, "run")
             s.desk.composer.set_text("Later")
-            s.status = ""
             update_live(mut s, composer_msg(.Queue), mut cmds)
-            assert s.desk.composer.queued == 1 && s.desk.composer.text() == ""
+            // Sending again does not end the warning. Only the server taking a message does.
+            assert s.desk.composer.queued == 1 && s.desk.composer.text() == "" && s.delivery() == .Some(.Failed)
             flush_jobs(mut s, jobs)
-            wait_for(mut s, out, { x => x.status != "" })
-            assert s.desk.composer.queued == 0 && s.desk.composer.text() == "Later"
-            assert s.status == "Message could not be sent — draft restored."
+            wait_for(mut s, out, { x => x.desk.composer.queued == 0 })
+            assert s.desk.composer.text() == "Later" && s.delivery() == .Some(.Failed)
 
             // And for a side chat, whose draft goes back to the side composer only.
             s.set_run(.Idle, "")
@@ -867,23 +1083,37 @@ test "refused sends restore text and files to the main and side composers and un
             wait_for(mut s, out, { x => x.side_loaded })
             s.side_composer.set_text("Side note")
             s.side_composer.uploaded(note())
-            s.status = ""
+            assert s.side_delivery() is .None
             update_live(mut s, side_composer_msg(.Send), mut cmds)
             assert s.side_composer.text() == ""
             flush_jobs(mut s, jobs)
-            wait_for(mut s, out, { x => x.status != "" })
+            wait_for(mut s, out, { x => x.side_delivery() is .Some(_) })
             assert s.side_composer.text() == "Side note" && s.side_composer.attachments().len == 1
-            assert s.desk.composer.text() == "Later" && s.status == "Message could not be sent — draft restored."
+            assert s.desk.composer.text() == "Later" && s.side_delivery() == .Some(.Failed) && s.status == ""
 
-            // A send the server accepts leaves the composer empty and says nothing.
+            // A send the server accepts leaves the composer empty and ends the thread's warning
+            // by itself. The side chat's stays: nothing it sent has gone out.
             s.desk.composer.set_text("Delivered")
-            s.status = ""
             update_live(mut s, composer_msg(.Send), mut cmds)
+            assert s.delivery() == .Some(.Failed)
             flush_jobs(mut s, jobs)
-            wait_for(mut s, out, { x => x.timeline.entries.len() == 2 })
+            wait_for(mut s, out, { x => x.timeline.entries.len() == 2 && x.delivery() is .None })
             assert s.timeline.entries[1].item is .UserMessage { text: "Delivered" }
             assert s.desk.composer.text() == "" && s.desk.composer.attachments().is_empty() && s.status == ""
-            assert s.side_composer.text() == "Side note"
+            assert s.side_composer.text() == "Side note" && s.side_delivery() == .Some(.Failed)
+
+            // Refused once more and sent again. This time the thread shows the message and the
+            // dispatch is never answered: that ends the warning too.
+            s.desk.composer.set_text("Again")
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.delivery() is .Some(_) })
+            assert s.delivery() == .Some(.Failed) && s.desk.composer.text() == "Again"
+            update_live(mut s, composer_msg(.Send), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.delivery() is .None && x.timeline.entries.len() == 3 })
+            assert s.timeline.entries[2].item is .UserMessage { text: "Again" } && s.desk.composer.text() == ""
+            assert s.side_delivery() == .Some(.Failed)
 
             // A reconnect queued behind one that got through finds the link up and leaves it alone.
             let _ = jobs.send(Job.Reconnect(1))
@@ -939,14 +1169,16 @@ test "a refused thread.create restores the draft; a socket lost mid-send says so
             assert s.creating == 1 && s.desk.composer.text() == ""
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.creating == 0 })
-            assert s.status == "Message could not be sent — draft restored." && s.opened.slot == 0
+            assert s.delivery() == .Some(.Failed) && s.opened.slot == 0
             assert s.desk.composer.text() == "Fresh" && s.desk.composer.attachments().len == 1
 
             // The user sends it again. The thread is made, then the socket goes.
             update_live(mut s, composer_msg(.Send), mut cmds)
             assert s.desk.composer.text() == ""
             flush_jobs(mut s, jobs)
-            settle(mut s, out, { x => x.status == "Connection dropped while sending — check the thread before resending." })
+            settle(mut s, out, { x => x.delivery() == .Some(.Uncertain) })
+            // The warning is the new thread's. The project's draft started it, and has none left.
+            assert s.draft.id == "thread:${s.opened.id}" && s.servers[0].undelivered.len() == 1
             assert s.desk.composer.text() == "Fresh" && s.desk.composer.attachments().len == 1
             assert s.desk.composer.attachments()[0].id == "pending-note"
             assert s.servers[0].view.link is .Offline && s.opened.id != "" && s.creating == 0
@@ -1132,7 +1364,7 @@ test "a socket that breaks under a write reports the link down before it returns
             assert link_notices(out, mut seen) && m.clients[0].state() is .Offline
         }
         for n in move seen { s.receive(move n) }
-        assert s.status == "Connection dropped while sending — check the thread before resending."
+        assert s.delivery() == .Some(.Uncertain)
         assert s.desk.composer.text().starts_with("m0") && s.servers[0].view.link is .Offline
 
         // The message that follows a finished thread.create, written to such a socket.
@@ -1174,7 +1406,7 @@ test "a socket that breaks under a write reports the link down before it returns
         assert later[1].change is .Offline(reason) && reason is .Network
         assert later[2].change is .SendFailed { send, uncertain } && uncertain && send.thread == later[0].thread && send.submission.text == "Fresh"
         for n in move later { t.receive(move n) }
-        assert t.status == "Connection dropped while sending — check the thread before resending."
+        assert t.delivery() == .Some(.Uncertain)
         assert t.desk.composer.text() == "Fresh" && t.desk.composer.attachments().len == 1 && t.opened.id != ""
     }
 }

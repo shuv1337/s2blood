@@ -19,6 +19,8 @@ struct Server {
     supervision: Option<Supervision> = .None
     settings_attention: bool = false
     drafts: Map<str, SavedDraft> = Map.new<str, SavedDraft>()
+    /// What became of a message that was given back, under its draft's name in `drafts`.
+    undelivered: Map<str, Undelivered> = Map.new<str, Undelivered>()
     retry: Retry = Retry {}
 }
 
@@ -79,6 +81,8 @@ struct Live {
     project: Target = Target {}
     opened: Target = Target {}
     draft: Target = Target {}
+    /// How many messages this window has handed to the worker. Each carries its number.
+    sends: u64 = 0
     /// Asked for while a message is handled, and given to the scene once it has been.
     focus: Option<Focus> = .None
     picker: Option<FilePicker> = .None
@@ -306,6 +310,7 @@ fn Live.pick_ref(mut s: Live, i: u64) {
 fn Live.reset_thread(mut s: Live) {
     s.close_refs()
     s.close_picker()
+    s.park_side_drafts()
     s.inspector = s2blood.views.inspector.Inspector {}
     s.provider_thread = ""
     s.side_open = false
@@ -572,11 +577,18 @@ fn Live.receive(mut s: Live, move n: Notice) {
         s.send_failed(i, send.clone(), uncertain)
         return
     }
+    // Whichever thread is open: the warning waits with the draft it is about.
+    if n.change is .Sent { thread, serial } {
+        s.delivered(i, "thread:$thread", serial)
+        return
+    }
     if n.side_gen != 0 {
         if s.binding.accepts_notice(n.slot, n.thread, n.side_gen) { s.receive_side(i, move n.change) }
         return
     }
     if n.change is .Created(project) {
+        // The thread is made, so the draft that could not start one before has started it.
+        let _ = s.servers[i].undelivered.remove("project:$project")
         if s.creating == n.slot {
             s.opened = Target { slot: n.slot, id: n.thread.clone() }
             // What the composer holds from here on belongs to the new thread, not
@@ -599,7 +611,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.servers[i].view.link = .Online
             s.desk.set_link(i, .Online)
             s.refresh_supervision()
-            if s.status != SEND_UNCERTAIN { s.status = "" }
+            s.status = ""
             if s.project.slot == 0 { s.choose_project(0) }
             if s.opened.slot == n.slot && s.desk.sidebar.selected() is .Some(j) { s.open_subscription(j) }
         }
@@ -766,6 +778,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             s.reindex()
         }
         .Deleted(id) => {
+            let _ = s.servers[i].undelivered.remove("thread:$id")
             if n.slot == s.opened.slot { s.remove_chat(id) }
             for j in 0..s.servers[i].shell.rows.len() {
                 if s.servers[i].shell.rows[j].id == id {
@@ -777,7 +790,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         }
         .Snapshot(data) => {
             s.loaded = true
-            if s.status != SEND_UNCERTAIN { s.status = "" }
+            s.status = ""
             s.sync_access()
             s.timeline.now_s = s.now_s
             set_snapshot(mut s.timeline, move data.entries, s.inspector.read_only)
@@ -803,7 +816,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         .Diff(doc) => { s.diff = move doc; s.collapsed.clear() }
         .Output { item, frame } => s.receive_output(false, item, frame)
         .OutputFailed(serial) => s.output_failed(false, serial)
-        .SendFailed { .. } | .Created => {}
+        .SendFailed { .. } | .Sent { .. } | .Created => {}
     }
 }
 
@@ -823,8 +836,9 @@ fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.
         s.creating = target.slot
         s.status = "Creating thread…"
     }
+    s.sends += 1
     s.write(target, .Send { submission: move submission, project: s.project.id.clone(), queue,
-        interrupt: if interrupt { s.active.clone() } else { "" } })
+        interrupt: if interrupt { s.active.clone() } else { "" }, serial: s.sends })
 }
 
 fn Live.request(mut s: Live, move request: s2blood.views.workbench.Request) {
@@ -986,6 +1000,7 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
             }
         }
     }
+    let written = s.written()
     // Only what this message asks for: a request left by a direct call is not this message's.
     s.focus = .None
     let origin: Option<Focus> = if s.picker is .Some(p) { .Some(p.origin()) } else { .None }
@@ -1069,6 +1084,7 @@ fn update_live(mut s: Live, move msg: LiveMsg, mut cmds: ui.Cmds<LiveMsg>) {
     // Settings and the palette lie over the conversation and keep the keyboard while they are open.
     if s.focus is .Some(target) && s.desk.page is .Thread && !s.desk.search.is_open() { cmds.focus(target.id()) }
     s.focus = .None
+    s.settle_delivery(written)
     s.layout()
 }
 
@@ -1120,6 +1136,7 @@ fn draw_conversation(s: Live, mut v: ui.View<LiveMsg>, p: s2blood.views.Colors, 
     v.scope("timeline", timeline_msg) { mut v => s2blood.render.draw_timeline(s.timeline, mut v) }
     v.row("dock", ui.Box { pad: ui.Insets.xy(16.0, 12.0), justify: .Center }) { mut v =>
         v.col("composer", ui.Box { max_w: 860.0 }) { mut v =>
+            if s.delivery() is .Some(warning) { draw_delivery(warning, mut v, p) }
             if s.picker is .Some(picker) && s.writable(s.destination()) { draw_file_picker(picker, mut v, p) }
             v.scope("composer", composer_msg) { mut v => s2blood.views.composer.draw(s.desk.composer, mut v, width < 620.0, std.num.min<f32>(860.0, width - 32.0)) }
         }
