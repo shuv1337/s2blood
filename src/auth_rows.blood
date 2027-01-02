@@ -268,6 +268,7 @@ pub struct NewSession {
     window: i64 = 0,
     ceiling: Option<str> = .None,
     peer: bool = false,
+    peer_env: Option<str> = .None,
 }
 
 pub struct Issued {
@@ -285,7 +286,7 @@ priv fn insert(db: t3.sqlite.Db, n: NewSession, now: i64) -> Issued needs { t3.W
         t(id), t(n.subject), t(n.scopes), t(n.method), opt(c.label), opt(c.ip), opt(c.agent), t(c.device), opt(c.os), opt(c.browser),
         t(t3.core.iso(now)), t(t3.core.iso(now + (if n.window > 0 { n.window } else { n.ttl }))), opt(n.jkt),
     ])?
-    let token = mint(Claims { sid: id.clone(), sub: n.subject.clone(), scopes: n.scopes.clone(), method: n.method.clone(), jkt: n.jkt.clone(), ceiling: n.ceiling.clone(), peer: n.peer, renewable: n.window > 0, audience: .None, exp: now + n.ttl }, now)
+    let token = mint(Claims { sid: id.clone(), sub: n.subject.clone(), scopes: n.scopes.clone(), method: n.method.clone(), jkt: n.jkt.clone(), ceiling: n.ceiling.clone(), peer: n.peer, peer_env: n.peer_env.clone(), renewable: n.window > 0, audience: .None, exp: now + n.ttl }, now)
     Issued { token, id, scopes: n.scopes.clone(), expires: now + n.ttl, bound: n.jkt is .Some(_) }
 }
 
@@ -617,12 +618,12 @@ pub fn devices(mut b: std.bytes.Bytes) needs { t3.store.Store, t3.sqlite.Lib } f
 // MCP clients
 
 /// Starts an MCP client's session, approved when `revocations()` was `since`.
-pub fn issue_mcp(label: str, access: str, peer: bool, client: Client, since: i64) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+pub fn issue_mcp(label: str, access: str, peer: bool, client: Client, since: i64, peer_env: Option<str> = .None) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
     let c = client.clone()
     c.label = .Some(label.clone())
     c.device = "bot"
     let ceiling: Option<str> = if access == "read-only" { Option.None } else { Option.Some(access.clone()) }
-    issue(NewSession { subject: MCP_SUBJECT, scopes: mcp_scopes(access), client: c, ceiling, peer }, .Some(since))?
+    issue(NewSession { subject: MCP_SUBJECT, scopes: mcp_scopes(access), client: c, ceiling, peer, peer_env: if peer { peer_env } else { .None } }, .Some(since))?
 }
 
 /// Spends a pairing code to approve an MCP client at `access`, and returns the level it approves.

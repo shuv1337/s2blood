@@ -78,6 +78,8 @@ priv struct Claims {
     ceiling: Option<str>,
     /// An MCP session of another T3 server; its row, not its token, says when it ends.
     peer: bool,
+    /// The linking peer's bound environment id, when recorded at registration.
+    peer_env: Option<str> = .None,
     renewable: bool,
     /// What a WebSocket ticket is for: `rpc` or `media`.
     audience: Option<str>,
@@ -92,7 +94,7 @@ priv fn claims(token: str, kind: str) -> Claims needs { Keys } fails { Denied } 
         Claims {
             sid: c.field("sid")?.as_str()?, sub: c.str_or("sub", "")?,
             scopes: (if c.get_field("scopes")? is .Some(s) { std.text.from_utf8_lossy(s.raw()?) } else { "[]" }),
-            method: c.str_or("method", "")?, jkt: c.opt_str("jkt")?, ceiling: c.opt_str("rtc")?, peer: c.i64_or("plk", 0)? == 1,
+            method: c.str_or("method", "")?, jkt: c.opt_str("jkt")?, ceiling: c.opt_str("rtc")?, peer: c.i64_or("plk", 0)? == 1, peer_env: c.opt_str("peid")?,
             renewable: c.i64_or("rnw", 0)? == 1, audience: c.opt_str("aud")?, exp: c.field("exp")?.as_i64()?,
         }
     } catch {
@@ -112,7 +114,7 @@ priv fn mint(c: Claims, now: i64) -> str needs { Keys } {
     t3.json.kstr(mut b, "method", c.method)
     t3.json.kopt(mut b, "jkt", c.jkt)
     t3.json.kopt(mut b, "rtc", c.ceiling)
-    if c.peer { t3.json.kint(mut b, "plk", 1) }
+    if c.peer { t3.json.kint(mut b, "plk", 1); t3.json.kopt(mut b, "peid", c.peer_env) }
     if c.renewable { t3.json.kint(mut b, "rnw", 1) }
     t3.json.kint(mut b, "iat", now)
     t3.json.kint(mut b, "exp", c.exp)
@@ -150,6 +152,7 @@ pub struct Verified {
     label: Option<str> = .None,
     priv ceiling: Option<str> = .None,
     priv peer: bool = false,
+    priv peer_env: Option<str> = .None,
     priv audience: Option<str> = .None,
     /// The token, when it came in the cookie older servers set.
     legacy: Option<str> = .None,
@@ -185,6 +188,7 @@ pub fn verify(token: str) -> Verified needs { t3.store.Store, t3.sqlite.Lib, std
     v.jkt = c.jkt
     v.ceiling = c.ceiling
     v.peer = c.peer
+    v.peer_env = if c.peer { c.peer_env } else { .None }
     v
 }
 
@@ -363,6 +367,8 @@ pub struct McpClient {
     /// `read-only`, or the runtime mode its runs may not exceed.
     access: str,
     peer: bool,
+    /// Bound peer environment id, when recorded at link registration; "" otherwise.
+    peer_env: str = "",
     /// When a peer's link ends, as an ISO time; "" for other clients.
     link_expires: str,
 }
@@ -374,6 +380,6 @@ pub fn authenticate_mcp(req: t3.server.Request) -> McpClient needs { t3.World } 
     McpClient {
         id: v.id.clone(), label: v.label.clone() ?? "MCP client",
         access: if has(v.scopes, "orchestration:operate") { v.ceiling.clone() ?? "approval-required" } else { "read-only" },
-        peer: v.peer, link_expires: if v.peer { keep_link(v)? } else { "" },
+        peer: v.peer, peer_env: if v.peer { v.peer_env.clone() ?? "" } else { "" }, link_expires: if v.peer { keep_link(v)? } else { "" },
     }
 }

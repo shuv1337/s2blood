@@ -147,6 +147,8 @@ priv struct App {
     priv redirects: Vec<str>,
     /// Another T3 Code environment linking to this one.
     priv peer: bool,
+    /// The linking peer's environment id, when supplied at registration.
+    priv peer_env: str = "",
 }
 
 priv fn key() -> Vec<u8> needs { t3.World } fails { Stop } {
@@ -179,6 +181,8 @@ priv fn register(req: t3.server.Request) -> t3.server.Response needs { t3.World 
     if !(kind is .Object) { fail metadata("Expected object") }
     let asked = (member(c, "client_name")? ?? "").trim().clone()
     let peer = (member(c, "software_id")? ?? "") == "t3code-peer-link"
+    let peer_env = if peer { (member(c, "peer_environment_id")? ?? "").trim().clone() } else { "" }
+    if peer_env.len > 128 { fail metadata("Expected string of at most 128 bytes\n  at [\"peer_environment_id\"]") }
     let list: Vec<str> = []
     let given: Option<Option<std.json.Cursor>> = try c.opt_field("redirect_uris")
     if (given ?? Option.None) is .Some(v) {
@@ -202,6 +206,7 @@ priv fn register(req: t3.server.Request) -> t3.server.Response needs { t3.World 
     let uris = strings(list)
     t3.json.kraw(mut p, "r", uris.view_of())
     if peer { t3.json.kint(mut p, "p", 1) }
+    if peer && peer_env.len > 0 { t3.json.kstr(mut p, "e", peer_env) }
     t3.json.end_obj(mut p)
     let body = std.enc.base64_str(p.view_of(), .UrlNoPad)
     let id = "$body.${t3.auth.mac(key()?, "mcp-client-id.$body")}"
@@ -238,7 +243,7 @@ priv fn app_of(id: str) -> Option<App> needs { t3.World } fails { Stop } {
         let list: Vec<str> = []
         let each = c.field("r")?
         while each.next_elem()? is .Some(e) { list.push(e.as_str()?) }
-        App { id: id.clone(), name: c.field("n")?.as_str()?, redirects: list, peer: c.i64_or("p", 0)? == 1 }
+        App { id: id.clone(), name: c.field("n")?.as_str()?, redirects: list, peer: c.i64_or("p", 0)? == 1, peer_env: c.str_or("e", "")? }
     }
     a
 }
@@ -502,6 +507,7 @@ priv fn approve(req: t3.server.Request, v: Valid, d: Decision) -> str needs { t3
     t3.json.kstr(mut b, "client", v.app.id)
     t3.json.kstr(mut b, "name", v.app.name)
     t3.json.kbool(mut b, "peer", v.app.peer)
+    if v.app.peer && v.app.peer_env.len > 0 { t3.json.kstr(mut b, "peer_env", v.app.peer_env) }
     t3.json.kstr(mut b, "redirect", v.redirect)
     t3.json.kstr(mut b, "challenge", v.challenge)
     t3.json.kstr(mut b, "origin", v.origin)
@@ -549,9 +555,11 @@ priv fn token(req: t3.server.Request) -> t3.server.Response needs { t3.World } f
     let access = c.str_or("access", "") catch { std.json.Bad { .. } => fail bad }
     let name = c.str_or("name", "") catch { std.json.Bad { .. } => fail bad }
     let peer = c.bool_or("peer", false) catch { std.json.Bad { .. } => fail bad }
+    let peer_env_raw = if peer { c.str_or("peer_env", "") catch { std.json.Bad { .. } => "" } } else { "" }
+    let peer_env: Option<str> = if peer_env_raw.len > 0 { .Some(peer_env_raw) } else { .None }
     if peer && t3.policy.denial("linkedEnvironments") is .Some(_) { fail bad }
     let since = c.i64_or("since", 0) catch { std.json.Bad { .. } => fail bad }
-    let got = t3.auth.issue_mcp(name, access, peer, t3.auth.client_of(req), since) catch {
+    let got = t3.auth.issue_mcp(name, access, peer, t3.auth.client_of(req), since, peer_env) catch {
         t3.auth.Denied { .. } => fail bad
         t3.sqlite.SqlError { .. } => fail oauth_error("invalid_grant", "The session could not be issued.")
     }

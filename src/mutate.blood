@@ -3,19 +3,21 @@ namespace t3.mutate
 
 /// Follows thread.workspace.move / thread.project.adopt-folder in the same commit that
 /// writes the thread: a moved thread keeps its binding and worker edge in the new project.
-pub fn sync_supervision(db: t3.sqlite.Db, thread: t3.V, here: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+/// Returns `true` when any binding or worker edge row changed.
+pub fn sync_supervision(db: t3.sqlite.Db, thread: t3.V, here: str) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
     let id = thread.str("id")
     let project = thread.str("projectId")
-    if id.len == 0 || project.len == 0 { return }
-    let _ = db.exec("update shuv_lead_bindings set target_project_id=? where state='active' and target_environment_id=? and target_thread_id=? and target_project_id<>?",
-        [.Text(project.clone()), .Text(here.clone()), .Text(id.clone()), .Text(project.clone())])?
+    if id.len == 0 || project.len == 0 { return false }
+    let changed = db.exec("update shuv_lead_bindings set target_project_id=? where state='active' and target_environment_id=? and target_thread_id=? and target_project_id<>?",
+        [.Text(project.clone()), .Text(here.clone()), .Text(id.clone()), .Text(project.clone())])? > 0
     let raw = t3.store.text(db, "select child_json from shuv_supervision_edges where child_kind='worker' and child_environment_id=? and child_thread_id=? limit 1", [.Text(here.clone()), .Text(id.clone())])? ?? ""
-    if raw.len == 0 { return }
+    if raw.len == 0 { return changed }
     let child = t3.js(raw)
-    if child.str("projectId") == project { return }
+    if child.str("projectId") == project { return changed }
     child.sets("projectId", project)
     let _ = db.exec("update shuv_supervision_edges set child_json=? where child_kind='worker' and child_environment_id=? and child_thread_id=?",
         [.Text(child.json()), .Text(here.clone()), .Text(id)])?
+    true
 }
 
 /// Decides one thread command (`dispatchThreadMutation` in the original); `false` when `kind` is not one.
