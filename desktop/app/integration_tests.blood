@@ -564,9 +564,41 @@ test "live attachment panel and branch menu accept clicks and fit the conversati
         click_live(mut scene, mut s, branches.child("refs").child("ref-0"))
         assert !s.show_refs && s.desk.composer.workspace.branch == "topic"
 
-        // Re-open floating OverlayHost branch picker and verify click-outside dismissal
+        // Re-open floating OverlayHost branch picker and verify:
+        // (a) blocked rows are skipped on initial active & `StepRef`,
+        // (b) focusing `Close` and pressing `Enter` closes the picker instead of hijacking `AcceptRef`,
+        // (c) click-outside dismissal works.
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
+        click_live(mut scene, mut s, main.child("header").child("checkout"))
+        let _ = try s.pending.pop()
+        // A non-root project (`at_root: false`) blocks non-current worktrees (`!ref.current && ref.tree != ""`).
+        let mixed_page = RefPage {
+            at_root: false
+            refs: [
+                RefChoice { name: "blocked-a", tree: "trees/a", current: false },
+                RefChoice { name: "topic", tree: "workspace", current: true },
+                RefChoice { name: "blocked-b", tree: "trees/b", current: false },
+                RefChoice { name: "main", tree: "", current: false },
+            ]
+        }
+        s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page: mixed_page } })
+        assert s.ref_nav.active == 1u64
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        press_live(mut scene, mut s, mut sh, .Down)
+        assert s.ref_nav.active == 3u64
+        press_live(mut scene, mut s, mut sh, .Down)
+        assert s.ref_nav.active == 1u64
+
+        // Focusing `Close` and pressing `Enter` closes the picker without enqueuing a branch switch!
+        let pending_before_close = s.pending.len()
+        let close_btn = branches.child("controls").child("close")
+        scene.input_with(mut s, .Focus { id: close_btn }, draw_live, scene_live_on)
+        press_live(mut scene, mut s, mut sh, .Enter)
+        assert !s.show_refs && s.pending.len() == pending_before_close
+
+        // Re-open and verify click-outside dismissal
         click_live(mut scene, mut s, main.child("header").child("checkout"))
         let _ = try s.pending.pop()
         s.receive(Notice { slot: 1, thread: "t", change: .Refs { serial: s.ref_serial, page } })
@@ -577,18 +609,48 @@ test "live attachment panel and branch menu accept clicks and fit the conversati
         scene.input_with(mut s, .Up { x: 16.0, y: 700.0 }, draw_live, scene_live_on)
         assert !s.show_refs
 
-        // Verify draggable sidebar SplitPane resizes live sidebar cleanly via Scene pointer drag
+        // Verify 6pt draggable sidebar SplitPane resizes live sidebar, stays mounted across drag-to-collapse,
+        // rolls back to `None` on `.Cancel`, and clamps cleanly at compact 1280x800 without hiding the sidebar!
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
-        let sb_rule = ui.key("workbench").child("frame").child("sidebar-rule")
+        let sb_rule = ui.key("workbench").child("sidebar-split").child("sidebar-rule")
         let .Some(sb_rect) = scene.rect_of(sb_rule) else { assert false; return }
+        assert sb_rect.w == 6.0
         let start_sb_w = s.panes(s.width, s.height).sidebar_w
-        scene.input_with(mut s, .Down { x: sb_rect.x + 0.5, y: 200.0 }, draw_live, scene_live_on)
-        scene.input_with(mut s, .Move { x: sb_rect.x + 48.5, y: 200.0 }, draw_live, scene_live_on)
-        scene.input_with(mut s, .Up { x: sb_rect.x + 48.5, y: 200.0 }, draw_live, scene_live_on)
-        assert s.panes(s.width, s.height).sidebar_w == start_sb_w + 48.0
+        scene.input_with(mut s, .Down { x: sb_rect.x + 1.0, y: 200.0 }, draw_live, scene_live_on)
+        // Drag past collapse threshold (`x = 24`): splitter remains mounted while `dragging == true`!
+        scene.input_with(mut s, .Move { x: 24.0, y: 200.0 }, draw_live, scene_live_on)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.sidebar_split.dragging && s.sidebar_split.collapsed && s.desk.sidebar_open
+        assert scene.rect_of(sb_rule) is .Some(_)
+        // Cancel mid-collapse restores `custom_size == None` and uncollapses cleanly!
+        send_live(mut scene, mut s, mut sh, .DragSidebar(ui.DragEvent {
+            kind: .Cancel, x: 24.0, y: 200.0, start_x: sb_rect.x + 1.0, start_y: 200.0, dx: 24.0 - (sb_rect.x + 1.0), dy: 0.0, rect: sb_rect
+        }))
+        assert !s.sidebar_split.dragging && !s.sidebar_split.collapsed && s.sidebar_split.custom_size is .None
+        assert s.panes(s.width, s.height).sidebar_w == start_sb_w
+        // Now drag +48pt rightwards and release `.Up`!
+        scene.input_with(mut s, .Down { x: sb_rect.x + 1.0, y: 300.0 }, draw_live, scene_live_on)
+        scene.input_with(mut s, .Move { x: sb_rect.x + 49.0, y: 300.0 }, draw_live, scene_live_on)
+        scene.input_with(mut s, .Up { x: sb_rect.x + 49.0, y: 300.0 }, draw_live, scene_live_on)
+        assert !s.sidebar_split.dragging && s.panes(s.width, s.height).sidebar_w == start_sb_w + 48.0
+
+        // Compact 1280x800 with side pane open clamps oversized sidebar drag at 240pt instead of hiding it!
+        s.preview_side_chat()
+        s.resize(1280.0, 800.0)
+        send_live(mut scene, mut s, mut sh, .DragSidebar(ui.DragEvent {
+            kind: .Start, x: 240.0, y: 320.0, start_x: 240.0, start_y: 320.0, dx: 0.0, dy: 0.0, rect: sb_rect
+        }))
+        send_live(mut scene, mut s, mut sh, .DragSidebar(ui.DragEvent {
+            kind: .End, x: 400.0, y: 320.0, start_x: 240.0, start_y: 320.0, dx: 160.0, dy: 0.0, rect: sb_rect
+        }))
+        let compact_panes = s.panes(1280.0, 800.0)
+        assert compact_panes.sidebar_w == 240.0 && compact_panes.side_w == 408.0 && compact_panes.center_w == 630.0
+
+        s.side_open = false
+        let _ = s.side.close_tab(0)
         s.sidebar_split.reset()
-        s.layout()
+        s.resize(1120.0, 760.0)
         scene.invalidate()
         let _ = scene.step_host_with(s, mut sh, draw_live)
         let dock = main.child("dock").child("composer")

@@ -38,13 +38,18 @@ pub struct SplitConfig {
     pub thickness: f32 = 1.0
 }
 
+/// Minimum interactive pointer hit target extent in points (`6pt` band centering a `1pt` hairline).
+pub const SPLIT_HIT_EXTENT: f32 = 6.0
+
 @derive(Copy, Eq)
 pub struct SplitState {
     pub custom_size: Option<f32> = .None
     pub collapsed: bool = false
     pub dragging: bool = false
     priv origin_size: f32 = 0.0
+    priv origin_custom_size: Option<f32> = .None
     priv origin_collapsed: bool = false
+    priv moved: bool = false
 }
 
 pub fn SplitState.new() -> SplitState {
@@ -83,12 +88,32 @@ pub fn SplitState.reset(mut st: SplitState) {
     st.custom_size = .None
     st.collapsed = false
     st.dragging = false
+    st.moved = false
 }
 
 /// Explicitly toggles or sets collapsed state while preserving any remembered `custom_size`.
 pub fn SplitState.set_collapsed(mut st: SplitState, collapsed: bool) {
     st.collapsed = collapsed
     st.dragging = false
+    st.moved = false
+}
+
+priv fn SplitState.capture_origin(mut st: SplitState, cfg: SplitConfig, rendered_size: f32) {
+    let base = if st.collapsed {
+        0.0
+    } else if std.f32.is_finite(rendered_size) && rendered_size > 0.0 {
+        rendered_size
+    } else {
+        match st.custom_size {
+            .Some(w) => w
+            .None => cfg.default_size
+        }
+    }
+    st.dragging = true
+    st.moved = false
+    st.origin_collapsed = st.collapsed
+    st.origin_custom_size = st.custom_size
+    st.origin_size = base
 }
 
 /// Processes a `ui.DragEvent` from `v.on_drag`, updating `custom_size`, `collapsed`, and `dragging`.
@@ -100,72 +125,52 @@ pub fn SplitState.on_drag(
     rendered_size: f32,
     max_avail: f32
 ) -> bool {
-    let cap_hi = if std.f32.is_finite(max_avail) && max_avail > cfg.min_size {
+    let cap_hi = if std.f32.is_finite(max_avail) && max_avail >= cfg.min_size {
         std.num.min<f32>(cfg.max_size, max_avail)
     } else {
-        cfg.max_size
+        cfg.min_size
     }
 
     match ev.kind {
         .Start => {
-            let base = if st.collapsed {
-                0.0
-            } else if std.f32.is_finite(rendered_size) && rendered_size > 0.0 {
-                rendered_size
-            } else {
-                match st.custom_size {
-                    .Some(w) => w
-                    .None => cfg.default_size
-                }
-            }
-            st.dragging = true
-            st.origin_collapsed = st.collapsed
-            st.origin_size = base
+            st.capture_origin(cfg, rendered_size)
             true
         }
         .Move | .End => {
             if !st.dragging {
-                st.origin_collapsed = st.collapsed
-                st.origin_size = if st.collapsed {
-                    0.0
-                } else if std.f32.is_finite(rendered_size) && rendered_size > 0.0 {
-                    rendered_size
-                } else {
-                    match st.custom_size {
-                        .Some(w) => w
-                        .None => cfg.default_size
-                    }
-                }
-                st.dragging = true
+                st.capture_origin(cfg, rendered_size)
             }
             let axis_delta = match cfg.axis {
                 .Horizontal => if std.f32.is_finite(ev.dx) { ev.dx } else { 0.0 }
                 .Vertical => if std.f32.is_finite(ev.dy) { ev.dy } else { 0.0 }
             }
-            let signed_delta = match cfg.side {
-                .Leading => axis_delta
-                .Trailing => 0.0 - axis_delta
+            if axis_delta != 0.0 {
+                st.moved = true
             }
-            let proposed = st.origin_size + signed_delta
-            if cfg.can_collapse && proposed < cfg.collapse_below {
-                st.collapsed = true
-            } else {
-                st.collapsed = false
-                st.custom_size = .Some(split_clamp(proposed, cfg.min_size, cap_hi))
+            if st.moved {
+                let signed_delta = match cfg.side {
+                    .Leading => axis_delta
+                    .Trailing => 0.0 - axis_delta
+                }
+                let proposed = st.origin_size + signed_delta
+                if cfg.can_collapse && proposed < cfg.collapse_below {
+                    st.collapsed = true
+                } else {
+                    st.collapsed = false
+                    st.custom_size = .Some(split_clamp(proposed, cfg.min_size, cap_hi))
+                }
             }
             if ev.kind is .End {
                 st.dragging = false
+                st.moved = false
             }
             true
         }
         .Cancel => {
             st.dragging = false
+            st.moved = false
             st.collapsed = st.origin_collapsed
-            if st.origin_collapsed {
-                // Keep whatever custom_size existed prior to collapse
-            } else if st.origin_size >= cfg.min_size {
-                st.custom_size = .Some(split_clamp(st.origin_size, cfg.min_size, cap_hi))
-            }
+            st.custom_size = st.origin_custom_size
             true
         }
     }
@@ -185,12 +190,13 @@ pub fn resolve_split_cursor<Msg>(
     if first_state.dragging { return first_cfg.cursor() }
     if second_state.dragging { return second_cfg.cursor() }
     let hov = scene.hovered()
-    if hov == first_id { return first_cfg.cursor() }
-    if hov == second_id { return second_cfg.cursor() }
+    if hov == first_id || hov == first_id.child("line") { return first_cfg.cursor() }
+    if hov == second_id || hov == second_id.child("line") { return second_cfg.cursor() }
     .Default
 }
 
-/// Declares an interactive draggable splitter bar (`v.on_drag` + double-click reset + accent highlight).
+/// Declares an interactive draggable splitter bar (`v.on_drag` + double-click reset + accent highlight)
+/// with at least a `6pt` hit target centering the visible hairline (`cfg.thickness`, default `1pt`).
 /// Marked `v.decorative()` so inline divider semantics and existing accessibility snapshots stay clean.
 pub fn draw_splitter<Msg>(
     mut v: ui.View<Msg>,
@@ -201,17 +207,29 @@ pub fn draw_splitter<Msg>(
     on_drag: |ui.DragEvent| -> Option<Msg>,
     on_reset: || -> Msg
 ) {
-    let thick = if std.f32.is_finite(cfg.thickness) && cfg.thickness > 0.0 { cfg.thickness } else { 1.0 }
-    let st = v.style(ui.Style {
+    let line = if std.f32.is_finite(cfg.thickness) && cfg.thickness > 0.0 { cfg.thickness } else { 1.0 }
+    let hit = std.num.max<f32>(SPLIT_HIT_EXTENT, line)
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let line_st = v.style(ui.Style {
         bg: .Some(if state.dragging { p.accent } else { p.border })
         hover_bg: .Some(p.accent)
         pressed_bg: .Some(p.accent)
+        inherit_hover: true
     })
-    let box_spec = match cfg.axis {
-        .Horizontal => ui.Box { style: st, w: .Fixed(thick), h: .Fill }
-        .Vertical => ui.Box { style: st, w: .Fill, h: .Fixed(thick) }
+    match cfg.axis {
+        .Horizontal => {
+            v.row(key, ui.Box { style: clear_st, w: .Fixed(hit), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.rect("line", ui.Box { style: line_st, w: .Fixed(line), h: .Fill })
+                v.decorative()
+            }
+        }
+        .Vertical => {
+            v.col(key, ui.Box { style: clear_st, w: .Fill, h: .Fixed(hit), align: .Center, justify: .Center }) { mut v =>
+                v.rect("line", ui.Box { style: line_st, w: .Fill, h: .Fixed(line) })
+                v.decorative()
+            }
+        }
     }
-    v.rect(key, box_spec)
     v.on_drag(on_drag)
     v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
         .Down { button: .Left, clicks } => {

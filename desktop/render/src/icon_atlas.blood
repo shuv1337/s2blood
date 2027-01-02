@@ -434,6 +434,7 @@ pub struct IconAtlas {
     max_slots: u64 = ICON_ATLAS_DEFAULT_BUDGET
     scale: IconScale = .Standard1x
     synced_theme: Option<ui.tokens.Theme> = .None
+    synced_preset: s2blood.tokens.BuiltInThemeId = .S2Code
     synced_host: u64 = 0u64
     clock: u64 = 0u64
     slots: Vec<AtlasSlot> = []
@@ -527,7 +528,6 @@ pub fn IconAtlas.ensure_rasterized(mut a: IconAtlas, glyph: AtlasGlyph, size_pt:
         })
     } else {
         let victim = a.lru_victim_index()
-        let preserved_id = a.slots[victim].image_id
         a.gpu_evictions += 1u64
         a.slots[victim] = AtlasSlot {
             key
@@ -537,7 +537,7 @@ pub fn IconAtlas.ensure_rasterized(mut a: IconAtlas, glyph: AtlasGlyph, size_pt:
             width: ras.width
             height: ras.height
             rgba: move ras.pixels
-            image_id: preserved_id
+            image_id: ui.ImageId.none()
             last_used: tick
         }
     }
@@ -592,7 +592,11 @@ pub fn IconAtlas.ensure_uploaded(mut a: IconAtlas, mut sh: ui.Window, glyph: Atl
         a.gpu_evictions += 1u64
         let replaced = if sh.is_open() {
             if !prev_id.is_none() {
-                sh.replace_image(prev_id, ras.pixels.view_of(), ras.width.to_u64(), ras.height.to_u64())
+                let r = sh.replace_image(prev_id, ras.pixels.view_of(), ras.width.to_u64(), ras.height.to_u64())
+                if r.is_none() {
+                    sh.release_image(prev_id)
+                }
+                r
             } else {
                 sh.upload_image(ras.pixels.view_of(), ras.width.to_u64(), ras.height.to_u64())
             }
@@ -628,16 +632,39 @@ pub fn IconAtlas.release_all(mut a: IconAtlas, mut sh: ui.Window) needs { ui.Win
     a.synced_host = 0u64
 }
 
-/// Exports the most-recently-used uploaded `ImageId` bindings into a zero-heap `@derive(Copy)` `IconTable`.
+/// Exports the `ICON_TABLE_CAP` (`96`) most-recently-used (`last_used` descending) uploaded
+/// `ImageId` bindings into a zero-heap `@derive(Copy)` `IconTable`.
 pub fn IconAtlas.table(a: IconAtlas) -> IconTable {
     let out = IconTable { scale: a.scale }
-    let start = if a.slots.len() > ICON_TABLE_CAP { a.slots.len() - ICON_TABLE_CAP } else { 0u64 }
+    let top_ticks = [0u64; 96]
     let n = 0u64
-    for i in start..a.slots.len() {
-        if !a.slots[i].image_id.is_none() && n < ICON_TABLE_CAP {
-            out.keys[n] = a.slots[i].key
-            out.ids[n] = a.slots[i].image_id
+    for i in 0u64..a.slots.len() {
+        let id = a.slots[i].image_id
+        if id.is_none() { continue }
+        let tick = a.slots[i].last_used
+        if n < ICON_TABLE_CAP {
+            let pos = n
+            while pos > 0u64 && top_ticks[pos - 1u64] < tick {
+                top_ticks[pos] = top_ticks[pos - 1u64]
+                out.keys[pos] = out.keys[pos - 1u64]
+                out.ids[pos] = out.ids[pos - 1u64]
+                pos -= 1u64
+            }
+            top_ticks[pos] = tick
+            out.keys[pos] = a.slots[i].key
+            out.ids[pos] = id
             n += 1u64
+        } else if tick > top_ticks[ICON_TABLE_CAP - 1u64] {
+            let pos = ICON_TABLE_CAP - 1u64
+            while pos > 0u64 && top_ticks[pos - 1u64] < tick {
+                top_ticks[pos] = top_ticks[pos - 1u64]
+                out.keys[pos] = out.keys[pos - 1u64]
+                out.ids[pos] = out.ids[pos - 1u64]
+                pos -= 1u64
+            }
+            top_ticks[pos] = tick
+            out.keys[pos] = a.slots[i].key
+            out.ids[pos] = id
         }
     }
     out.count = n
@@ -653,9 +680,15 @@ priv fn same_synced_theme(opt: Option<ui.tokens.Theme>, theme: ui.tokens.Theme) 
 }
 
 /// Prewarms and uploads the core S2Blood shell icon set (header toggles, sidebar controls,
-/// composer provider logos & controls, and colored Pierre file-type icons) for `theme`.
+/// composer provider logos & controls, and colored Pierre file-type icons) for `theme` & `preset`.
 /// Returns `true` when the table changed and views should refresh their `IconTable` snapshot.
-pub fn IconAtlas.sync_shell(mut a: IconAtlas, mut sh: ui.Window, theme: ui.tokens.Theme, logical_w: f32) -> bool needs { ui.WindowHost } {
+pub fn IconAtlas.sync_shell(
+    mut a: IconAtlas,
+    mut sh: ui.Window,
+    theme: ui.tokens.Theme,
+    logical_w: f32,
+    preset: s2blood.tokens.BuiltInThemeId = .S2Code
+) -> bool needs { ui.WindowHost } {
     let host = sh.host_handle()
     if host == 0u64 || !sh.is_open() { return false }
     let next_scale = detect_window_icon_scale(sh, logical_w)
@@ -665,13 +698,14 @@ pub fn IconAtlas.sync_shell(mut a: IconAtlas, mut sh: ui.Window, theme: ui.token
         }
         a.synced_theme = .None
     }
-    if a.synced_host == host && a.scale == next_scale && same_synced_theme(a.synced_theme, theme) {
+    if a.synced_host == host && a.scale == next_scale && same_synced_theme(a.synced_theme, theme) && a.synced_preset == preset {
         return false
     }
     a.synced_host = host
     a.scale = next_scale
+    a.synced_preset = preset
 
-    let t = s2blood.tokens.S2Tokens.of(theme)
+    let t = s2blood.tokens.S2Tokens.of_preset(preset, theme)
 
     // 1. Colored Pierre file-type icons (`CHIP_ICON_PT = 12.0pt`)
     for kind in [

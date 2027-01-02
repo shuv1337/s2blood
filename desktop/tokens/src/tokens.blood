@@ -1,8 +1,9 @@
 namespace s2blood.tokens
 
 /// Semantic sRGB roles shared by the S2Code Dark and S2Code Light desktop themes,
-/// backed directly by the 60-role `ThemeColors` engine (`theme_engine.blood`).
+/// backed directly by the 61-role `ThemeColors` engine (`theme_engine.blood`).
 /// Values are packed `0xRRGGBB`, as in `ui.tokens.Theme.ink` and `.tone`.
+@derive(Copy, Eq)
 pub struct S2Tokens {
     pub canvas_bg: u32
     pub sidebar_bg: u32
@@ -78,30 +79,48 @@ priv fn blend_srgb_hex(bg: u32, fg: u32, alpha: f64) -> u32 {
 
 pub fn S2Tokens.from_theme(tc: ThemeColors, theme: ui.tokens.Theme) -> S2Tokens {
     let dark = theme is .Dark
-    let hover_bg = if dark { tc.toolbar_control_hover } else { 0xece8e0u32 }
-    let pressed_bg = if dark { 0x212b38u32 } else { 0xe2ddd3u32 }
-    let selected_bg = tc.sidebar_row_selected
+    let hover_bg = if dark {
+        blend_srgb_hex(tc.surface_overlay, tc.text, 0.06)
+    } else if tc.canvas == 0xfaf8f5u32 {
+        0xece8e0u32
+    } else {
+        blend_srgb_hex(tc.surface_overlay, tc.text, 0.055)
+    }
+    let selected_bg = if dark {
+        blend_srgb_hex(tc.surface_overlay, tc.text, 0.10)
+    } else {
+        tc.sidebar_row_selected
+    }
+    let pressed_bg = if dark {
+        blend_srgb_hex(tc.surface_overlay, tc.text, 0.14)
+    } else if tc.canvas == 0xfaf8f5u32 {
+        0xe2ddd3u32
+    } else {
+        blend_srgb_hex(tc.surface_overlay, tc.text, 0.11)
+    }
     let chip_file_bg = if dark { 0x132230u32 } else { 0xe6f1fau32 }
     let chip_thread_bg = if dark { 0x122624u32 } else { 0xe3f3f0u32 }
     let ok_bg = if dark { 0x10281fu32 } else { 0xe8f5ecu32 }
     let accent_soft_bg = blend_srgb_hex(tc.canvas, tc.accent, 0.09)
     let danger_press_raised = blend_srgb_hex(tc.surface_raised, tc.error_foreground, 0.14)
     let danger_press_selected = blend_srgb_hex(selected_bg, tc.error_foreground, 0.14)
-    let surfaces: [u32; 8] = [
+    let surfaces: [u32; 9] = [
         tc.canvas,
         tc.sidebar,
         tc.surface,
         tc.surface_raised,
+        tc.surface_overlay,
         hover_bg,
         pressed_bg,
         selected_bg,
         tc.message_surface,
     ]
-    let all_tinted: [u32; 14] = [
+    let all_tinted: [u32; 15] = [
         tc.canvas,
         tc.sidebar,
         tc.surface,
         tc.surface_raised,
+        tc.surface_overlay,
         hover_bg,
         pressed_bg,
         selected_bg,
@@ -120,6 +139,30 @@ pub fn S2Tokens.from_theme(tc: ThemeColors, theme: ui.tokens.Theme) -> S2Tokens 
     let ok_base = if dark { 0x38cc65u32 } else { 0x16a34au32 }
     let file_base = oklch_to_srgb(Oklch { l: 0.62, c: 0.136, h: 237.0 })
     let thread_base = oklch_to_srgb(Oklch { l: 0.62, c: 0.120, h: 190.0 })
+    let border_strong = if dark && tc.canvas == 0x0c1119u32 {
+        0x2c3849u32
+    } else if !dark && tc.canvas == 0xfaf8f5u32 {
+        0xc5bfb3u32
+    } else {
+        blend_srgb_hex(tc.border, tc.text, 0.16)
+    }
+    let meter_candidate = readable_on_surfaces(if dark { 0x52657au32 } else { 0x8290a0u32 }, [tc.canvas], 3.15)
+    let meter_fill = if ui.tokens.contrast_ratio(tc.text, meter_candidate).to_f64() < 4.55 {
+        if dark { 0x52657au32 } else { 0x7c8a9au32 }
+    } else {
+        meter_candidate
+    }
+    let switch_off_bg = if dark && tc.canvas == 0x0c1119u32 {
+        0x222c3au32
+    } else if !dark && tc.canvas == 0xfaf8f5u32 {
+        0xd5cfc4u32
+    } else if dark {
+        blend_srgb_hex(tc.surface_raised, tc.text, 0.06)
+    } else {
+        blend_srgb_hex(tc.canvas, tc.text, 0.18)
+    }
+    let switch_off_thumb = readable_on_surfaces(if dark { 0x9aa6b8u32 } else { 0x5c5750u32 }, [switch_off_bg], 3.15)
+    let on_accent = readable_on_surfaces(tc.accent_foreground, [tc.accent, tc.message_action_hover], 4.6)
     S2Tokens {
         canvas_bg: tc.canvas
         sidebar_bg: tc.sidebar
@@ -138,7 +181,7 @@ pub fn S2Tokens.from_theme(tc: ThemeColors, theme: ui.tokens.Theme) -> S2Tokens 
         code_pill_bg: tc.code_background
         syn_keyword: readable_on_surfaces(syn_kw_base, all_tinted, 4.6)
         border_subtle: tc.border
-        border_strong: if dark { 0x2c3849u32 } else { 0xc5bfb3u32 }
+        border_strong
         text_primary: tc.text
         text_muted_token: tc.text_muted
         text_muted: muted
@@ -146,17 +189,17 @@ pub fn S2Tokens.from_theme(tc: ThemeColors, theme: ui.tokens.Theme) -> S2Tokens 
         accent: tc.accent
         accent_hover: tc.message_action_hover
         accent_text: readable_on_surfaces(tc.accent, [
-            tc.canvas, tc.sidebar, tc.surface, tc.surface_raised,
+            tc.canvas, tc.sidebar, tc.surface, tc.surface_raised, tc.surface_overlay,
             hover_bg, pressed_bg, selected_bg, tc.message_surface,
             chip_thread_bg, accent_soft_bg,
         ], 4.6)
-        on_accent: tc.accent_foreground
+        on_accent
         send_idle_bg: if dark { tc.surface_raised } else { 0x4b4842u32 }
         send_idle_fg: if dark { tc.text } else { 0xffffffu32 }
         pr_merged: readable_on_surfaces(pr_base, all_tinted, 4.6)
-        switch_off_bg: if dark { 0x222c3au32 } else { 0xd5cfc4u32 }
-        switch_thumb: tc.accent_foreground
-        switch_off_thumb: if dark { 0x9aa6b8u32 } else { 0x5c5750u32 }
+        switch_off_bg
+        switch_thumb: on_accent
+        switch_off_thumb
         switch_ro_on: if dark { 0xcf6852u32 } else { 0xbe5841u32 }
         switch_ro_off: if dark { 0x303948u32 } else { 0x202631u32 }
         ok: readable_on_surfaces(ok_base, all_tinted, 4.6)
@@ -164,7 +207,7 @@ pub fn S2Tokens.from_theme(tc: ThemeColors, theme: ui.tokens.Theme) -> S2Tokens 
         warn: readable_on_surfaces(tc.warning_foreground, all_tinted, 4.6)
         warn_bg: tc.warning_surface
         danger: readable_on_surfaces(tc.error_foreground, [
-            tc.canvas, tc.sidebar, tc.surface, tc.surface_raised,
+            tc.canvas, tc.sidebar, tc.surface, tc.surface_raised, tc.surface_overlay,
             hover_bg, pressed_bg, selected_bg, tc.message_surface,
             tc.error_surface, danger_press_raised, danger_press_selected,
         ], 4.65)
@@ -187,16 +230,18 @@ pub fn S2Tokens.from_theme(tc: ThemeColors, theme: ui.tokens.Theme) -> S2Tokens 
         terminal_cursor: tc.terminal_cursor
         terminal_selection: tc.terminal_selection
         meter_track_bg: tc.canvas
-        meter_fill_bg: if dark { 0x52657au32 } else { 0x8290a0u32 }
+        meter_fill_bg: meter_fill
     }
 }
 
+/// O(1) pre-solved S2Code Dark / Light palette lookup (zero per-frame OKLCH solves).
 pub fn S2Tokens.of(theme: ui.tokens.Theme) -> S2Tokens {
-    S2Tokens.from_theme(ThemeColors.of(theme), theme)
+    cached_preset_tokens(.S2Code, theme)
 }
 
+/// O(1) pre-solved built-in preset palette lookup across `S2Code`, `T3Chat`, `Grove`, `Ocean`, `Ember`, and `Iris`.
 pub fn S2Tokens.of_preset(preset: BuiltInThemeId, theme: ui.tokens.Theme) -> S2Tokens {
-    S2Tokens.from_theme(ThemeColors.preset(preset, theme), theme)
+    cached_preset_tokens(preset, theme)
 }
 
 // 18-family S2Code project monogram hues (`projectIconColors.ts` Tailwind 600 light / 400 dark on 14% tint),

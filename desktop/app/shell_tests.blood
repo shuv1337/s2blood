@@ -19,13 +19,14 @@ test "unified Live --demo shell passes ui.lint_layout and ui.lint_contrast acros
     }
 }
 
-test "live_window_spec enforces LIVE_SCENE_CAP 16384, tracks Dark/Light theme, registers S2Code fonts, and renders Retina2x PNGs" {
+test "live_window_spec enforces LIVE_SCENE_CAP 16384, motion & preset wiring, font registration fallback, and Retina2x PNGs" {
     assert LIVE_SCENE_CAP == 16384u64
     let live = Live.new(.Dark, 0)
     live.demo_shot()
     let spec_dark = live_window_spec(live)
     assert spec_dark.capacity == 16384u64
     assert ui.app.theme_eq(spec_dark.theme, .Dark)
+    assert spec_dark.motion is .Full
     assert spec_dark.kind == ui.app.WindowKind.Standard {
         initial_size: ui.Size { w: DEFAULT_WINDOW_WIDTH, h: DEFAULT_WINDOW_HEIGHT }
         min: .Some(ui.Size { w: MIN_WINDOW_WIDTH, h: MIN_WINDOW_HEIGHT })
@@ -36,19 +37,68 @@ test "live_window_spec enforces LIVE_SCENE_CAP 16384, tracks Dark/Light theme, r
     let spec_light = live_window_spec(live)
     assert ui.app.theme_eq(spec_light.theme, .Light)
 
+    // Reduce motion toggle in Settings -> Appearance maps to `Motion.Instant` on `WindowSpec`
+    update_live(mut live, settings_msg(.Prefs(.ReduceMotion { enabled: true })), mut cmds)
+    assert live_window_spec(live).motion is .Instant
+    update_live(mut live, settings_msg(.Prefs(.ReduceMotion { enabled: false })), mut cmds)
+    assert live_window_spec(live).motion is .Full
+
+    // Switching Appearance presets (`Ocean`, `Iris`, `T3Chat`) repaints `Live` and passes AA contrast
+    update_live(mut live, command_msg(.ToggleTheme), mut cmds)
+    let s2code_bg = live.desk.colors().bg
+    update_live(mut live, settings_msg(.Prefs(.Preset { preset: .Ocean })), mut cmds)
+    assert live.desk.preset() is .Ocean && live.timeline.preset is .Ocean && live.inspector.preset is .Ocean
+    assert live.desk.colors().bg != s2code_bg
+
+    // Offline `--demo` thread selection (`rpc`, `palette`) and new-thread prompt submission complete locally without hanging
+    assert live.opened.id == "wave1" && live.loaded && live.status == ""
+    update_live(mut live, sidebar_msg(.Open { thread: 1 }), mut cmds)
+    assert live.opened.id == "rpc" && live.loaded && live.status == "" && live.pending.is_empty()
+    update_live(mut live, sidebar_msg(.Open { thread: 2 }), mut cmds)
+    assert live.opened.id == "palette" && live.loaded && live.status == "" && live.pending.is_empty()
+    update_live(mut live, command_msg(.NewThread), mut cmds)
+    live.desk.composer.set_text("Verify offline demo creation")
+    update_live(mut live, composer_msg(.Send), mut cmds)
+    assert live.creating == 0 && live.loaded && live.status == "" && live.pending.is_empty()
+    assert live.opened.id == "demo-1" && live.timeline.entries.len() == 2
+
     provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } {
+        assert lint_live(mut live, 1440.0, 900.0, "ocean-demo") == 0
+
         // Headless stub window returns clean empty registration without failing.
         let stub = ui.Window.headless(.Dark)
         let reg_stub = register_s2_fonts(mut stub)
         assert !reg_stub.sans_registered && !reg_stub.mono_registered
+        assert !prepare_live_host(mut live, mut stub)
         stub.close()
 
         let sh = ui.Window.open(1440.0, 900.0, "Blood Rune Headless", .Dark, .Headless { scale: .Retina2x })
         assert sh.mode == ui.SurfaceMode.Headless { scale: .Retina2x }
         let host_ready = sh.is_open() && !ui.host_capabilities().is_empty()
         if host_ready {
+            // Safe font fallback: never hard-fail on hosts missing optional Inter/Noto font files
             let reg = register_s2_fonts(mut sh)
-            assert reg.sans_registered && reg.mono_registered
+            assert reg.sans_registered == (reg.sans_family != "")
+            assert reg.mono_registered == (reg.mono_family != "")
+            if !reg.mono_registered { assert !reg.tabular_features }
+
+            // `prepare_live_host` tracks `font_host` and `IconAtlas` theme/preset sync, returning `true` only on changes
+            let host_live = Live.new(.Dark, 0)
+            host_live.demo_shot()
+            assert prepare_live_host(mut host_live, mut sh)
+            assert !prepare_live_host(mut host_live, mut sh)
+            update_live(mut host_live, command_msg(.ToggleTheme), mut cmds)
+            assert prepare_live_host(mut host_live, mut sh)
+            update_live(mut host_live, command_msg(.ToggleTheme), mut cmds)
+            assert prepare_live_host(mut host_live, mut sh)
+
+            // After Dark -> Light -> Dark toggles, MRU `IconTable` still exports early-inserted Dark shell icons
+            let dark_tbl = host_live.atlas.table()
+            let tok = s2blood.tokens.S2Tokens.of(.Dark)
+            assert !dark_tbl.lookup(.PierreFile(.Markdown), 12.0, 0u32, .Dark).is_none()
+            assert !dark_tbl.lookup(.Provider(.Antigravity), 12.0, tok.accent, .Dark).is_none()
+            assert !dark_tbl.lookup(.Lucide(.Sidebar), 15.0, tok.text_primary, .Dark).is_none()
+            assert !dark_tbl.lookup(.Lucide(.GitBranch), 14.0, tok.text_muted, .Dark).is_none()
         }
         sh.close()
 
