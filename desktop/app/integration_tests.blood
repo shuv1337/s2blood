@@ -39,6 +39,49 @@ test "upload validates identity and size on the opened file and requires a MIME 
     }
 }
 
+test "a typed attachment path loses its wrapping and still names the same file" {
+    let cases: [(str, str); 27] = [
+        ("notes.txt", "notes.txt"),
+        ("  notes.txt \t", "notes.txt"),
+        ("\n/tmp/a b.txt\r\n", "/tmp/a b.txt"),
+        // One pair of quotes, as a shell or a file manager writes a path with spaces.
+        ("\"/tmp/a b.txt\"", "/tmp/a b.txt"),
+        ("'/tmp/a b.txt'", "/tmp/a b.txt"),
+        ("  '/tmp/a b.txt'\n", "/tmp/a b.txt"),
+        ("\" /tmp/padded \"", " /tmp/padded "),
+        ("\"'/tmp/nested'\"", "'/tmp/nested'"),
+        ("\"/tmp/open.txt'", "\"/tmp/open.txt'"),
+        ("it's here.txt", "it's here.txt"),
+        ("\"", "\""),
+        ("\"\"", ""),
+        ("", ""),
+        // An address names a local file, with its escapes undone.
+        ("file:///tmp/a%20b.txt", "/tmp/a b.txt"),
+        ("file://localhost/tmp/a.txt", "/tmp/a.txt"),
+        (" \"file:///tmp/r%C3%A9sum%C3%A9.pdf\" ", "/tmp/résumé.pdf"),
+        ("file:///tmp/100%.txt", "/tmp/100%.txt"),
+        ("file:///tmp/%ZZ.txt", "/tmp/%ZZ.txt"),
+        ("file://elsewhere/share/a.txt", "file://elsewhere/share/a.txt"),
+        ("file://", "file://"),
+        // A plain path's percent signs are part of its name.
+        ("/tmp/a%20b.txt", "/tmp/a%20b.txt"),
+        // Only a leading `~/` is the home directory.
+        ("~/a.txt", "/home/sample/a.txt"),
+        (" '~/Reports/q3 notes.md' ", "/home/sample/Reports/q3 notes.md"),
+        ("~", "~"),
+        ("~other/a.txt", "~other/a.txt"),
+        ("docs/~/a.txt", "docs/~/a.txt"),
+        ("file:///~/a.txt", "/~/a.txt"),
+    ]
+    for (typed, path) in cases { assert attachment_path(typed, "/home/sample") == path }
+    assert attachment_path("~/a.txt", "") == "~/a.txt"
+    assert attachment_path("~/a.txt", "/home/sample/") == "/home/sample/a.txt"
+    assert attachment_path("~/a.txt", "/") == "/a.txt"
+    // An escape can spell a line break or a NUL. The worker refuses such a path as it always has.
+    assert attachment_path("file:///tmp/a%0Ab.txt", "") == "/tmp/a\nb.txt"
+    assert attachment_path("file:///tmp/a%00b.txt", "").contains("\0")
+}
+
 test "project drafts restore their checkout with files and text before thread creation" {
     let s = live_fixture(.Dark, false)?
     let cmds = ui.Cmds.new<LiveMsg>()
@@ -193,7 +236,9 @@ test "side tabs fence delayed data, keep drafts and promote only the selected th
     update_live(mut s, .FilePath("file.txt "), mut cmds)
     update_live(mut s, .UploadFile, mut cmds)
     let serial = s.upload_serial
-    assert s.side_composer.busy && s.pending[1] is .Upload { path: "file.txt ", .. }
+    // The worker is asked for the file that was meant. The field keeps what was typed.
+    assert s.side_composer.busy && s.pending[1] is .Upload { path: "file.txt", .. }
+    assert s.picker is .Some(p) && p.pending && p.path == "file.txt "
     update_live(mut s, timeline_msg(.OpenThreadChip { thread_id: "agent" }), mut cmds)
     assert s.picker is .None && !s.side_composer.busy && s.pending[2] is .CancelUpload { slot: 1, serial: cancelled } && cancelled == serial
     s.receive(Notice { slot: 1, change: .Uploaded { serial, result: .Err("Late") } })
@@ -405,7 +450,8 @@ priv fn lint_live(mut s: Live, w: f32, h: f32, label: str) -> u64 needs { ui.Win
         assert scene.rect_of(frame.child("inspector-rule")) is .None
         let body = panel.child("body")
         let .Some(context) = scene.rect_of(body.child("context")) else { assert false; return 1 }
-        assert context.y + context.h + 10.0 == card.y + card.h
+        // A notice that wraps has a fractional line height, so the sum is the card's only to within rounding.
+        assert header_close(context.y + context.h + 10.0, card.y + card.h)
         if s.inspector.automations.len() == 15 {
             assert scene.rect_of(body.child("automations").child("automations-scroll")) is .Some(list) && list.h == s.inspector.task_rows.to_f32() * 44.0
             assert scene.rect_of(body.child("quota")) is .Some(q) && q.y + q.h <= context.y
@@ -536,6 +582,376 @@ test "live attachment panel and branch menu accept clicks and fit the conversati
         assert s.desk.composer.attachments().is_empty()
         s.select_thread(0)
         assert s.desk.composer.attachments().len == 1 && s.desk.composer.attachments()[0].id == "pending-note"
+    }
+}
+
+/// A writable thread with a side chat open beside it, so both composers are on screen.
+priv fn two_composers(theme: ui.tokens.Theme) -> Live fails { std.json.Bad } {
+    let s = live_fixture(theme, false)?
+    for row in [r#"{"id":"u","projectId":"p","title":"Second thread"}"#, r#"{"id":"chat","projectId":"p","title":"Review","lineage":{"sideChat":true}}"#] {
+        s.receive(Notice { slot: 1, change: .Row(shell_row(std.json.Cursor.new(row))?) })
+    }
+    s.resize(1440.0, 900.0)
+    s.open_chat("chat")
+    s.receive(Notice { slot: 1, thread: "chat", side_gen: s.binding.generation, change: .Snapshot(Transcript {}) })
+    s.pending.clear()
+    move s
+}
+
+/// Hands `msg` to the window the way the runner does, then draws what it changed.
+priv fn send_live(mut scene: ui.Scene<LiveMsg>, mut s: Live, mut sh: ui.Window, move msg: LiveMsg) needs { ui.WindowHost } {
+    ui.dispatch_with(mut scene, mut s, move msg, draw_live, scene_live_on)
+    let _ = scene.step_host_with(s, mut sh, draw_live)
+}
+
+priv fn press_live(mut scene: ui.Scene<LiveMsg>, mut s: Live, mut sh: ui.Window, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { ui.WindowHost } {
+    scene.input_with(mut s, .Key { key, mods }, draw_live, scene_live_on)
+    let _ = scene.step_host_with(s, mut sh, draw_live)
+}
+
+/// Types `path` into the attachment picker's field and sends it with Enter.
+priv fn send_path(mut scene: ui.Scene<LiveMsg>, mut s: Live, mut sh: ui.Window, path: str) needs { ui.WindowHost } {
+    let typed = ui.FieldChange { operation: .Type, text: path.clone(), selection: .{ anchor: 0, caret: 0 } }
+    assert scene.edit_field_with(mut s, Focus.FilePath.id(), typed, draw_live, scene_live_on)
+    let _ = scene.step_host_with(s, mut sh, draw_live)
+    press_live(mut scene, mut s, mut sh, .Enter)
+}
+
+/// Puts the keyboard on the header's Inspector toggle, where a click there would leave it.
+priv fn look_away(mut scene: ui.Scene<LiveMsg>, mut s: Live) {
+    let toggle = ui.key("workbench").child("frame").child("main").child("header").child("inspector")
+    scene.input_with(mut s, .Focus { id: toggle }, draw_live, scene_live_on)
+    assert scene.focused() == toggle
+}
+
+test "Escape and Cancel give up an upload that is on its way and return the keyboard to its composer" {
+    provide { ui.WindowHost } {
+        let s = two_composers(.Dark)?
+        s.home = "/home/sample"
+        assert s.panes(s.width, s.height).side_w > 0.0 && s.side_allowed("chat")
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let dock = ui.key("workbench").child("frame").child("main").child("dock").child("composer")
+        let picker = dock.child("attachment")
+        let field = Focus.FilePath.id()
+        let cancel = picker.child("progress").child("cancel")
+        assert field == picker.child("input").child("path")
+        for side in [false, true] {
+            let composer = if side { Focus.SideComposer.id() } else { Focus.Composer.id() }
+            assert scene.rect_of(composer) is .Some(_)
+            for escape in [true, false] {
+                if side { send_live(mut scene, mut s, mut sh, side_composer_msg(.Attach)) }
+                else {
+                    click_live(mut scene, mut s, dock.child("composer").child("composer").child("bar").child("attach"))
+                    let _ = scene.step_host_with(s, mut sh, draw_live)
+                }
+                assert s.picker is .Some(p) && !p.pending && (p.side_gen != 0) == side && scene.focused() == field
+                send_path(mut scene, mut s, mut sh, " '~/Reports/q3 notes.txt' ")
+                let serial = s.upload_serial
+                assert s.picker is .Some(p) && p.pending && s.pending.len() == 1
+                assert s.pending[0] is .Upload { slot: 1, path: "/home/sample/Reports/q3 notes.txt", serial: sent, side_gen, .. }
+                    && sent == serial && (side_gen != 0) == side
+                assert s.desk.composer.busy == !side && s.side_composer.busy == side
+                // The path is on its way: the message can be written on, and Cancel stands where the field was.
+                assert scene.focused() == composer && scene.rect_of(field) is .None && scene.rect_of(cancel) is .Some(_)
+                assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("Uploading attachment…")
+                if escape { press_live(mut scene, mut s, mut sh, .Escape) }
+                else {
+                    click_live(mut scene, mut s, cancel)
+                    let _ = scene.step_host_with(s, mut sh, draw_live)
+                }
+                assert s.picker is .None && !s.desk.composer.busy && !s.side_composer.busy
+                assert s.pending.len() == 2 && s.pending[1] is .CancelUpload { slot: 1, serial: dropped } && dropped == serial
+                assert scene.rect_of(picker) is .None && scene.focused() == composer
+                // What the server answers to the dropped request is not taken up.
+                let late = s2blood.views.composer.Attachment { kind: .File, path: "q3 notes.txt", id: "pending-late", mime: "text/plain", size: 4 }
+                s.receive(Notice { slot: 1, change: .Uploaded { serial, result: .Ok(move late) } })
+                assert s.picker is .None && s.desk.composer.attachments().is_empty() && s.side_composer.attachments().is_empty()
+                s.pending.clear()
+            }
+        }
+        // A stray Cancel with no picker open leaves a branch switch's hold on the composer alone.
+        s.desk.composer.busy = true
+        send_live(mut scene, mut s, mut sh, .CancelUpload)
+        assert s.desk.composer.busy && s.pending.is_empty()
+        s.desk.composer.busy = false
+        // With Settings or the palette over the conversation, Escape is theirs and the upload goes on.
+        send_live(mut scene, mut s, mut sh, composer_msg(.Attach))
+        send_path(mut scene, mut s, mut sh, "notes.txt")
+        s.pending.clear()
+        press_live(mut scene, mut s, mut sh, .Char { ch: ',' }, ui.Mods { cmd: true })
+        assert s.desk.page is .Settings
+        s.pending.clear()
+        press_live(mut scene, mut s, mut sh, .Escape)
+        assert s.desk.page is .Thread && s.picker is .Some(p) && p.pending && s.pending.is_empty()
+        press_live(mut scene, mut s, mut sh, .Char { ch: 'k' }, ui.Mods { cmd: true })
+        assert s.desk.search.is_open()
+        press_live(mut scene, mut s, mut sh, .Escape)
+        assert !s.desk.search.is_open() && s.picker is .Some(p) && p.pending && s.pending.is_empty()
+        press_live(mut scene, mut s, mut sh, .Escape)
+        assert s.picker is .None && s.pending.len() == 1 && s.pending[0] is .CancelUpload { .. }
+        s.pending.clear()
+        s.picker = .Some(FilePicker { path: "notes.txt", pending: true })
+        for (w, h) in [(1440.0f32, 900.0f32), (960.0f32, 640.0f32)] { assert lint_live(mut s, w, h, "uploading") == 0 }
+    }
+}
+
+test "the keyboard returns to the composer when a thread opens, history is walked, a side chat is added or the picker is left" {
+    provide { ui.WindowHost } {
+        let s = two_composers(.Light)?
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let frame = ui.key("workbench").child("frame")
+        let main = Focus.Composer.id()
+        let side = Focus.SideComposer.id()
+        let field = Focus.FilePath.id()
+        assert main == s2blood.views.workbench.composer_id() && scene.rect_of(main) is .Some(_) && scene.rect_of(side) is .Some(_)
+
+        // Adding the side chat to the message puts the caret where the mention went.
+        look_away(mut scene, mut s)
+        click_live(mut scene, mut s, frame.child("side").child("side-pane").child("header").child("sub-header").child("add-to-chat"))
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.desk.composer.text() == "@[Review](conversation://chat)" && scene.focused() == main
+
+        // Each picker hands the keyboard back to the composer it was opened from.
+        for from_side in [true, false] {
+            send_live(mut scene, mut s, mut sh, if from_side { side_composer_msg(.Attach) } else { composer_msg(.Attach) })
+            assert s.picker is .Some(p) && (p.side_gen != 0) == from_side && scene.focused() == field
+            press_live(mut scene, mut s, mut sh, .Escape)
+            assert s.picker is .None && s.pending.is_empty() && scene.focused() == (if from_side { side } else { main })
+        }
+
+        // A file that arrives leaves the keyboard where sending its path put it.
+        send_live(mut scene, mut s, mut sh, composer_msg(.Attach))
+        send_path(mut scene, mut s, mut sh, "notes.txt")
+        assert scene.focused() == main
+        let note = s2blood.views.composer.Attachment { kind: .File, path: "notes.txt", id: "pending-note", mime: "text/plain", size: 4 }
+        s.receive(Notice { slot: 1, change: .Uploaded { serial: s.upload_serial, result: .Ok(move note) } })
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.picker is .None && s.desk.composer.attachments().len == 1 && scene.focused() == main
+
+        // One that fails brings the field back, and does not take the keyboard from the message.
+        send_live(mut scene, mut s, mut sh, composer_msg(.Attach))
+        send_path(mut scene, mut s, mut sh, "missing.txt")
+        s.receive(Notice { slot: 1, change: .Uploaded { serial: s.upload_serial, result: .Err("File unavailable. Check the path and permissions.") } })
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.picker is .Some(p) && p.error != "" && p.path == "missing.txt"
+        assert scene.rect_of(field) is .Some(_) && scene.focused() == main
+        click_live(mut scene, mut s, frame.child("main").child("dock").child("composer").child("attachment").child("input").child("cancel"))
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert s.picker is .None && scene.focused() == main
+
+        // The palette lies over the conversation and keeps the keyboard while it is open.
+        send_live(mut scene, mut s, mut sh, composer_msg(.Attach))
+        press_live(mut scene, mut s, mut sh, .Char { ch: 'k' }, ui.Mods { cmd: true })
+        let query = s2blood.views.search.query_id(s2blood.views.workbench.search_id())
+        assert s.desk.search.is_open() && scene.focused() == query
+        send_live(mut scene, mut s, mut sh, .CancelUpload)
+        assert s.picker is .None && s.desk.search.is_open() && scene.focused() == query
+        send_live(mut scene, mut s, mut sh, search_msg(.Toggle))
+        assert !s.desk.search.is_open()
+        s.pending.clear()
+
+        // Promoting the side chat closes the pane the click was in: the thread it became has the keyboard.
+        look_away(mut scene, mut s)
+        send_live(mut scene, mut s, mut sh, side_msg(.PromoteToMain))
+        assert s.opened.id == "chat" && !s.side_open && scene.focused() == main
+
+        // A thread opened from the sidebar, and each step back or forward through the visits.
+        look_away(mut scene, mut s)
+        send_live(mut scene, mut s, mut sh, sidebar_msg(.Open { thread: 1 }))
+        assert s.opened.id == "u" && scene.focused() == main
+        for forward in [false, true] {
+            look_away(mut scene, mut s)
+            send_live(mut scene, mut s, mut sh, sidebar_msg(if forward { s2blood.views.sidebar.Msg.NavForward } else { s2blood.views.sidebar.Msg.NavBack }))
+            assert s.opened.id == (if forward { "u" } else { "chat" }) && scene.focused() == main
+        }
+        // A read-only thread's composer is still where the keyboard goes.
+        s.receive(Notice { slot: 1, change: .Offline(.Network) })
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        look_away(mut scene, mut s)
+        send_live(mut scene, mut s, mut sh, sidebar_msg(.Open { thread: 0 }))
+        assert s.opened.id == "t" && s.desk.composer.is_read_only() && scene.focused() == main
+    }
+}
+
+/// The `cause` of a refused request whose error says `detail`, and `reason` when the server named one.
+priv fn refusal(detail: str, reason: str = "") -> str {
+    let named = if reason == "" { "" } else { "\"reason\":${std.json.encode(reason)}," }
+    "[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"GitCommandError\",\"operation\":\"GitVcsDriver.switchRef.checkout\",\"command\":\"git\",\"cwd\":\"/srv/checkouts/app\",\"exitCode\":1,$named\"detail\":${std.json.encode(detail)}}}]"
+}
+
+/// What must never reach the window from a refusal: where the checkout is, its remote and the credential in it.
+priv const REFUSAL_LEAKS: [str; 7] = ["/srv", "checkouts", "https://", "SECRET", "example.test", "GitCommandError", "fatal:"]
+
+test "a refused Git request is sorted by what the server reported, and its hint keeps none of the server's words" {
+    let cases: [(str, str, CheckoutFailure); 14] = [
+        // What this server says of a checkout that is not clean, and what Git itself prints.
+        ("Your local changes would be overwritten by switching branches. Commit, stash, or discard them, then switch again.", "", .LocalChanges),
+        ("error: Your local changes to the following files would be overwritten by checkout:\n\t/srv/checkouts/app/notes.txt\nPlease commit your changes or stash them before you switch branches.\nAborting", "", .LocalChanges),
+        ("error: The following untracked working tree files would be overwritten by checkout:\n\tnotes.txt", "", .LocalChanges),
+        ("error: you need to resolve your current index first", "", .LocalChanges),
+        ("git checkout failed", "branch_checked_out_in_worktree", .InUse),
+        ("fatal: 'feature' is already used by worktree at '/srv/checkouts/feature'", "", .InUse),
+        ("FATAL: 'feature' is already checked out at '/srv/checkouts/feature'", "", .InUse),
+        ("git checkout failed", "ref_not_found", .NotFound),
+        ("error: pathspec 'gone' did not match any file(s) known to git", "", .NotFound),
+        ("'Build' is still working in this checkout. Wait for it to finish, or use a worktree for a separate branch.", "", .Busy),
+        ("fatal: unable to access 'https://me:SECRET@git.example.test/app.git/': The requested URL returned error: 403", "", .Other),
+        ("git checkout failed", "config_locked", .Other),
+        ("git checkout failed", "", .Other),
+        ("", "", .Other),
+    ]
+    for (detail, reason, expected) in cases { assert checkout_failure(refusal(detail, reason)) == expected }
+    // Another server's error carries Git's output in `message`.
+    assert checkout_failure(r#"[{"_tag":"Fail","error":{"message":"fatal: 'topic' is already used by worktree at '/srv/checkouts/topic'"}}]"#) == CheckoutFailure.InUse
+    // Only a refusal is read: a defect, an interruption or a reply that is not a cause names nothing.
+    for cause in ["[]", "null", "{}", "not json", r#"[{"_tag":"Interrupt","fiberId":0}]"#, r#"[{"_tag":"Fail"}]"#, r#"[{"_tag":"Fail","error":"would be overwritten"}]"#,
+                  r#"[{"_tag":"Die","defect":{"detail":"would be overwritten"}}]"#, r#"[{"_tag":"Fail","error":{"detail":["would be overwritten"]}}]"#] {
+        assert checkout_failure(cause) == CheckoutFailure.Other
+    }
+    // A later refusal in the same cause still counts, and a cause too long to be one is not read.
+    assert checkout_failure(r#"[{"_tag":"Interrupt"},{"_tag":"Fail","error":{"reason":"ref_not_found","detail":""}}]"#) == CheckoutFailure.NotFound
+    let long = std.bytes.Bytes.new()
+    for _ in 0..4096 { long.push_str("/srv/checkouts/app/notes.txt\n") }
+    assert checkout_failure(refusal("error: would be overwritten by checkout:\n${long.to_str() ?? ""}")) == CheckoutFailure.Other
+
+    // Every hint is a fixed sentence that fits one line of the conversation: no path, address or server text in it.
+    let hints: Vec<str> = []
+    for reason in [CheckoutFailure.LocalChanges, CheckoutFailure.InUse, CheckoutFailure.NotFound, CheckoutFailure.Busy,
+                   CheckoutFailure.ReadOnly, CheckoutFailure.Stale, CheckoutFailure.Other] {
+        let hint = checkout_hint(reason)
+        assert hint.len > 20 && hint.len <= 72 && hint.ends_with(".") && !hint.contains("/") && !hint.contains(":") && !hint.contains("@")
+        for leak in REFUSAL_LEAKS { assert !hint.contains(leak) }
+        assert !hints.contains(hint)
+        hints.push(move hint)
+    }
+    assert checkout_hint(.Other) == "Git request failed. Check the checkout and local changes."
+}
+
+priv fn mock_fail(ws: std.os.Fd, request: str, cause: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let id = string_at(std.json.Cursor.new(request), "id")
+    frame_out(ws, "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Failure\",\"cause\":$cause}}")?
+}
+
+/// Lists the branches, then refuses the switch to `feature` with each cause in turn.
+priv fn checkout_server(listener: std.os.Fd, causes: Vec<str>) needs { s2blood.net.Transport } fails { std.sys.IoError } {
+    mock_http(listener, "GET /.well-known/t3/environment", "", r#"{"environmentId":"writer","orchestrationProtocolVersion":2}"#)?
+    let ws = mock_connect(listener, "writer")?
+    defer std.sys.Net.close_quiet(move ws)
+    mock_http(listener, "GET /api/orchestration/threads/t?limit=50", "writer", r#"{"projection":{"thread":{"id":"t"}}}"#)?
+    assert frame_in(ws)?.contains("orchestration.subscribeThread")
+    let family = frame_in(ws)?
+    assert family.contains("orchestration.getThreadFamily")
+    mock_reply(ws, family, r#"{"threads":[{"id":"t"}]}"#)?
+    assert frame_in(ws)?.contains("subscribeVcsStatus")
+    for cause in causes {
+        mock_refs(ws)?
+        let switch = frame_in(ws)?
+        assert switch.contains("vcs.switchRef") && switch.contains("\"refName\":\"feature\"") && switch.contains("\"cwd\":\"workspace\"")
+        mock_fail(ws, switch, cause)?
+    }
+    // The branch switches, and the thread's own record of it is what the server refuses.
+    mock_refs(ws)?
+    let switch = frame_in(ws)?
+    assert switch.contains("vcs.switchRef")
+    mock_reply(ws, switch, r#"{"refName":"feature"}"#)?
+    let change = frame_in(ws)?
+    assert change.contains("thread.metadata.update") && change.contains("\"branch\":\"feature\"")
+    mock_fail(ws, change, r#"[{"_tag":"Fail","error":{"_tag":"OrchestrationDispatchCommandError","message":"Thread t is locked by /srv/checkouts/app"}}]"#)?
+    // A list of branches can be refused too.
+    let list = frame_in(ws)?
+    assert list.contains("vcs.listRefs")
+    mock_fail(ws, list, refusal("fatal: not a git repository (or any of the parent directories): /srv/checkouts/app/.git", "not_a_repository"))?
+    // Nothing else was asked: the next frame is the client closing.
+    let _ = frame_in(ws, true)?
+}
+
+test "a refused branch switch leaves the composer free and says what to do, without the server's paths, remotes or credentials" {
+    let refused: [(str, str, CheckoutFailure); 5] = [
+        ("Your local changes would be overwritten by switching branches. Commit, stash, or discard them, then switch again.", "", .LocalChanges),
+        ("fatal: 'feature' is already used by worktree at '/srv/checkouts/feature'", "branch_checked_out_in_worktree", .InUse),
+        ("error: pathspec 'feature' did not match any file(s) known to git", "", .NotFound),
+        ("'Build /srv/checkouts/app' is still working in this checkout. Wait for it to finish, or use a worktree for a separate branch.", "", .Busy),
+        ("fatal: unable to access 'https://me:SECRET@git.example.test/app.git/': The requested URL returned error: 403", "", .Other),
+    ]
+    let causes: Vec<str> = []
+    for (detail, reason, _) in refused { causes.push(refusal(detail, reason)) }
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move jobs)
+        let out = std.sync.Channel.unbounded<Notice>()
+        defer std.sync.Channel.release(move out)
+        let s = Live.new(.Dark, 0)
+        let cmds = ui.Cmds.new<LiveMsg>()
+        scope {
+            let server = fork { checkout_server(listener, causes)? }
+            let worker = fork { network(jobs, out) }
+            defer {
+                let _ = jobs.send(Job.Quit)
+                std.tasks.Task.join_ok(move worker)
+                assert std.tasks.Task.join(move server) is .Ok(_)
+            }
+            s.add(Connection { url: "http://localhost:${std.sys.Net.local_port(listener)?}", label: "Example", read_only: false, bearer: "writer" })
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.servers[0].view.link is .Online && !x.servers[0].providers.is_empty() })
+            update_live(mut s, sidebar_msg(.Open { thread: 0 }), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.loaded && x.family_loaded })
+            let sh = ui.Window.headless(.Dark)
+            defer sh.close()
+            let scene = ui.Scene.open<LiveMsg>(4096, 960.0, 640.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            // The five the server refuses, then the one it refuses after the branch has switched.
+            for round in 0..6 {
+                let expected = if round < 5 { refused[round].2 } else { CheckoutFailure.Other }
+                update_live(mut s, .ListRefs(0), mut cmds)
+                flush_jobs(mut s, jobs)
+                wait_for(mut s, out, { x => x.refs.refs.len() == 3 })
+                assert s.status == ""
+                update_live(mut s, .PickRef(1), mut cmds)
+                assert s.changing_ref && s.desk.composer.busy
+                flush_jobs(mut s, jobs)
+                wait_for(mut s, out, { x => !x.changing_ref })
+                assert s.status == checkout_hint(expected) && !s.show_refs && s.refs.refs.is_empty() && !s.desk.composer.busy
+                assert s.desk.composer.workspace.branch != "feature" && s.pending.is_empty()
+                // The narrowest window still has room for the sentence, and shows nothing the server said.
+                assert lint_live(mut s, 960.0, 640.0, "checkout hint") == 0
+                scene.invalidate()
+                let _ = scene.step_host_with(s, mut sh, draw_live)
+                let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+                assert shown.contains(checkout_hint(expected))
+                for leak in REFUSAL_LEAKS { assert !shown.contains(leak) && !s.status.contains(leak) }
+                s.status = ""
+            }
+            // A list that is refused closes the menu it would have filled.
+            update_live(mut s, .ListRefs(0), mut cmds)
+            assert s.show_refs && s.loading_refs
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => !x.show_refs })
+            assert s.status == checkout_hint(.Other) && !s.loading_refs
+            // A request for a checkout the thread has left never reaches the server.
+            s.status = ""
+            s.desk.composer.workspace.worktree = "trees/left"
+            update_live(mut s, .ListRefs(0), mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => !x.show_refs })
+            assert s.status == checkout_hint(.Stale)
+        }
     }
 }
 
@@ -1258,6 +1674,133 @@ test "lead supervision: archived and missing workers collapse into one count" {
         // Unarchiving brings the worker back without a new graph.
         s.receive(Notice { slot: 1, change: .Row(shell_row(std.json.Cursor.new(r#"{"id":"old","projectId":"p","title":"Finished"}"#))?) })
         assert s.inspector.supervision.unavailable == 39 && s.inspector.supervision.rows.len() == 4
+        // Folded, the section still says how many it leaves out.
+        s.inspect_action(.ToggleSupervision)
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        assert scene.rect_of(group.child("member-0")) is .None && scene.rect_of(group.child("unavailable")) is .Some(_)
+        assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("+ 39 archived/unavailable")
+        assert lint_live(mut s, 1440.0, 900.0, "folded supervision") == 0
+    }
+}
+
+test "lead supervision: each local thread's row follows its run as the shell reports it" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Dark, true)?
+        let shell = shell_data(std.json.Cursor.new(r#"{"projects":[{"id":"p","title":"Test"}],"threads":[
+            {"id":"t","projectId":"p","title":"Release","status":"completed","runtimeMode":"full-access","interactionMode":"default"},
+            {"id":"w","projectId":"p","title":"Build","status":"running","runtimeMode":"auto","interactionMode":"default"},
+            {"id":"x","projectId":"p","title":"Unrelated","status":"running"}]}"#))?
+        s.receive(Notice { slot: 1, change: .Shell(move shell) })
+        let graph = supervision_snapshot(std.json.Cursor.new(r#"{"bindings":[
+            {"lead":{"homeEnvironmentId":"one","leadId":"ops"},"target":{"environmentId":"one","projectId":"p","threadId":"t"},"state":"active","role":"lead","generation":3},
+            {"lead":{"homeEnvironmentId":"one","leadId":"far"},"target":{"environmentId":"two","projectId":"p","threadId":"t"},"state":"active","role":"pm","generation":1},
+            {"lead":{"homeEnvironmentId":"one","leadId":"gone"},"target":{"environmentId":"one","projectId":"p","threadId":"deleted"},"state":"active","role":"lead","generation":1}
+        ],"edges":[{"parent":{"homeEnvironmentId":"one","leadId":"ops"},"child":{"kind":"worker","environmentId":"one","projectId":"p","threadId":"w"}}]}"#), "one", "")?
+        s.receive(Notice { slot: 1, change: .Supervision(move graph) })
+        let rows = s.inspector.supervision.rows.clone()
+        assert rows.len() == 4 && rows[0].thread_id == "t" && rows[0].run == .Some(.Done) && rows[3].thread_id == "w" && rows[3].run == .Some(.Running)
+        // A lead on another environment, or one whose thread is gone, has no run here to show.
+        assert rows[1].run is .None && rows[2].run is .None && rows[2].title == "deleted (unavailable)"
+
+        s.desk.inspector_open = true
+        assert lint_live(mut s, 1440.0, 900.0, "supervision runs") == 0
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let group = ui.key("workbench").child("frame").child("card").child("panel").child("inspector").child("body").child("supervision")
+        let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert shown.contains("Release, ops · Lead · gen 3, Done") && shown.contains("Build, Supervised by ops, Running")
+        assert scene.rect_of(group.child("member-0").child("status")) is .Some(_) && scene.rect_of(group.child("member-3").child("status")) is .Some(_)
+        assert scene.rect_of(group.child("member-1").child("status")) is .None && scene.rect_of(group.child("member-2").child("status")) is .None
+
+        // The worker's turn fails, then waits on a person: the row says so without a new graph.
+        for (status, run, word) in [("failed", s2blood.views.sidebar.Run.Failed, "Failed"), ("waiting", s2blood.views.sidebar.Run.Waiting, "Waiting")] {
+            let row = shell_row(std.json.Cursor.new("{\"id\":\"w\",\"projectId\":\"p\",\"title\":\"Build\",\"status\":\"$status\",\"runtimeMode\":\"auto\",\"interactionMode\":\"default\"}"))?
+            s.receive(Notice { slot: 1, change: .Row(move row) })
+            assert s.inspector.supervision.rows[3].run == .Some(run) && s.inspector.supervision.rows[0].run == .Some(.Done)
+            scene.invalidate()
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            assert std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("Build, Supervised by ops, $word")
+        }
+        // A thread outside the graph changes nothing in the panel, whatever its run does.
+        let before = s.inspector.supervision.rows.len()
+        s.receive(Notice { slot: 1, change: .Row(shell_row(std.json.Cursor.new(r#"{"id":"x","projectId":"p","title":"Unrelated","status":"failed"}"#))?) })
+        assert s.inspector.supervision.rows.len() == before && s.inspector.supervision.rows[3].run == .Some(.Waiting)
+        // The open thread is a row too.
+        s.receive(Notice { slot: 1, change: .Row(shell_row(std.json.Cursor.new(r#"{"id":"t","projectId":"p","title":"Release","status":"running","runtimeMode":"full-access","interactionMode":"default"}"#))?) })
+        assert s.inspector.supervision.rows[0].run == .Some(.Running) && s.inspector.supervision.rows[0].current
+    }
+}
+
+test "the Inspector tells a task list that is loading from one that is unavailable and one that is empty" {
+    provide { ui.WindowHost } {
+        let s = live_fixture(.Light, true)?
+        s.desk.inspector_open = true
+        s.resize(1440.0, 900.0)
+        let sh = ui.Window.headless(.Light)
+        defer sh.close()
+        let scene = ui.Scene.open<LiveMsg>(4096, s.width, s.height)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let steps: [(u64, bool, bool, str); 7] = [
+            // Nothing has arrived since the thread opened.
+            (0, false, false, "Loading scheduled tasks…"),
+            // The server refuses the list.
+            (1, true, true, "Scheduled tasks unavailable. Reconnect to retry."),
+            // Reopening the thread clones the server's panel, and the refusal with it.
+            (2, true, true, "Scheduled tasks unavailable. Reconnect to retry."),
+            // A reconnect asks again.
+            (3, false, false, "Loading scheduled tasks…"),
+            // The link is back, and the list is empty.
+            (4, true, false, "No scheduled tasks"),
+            (2, true, false, "No scheduled tasks"),
+            // A lost link clears what was known.
+            (5, false, false, "Loading scheduled tasks…"),
+        ]
+        for (step, loaded, failed, hint) in steps {
+            match step {
+                1 => s.receive(Notice { slot: 1, change: .Tasks { rows: [], failed: true } })
+                2 => s.select_thread(0)
+                3 => s.request(.Reconnect { environment: 0 })
+                4 => {
+                    s.receive(Notice { slot: 1, change: .Online })
+                    s.receive(Notice { slot: 1, change: .Tasks { rows: [] } })
+                }
+                5 => s.receive(Notice { slot: 1, change: .Offline(.Network) })
+                _ => {}
+            }
+            assert s.inspector.tasks_loaded == loaded && s.inspector.tasks_failed == failed
+            assert s.servers[0].panel.tasks_loaded == loaded && s.servers[0].panel.tasks_failed == failed
+            assert s.servers[0].tasks_loaded == loaded && s.servers[0].tasks_failed == failed
+            assert lint_live(mut s, 1440.0, 900.0, "tasks $step") == 0
+            scene.invalidate()
+            let _ = scene.step_host_with(s, mut sh, draw_live)
+            let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+            for other in ["Loading scheduled tasks…", "Scheduled tasks unavailable", "No scheduled tasks"] {
+                assert shown.contains(other) == hint.starts_with(other)
+            }
+        }
+        // Tasks that arrive replace the sentence, in the panel and for the thread that is open.
+        s.receive(Notice { slot: 1, change: .Online })
+        s.receive(Notice { slot: 1, change: .Tasks { rows: [s2blood.views.inspector.Automation { id: "a", title: "Nightly", enabled: true, schedule: "Daily at 8:00 PM PT" }] } })
+        assert s.inspector.tasks_loaded && !s.inspector.tasks_failed && s.inspector.automations.len() == 1
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_live)
+        let listed = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert listed.contains("Nightly") && !listed.contains("Loading scheduled tasks…") && !listed.contains("No scheduled tasks")
+        // Another environment's tasks are its own: this thread's Inspector keeps what its server said.
+        s.add(Connection { url: "http://localhost:81", label: "Peer", read_only: true })
+        s.receive(Notice { slot: 2, change: .Online })
+        s.receive(Notice { slot: 2, change: .Tasks { rows: [], failed: true } })
+        assert s.servers[1].panel.tasks_failed && !s.inspector.tasks_failed && s.inspector.automations.len() == 1
+        // The offline demo has its tasks from the start.
+        let demo = Live.new(.Light, 0)
+        demo.demo_shot()
+        assert demo.inspector.tasks_loaded && !demo.inspector.tasks_failed && !demo.inspector.automations.is_empty()
     }
 }
 
@@ -1860,11 +2403,21 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.desk.composer.attachments().len == 1 })
             update_live(mut s, composer_msg(.Attach), mut cmds)
-            update_live(mut s, .FilePath(image.clone()), mut cmds)
+            // Pasted the way a file manager hands a path over.
+            update_live(mut s, .FilePath(" '$image'\n"), mut cmds)
             update_live(mut s, .UploadFile, mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.desk.composer.attachments().len == 2 })
             assert s.desk.composer.attachments()[1].mime == "image/png"
+            // An escaped line break is still a line break, and never reaches the server.
+            update_live(mut s, composer_msg(.Attach), mut cmds)
+            update_live(mut s, .FilePath("file:///tmp/a%0Ab.txt"), mut cmds)
+            update_live(mut s, .UploadFile, mut cmds)
+            flush_jobs(mut s, jobs)
+            wait_for(mut s, out, { x => x.picker is .Some(p) && p.error != "" })
+            assert s.picker is .Some(p) && p.error == "Invalid file path." && p.path == "file:///tmp/a%0Ab.txt"
+            s.close_picker()
+            assert s.pending.is_empty() && s.desk.composer.attachments().len == 2
             update_live(mut s, composer_msg(.Send), mut cmds)
             flush_jobs(mut s, jobs)
             wait_for(mut s, out, { x => x.timeline.entries.len() == 2 && x.timeline.entries[1].item is .AssistantMessage { streaming: false, .. } })
@@ -1971,7 +2524,7 @@ test "live desktop hydrates two environments, sends and streams, then rejects re
             let _ = jobs.send(Job.Upload { slot: 2, thread: "t", path: image.clone(), serial: 10 })
             assert out.recv()?.change is .Uploaded { result: .Err("Uploads require a writable connection."), .. }
             let _ = jobs.send(Job.Checkout { slot: 2, thread: "t", request: CheckoutRequest { serial: 11, root: "workspace", previous: "", branch: "feature", switch_ref: true } })
-            assert out.recv()?.change is .CheckoutFailed(11)
+            assert out.recv()?.change is .CheckoutFailed { serial: 11, reason: .ReadOnly }
             let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Respond { id: "ask", response: .Answers(std.json.Value.parse(r#"{"many":["One"]}"#)?) } })
             assert out.recv()?.change is .Error
             let _ = jobs.send(Job.Write { slot: 2, thread: "t", mutation: .Stop })

@@ -224,6 +224,159 @@ test "inspector: read-only supervision pages remain navigable as snapshots shrin
     assert scene.rect_of(group.child("member-0")) is .Some(_) && scene.rect_of(group.child("pages")) is .None
 }
 
+/// Everything the scene declares to show or say, to look for a sentence in.
+priv fn declared(scene: ui.Scene<Msg>) -> str { std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()) }
+
+test "inspector: supervised threads say where their run stands, in the row and in its label" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let t = s2blood.tokens.S2Tokens.of(theme)
+        let s = Fixture { panel: Inspector { theme, width: 240.0 } }
+        s.panel.supervision.available = true
+        let runs: [(s2blood.views.sidebar.Run, str, u32); 5] = [
+            (.Running, "Running", t.ok), (.Waiting, "Waiting", t.text_primary), (.Failed, "Failed", t.danger),
+            (.Done, "Done", t.text_muted), (.Idle, "Idle", t.text_muted),
+        ]
+        for i in 0..runs.len {
+            s.panel.supervision.rows.push(SupervisionRow {
+                slot: 1, thread_id: "w$i", role: "Supervised by operations", run: .Some(runs[i].0)
+                title: "Prepare the deployment notes for the release candidate"
+            })
+        }
+        // A thread this environment does not hold has no run to report.
+        s.panel.supervision.rows.push(SupervisionRow { slot: 0, thread_id: "far", title: "other / far", role: "PM · gen 1" })
+        let scene = ui.Scene.open<Msg>(512, 240.0, 900.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh = ui.Window.headless(theme)
+        let group = ui.key("inspector").child("body").child("supervision")
+        for page in 0..2 {
+            s.panel.supervision_page = page
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+            audit(scene, theme, 240.0, 900.0)
+            let shown = declared(scene)
+            for i in page * 4..std.num.min<u64>(6, page * 4 + 4) {
+                let member = group.child("member-$i")
+                let .Some(row) = scene.rect_of(member) else { assert false; return }
+                if i == 5 {
+                    assert scene.rect_of(member.child("status")) is .None
+                    assert shown.contains("other / far, PM · gen 1") && !shown.contains("PM · gen 1, ")
+                    continue
+                }
+                let word = runs[i].1.clone()
+                let color = runs[i].2
+                // The status stands between the names and the chevron, inside the row.
+                let .Some(status) = scene.rect_of(member.child("status")) else { assert false; return }
+                let .Some(title) = scene.rect_of(member.child("details").child("title")) else { assert false; return }
+                let .Some(chevron) = scene.rect_of(member.child("icon")) else { assert false; return }
+                assert title.x + title.w <= status.x && status.x + status.w <= chevron.x && chevron.x + chevron.w <= row.x + row.w
+                let .Some(index) = scene.slab.v.decl.find(member.child("status")) else { assert false; return }
+                assert scene.slab.v.decl.style_of(index.to_u64()).color == .Some(rgb(color))
+                assert shown.contains("Prepare the deployment notes for the release candidate, Supervised by operations, $word")
+                assert scene.a11y.node(member) is .Some(_)
+            }
+        }
+        scene.input_with(mut s, .Activate { id: group.child("member-4") }, render, handle)
+        assert s.last == Intent.OpenSupervisionThread { slot: 1, thread_id: "w4" }
+    }
+}
+
+test "inspector: unavailable workers are counted with no rows, and with the section folded" {
+    let s = Fixture { panel: Inspector { width: 240.0 } }
+    s.panel.supervision.available = true
+    s.panel.supervision.unavailable = 3
+    let scene = ui.Scene.open<Msg>(512, 240.0, 900.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let group = ui.key("inspector").child("body").child("supervision")
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+    audit(scene, .Dark, 240.0, 900.0)
+    // Only unavailable workers: the count stands alone, and nothing says there are none.
+    assert scene.rect_of(group.child("unavailable")) is .Some(_) && scene.rect_of(group.child("empty")) is .None
+    assert declared(scene).contains("+ 3 archived/unavailable") && !declared(scene).contains("No active leads")
+
+    // A failed or loading stream still says so, above the count it left.
+    for (failed, loading, hint) in [(true, false, "Supervision unavailable. Reconnect to retry."), (false, true, "Loading supervision…")] {
+        s.panel.supervision.failed = failed
+        s.panel.supervision.loading = loading
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+        let .Some(notice) = scene.rect_of(group.child("empty")) else { assert false; return }
+        let .Some(count) = scene.rect_of(group.child("unavailable")) else { assert false; return }
+        assert notice.y + notice.h <= count.y && declared(scene).contains(hint)
+    }
+    s.panel.supervision.failed = false
+    s.panel.supervision.loading = false
+
+    // With none unavailable, an empty graph says so as before.
+    s.panel.supervision.unavailable = 0
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+    assert scene.rect_of(group.child("unavailable")) is .None && declared(scene).contains("No active leads or supervised workers.")
+
+    // Folding hides the rows and keeps the count.
+    s.panel.supervision.unavailable = 2
+    s.panel.supervision.badge = "Lead · gen 2"
+    s.panel.supervision.ceiling = "Ceiling: Auto"
+    s.panel.supervision.rows = [SupervisionRow { slot: 1, thread_id: "lead", title: "Release", role: "Lead · gen 2", current: true, run: .Some(.Running) }]
+    for folded in [false, true, false] {
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+        audit(scene, .Dark, 240.0, 900.0)
+        assert s.panel.supervision_open == !folded
+        assert (scene.rect_of(group.child("member-0")) is .Some(_)) == !folded
+        assert scene.rect_of(group.child("unavailable")) is .Some(_) && scene.rect_of(group.child("role")) is .Some(_)
+        assert declared(scene).contains("+ 2 archived/unavailable")
+        scene.input_with(mut s, .Activate { id: group.child("heading") }, render, handle)
+    }
+}
+
+test "inspector: an empty task list says whether it is loading, unavailable or empty" {
+    for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        // Narrow enough that the longest sentence has to wrap instead of being cut short.
+        for width in [280.0f32, 240.0f32] {
+            let s = Fixture { panel: Inspector { theme, width } }
+            let scene = ui.Scene.open<Msg>(512, width, 900.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh = ui.Window.headless(theme)
+            let tasks = ui.key("inspector").child("body").child("automations")
+            let cases: [(bool, bool, str); 4] = [
+                (false, false, "Loading scheduled tasks…"),
+                (true, true, "Scheduled tasks unavailable. Reconnect to retry."),
+                // A refusal that reached the window before the list counts as one.
+                (false, true, "Scheduled tasks unavailable. Reconnect to retry."),
+                (true, false, "No scheduled tasks"),
+            ]
+            for (loaded, failed, hint) in cases {
+                s.panel.tasks_loaded = loaded
+                s.panel.tasks_failed = failed
+                scene.invalidate()
+                let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+                audit(scene, theme, width, 900.0)
+                let shown = declared(scene)
+                let .Some(notice) = scene.rect_of(tasks.child("empty")) else { assert false; return }
+                // The longest sentence is whole on two lines, where a label would have been cut short.
+                assert shown.contains(hint) && (notice.h > 20.0) == failed
+                for other in ["Loading scheduled tasks…", "Scheduled tasks unavailable", "No scheduled tasks"] {
+                    assert shown.contains(other) == hint.starts_with(other)
+                }
+                // The heading and its way into Settings stay, whatever the list says.
+                scene.input_with(mut s, .Activate { id: tasks.child("tasks").child("manage") }, render, handle)
+                assert s.last is .OpenScheduledTasks
+                assert scene.rect_of(tasks.child("automations-scroll")) is .None
+            }
+            // Tasks that are here are listed, even if a later refusal is on record.
+            s.panel.automations.push(Automation { id: "a", title: "Daily build", schedule: "Daily at 5:00 PM", enabled: true })
+            s.panel.tasks_failed = true
+            scene.invalidate()
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+            assert scene.rect_of(tasks.child("automations-scroll").child("task-a")) is .Some(_) && scene.rect_of(tasks.child("empty")) is .None
+        }
+    }
+}
+
 test "inspector: quota meters contrast with track and text at each severity" {
     for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
         let t = s2blood.tokens.S2Tokens.of(theme)
