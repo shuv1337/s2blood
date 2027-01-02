@@ -866,17 +866,19 @@ priv fn tls_upload_server(
         tls_send_all(mut conn1, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")?
     }
 
-    // 2. Stalled TLS 1.3 upload: read POST, stall without 204, observe prompt abort on cancel_upload.
+    // 2. Stalled TLS 1.3 upload: stop reading mid-body until client cancels under backpressure.
     let s2 = tls_accept_stream(listener, server)?
     let conn2 = Conn.Tls(move s2)
     defer conn2.abort()
-    let req2 = tls_incoming(mut conn2)?
-    assert req2.starts_with("POST /api/attachments/upload/tls-stall.signed HTTP/1.1\r\n")
-    assert req2.ends_with("\r\n\r\ntls-stall")
-    let _ = stalled.send(true)
+    assert stalled.recv() ?? false
+    let got: u64 = 0
     let drain = std.bytes.Bytes.new()
-    let gone = try receive(mut conn2, mut drain, deadline(4000))
-    assert gone is .Ok(false) | .Err(_)
+    let until2 = deadline(4000)
+    while (try receive(mut conn2, mut drain, until2)) is .Ok(true) {
+        got += drain.len()
+        drain.clear()
+    }
+    assert got < (12 << 20)
     let _ = closed.send(true)
 }
 
@@ -929,7 +931,7 @@ test "non-blocking upload completes over TLS 1.3 across multiple chunks and abor
             let t = fork { tls_upload_server(l, server_leaf, leaf_key, port, stalled, closed)? }
             defer { assert std.tasks.Task.join(move t) is .Ok(_) }
 
-            // 1. Multi-chunk TLS 1.3 upload completes with HTTP 204.
+            // 1. Multi-chunk TLS 1.3 upload: assert <= 256 KiB cursor step and HTTP 204 completion.
             let body = std.bytes.Bytes.new()
             let want_len: u64 = 320 << 10
             for _ in 0..want_len - 3 { body.push_byte(97u8) }
@@ -937,32 +939,47 @@ test "non-blocking upload completes over TLS 1.3 across multiple chunks and abor
             m.clients[0].start_upload("/api/attachments/upload/tls-ok.signed", move body, false)?
             let end1 = deadline(4000)
             let steps: u64 = 0
+            let prev_at: u64 = 0
+            let max_delta: u64 = 0
             loop {
                 assert std.perf.now_ns() < end1
                 steps += 1
-                match m.clients[0].poll_upload() {
+                let p = m.clients[0].poll_upload()
+                let cur = if m.clients[0].upload.len_linear() == 1 { m.clients[0].upload[0].body_at } else { 0 }
+                if cur > prev_at {
+                    let delta = cur - prev_at
+                    assert delta <= UPLOAD_FLUSH_CHUNK
+                    if delta > max_delta { max_delta = delta }
+                    prev_at = cur
+                }
+                match p {
                     .Done => break
                     .Progress => {}
                     .Waiting => std.sys.Clock.sleep(std.time.millis(2))
                     _ => assert false
                 }
             }
-            assert steps >= 2 && m.clients[0].poll_upload() is .Idle
+            assert steps >= 2 && max_delta > 0 && max_delta <= UPLOAD_FLUSH_CHUNK && m.clients[0].poll_upload() is .Idle
 
-            // 2. Stalled TLS 1.3 upload aborts promptly on cancel_upload.
+            // 2. Stalled TLS 1.3 upload: hit mid-body write backpressure, then cancel_upload promptly.
             let body2 = std.bytes.Bytes.new()
-            body2.push_str("tls-stall")
+            let blk = [97u8; 4096]
+            for _ in 0..3072 { body2.push_bytes(blk) }
+            let bp_len = body2.len()
             m.clients[0].start_upload("/api/attachments/upload/tls-stall.signed", move body2, false)?
             let end2 = deadline(4000)
-            while stalled.try_recv() is .Err(_) {
+            loop {
                 assert std.perf.now_ns() < end2
                 let p = m.clients[0].poll_upload()
+                let cur = m.clients[0].upload[0].body_at
+                if p is .Waiting && cur > 0 && cur < bp_len { break }
                 assert p is .Progress | .Waiting
-                if p is .Waiting { std.sys.Clock.sleep(std.time.millis(2)) }
+                if p is .Waiting { std.sys.Clock.sleep(std.time.millis(1)) }
             }
             let t0 = std.perf.now_ns()
             m.clients[0].cancel_upload()
             assert m.clients[0].poll_upload() is .Idle
+            let _ = stalled.send(true)
             assert closed.recv()?
             assert std.perf.now_ns() - t0 < 2_000_000_000
         }

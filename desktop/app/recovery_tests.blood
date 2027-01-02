@@ -610,10 +610,10 @@ test "a thread made after the user moved to another project leaves that project'
     assert s.desk.sidebar.selected() is .Some(j) && s.threads[j].id == "made" && s.desk.composer.text() == ""
     s.request(.NewThread { project: .Some(1) })
     assert s.desk.composer.text() == "Other project"
-    // A second create is out from q when a late answer for one from p arrives. It does not take q's composer.
+    // A second create is out from q when a late answer for one from p arrives. It leaves q's create and composer alone.
     update_live(mut s, composer_msg(.Send), mut cmds)
     s.receive(Notice { slot: 1, thread: "late", change: .Created("p", 1) })
-    assert s.creating == 1 && s.opened.id == "late" && s.draft.id == "project:q"
+    assert s.creating == 1 && s.creating_serial == 2 && s.opened.id == "" && s.draft.id == "project:q"
 }
 
 test "a link that comes up only to drop again spends its attempts, and one that holds gets them back" {
@@ -1656,6 +1656,15 @@ test "a project delivery warning carries across Created until message.dispatch i
     assert r.delivery() == .Some(.Failed)
     assert r.servers[0].undelivered.lookup("project:p") is .Some(still) && still.after == 3
     assert r.servers[0].undelivered.lookup("thread:first-made") is .None
+    // Retry create #2 as serial 4: late `.Created` or stale refusal for serial 2 must not hijack
+    // the active composer or clear the active create attempt for serial 4.
+    update_live(mut r, composer_msg(.Send), mut cmds)
+    assert r.sends == 4 && r.creating == 1 && r.creating_serial == 4 && r.draft.id == "project:p"
+    r.receive(Notice { slot: 1, thread: "late-two", change: .Created("p", 2) })
+    assert r.creating == 1 && r.creating_serial == 4 && r.opened.id == "" && r.draft.id == "project:p"
+    assert r.delivery() == .Some(.Failed) && r.servers[0].undelivered.lookup("thread:late-two") is .None
+    r.receive(failed(Outbound { thread: "", project: "p", serial: 2, submission: message("First create") }, false))
+    assert r.creating == 1 && r.creating_serial == 4 && r.opened.id == "" && r.draft.id == "project:p"
 }
 
 test "a late side-chat refusal restores into the visible side composer after switching its parent thread" {

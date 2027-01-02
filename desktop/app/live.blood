@@ -95,6 +95,7 @@ struct Live {
     changing_ref: bool = false
     choice: ModelChoice = ModelChoice {}
     creating: u64 = 0
+    creating_serial: u64 = 0
     active: str = ""
     timeline: s2blood.render.TimelineState
     diff: s2blood.render.DiffDocument
@@ -327,6 +328,7 @@ fn Live.reset_thread(mut s: Live) {
     s.choice = ModelChoice {}
     s.active = ""
     s.creating = 0
+    s.creating_serial = 0
     s.timeline = s2blood.render.TimelineState.new(s.desk.theme(), s.timeline.viewport_h)
     s.diff = s2blood.render.parse_git_diff("")
     s.collapsed.clear()
@@ -593,7 +595,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         else if s.servers[i].undelivered.lookup("project:$project") is .Some(w) && serial > w.after {
             let _ = s.servers[i].undelivered.remove("project:$project")
         }
-        if s.creating == n.slot {
+        if s.creating == n.slot && (s.creating_serial == 0 || s.creating_serial == serial) {
             s.opened = Target { slot: n.slot, id: n.thread.clone() }
             // What the composer holds from here on belongs to the new thread, not
             // to the project's next one. Unless the user moved on meanwhile: then
@@ -632,7 +634,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             if s.opened.slot == n.slot { s.forget_outputs() }
             s.sync_access()
             s.sync_settings()
-            if s.creating == n.slot { s.creating = 0 }
+            if s.creating == n.slot { s.creating = 0; s.creating_serial = 0 }
             s.link_lost(i, reason)
         }
         .Failed => {
@@ -643,7 +645,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
         }
         .Error => {
             s.status = "Request failed. Check the connection and permissions."
-            if s.creating == n.slot { s.creating = 0 }
+            if s.creating == n.slot { s.creating = 0; s.creating_serial = 0 }
             s.reindex()
         }
         .Models(providers) => {
@@ -836,11 +838,12 @@ fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.
         s.status = "Choose a connected project or wait for the current request."
         return
     }
+    s.sends += 1
     if target.id == "" {
         s.creating = target.slot
+        s.creating_serial = s.sends
         s.status = "Creating thread…"
     }
-    s.sends += 1
     s.write(target, .Send { submission: move submission, project: s.project.id.clone(), queue,
         interrupt: if interrupt { s.active.clone() } else { "" }, serial: s.sends })
 }

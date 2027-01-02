@@ -340,21 +340,19 @@ test "non-blocking upload completes on 204 and aborts immediately on cancel_uplo
         defer std.sync.Channel.release(move closed)
         scope {
             let server = fork {
-                // First request: read full POST, then stall until client aborts.
+                // First request: accept and stop reading mid-body to trigger real write backpressure.
                 ready(listener, false, deadline(4000))?
                 let fd1 = std.sys.Net.accept(listener) catch { e => fail Error.Io(e.kind) }
                 defer std.sys.Net.close_quiet(move fd1)
-                let req1 = std.bytes.Bytes.new()
-                let until = deadline(4000)
-                while !(req1.to_str() ?? "").ends_with("\r\n\r\nstall-me") {
-                    ready(fd1, false, until)?
-                    assert receive_fd(fd1, mut req1, until)?
+                assert stalled.recv() ?? false
+                let got: u64 = 0
+                let drain = std.bytes.Bytes.new()
+                let until1 = deadline(4000)
+                while (try receive_fd(fd1, mut drain, until1)) is .Ok(true) {
+                    got += drain.len()
+                    drain.clear()
                 }
-                let _ = stalled.send(true)
-                // Wait for peer abort (EOF or reset).
-                let eof = std.bytes.Bytes.new()
-                let gone = (try receive_fd(fd1, mut eof, deadline(4000)))
-                assert gone is .Ok(false) | .Err(_)
+                assert got < (12 << 20)
                 let _ = closed.send(true)
 
                 // Second request: multi-chunk (> 256 KiB) payload, answer 204 No Content.
@@ -380,41 +378,59 @@ test "non-blocking upload completes on 204 and aborts immediately on cancel_uplo
             }
             defer { assert std.tasks.Task.join(move server) is .Ok(_) }
 
+            // 1. Mid-body backpressure: fill kernel buffers against an unread peer, verify
+            //    incremental <= 256 KiB chunking, then cancel_upload promptly mid-body.
             let b1 = std.bytes.Bytes.new()
-            b1.push_str("stall-me")
+            let blk = [120u8; 4096]
+            for _ in 0..3072 { b1.push_bytes(blk) }
+            let bp_len = b1.len()
             m.clients[0].start_upload("/api/attachments/upload/slow.signed", move b1, false)?
             let end = deadline(4000)
-            while stalled.try_recv() is .Err(_) {
+            let prev_bp: u64 = 0
+            loop {
                 assert std.perf.now_ns() < end
                 let p = m.clients[0].poll_upload()
+                let cur = m.clients[0].upload[0].body_at
+                if cur > prev_bp { assert cur - prev_bp <= UPLOAD_FLUSH_CHUNK; prev_bp = cur }
+                if p is .Waiting && cur > 0 && cur < bp_len { break }
                 assert p is .Progress | .Waiting
-                if p is .Waiting { std.sys.Clock.sleep(std.time.millis(2)) }
+                if p is .Waiting { std.sys.Clock.sleep(std.time.millis(1)) }
             }
-            // Cancel aborts the stalled socket promptly and frees the slot.
             let t0 = std.perf.now_ns()
             m.clients[0].cancel_upload()
             assert m.clients[0].poll_upload() is .Idle
+            let _ = stalled.send(true)
             assert closed.recv()?
             assert std.perf.now_ns() - t0 < 2_000_000_000
 
-            // Next upload (> 256 KiB, multi-chunk) succeeds cleanly with HTTP 204.
+            // 2. Multi-chunk (> 256 KiB) upload: verify each writable poll advances <= 256 KiB and finishes 204.
             let b2 = std.bytes.Bytes.new()
             let want_body: u64 = 320 << 10
             for i in 0..want_body { b2.push_byte(if i + 1 == want_body { 122u8 } else { 120u8 }) }
             m.clients[0].start_upload("/api/attachments/upload/fast.signed", move b2, false)?
             let end2 = deadline(4000)
             let steps: u64 = 0
+            let prev_at: u64 = 0
+            let max_delta: u64 = 0
             loop {
                 assert std.perf.now_ns() < end2
                 steps += 1
-                match m.clients[0].poll_upload() {
+                let p = m.clients[0].poll_upload()
+                let cur = if m.clients[0].upload.len_linear() == 1 { m.clients[0].upload[0].body_at } else { 0 }
+                if cur > prev_at {
+                    let delta = cur - prev_at
+                    assert delta <= UPLOAD_FLUSH_CHUNK
+                    if delta > max_delta { max_delta = delta }
+                    prev_at = cur
+                }
+                match p {
                     .Done => break
                     .Progress => {}
                     .Waiting => std.sys.Clock.sleep(std.time.millis(2))
                     _ => assert false
                 }
             }
-            assert steps >= 2 && m.clients[0].poll_upload() is .Idle
+            assert steps >= 2 && max_delta > 0 && max_delta <= UPLOAD_FLUSH_CHUNK && m.clients[0].poll_upload() is .Idle
         }
     }
 }
