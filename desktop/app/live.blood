@@ -68,6 +68,8 @@ struct Live {
     changing_ref: bool = false
     choice: ModelChoice = ModelChoice {}
     creating: u64 = 0
+    /// The draft the pending `thread.create` was sent from.
+    creating_from: Target = Target {}
     active: str = ""
     timeline: s2blood.render.TimelineState
     diff: s2blood.render.DiffDocument
@@ -542,9 +544,10 @@ fn Live.receive(mut s: Live, move n: Notice) {
     if n.change is .Created {
         if s.creating == n.slot {
             s.opened = Target { slot: n.slot, id: n.thread.clone() }
-            // What the composer holds from here on belongs to the new thread,
-            // not to the project's next one.
-            s.draft = Target { slot: n.slot, id: "thread:${n.thread}" }
+            // What the composer holds from here on belongs to the new thread, not
+            // to the project's next one. Unless the user moved on meanwhile: then
+            // it shows another project's draft, which stays that project's.
+            if s.draft == s.creating_from { s.draft = Target { slot: n.slot, id: "thread:${n.thread}" } }
             s.reindex()
         }
         return
@@ -557,7 +560,7 @@ fn Live.receive(mut s: Live, move n: Notice) {
             }
         }
         .Online => {
-            s.servers[i].retry = Retry {}
+            s.link_up(i)
             s.servers[i].view.link = .Online
             s.desk.set_link(i, .Online)
             s.refresh_supervision()
@@ -777,7 +780,11 @@ fn Live.submit(mut s: Live, thread: Option<u64>, move submission: s2blood.views.
         s.status = "Choose a connected project or wait for the current request."
         return
     }
-    if target.id == "" { s.creating = target.slot; s.status = "Creating thread…" }
+    if target.id == "" {
+        s.creating = target.slot
+        s.creating_from = s.draft.clone()
+        s.status = "Creating thread…"
+    }
     s.write(target, .Send { submission: move submission, project: s.project.id.clone(), queue,
         interrupt: if interrupt { s.active.clone() } else { "" } })
 }
@@ -904,10 +911,8 @@ fn Live.timeline_action(mut s: Live, side: bool, move a: s2blood.render.Timeline
     if a is .CopyCode { code, .. } { s.copy = code.clone() }
     if a is .CopyTurnText { text, .. } { s.copy = text.clone() }
     if a is .CopyOutput { entry_index } {
-        let t: view s2blood.render.TimelineState = if side { s.side_timeline } else { s.timeline }
-        if entry_index < t.entries.len() && t.entries[entry_index].item is .ToolCall { call } && call.kind is .CommandExecution { stdout, .. } {
-            s.copy = stdout.clone()
-        }
+        let text = if side { card_output(s.side_timeline, entry_index) } else { card_output(s.timeline, entry_index) }
+        if text != "" { s.copy = move text }
     }
     let toggled: Option<u64> = if a is .ToggleEntry { index } { .Some(index) } else { .None }
     if a is .ForkFromTurn { .. } {

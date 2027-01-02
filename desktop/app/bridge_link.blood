@@ -30,6 +30,9 @@ enum SendStage {
     Interrupt
     /// `message.dispatch` carrying this message ID.
     Dispatch(str)
+    /// The socket broke under the message's write. No answer can come: the
+    /// draft waits here only until the link is reported down.
+    Broken
 }
 
 /// A request the server has not answered. It is kept to give the draft back and
@@ -40,28 +43,16 @@ struct PendingSend {
     send: Outbound
 }
 
-/// Unanswered sends kept per connection. Beyond it the oldest dispatch is forgotten.
+/// Unanswered sends kept per connection. One more is refused before anything
+/// is written, so each send that did go out keeps its draft until it is answered.
 priv const MAX_PENDING_SENDS: u64 = 16
 
 fn send_failed(out: std.sync.Channel<Notice>, slot: u64, move send: Outbound, uncertain: bool) {
     let _ = out.send(Notice { slot, change: .SendFailed { send: move send, uncertain } })
 }
 
-/// Makes room for one more. False when every place holds a create or an
-/// interrupt whose message is still to follow.
-priv fn Route.admit_send(mut r: Route) -> bool {
-    if r.sends.len() < MAX_PENDING_SENDS { return true }
-    for i in 0..r.sends.len() {
-        if r.sends[i].stage is .Dispatch(_) {
-            let _ = try r.sends.remove(i)
-            return true
-        }
-    }
-    false
-}
-
 priv fn dispatch_send(mut c: s2blood.net.Client, mut r: Route, move send: Outbound) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
-    if !r.admit_send() { fail .Limit }
+    if r.sends.len() >= MAX_PENDING_SENDS { fail .Limit }
     let message = receipt()?
     let key = send_text(mut c, send.thread, message, send.submission, send.queue)?
     r.sends.push(PendingSend { key, stage: .Dispatch(message), send: move send })
@@ -74,7 +65,7 @@ fn begin_send(mut c: s2blood.net.Client, mut r: Route, command: str, move send: 
         dispatch_send(mut c, mut r, move send)?
         return
     }
-    if !r.admit_send() { fail .Limit }
+    if r.sends.len() >= MAX_PENDING_SENDS { fail .Limit }
     if send.thread != "" {
         let key = c.interrupt_run(command, send.thread, interrupt)?
         r.sends.push(PendingSend { key, stage: .Interrupt, send: move send })
@@ -86,31 +77,36 @@ fn begin_send(mut c: s2blood.net.Client, mut r: Route, command: str, move send: 
     r.sends.push(PendingSend { key, stage: .Create(created), send: move send })
 }
 
-/// Sends the message a finished create or interrupt was holding. If that fails
-/// the draft goes back, and a broken socket also ends this poll turn.
-priv fn follow_send(mut c: s2blood.net.Client, mut r: Route, move send: Outbound, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
+/// Sends the message a finished create or interrupt was holding, under the key
+/// that stage had. A refusal gives the draft back at once. A socket that broke
+/// under the write ends this poll turn instead: the draft waits with the other
+/// unanswered sends, so the window hears that the link is down first.
+priv fn follow_send(mut c: s2blood.net.Client, mut r: Route, move key: s2blood.net.Key, move send: Outbound, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
     let draft = send.clone()
     if (try dispatch_send(mut c, mut r, move send)) is .Err(e) {
-        let lost = !(c.state() is .Online)
-        send_failed(out, r.slot, move draft, lost)
-        if lost { fail e }
+        if c.state() is .Online {
+            send_failed(out, r.slot, move draft, false)
+            return
+        }
+        r.sends.push(PendingSend { key, stage: .Broken, send: move draft })
+        fail e
     }
 }
 
 /// The answer to a pending send. A finished stage starts the next one, and the
 /// last confirms the message. A refusal gives the draft back.
 fn send_event(mut c: s2blood.net.Client, mut r: Route, move pending: PendingSend, e: s2blood.net.Event, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } fails { s2blood.net.Error } {
-    let PendingSend { stage, send, .. } = move pending
+    let PendingSend { key, stage, send } = move pending
     if !(e.kind is .Success) || r.read_only {
         send_failed(out, r.slot, move send, false)
         return
     }
     match move stage {
-        .Dispatch(_) => {}
+        .Dispatch(_) | .Broken => {}
         .Create(thread) => {
             send.thread = thread
             let _ = out.send(Notice { slot: r.slot, thread: send.thread.clone(), change: .Created })
-            follow_send(mut c, mut r, move send, out)?
+            follow_send(mut c, mut r, move key, move send, out)?
         }
         .Interrupt => {
             // The side tab changed while the run was stopping: nothing may be sent there now.
@@ -118,7 +114,7 @@ fn send_event(mut c: s2blood.net.Client, mut r: Route, move pending: PendingSend
                 send_failed(out, r.slot, move send, false)
                 return
             }
-            follow_send(mut c, mut r, move send, out)?
+            follow_send(mut c, mut r, move key, move send, out)?
         }
     }
 }
@@ -143,7 +139,8 @@ fn Route.fail_sends(mut r: Route, out: std.sync.Channel<Notice>) {
 }
 
 /// Closes a route's connection, tells the window why, then gives back what was
-/// on its way. Both worker loops end a link here and nowhere else.
+/// on its way, in that order: the words about a lost message are the last the
+/// status line gets. Every link that breaks ends here.
 fn drop_route(mut c: s2blood.net.Client, mut r: Route, reason: s2blood.net.Disconnect, out: std.sync.Channel<Notice>) needs { s2blood.net.Wire } {
     c.disconnect()
     r.upload = .None

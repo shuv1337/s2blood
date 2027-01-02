@@ -724,20 +724,23 @@ fn process_job(mut m: s2blood.net.Manager, mut routes: Vec<Route>, move job: Job
                 }
             }
             .Write { thread, mutation, side_gen, .. } => {
-                // A send that never reached the socket hands its draft back at once.
+                // A send that never reached the server hands its draft back at once.
                 let draft: Option<Outbound> = if mutation is .Send { submission, project, queue, .. } {
                     .Some(Outbound { thread: thread.clone(), project: project.clone(), parent: if side_gen != 0 { routes[i].thread.clone() } else { "" },
                         side_gen, queue, submission: submission.clone() })
                 } else { .None }
                 let online = m.clients[ix].state() is .Online
-                if (try write_action(mut m.clients[ix], mut routes[i], thread, side_gen, move mutation)) is .Err(_) {
+                if (try write_action(mut m.clients[ix], mut routes[i], thread, side_gen, move mutation)) is .Err(e) {
+                    // The socket broke under this write, and part of it may have gone out.
+                    let broke = online && !(m.clients[ix].state() is .Online)
                     let offline = m.clients[ix].state() is .Offline
+                    // The link is reported down before any draft comes back.
+                    if broke { drop_route(mut m.clients[ix], mut routes[i], e.reason(), out) }
+                    else if offline { notify(out, routes[i], .Offline(routes[i].lost)) }
                     match move draft {
-                        // The socket broke under this write: part of it may have gone out.
-                        .Some(send) => send_failed(out, target, move send, online && !(m.clients[ix].state() is .Online))
+                        .Some(send) => send_failed(out, target, move send, broke)
                         .None => { if !offline { notify(out, routes[i], .Error) } }
                     }
-                    if offline { notify(out, routes[i], .Offline(routes[i].lost)) }
                 }
             }
             _ => {}

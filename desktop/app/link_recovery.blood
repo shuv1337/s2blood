@@ -13,10 +13,15 @@ struct Retry {
     busy: bool = false
     /// Why the server last went down. A refused session is never retried.
     reason: s2blood.net.Disconnect = .Network
+    /// When the link came up, in monotonic milliseconds. `.None` while it is down.
+    up_ms: Option<u64> = .None
 }
 
 /// The wait before each automatic attempt. After the last, reconnecting is up to the user.
 const RETRY_WAITS_MS: [u64; 5] = [1_000, 2_000, 5_000, 10_000, 30_000]
+/// How long a link must stay up before its attempts count from zero again. A
+/// server that takes the socket and drops it at once spends them instead.
+const RETRY_HEALTHY_MS: u64 = 10_000
 
 const SEND_FAILED: str = "Message could not be sent — draft restored."
 const SEND_UNCERTAIN: str = "Connection dropped while sending — check the thread before resending."
@@ -45,10 +50,13 @@ fn Live.reconnect(mut s: Live, i: u64, manual: bool) {
     s.servers[i].retry.at_ms = 0
     if s.servers[i].retry.busy { return }
     s.servers[i].retry.busy = true
+    s.servers[i].retry.up_ms = .None
     if s.destination() == slot {
         s.close_picker()
         s.close_refs()
     }
+    // The worker drops every stream of the old socket when it connects again.
+    if s.opened.slot == slot { s.forget_outputs() }
     if slot == s.settings_slot { s.invalidate_pairing_requests() }
     s.servers[i].view.link = .Reconnecting
     s.desk.set_link(i, .Reconnecting)
@@ -65,11 +73,22 @@ fn Live.tick(mut s: Live, now_ms: u64) -> bool {
     let started = false
     for i in 0..s.servers.len() {
         let retry = s.servers[i].retry
-        if retry.busy || retry.at_ms == 0 || now_ms < retry.at_ms || s.servers[i].view.link is .Online { continue }
+        if s.servers[i].view.link is .Online {
+            // A link that came up and held has earned its attempts back.
+            if retry.attempt != 0 && retry.up_ms is .Some(up) && now_ms >= up + RETRY_HEALTHY_MS { s.servers[i].retry.attempt = 0 }
+            continue
+        }
+        if retry.busy || retry.at_ms == 0 || now_ms < retry.at_ms { continue }
         s.reconnect(i, false)
         started = true
     }
     started
+}
+
+/// Server `i` is connected. Its attempts are not forgotten yet: `tick` does
+/// that once the link has held for `RETRY_HEALTHY_MS`.
+fn Live.link_up(mut s: Live, i: u64) {
+    s.servers[i].retry = Retry { attempt: s.servers[i].retry.attempt, up_ms: .Some(s.mono_ms) }
 }
 
 /// Server `i` went down for `reason`. Schedules the next automatic attempt,
@@ -77,6 +96,7 @@ fn Live.tick(mut s: Live, now_ms: u64) -> bool {
 fn Live.link_lost(mut s: Live, i: u64, reason: s2blood.net.Disconnect) {
     s.servers[i].retry.busy = false
     s.servers[i].retry.reason = reason
+    s.servers[i].retry.up_ms = .None
     if reason is .Unauthorized {
         s.servers[i].retry.at_ms = 0
     } else if s.servers[i].retry.at_ms == 0 {
@@ -84,6 +104,8 @@ fn Live.link_lost(mut s: Live, i: u64, reason: s2blood.net.Disconnect) {
         let salt = s.mono_ms ^ (s.servers[i].slot << 32) ^ attempt
         if retry_wait_ms(attempt, salt) is .Some(wait) { s.servers[i].retry.at_ms = s.mono_ms + wait }
     }
+    // What became of a message outlasts a link going down again or being asked about.
+    if s.status == SEND_FAILED || s.status == SEND_UNCERTAIN { return }
     // The banner speaks for the server the conversation belongs to.
     s.status = if s.link_banner() is .Some(banner) && banner.environment == i { "" }
         else if reason is .Unauthorized { "${s.servers[i].view.name}: session expired or revoked. Pair again in Settings." }
@@ -213,23 +235,23 @@ fn Live.send_failed(mut s: Live, i: u64, move send: Outbound, uncertain: bool) {
     s.status = if uncertain { SEND_UNCERTAIN } else { SEND_FAILED }
     if send.thread == "" && s.creating == slot { s.creating = 0 }
     let Outbound { thread, project, parent, queue, submission, .. } = move send
-    if parent != "" {
-        let beside = s.opened.slot == slot && s.opened.id == parent
-        if beside && s.binding.is_active() && s.binding.thread_id == thread {
-            if queue { s.side_composer.unqueue() }
-            s.side_composer.recover(submission.text, move submission.attachments)
-        } else if beside {
-            let saved = s.side_drafts.remove(thread) ?? SavedDraft {}
-            saved.recover(submission.text, move submission.attachments)
-            s.side_drafts.insert(thread, move saved)
-        } else {
-            // Side drafts go when their parent closes. A side chat is a thread
-            // as well, so the draft waits under its own name.
-            s.save_failed(i, "thread:$thread", move submission)
-        }
+    let beside = parent != "" && s.opened.slot == slot && s.opened.id == parent
+    if beside && s.binding.is_active() && s.binding.thread_id == thread {
+        if queue { s.side_composer.unqueue() }
+        s.side_composer.recover(submission.text, move submission.attachments)
         return
     }
+    if beside {
+        let saved = s.side_drafts.remove(thread) ?? SavedDraft {}
+        saved.recover(submission.text, move submission.attachments)
+        s.side_drafts.insert(thread, move saved)
+        return
+    }
+    // A side chat whose parent closed is a thread like any other. It may be
+    // the open one by now, promoted to the main pane, or it waits under its
+    // own name. Its queue count went with the side composer.
+    let counted = queue && parent == ""
     let id = if thread == "" { "project:$project" } else { "thread:$thread" }
-    if s.draft.slot == slot && s.draft.id == id { s.desk.restore(move submission, queue) }
+    if s.draft.slot == slot && s.draft.id == id { s.desk.restore(move submission, counted) }
     else { s.save_failed(i, id, move submission) }
 }

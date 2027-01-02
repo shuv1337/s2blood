@@ -7,12 +7,12 @@ priv fn numbered(count: u64) -> str {
     out
 }
 
-priv fn shell_card(stdout: str, truncated: bool) -> TimelineState {
+priv fn shell_card(stdout: str, truncated: bool, stderr: str = "") -> TimelineState {
     let entries: Vec<TimelineEntry> = [TimelineEntry {
         id: "cmd"
         item: .ToolCall { call: ToolCallCard {
             title: "Build", status: .Running, expanded: true
-            kind: .CommandExecution { command: "make", cwd: "", exit_code: .None, stdout: stdout.clone(), stderr: "", truncated }
+            kind: .CommandExecution { command: "make", cwd: "", exit_code: .None, stdout: stdout.clone(), stderr: stderr.clone(), truncated }
         } }
     }]
     TimelineState.from_entries(move entries, .Dark, 640.0)
@@ -73,11 +73,16 @@ test "output tail keeps the last 400 lines and says that it cut" {
     t.append("\nline-400", false)
     assert t.truncated && t.line_count() == OUTPUT_TAIL_LINES
     assert t.text().starts_with("line-1\n") && t.text().ends_with("\nline-400")
+    // Exactly the cap, every line finished: nothing is cut. One more line cuts one.
+    t.replace(numbered(400), false)
+    assert !t.truncated && t.line_count() == OUTPUT_TAIL_LINES && t.text().starts_with("line-0\n") && t.text().ends_with("line-399\n")
+    t.append("line-400\n", false)
+    assert t.truncated && t.line_count() == OUTPUT_TAIL_LINES && t.text().starts_with("line-1\n") && t.text().ends_with("line-400\n")
     // One frame far past the cap, then a stream of small ones.
     t.replace(numbered(5000), false)
-    assert t.truncated && t.line_count() == OUTPUT_TAIL_LINES - 1 && t.text().starts_with("line-4601\n")
+    assert t.truncated && t.line_count() == OUTPUT_TAIL_LINES && t.text().starts_with("line-4600\n")
     for i in 0..1200 { t.append("more-$i\n", false) }
-    assert t.line_count() == OUTPUT_TAIL_LINES - 1 && t.text().starts_with("more-801\n") && t.text().ends_with("more-1199\n")
+    assert t.line_count() == OUTPUT_TAIL_LINES && t.text().starts_with("more-800\n") && t.text().ends_with("more-1199\n")
     // A line that never ends keeps its end only.
     let long = OutputTail.new()
     for _ in 0..40 { long.append(std.text.repeat("é", 512), false) }
@@ -133,4 +138,48 @@ test "command card notes a server cut, and says nothing for a short whole output
         // No output, no bar and nothing to copy.
         assert (scene.rect_of(card_body().child("out-bar").child("copy")) is .Some(_)) == (stdout != "")
     }
+}
+
+test "Copy takes the output and then stderr, with one line break between them" {
+    assert command_output_text("", "") == "" && command_output_text("out\n", "") == "out\n" && command_output_text("", "err\n") == "err\n"
+    assert command_output_text("out\n", "err\n") == "out\nerr\n" && command_output_text("out", "err") == "out\nerr"
+}
+
+test "a long stderr is cut to 400 lines too, with the note and Copy, alone or under a short output" {
+    for stdout in ["", "built\n"] {
+        let state = shell_card(stdout, false, numbered(1000))
+        let scene = ui.Scene.open<TimelineAction>(4096u64, 960.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+        // The bar sits under the last line, so bring the end of the card into view.
+        let _ = state.reconcile_measured(scene)
+        state.scroll_to_bottom()
+        scene.invalidate()
+        let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+        assert scene.node_count() < 1024
+        let body = card_body()
+        assert scene.rect_of(body.child("stderr").child("e-399")) is .Some(_)
+        assert scene.rect_of(body.child("stderr").child("e-400")) is .None
+        assert (scene.rect_of(body.child("stdout")) is .Some(_)) == (stdout != "")
+        let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of())
+        assert shown.contains("line-999") && shown.contains("line-600") && !shown.contains("line-599")
+        // The output itself is whole. The note is there for what stderr lost.
+        assert shown.contains("Output truncated")
+        let copy = body.child("out-bar").child("copy")
+        assert scene.rect_of(copy) is .Some(r) && r.y < 640.0
+        scene.input_with(mut state, .Activate { id: copy }, draw_timeline, timeline_on)
+        assert state.copied_key == "cmd:output" && state.last_copied_code == "$stdout${numbered(1000)}"
+    }
+    // A short stderr under a short output: Copy and no note.
+    let state = shell_card("built\n", false, "warned\n")
+    let scene = ui.Scene.open<TimelineAction>(1024u64, 960.0, 640.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut win, ui.OutlineText {}, draw_timeline)
+    assert !std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()).contains("Output truncated")
+    scene.input_with(mut state, .Activate { id: card_body().child("out-bar").child("copy") }, draw_timeline, timeline_on)
+    assert state.last_copied_code == "built\nwarned\n"
 }

@@ -44,14 +44,18 @@ token file. An externally supplied token file is left where it is.
 
 When a connection drops, the conversation shows a banner with its state and a
 **Reconnect** button. The desktop reconnects by itself up to five times, after
-about 1, 2, 5, 10 and 30 seconds, then waits for **Reconnect**. A server that
-has sent nothing for 45 seconds counts as dropped. Once the connection is back,
-the open thread reloads.
+about 1, 2, 5, 10 and 30 seconds, then waits for **Reconnect**. The count
+starts again once a connection has held for ten seconds, so a server that
+accepts and drops at once is not retried forever. A server that has sent
+nothing for 45 seconds counts as dropped. Once the connection is back, the open
+thread reloads.
 
 If the server refuses the session (HTTP 401 or 403), the banner reads "Session
 expired or revoked. Pair again in Settings." and nothing is retried. The saved
 environment and its token are left as they are: remove the environment in
-Settings, then add it again with a new pairing code or token.
+Settings, then add it again with a new pairing code or token. A token file this
+computer cannot read is a local fault, not a refused session, and shows the
+ordinary banner.
 
 Saved environments, light/dark theme, inspector visibility and the selected
 environment survive restarts. The desktop stores metadata in `settings.json`
@@ -110,7 +114,8 @@ not load or update the desktop profile.
   leaves the count. When the connection drops before the server answers, the
   status line reads "Connection dropped while sending — check the thread before
   resending.", because the message may have arrived. The desktop never sends a
-  message a second time by itself.
+  message a second time by itself. A connection carries sixteen unanswered
+  messages at most, and one more comes straight back.
 - Attach a local file from the main or side composer. Enter its path and choose
   **Upload** (10 MiB for images, 50 MiB for other files). Switching side tabs
   keeps the text and completed uploads with each chat while the parent thread
@@ -119,10 +124,11 @@ not load or update the desktop profile.
   questions. Multi-select cards show selection limits. At the maximum
   (`maxItems`), deselect an option before choosing another.
 - Expand a **SHELL** card to follow what its command prints while it runs. A
-  finished command shows its stored output. The card keeps the last 400 lines,
-  notes **Output truncated** when earlier output was left out, and **Copy**
-  copies what it holds. Colours and cursor movement are not drawn. Each pane
-  follows one card at a time, and read-only connections can follow output too.
+  finished command shows its stored output. The card keeps the last 400 lines
+  of output and of stderr, notes **Output truncated** when earlier lines were
+  left out, and **Copy** copies the output followed by stderr. Colours and
+  cursor movement are not drawn. Each pane follows one card at a time, and
+  read-only connections can follow output too.
 - Use the branch control in the header to **Switch here** to a local branch or
   **Use worktree** for an existing checkout. Switching worktrees requires a
   project at the repository root. Switch before creating a thread or while
