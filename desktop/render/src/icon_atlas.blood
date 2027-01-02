@@ -433,9 +433,11 @@ struct AtlasSlot {
 pub struct IconAtlas {
     max_slots: u64 = ICON_ATLAS_DEFAULT_BUDGET
     scale: IconScale = .Standard1x
+    synced_scale: Option<IconScale> = .None
     synced_theme: Option<ui.tokens.Theme> = .None
     synced_preset: s2blood.tokens.BuiltInThemeId = .S2Code
     synced_host: u64 = 0u64
+    upload_failed: bool = false
     clock: u64 = 0u64
     slots: Vec<AtlasSlot> = []
     pub raster_hits: u64 = 0u64
@@ -476,6 +478,7 @@ pub fn IconAtlas.uploaded_count(a: IconAtlas) -> u64 {
 pub fn IconAtlas.set_scale(mut a: IconAtlas, scale: IconScale) {
     if a.scale != scale {
         a.scale = scale
+        a.synced_scale = .None
         a.synced_theme = .None
     }
 }
@@ -562,18 +565,19 @@ pub fn IconAtlas.ensure_uploaded(mut a: IconAtlas, mut sh: ui.Window, glyph: Atl
                 a.gpu_uploads += 1u64
             }
         }
+        if a.slots[ix].image_id.is_none() { a.upload_failed = true }
         return a.slots[ix].image_id
     }
 
     a.raster_misses += 1u64
-    let .Some(ras) = rasterize_icon_svg(glyph, px, rgb, theme) else { return ui.ImageId.none() }
+    let .Some(ras) = rasterize_icon_svg(glyph, px, rgb, theme) else { a.upload_failed = true; return ui.ImageId.none() }
     if a.slots.len() < a.max_slots {
         let uploaded = if sh.is_open() {
             sh.upload_image(ras.pixels.view_of(), ras.width.to_u64(), ras.height.to_u64())
         } else {
             ui.ImageId.none()
         }
-        if !uploaded.is_none() { a.gpu_uploads += 1u64 }
+        if !uploaded.is_none() { a.gpu_uploads += 1u64 } else { a.upload_failed = true }
         a.slots.push(AtlasSlot {
             key
             glyph
@@ -603,7 +607,7 @@ pub fn IconAtlas.ensure_uploaded(mut a: IconAtlas, mut sh: ui.Window, glyph: Atl
         } else {
             ui.ImageId.none()
         }
-        if !replaced.is_none() { a.gpu_uploads += 1u64 }
+        if !replaced.is_none() { a.gpu_uploads += 1u64 } else { a.upload_failed = true }
         a.slots[victim] = AtlasSlot {
             key
             glyph
@@ -628,6 +632,7 @@ pub fn IconAtlas.release_all(mut a: IconAtlas, mut sh: ui.Window) needs { ui.Win
             a.slots[i].image_id = ui.ImageId.none()
         }
     }
+    a.synced_scale = .None
     a.synced_theme = .None
     a.synced_host = 0u64
 }
@@ -696,14 +701,15 @@ pub fn IconAtlas.sync_shell(
         for i in 0u64..a.slots.len() {
             a.slots[i].image_id = ui.ImageId.none()
         }
+        a.synced_scale = .None
         a.synced_theme = .None
     }
-    if a.synced_host == host && a.scale == next_scale && same_synced_theme(a.synced_theme, theme) && a.synced_preset == preset {
+    if a.synced_host == host && a.synced_scale == .Some(next_scale) && same_synced_theme(a.synced_theme, theme) && a.synced_preset == preset {
         return false
     }
-    a.synced_host = host
     a.scale = next_scale
-    a.synced_preset = preset
+    a.upload_failed = false
+    let prev_uploads = a.gpu_uploads
 
     let t = s2blood.tokens.S2Tokens.of_preset(preset, theme)
 
@@ -741,8 +747,17 @@ pub fn IconAtlas.sync_shell(
         let _ = a.ensure_uploaded(mut sh, .Lucide(ic), 15.0, t.text_faint, theme)
     }
 
-    a.synced_theme = .Some(theme)
-    true
+    let all_ok = !a.upload_failed
+    a.synced_host = host
+    if all_ok {
+        a.synced_scale = .Some(next_scale)
+        a.synced_theme = .Some(theme)
+        a.synced_preset = preset
+    } else {
+        a.synced_scale = .None
+        a.synced_theme = .None
+    }
+    all_ok || a.gpu_uploads > prev_uploads
 }
 
 // ---------------------------------------------------------------------------

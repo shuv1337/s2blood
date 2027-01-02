@@ -117,6 +117,7 @@ struct Live {
     atlas: s2blood.render.IconAtlas = s2blood.render.IconAtlas.new()
     font_host: u64 = 0u64
     demo_mode: bool = false
+    demo_threads: Map<str, Transcript> = Map.new<str, Transcript>()
     status: str = ""
     copy: str = ""
 }
@@ -1728,17 +1729,29 @@ fn Live.service_demo_jobs(mut s: Live) {
         match move job {
             .Open { slot, thread, .. } => {
                 let branch = s.desk.composer.workspace.branch.clone()
+                let tr = match s.demo_threads.lookup(thread) {
+                    .Some(saved) => saved.clone()
+                    .None => { let t = demo_transcript_for(thread, branch); s.demo_threads.insert(thread.clone(), t.clone()); t }
+                }
                 s.receive(Notice { slot, thread: thread.clone(), change: .Family { lineage: [], chats: [] } })
-                s.receive(Notice { slot, thread: thread.clone(), change: .Snapshot(demo_transcript_for(thread, branch)) })
+                s.receive(Notice { slot, thread, change: .Snapshot(move tr) })
             }
             .Side { slot, thread, generation, .. } => {
                 s.receive(Notice { slot, thread, side_gen: generation, change: .Snapshot(Transcript {}) })
+            }
+            .File { slot, thread, path } => s.receive(Notice { slot, thread, change: .File { path: path.clone(), contents: "// Offline --demo preview: $path\n" } })
+            .Upload { slot, serial, .. } => s.receive(Notice { slot, change: .Uploaded { serial, result: .Err("Attachments are unavailable in offline --demo mode.") } })
+            .Add { slot, .. } => {
+                if s.index(slot) is .Some(i) { s.forget(i) }
+                s.status = "Live connections are unavailable in offline --demo mode."
+                s.desk.settings.failed(s.status)
             }
             .Checkout { slot, request, .. } => {
                 let cur_branch = if s.desk.composer.workspace.branch == "" { "s2/desktop-1to1-wave1-foundation" } else { s.desk.composer.workspace.branch.clone() }
                 let serial = request.serial
                 if request.switch_ref {
                     let next_branch = if request.branch != "" { request.branch } else { cur_branch }
+                    if s.demo_threads.remove(s.opened.id) is .Some(tr) { tr.workspace.branch = next_branch.clone(); tr.workspace.worktree = request.tree.clone(); s.demo_threads.insert(s.opened.id.clone(), move tr) }
                     s.receive(Notice { slot, thread: s.opened.id.clone(), change: .CheckoutDone { serial, branch: next_branch, tree: request.tree } })
                 } else {
                     let page = RefPage {
@@ -1770,10 +1783,11 @@ fn Live.service_demo_jobs(mut s: Live) {
                             s.creating = 0
                             s.creating_serial = 0
                             s.opened = Target { slot, id: new_id.clone() }
+                            if s.draft == (Target { slot, id: "project:$proj_id" }) { s.draft = Target { slot, id: "thread:$new_id" } }
                             s.reindex()
                             s.receive(Notice { slot, change: .Sent { thread: new_id.clone(), serial } })
                             s.receive(Notice { slot, thread: new_id.clone(), change: .Family { lineage: [], chats: [] } })
-                            s.receive(Notice { slot, thread: new_id, change: .Snapshot(Transcript {
+                            let tr = Transcript {
                                 choice: ModelChoice { provider: "antigravity", model: "neon", effort: "Medium" }
                                 workspace: s.desk.composer.workspace.clone()
                                 entries: [
@@ -1783,8 +1797,18 @@ fn Live.service_demo_jobs(mut s: Live) {
                                         model_label: "Demo Preview"
                                     } },
                                 ]
-                            }) })
+                            }
+                            s.demo_threads.insert(new_id.clone(), tr.clone())
+                            s.receive(Notice { slot, thread: new_id, change: .Snapshot(move tr) })
                         } else {
+                            let u_entry = s2blood.render.TimelineEntry { id: "u-$serial", item: .UserMessage { text: prompt.clone() } }
+                            let a_entry = s2blood.render.TimelineEntry { id: "a-$serial", item: .AssistantMessage {
+                                text: "Offline `--demo` preview reply. Pair an environment in Settings (`Ctrl ,`) to run live agent turns."
+                                model_label: "Demo Preview"
+                            } }
+                            let tr = s.demo_threads.remove(thread) ?? demo_transcript_for(thread, s.desk.composer.workspace.branch)
+                            tr.entries.push(u_entry); tr.entries.push(a_entry)
+                            s.demo_threads.insert(thread.clone(), move tr)
                             s.receive(Notice { slot, change: .Sent { thread: thread.clone(), serial } })
                             s.receive(Notice { slot, thread: thread.clone(), change: .Entry(s2blood.render.TimelineEntry {
                                 id: "u-$serial"

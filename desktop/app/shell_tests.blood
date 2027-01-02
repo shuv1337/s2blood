@@ -54,13 +54,23 @@ test "live_window_spec enforces LIVE_SCENE_CAP 16384, motion & preset wiring, fo
     assert live.opened.id == "wave1" && live.loaded && live.status == ""
     update_live(mut live, sidebar_msg(.Open { thread: 1 }), mut cmds)
     assert live.opened.id == "rpc" && live.loaded && live.status == "" && live.pending.is_empty()
+    live.desk.composer.set_text("Persist rpc demo turn"); update_live(mut live, composer_msg(.Send), mut cmds)
     update_live(mut live, sidebar_msg(.Open { thread: 2 }), mut cmds)
     assert live.opened.id == "palette" && live.loaded && live.status == "" && live.pending.is_empty()
+    update_live(mut live, sidebar_msg(.Open { thread: 1 }), mut cmds); assert live.timeline.entries.len() == 4
     update_live(mut live, command_msg(.NewThread), mut cmds)
     live.desk.composer.set_text("Verify offline demo creation")
     update_live(mut live, composer_msg(.Send), mut cmds)
     assert live.creating == 0 && live.loaded && live.status == "" && live.pending.is_empty()
-    assert live.opened.id == "demo-1" && live.timeline.entries.len() == 2
+    assert live.opened.id == "demo-2" && live.draft.id == "thread:demo-2" && live.timeline.entries.len() == 2
+    update_live(mut live, sidebar_msg(.Open { thread: 0 }), mut cmds); update_live(mut live, sidebar_msg(.Open { thread: 3 }), mut cmds)
+    assert live.opened.id == "demo-2" && live.timeline.entries.len() == 2
+    update_live(mut live, timeline_msg(.OpenFileChip { path: "desktop/app/live.blood", line: 1 }), mut cmds)
+    assert !live.preview.is_empty() && live.preview[0] != "Loading…"
+    update_live(mut live, composer_msg(.Attach), mut cmds); update_live(mut live, .FilePath("README.md"), mut cmds); update_live(mut live, .UploadFile, mut cmds)
+    assert live.picker is .Some(fp) && !fp.pending && fp.error != ""
+    live.add(Connection { label: "Pair", url: "https://pair.example.test", read_only: true }); live.service_demo_jobs()
+    assert live.servers.len() == 1 && live.status != "Connecting…" && live.status != ""
 
     provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } {
         assert lint_live(mut live, 1440.0, 900.0, "ocean-demo") == 0
@@ -99,6 +109,16 @@ test "live_window_spec enforces LIVE_SCENE_CAP 16384, motion & preset wiring, fo
             assert !dark_tbl.lookup(.Provider(.Antigravity), 12.0, tok.accent, .Dark).is_none()
             assert !dark_tbl.lookup(.Lucide(.Sidebar), 15.0, tok.text_primary, .Dark).is_none()
             assert !dark_tbl.lookup(.Lucide(.GitBranch), 14.0, tok.text_muted, .Dark).is_none()
+
+            let fillers: Vec<ui.ImageId> = []
+            for _ in 0..256 {
+                let fid = sh.upload_image([255u8, 255u8, 255u8, 255u8], 1u64, 1u64)
+                if fid.is_none() { break } else { fillers.push(fid) }
+            }
+            let retry_atlas = s2blood.render.IconAtlas.new()
+            assert !retry_atlas.sync_shell(mut sh, .Dark, 1440.0, .S2Code) && retry_atlas.uploaded_count() == 0u64
+            for fid in fillers { sh.release_image(fid) }
+            assert retry_atlas.sync_shell(mut sh, .Dark, 1440.0, .S2Code) && !retry_atlas.sync_shell(mut sh, .Dark, 1440.0, .S2Code)
         }
         sh.close()
 

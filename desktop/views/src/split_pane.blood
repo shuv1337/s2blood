@@ -167,6 +167,7 @@ pub fn SplitState.on_drag(
             true
         }
         .Cancel => {
+            if !st.dragging { return false }
             st.dragging = false
             st.moved = false
             st.collapsed = st.origin_collapsed
@@ -197,7 +198,7 @@ pub fn resolve_split_cursor<Msg>(
 
 /// Declares an interactive draggable splitter bar (`v.on_drag` + double-click reset + accent highlight)
 /// with at least a `6pt` hit target centering the visible hairline (`cfg.thickness`, default `1pt`).
-/// Marked `v.decorative()` so inline divider semantics and existing accessibility snapshots stay clean.
+/// Focusable and labeled `"Resize pane"` with arrow-key ±16pt resize and `Enter`/double-click reset.
 pub fn draw_splitter<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -209,7 +210,7 @@ pub fn draw_splitter<Msg>(
 ) {
     let line = if std.f32.is_finite(cfg.thickness) && cfg.thickness > 0.0 { cfg.thickness } else { 1.0 }
     let hit = std.num.max<f32>(SPLIT_HIT_EXTENT, line)
-    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), focus_for: v.scope_id().child(key) })
     let line_st = v.style(ui.Style {
         bg: .Some(if state.dragging { p.accent } else { p.border })
         hover_bg: .Some(p.accent)
@@ -230,6 +231,15 @@ pub fn draw_splitter<Msg>(
             }
         }
     }
+    if !state.dragging {
+        let (k_dec, k_inc, dx, dy) = match cfg.axis {
+            .Horizontal => (ui.KeyIn.Left, ui.KeyIn.Right, 16.0f32, 0.0f32)
+            .Vertical => (ui.KeyIn.Up, ui.KeyIn.Down, 0.0f32, 16.0f32)
+        }
+        if on_drag(ui.DragEvent { kind: .End, x: -dx, y: -dy, start_x: 0.0, start_y: 0.0, dx: -dx, dy: -dy, rect: ui.Rect.zero() }) is .Some(m) { v.on_key(k_dec, ui.Mods {}, move m) }
+        if on_drag(ui.DragEvent { kind: .End, x: dx, y: dy, start_x: 0.0, start_y: 0.0, dx, dy, rect: ui.Rect.zero() }) is .Some(m) { v.on_key(k_inc, ui.Mods {}, move m) }
+        v.on_key(.Enter, ui.Mods {}, on_reset())
+    }
     v.on_drag(on_drag)
     v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
         .Down { button: .Left, clicks } => {
@@ -237,5 +247,5 @@ pub fn draw_splitter<Msg>(
         }
         _ => ui.Reply.Pass
     })
-    v.decorative()
+    v.describe_label("Resize pane")
 }
